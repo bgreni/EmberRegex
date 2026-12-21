@@ -481,13 +481,27 @@ def _bt_try_match[
 
 
 # --- Heap-stack backtracker -------------------------------------------------
-#
-# Frame tags for `heapbt_match`'s explicit stack. A frame is three Ints
-# pushed as (tag, a, b) and popped in reverse.
-comptime _HBT_TRY = 0  # explore state `a` at position `b`
-comptime _HBT_RESTORE = 1  # undo of a SAVE: slots[a] = b
-comptime _HBT_SNAPSHOT = 2  # undo of a kept lookaround: slots = snapshot at a
-comptime _HBT_LEAVE = 3  # undo of a SPLIT entry mark: entry_pos[a] = b
+
+
+union _HbtFrame:
+    """A frame of `_heapbt_core`'s explicit stack: a place the walk can
+    come back to. 24 bytes as of Mojo 1.3 (two Ints and a tag byte),
+    moved bitwise.
+
+    It declares no traits on purpose: a frame is pushed once and popped
+    once, never copied, and a `List` only needs its elements `Movable`.
+    """
+
+    case try_(Int, Int)
+    """Explore a state (first) at an input position (second)."""
+    case restore(Int, Int)
+    """Undo of a SAVE: put the old value (second) back in a slot (first)."""
+    case snapshot(Int)
+    """Undo of a kept lookaround: put back the slots saved in `snapshots`
+    from this base index on, and drop them."""
+    case leave(Int, Int)
+    """Undo of a SPLIT entry mark: put the old position (second) back in
+    `entry_pos` for a state (first)."""
 
 
 def heapbt_match[
@@ -568,31 +582,30 @@ def _heapbt_core[
     var input_len = len(input)
     var num_states = len(nfa.states)
     var target = end_at if end_at >= 0 else input_len
-    var stack = List[Int]()
+    var stack = List[_HbtFrame]()
     var snapshots = List[Int]()
     # The position each SPLIT is active at on the current path, or -1.
     var entry_pos = List[Int](length=num_states, fill=-1)
-    stack.append(_HBT_TRY)
-    stack.append(start_state)
-    stack.append(start_pos)
+    stack.append(.try_(start_state, start_pos))
     while len(stack) > 0:
-        var b = stack.pop()
-        var a = stack.pop()
-        var tag = stack.pop()
-        if tag == _HBT_RESTORE:
-            sl[unsafe_offset=a] = b
-            continue
-        if tag == _HBT_LEAVE:
-            entry_pos[a] = b
-            continue
-        if tag == _HBT_SNAPSHOT:
-            for i in range(num_slots):
-                sl[unsafe_offset=i] = snapshots[a + i]
-            for _ in range(num_slots):
-                _ = snapshots.pop()
-            continue
-        var s = a
-        var pos = b
+        var s: Int
+        var pos: Int
+        match stack.pop():
+            case .restore(slot, old):
+                sl[unsafe_offset=slot] = old
+                continue
+            case .leave(split, old):
+                entry_pos[split] = old
+                continue
+            case .snapshot(base):
+                for i in range(num_slots):
+                    sl[unsafe_offset=i] = snapshots[base + i]
+                for _ in range(num_slots):
+                    _ = snapshots.pop()
+                continue
+            case .try_(state_idx, at):
+                s = state_idx
+                pos = at
         # Follow the chain; `break` fails this path and pops the next
         # frame.
         while s >= 0 and s < num_states:
@@ -630,20 +643,14 @@ def _heapbt_core[
                     if entry_pos[s] == pos:
                         # Re-entered without consuming: an empty iteration.
                         break
-                    stack.append(_HBT_LEAVE)
-                    stack.append(s)
-                    stack.append(entry_pos[s])
+                    stack.append(.leave(s, entry_pos[s]))
                     entry_pos[s] = pos
-                    stack.append(_HBT_TRY)
-                    stack.append(state.out2)
-                    stack.append(pos)
+                    stack.append(.try_(state.out2, pos))
                     s = state.out1
                 case .save:
                     var slot = state.save_slot
                     if slot >= 0 and slot < num_slots:
-                        stack.append(_HBT_RESTORE)
-                        stack.append(slot)
-                        stack.append(sl[unsafe_offset=slot])
+                        stack.append(.restore(slot, sl[unsafe_offset=slot]))
                         sl[unsafe_offset=slot] = pos
                     s = state.out1
                 case .anchor:
@@ -695,9 +702,7 @@ def _heapbt_core[
                         var base = len(snapshots)
                         for i in range(num_slots):
                             snapshots.append(sl[unsafe_offset=i])
-                        stack.append(_HBT_SNAPSHOT)
-                        stack.append(base)
-                        stack.append(0)
+                        stack.append(.snapshot(base))
                         for i in range(num_slots):
                             sl[unsafe_offset=i] = sub[i]
                     s = state.out1
