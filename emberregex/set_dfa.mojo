@@ -32,7 +32,6 @@ from std.bit import count_trailing_zeros
 from std.collections import Array
 from std.sys import simd_width_of
 
-from .ast import AnchorKind
 from .constants import CHAR_NEWLINE
 from .dfa import _epsilon_closure
 from .nfa import NFA, NFAStateKind
@@ -145,12 +144,14 @@ def _eol_report_ids(
     for s0 in states:
         if nfa.states[s0].kind != NFAStateKind.anchor:
             continue
-        var at = nfa.states[s0].anchor_type
-        var applicable: Bool
-        if at_end:
-            applicable = at == AnchorKind.EOL or at == AnchorKind.EOL_MULTILINE
-        else:
-            applicable = at == AnchorKind.EOL_MULTILINE
+        var applicable = False
+        match nfa.states[s0].anchor_type:
+            case .eol:
+                applicable = at_end
+            case .eol_multiline:
+                applicable = True
+            case _:
+                pass
         if not applicable:
             continue
         var visited = List[Bool](length=num_states, fill=False)
@@ -171,15 +172,14 @@ def _eol_report_ids(
                 case .save:
                     stack.append(nfa.states[s].out1)
                 case .anchor:
-                    var at2 = nfa.states[s].anchor_type
-                    var holds: Bool
-                    if at_end:
-                        holds = (
-                            at2 == AnchorKind.EOL
-                            or at2 == AnchorKind.EOL_MULTILINE
-                        )
-                    else:
-                        holds = at2 == AnchorKind.EOL_MULTILINE
+                    var holds = False
+                    match nfa.states[s].anchor_type:
+                        case .eol:
+                            holds = at_end
+                        case .eol_multiline:
+                            holds = True
+                        case _:
+                            pass
                     if holds:
                         stack.append(nfa.states[s].out1)
                     else:

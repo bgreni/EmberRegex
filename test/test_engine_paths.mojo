@@ -262,7 +262,7 @@ def test_multiline_backref_search_skips_to_next_bol() raises:
     comptime R = Regex["(?m)^(a)\\1\\n?"]
     assert_true(R._has_backref)
     assert_true(R._use_scan_filter)
-    assert_equal(R._strategy.start_anchor, AnchorKind.BOL_MULTILINE)
+    assert_equal(R._strategy.start_anchor, AnchorKind.bol_multiline)
     var re = R()
     var m = re.search("xa\naa")
     assert_true(m.matched)
@@ -284,7 +284,7 @@ def test_multiline_backref_empty_matches_bump() raises:
     comptime R = Regex["(?m)^(a?)\\1\\n?"]
     assert_true(R._has_backref)
     assert_false(R._use_scan_filter)
-    assert_equal(R._strategy.start_anchor, AnchorKind.BOL_MULTILINE)
+    assert_equal(R._strategy.start_anchor, AnchorKind.bol_multiline)
     var re = R()
     var it = re.finditer("\nb\n")
     assert_equal(len(it), 3)
@@ -308,7 +308,7 @@ def test_bol_anchored_capture_lane_fills_slots() raises:
     # 0 is the anchored attempt, and the slots are filled on that span.
     comptime R = Regex["^(\\d+)-(\\d+)"]
     assert_true(R._use_dfa_span)
-    assert_equal(R._strategy.start_anchor, AnchorKind.BOL)
+    assert_equal(R._strategy.start_anchor, AnchorKind.bol)
     var re = R()
     var text = "12-34 56-78"
     var it = re.finditer(text)

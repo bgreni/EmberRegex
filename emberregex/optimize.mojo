@@ -8,7 +8,6 @@ match must start with.
 from .constants import CHAR_NEWLINE
 from .nfa import NFA, NFAStateKind, split_cycle_flags
 from .charset import BITMAP_WIDTH
-from .ast import AnchorKind
 from std.collections import Array
 
 
@@ -597,10 +596,7 @@ def extract_match_sandwich(nfa: NFA) -> MatchSandwich:
             case .save:
                 state_idx = nfa.states[state_idx].out1
             case .anchor:
-                var at = nfa.states[state_idx].anchor_type
-                var is_bol = (
-                    at == AnchorKind.BOL or at == AnchorKind.BOL_MULTILINE
-                )
+                var is_bol = nfa.states[state_idx].anchor_type.is_bol_kind()
                 if not is_bol or consumed_prefix_char:
                     return info^
                 state_idx = nfa.states[state_idx].out1
@@ -644,11 +640,7 @@ def extract_match_sandwich(nfa: NFA) -> MatchSandwich:
             case .save:
                 state_idx = nfa.states[state_idx].out1
             case .anchor:
-                var at = nfa.states[state_idx].anchor_type
-                var is_eol = (
-                    at == AnchorKind.EOL or at == AnchorKind.EOL_MULTILINE
-                )
-                if not is_eol:
+                if not nfa.states[state_idx].anchor_type.is_eol_kind():
                     return info^
                 seen_trailing_eol = True
                 state_idx = nfa.states[state_idx].out1

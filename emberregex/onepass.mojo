@@ -84,7 +84,6 @@ from std.bit import count_trailing_zeros
 from std.collections import Array
 from std.sys import simd_width_of
 
-from .ast import AnchorKind
 from .backtrack import _sbt_is_simple_body
 from .constants import CHAR_NEWLINE, is_word_byte
 from .nfa import NFA, NFAStateKind, split_cycle_flags
@@ -325,11 +324,13 @@ def build_onepass(nfa: NFA, enabled: Bool) -> OnePass:
         ):
             return result^
         if kind == NFAStateKind.anchor:
-            var at = nfa.states[i].anchor_type
-            if at == AnchorKind.BOL:
-                has_bol = True
-            elif at == AnchorKind.BOL_MULTILINE:
-                has_bol_ml = True
+            match nfa.states[i].anchor_type:
+                case .bol:
+                    has_bol = True
+                case .bol_multiline:
+                    has_bol_ml = True
+                case _:
+                    pass
     var has_wb = _nfa_has_word_anchor(nfa)
 
     # Byte classes and the flat NFA views (shared with the eager DFAs).
@@ -473,29 +474,27 @@ def build_onepass(nfa: NFA, enabled: Bool) -> OnePass:
                     var at = anchors[s]
                     var need2 = need
                     var live = True
-                    if at == AnchorKind.BOL:
-                        live = ctx == _CTX_AT0
-                    elif at == AnchorKind.BOL_MULTILINE:
-                        live = ctx == _CTX_AT0 or ctx == _CTX_NL
-                    elif at == AnchorKind.EOL:
-                        need2 |= Int(OP_NEED_EOL)
-                    elif at == AnchorKind.EOL_MULTILINE:
-                        need2 |= Int(OP_NEED_EOL_ML)
-                    elif (
-                        at == AnchorKind.WORD_BOUNDARY
-                        or at == AnchorKind.NOT_WORD_BOUNDARY
-                    ):
-                        var prev_word = ctx == _CTX_WORD
-                        var if_word = _wb_holds(at, prev_word, True)
-                        var if_nonword = _wb_holds(at, prev_word, False)
-                        if if_word and not if_nonword:
-                            need2 |= Int(OP_NEED_WORD)
-                        elif if_nonword and not if_word:
-                            need2 |= Int(OP_NEED_NONWORD)
-                        elif not if_word and not if_nonword:
+                    match at:
+                        case .bol:
+                            live = ctx == _CTX_AT0
+                        case .bol_multiline:
+                            live = ctx == _CTX_AT0 or ctx == _CTX_NL
+                        case .eol:
+                            need2 |= Int(OP_NEED_EOL)
+                        case .eol_multiline:
+                            need2 |= Int(OP_NEED_EOL_ML)
+                        case .word_boundary | .not_word_boundary:
+                            var prev_word = ctx == _CTX_WORD
+                            var if_word = _wb_holds(at, prev_word, True)
+                            var if_nonword = _wb_holds(at, prev_word, False)
+                            if if_word and not if_nonword:
+                                need2 |= Int(OP_NEED_WORD)
+                            elif if_nonword and not if_word:
+                                need2 |= Int(OP_NEED_NONWORD)
+                            elif not if_word and not if_nonword:
+                                live = False
+                        case .none:
                             live = False
-                    else:
-                        live = False
                     # Contradictory conditions are dead paths.
                     if (
                         need2 & Int(OP_NEED_WORD) != 0

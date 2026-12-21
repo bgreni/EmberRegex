@@ -101,7 +101,7 @@ struct NFAState(Copyable, Movable):
     var out2: Int  # Second output state, for SPLIT (-1 = none)
     var greedy: Bool  # For SPLIT: prefer out1 (greedy) or out2 (lazy)
     var save_slot: Int  # For SAVE states: slot index
-    var anchor_type: Int  # For ANCHOR states
+    var anchor_type: AnchorKind  # For ANCHOR states (`.none` otherwise)
     var sub_start: Int  # For LOOKAHEAD/LOOKBEHIND: sub-pattern start
     var negated: Bool  # For LOOKAHEAD/LOOKBEHIND: positive vs negative
     var lookbehind_len: Int  # For LOOKBEHIND: fixed length to look back
@@ -118,7 +118,7 @@ struct NFAState(Copyable, Movable):
         self.out2 = -1
         self.greedy = True
         self.save_slot = -1
-        self.anchor_type = -1
+        self.anchor_type = AnchorKind.none
         self.sub_start = -1
         self.negated = False
         self.lookbehind_len = -1
@@ -162,7 +162,7 @@ struct NFAState(Copyable, Movable):
         return s^
 
     @staticmethod
-    def anchor_state(anchor_type: Int) -> NFAState:
+    def anchor_state(anchor_type: AnchorKind) -> NFAState:
         var s = NFAState(NFAStateKind.anchor)
         s.anchor_type = anchor_type
         return s^
@@ -237,11 +237,11 @@ struct NFA(Copyable):
     """Pattern compiled in UTF-8 mode ((?u)/(*UTF8)). The iteration verbs
     read it so the zero-width scan bump advances a whole codepoint —
     an empty match must never be reported mid-codepoint."""
-    var start_anchor: Int  # AnchorKind at pattern start, or -1
+    var start_anchor: AnchorKind  # Anchor at pattern start, or `.none`
     var start_after_leading_anchor: Int
-    """State index reached after the leading ANCHOR (when start_anchor != -1).
-    Used by callers that have already verified the anchor condition externally
-    so they can skip the redundant in-engine check."""
+    """State index reached after the leading ANCHOR (when start_anchor is
+    not `.none`). Used by callers that have already verified the anchor
+    condition externally so they can skip the redundant in-engine check."""
     var confirm_ids: List[Int]
     """Union NFAs only: report ids whose pattern was WIDENED into a
     superset (lookaround dropped, backreferences expanded) and whose
@@ -268,7 +268,7 @@ struct NFA(Copyable):
         self.can_use_dfa = True
         self.has_word_boundary = False
         self.is_unicode = False
-        self.start_anchor = -1
+        self.start_anchor = AnchorKind.none
         self.start_after_leading_anchor = -1
         self.pattern_starts = List[Int]()
         self.confirm_ids = List[Int]()
@@ -1064,29 +1064,37 @@ def _build_fragment(
             return frag^
 
         case .anchor:
-            # Bake MULTILINE into the anchor kind so engines need no runtime flag check
-            var anchor_type = node.anchor_type
+            # The one place an `AstAnchor` becomes an `AnchorKind`: bake
+            # MULTILINE into the kind so engines need no runtime flag check.
             # \A and \z pin to the STRING, so they lower to the non-multiline
             # kinds and never promote — that is the whole point of having them
             # as separate syntax from ^ and $.
-            if anchor_type == AnchorKind.BOS:
-                anchor_type = AnchorKind.BOL
-            elif anchor_type == AnchorKind.EOS:
-                anchor_type = AnchorKind.EOL
-            elif flags.multiline():
-                if anchor_type == AnchorKind.BOL:
-                    anchor_type = AnchorKind.BOL_MULTILINE
-                elif anchor_type == AnchorKind.EOL:
-                    anchor_type = AnchorKind.EOL_MULTILINE
             # Line anchors and word boundaries are both DFA-representable for
             # a single pattern (the DFA lanes carry the look-behind byte class
             # per state); the flag lets engine selection and the set lanes
             # tell the two apart.
-            if (
-                anchor_type == AnchorKind.WORD_BOUNDARY
-                or anchor_type == AnchorKind.NOT_WORD_BOUNDARY
-            ):
-                nfa.has_word_boundary = True
+            var anchor_type: AnchorKind
+            match node.anchor_type:
+                case .bol:
+                    if flags.multiline():
+                        anchor_type = AnchorKind.bol_multiline
+                    else:
+                        anchor_type = AnchorKind.bol
+                case .eol:
+                    if flags.multiline():
+                        anchor_type = AnchorKind.eol_multiline
+                    else:
+                        anchor_type = AnchorKind.eol
+                case .bos:
+                    anchor_type = AnchorKind.bol
+                case .eos:
+                    anchor_type = AnchorKind.eol
+                case .word_boundary:
+                    anchor_type = AnchorKind.word_boundary
+                    nfa.has_word_boundary = True
+                case .not_word_boundary:
+                    anchor_type = AnchorKind.not_word_boundary
+                    nfa.has_word_boundary = True
             var state_idx = nfa.add_state(NFAState.anchor_state(anchor_type))
             var frag = NFAFragment(state_idx)
             frag.add_out(state_idx, 1)

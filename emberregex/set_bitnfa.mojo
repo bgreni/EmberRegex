@@ -165,28 +165,32 @@ def _bit_walk(
                 stack.append(nfa.states[s].out1 * 4 + flags)
             case .anchor:
                 var at = nfa.states[s].anchor_type
-                if at == AnchorKind.BOL or at == AnchorKind.BOL_MULTILINE:
-                    if flags != 0:
-                        # BOL after an EOL crossing: a cross-line zero-width
-                        # chain this encoding cannot express — invalidate.
+                match at:
+                    case .bol | .bol_multiline:
+                        if flags != 0:
+                            # BOL after an EOL crossing: a cross-line
+                            # zero-width chain this encoding cannot express
+                            # — invalidate.
+                            out.ok = False
+                            return out^
+                        var holds: Bool
+                        if at == AnchorKind.bol:
+                            holds = at_start
+                        else:
+                            holds = at_start or ctx_nl
+                        if holds:
+                            stack.append(nfa.states[s].out1 * 4 + flags)
+                    case .eol:
+                        stack.append(
+                            nfa.states[s].out1 * 4 + (flags | _F_STRICT)
+                        )
+                    case .eol_multiline:
+                        stack.append(nfa.states[s].out1 * 4 + (flags | _F_ML))
+                    case .word_boundary | .not_word_boundary | .none:
+                        # Word boundaries never reach here (can_use_dfa gates
+                        # the lane); stay defensive.
                         out.ok = False
                         return out^
-                    var holds: Bool
-                    if at == AnchorKind.BOL:
-                        holds = at_start
-                    else:
-                        holds = at_start or ctx_nl
-                    if holds:
-                        stack.append(nfa.states[s].out1 * 4 + flags)
-                elif at == AnchorKind.EOL:
-                    stack.append(nfa.states[s].out1 * 4 + (flags | _F_STRICT))
-                elif at == AnchorKind.EOL_MULTILINE:
-                    stack.append(nfa.states[s].out1 * 4 + (flags | _F_ML))
-                else:
-                    # Word boundaries never reach here (can_use_dfa gates
-                    # the lane); stay defensive.
-                    out.ok = False
-                    return out^
             case .match:
                 var id = nfa.states[s].report_id
                 if id >= 0:

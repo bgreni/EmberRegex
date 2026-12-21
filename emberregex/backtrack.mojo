@@ -82,25 +82,25 @@ def _sbt_bitmap_check(
 def _sbt_check_anchor[
     origin: Origin,
     //,
-    anchor_type: Int,
+    anchor_type: AnchorKind,
 ](input: Span[Byte, origin], input_len: Int, pos: Int,) -> Bool:
     """Check anchor with compile-time known anchor type."""
-    comptime if anchor_type == AnchorKind.BOL:
-        return pos == 0
-    elif anchor_type == AnchorKind.BOL_MULTILINE:
-        return pos == 0 or input.unsafe_get(pos - 1) == CHAR_NEWLINE
-    elif anchor_type == AnchorKind.EOL:
-        return pos == input_len
-    elif anchor_type == AnchorKind.EOL_MULTILINE:
-        return pos == input_len or input.unsafe_get(pos) == CHAR_NEWLINE
-    elif (
-        anchor_type == AnchorKind.WORD_BOUNDARY
-        or anchor_type == AnchorKind.NOT_WORD_BOUNDARY
-    ):
-        var left = pos > 0 and is_word_byte(input.unsafe_get(pos - 1))
-        var right = pos < input_len and is_word_byte(input.unsafe_get(pos))
-        return (left != right) == (anchor_type == AnchorKind.WORD_BOUNDARY)
-    return False
+    comptime match anchor_type:
+        case .bol:
+            return pos == 0
+        case .bol_multiline:
+            return pos == 0 or input.unsafe_get(pos - 1) == CHAR_NEWLINE
+        case .eol:
+            return pos == input_len
+        case .eol_multiline:
+            return pos == input_len or input.unsafe_get(pos) == CHAR_NEWLINE
+        case .word_boundary | .not_word_boundary:
+            comptime want_boundary = anchor_type == AnchorKind.word_boundary
+            var left = pos > 0 and is_word_byte(input.unsafe_get(pos - 1))
+            var right = pos < input_len and is_word_byte(input.unsafe_get(pos))
+            return (left != right) == want_boundary
+        case .none:
+            return False
 
 
 def _exit_is_match(nfa: NFA, out2: Int) -> Bool:
@@ -118,10 +118,7 @@ def _exit_is_eol_then_match(nfa: NFA, out2: Int) -> Bool:
     ref s = nfa.states[out2]
     if s.kind != NFAStateKind.anchor:
         return False
-    if (
-        s.anchor_type != AnchorKind.EOL
-        and s.anchor_type != AnchorKind.EOL_MULTILINE
-    ):
+    if not s.anchor_type.is_eol_kind():
         return False
     var nxt = s.out1
     if nxt < 0 or nxt >= len(nfa.states):
@@ -1433,7 +1430,7 @@ def _sbt_giveback[
         # At end of input the anchor is trivially true, which is
         # the only case when `end_at` is unset.
         comptime anchored_eol_ml = (
-            nfa.states[exit_idx].anchor_type == AnchorKind.EOL_MULTILINE
+            nfa.states[exit_idx].anchor_type == AnchorKind.eol_multiline
         )
         var target = end_at if end_at >= 0 else input_len
         if lo_pos <= target and target <= max_pos:
@@ -1448,7 +1445,7 @@ def _sbt_giveback[
         # the anchor check into the loop so we don't recurse for
         # every position checked.
         comptime is_multiline_eol = (
-            nfa.states[exit_idx].anchor_type == AnchorKind.EOL_MULTILINE
+            nfa.states[exit_idx].anchor_type == AnchorKind.eol_multiline
         )
         var p = max_pos
         while p >= lo_pos:

@@ -162,13 +162,17 @@ def _is_word_byte(b: Int) -> Bool:
     return b >= 0 and b < 256 and is_word_byte(Byte(b))
 
 
-def _wb_holds(anchor_kind: Int, prev_word: Bool, next_word: Bool) -> Bool:
+def _wb_holds(
+    anchor_kind: AnchorKind, prev_word: Bool, next_word: Bool
+) -> Bool:
     """Comptime: does a word-boundary anchor of `anchor_kind` hold between
     a byte of class `prev_word` and one of class `next_word`? Out of
     input on either side counts as non-word (backtrack.mojo semantics)."""
-    if anchor_kind == AnchorKind.WORD_BOUNDARY:
-        return prev_word != next_word
-    return prev_word == next_word
+    match anchor_kind:
+        case .word_boundary:
+            return prev_word != next_word
+        case _:
+            return prev_word == next_word
 
 
 def _nfa_has_word_anchor(nfa: NFA) -> Bool:
@@ -178,8 +182,7 @@ def _nfa_has_word_anchor(nfa: NFA) -> Bool:
     for i in range(len(nfa.states)):
         if nfa.states[i].kind != NFAStateKind.anchor:
             continue
-        var at = nfa.states[i].anchor_type
-        if at == AnchorKind.WORD_BOUNDARY or at == AnchorKind.NOT_WORD_BOUNDARY:
+        if nfa.states[i].anchor_type.is_word_kind():
             return True
     return False
 
@@ -222,7 +225,7 @@ def _flat_closure(
     kinds: List[NFAStateKind],
     out1s: List[Int],
     out2s: List[Int],
-    anchors: List[Int],
+    anchors: List[AnchorKind],
     seed: Int,
     at_start: Bool,
     after_newline: Bool,
@@ -265,26 +268,26 @@ def _flat_closure(
                 stack.append(out1s.unsafe_get(s))
             case .anchor:
                 var at = anchors.unsafe_get(s)
-                if at == AnchorKind.BOL:
-                    if at_start:
-                        stack.append(out1s.unsafe_get(s))
-                elif at == AnchorKind.BOL_MULTILINE:
-                    if at_start or after_newline:
-                        stack.append(out1s.unsafe_get(s))
-                elif at == AnchorKind.EOL or at == AnchorKind.EOL_MULTILINE:
-                    _bs_set(bits, s)
-                elif (
-                    at == AnchorKind.WORD_BOUNDARY
-                    or at == AnchorKind.NOT_WORD_BOUNDARY
-                ):
-                    match wb_mode:
-                        case .pending:
-                            _bs_set(bits, s)
-                        case .resolve:
-                            if _wb_holds(at, prev_word, next_word):
-                                stack.append(out1s.unsafe_get(s))
-                        case .drop:
-                            pass
+                match at:
+                    case .bol:
+                        if at_start:
+                            stack.append(out1s.unsafe_get(s))
+                    case .bol_multiline:
+                        if at_start or after_newline:
+                            stack.append(out1s.unsafe_get(s))
+                    case .eol | .eol_multiline:
+                        _bs_set(bits, s)
+                    case .word_boundary | .not_word_boundary:
+                        match wb_mode:
+                            case .pending:
+                                _bs_set(bits, s)
+                            case .resolve:
+                                if _wb_holds(at, prev_word, next_word):
+                                    stack.append(out1s.unsafe_get(s))
+                            case .drop:
+                                pass
+                    case .none:
+                        pass  # not an anchor kind: contributes nothing
             case _:
                 # CHAR, CHARSET, ANY, MATCH, and non-DFA kinds
                 _bs_set(bits, s)
@@ -295,7 +298,7 @@ def _closure_pool(
     kinds: List[NFAStateKind],
     out1s: List[Int],
     out2s: List[Int],
-    anchors: List[Int],
+    anchors: List[AnchorKind],
     after_newline: Bool,
 ) -> List[_StateBits]:
     """Comptime: `_flat_closure(s, at_start=False, after_newline,
@@ -337,29 +340,23 @@ def _closure_pool(
                 expands[s] = True
                 ch1[s] = out1s.unsafe_get(s)
             case .anchor:
-                var at = anchors.unsafe_get(s)
-                if at == AnchorKind.BOL:
-                    expands[s] = True  # dead: no children, empty closure
-                elif at == AnchorKind.BOL_MULTILINE:
-                    expands[s] = True
-                    if after_newline:
-                        ch1[s] = out1s.unsafe_get(s)
-                elif (
-                    at == AnchorKind.EOL
-                    or at == AnchorKind.EOL_MULTILINE
-                    or at == AnchorKind.WORD_BOUNDARY
-                    or at == AnchorKind.NOT_WORD_BOUNDARY
-                ):
-                    # EOL kinds and word anchors: pending self members.
-                    _bs_set(clo[s], s)
-                else:
-                    # Any other anchor kind contributes NOTHING, exactly as
-                    # `_flat_closure`'s if/elif chain does by falling off its
-                    # end. Only the AST-only BOS/EOS markers can land here and
-                    # the NFA builder lowers those to BOL/EOL, so this is
-                    # unreachable today — it is written out so the pool cannot
-                    # silently diverge from the reference if that changes.
-                    expands[s] = True  # no children => empty closure
+                match anchors.unsafe_get(s):
+                    case .bol:
+                        expands[s] = True  # dead: no children, empty closure
+                    case .bol_multiline:
+                        expands[s] = True
+                        if after_newline:
+                            ch1[s] = out1s.unsafe_get(s)
+                    case .eol | .eol_multiline | .word_boundary | .not_word_boundary:
+                        # EOL kinds and word anchors: pending self members.
+                        _bs_set(clo[s], s)
+                    case .none:
+                        # An ANCHOR state without a kind contributes NOTHING,
+                        # exactly as `_flat_closure`'s `.none` arm does. The
+                        # NFA builder never emits one, so this is unreachable
+                        # today — it is written out so the pool cannot
+                        # silently diverge from the reference.
+                        expands[s] = True  # no children => empty closure
             case _:
                 _bs_set(clo[s], s)
 
@@ -436,15 +433,14 @@ def _closure_pool(
 
 
 def _word_anchor_bits(
-    kinds: List[NFAStateKind], anchors: List[Int]
+    kinds: List[NFAStateKind], anchors: List[AnchorKind]
 ) -> _StateBits:
     """Comptime: bitset of the WORD_BOUNDARY / NOT_WORD_BOUNDARY states."""
     var bits = _StateBits(0)
     for s in range(len(kinds)):
         if kinds.unsafe_get(s) != NFAStateKind.anchor:
             continue
-        var at = anchors.unsafe_get(s)
-        if at == AnchorKind.WORD_BOUNDARY or at == AnchorKind.NOT_WORD_BOUNDARY:
+        if anchors.unsafe_get(s).is_word_kind():
             _bs_set(bits, s)
     return bits
 
@@ -453,7 +449,7 @@ def _wb_resolve(
     kinds: List[NFAStateKind],
     out1s: List[Int],
     out2s: List[Int],
-    anchors: List[Int],
+    anchors: List[AnchorKind],
     wb_bits: _StateBits,
     bits: _StateBits,
     prev_word: Bool,
@@ -491,7 +487,7 @@ def _wb_anchor_flags(
     kinds: List[NFAStateKind],
     out1s: List[Int],
     out2s: List[Int],
-    anchors: List[Int],
+    anchors: List[AnchorKind],
     a: Int,
     prev_word: Bool,
     match_bits: _StateBits,
@@ -615,14 +611,14 @@ def _anchor_cont_hits[
     """Comptime: does the epsilon continuation (`out1`) of some anchor whose
     kind is in `seed_mask` reach an anchor whose kind is in
     `hit_anchor_mask`, or, with `hit_consuming`, a consuming state (CHAR,
-    CHARSET, ANY, BACKREF)? Masks are `1 << AnchorKind`. The walk follows
+    CHARSET, ANY, BACKREF)? Masks are `1 << AnchorKind.code()`. The walk follows
     SPLIT, SAVE and every other anchor (conservatively assuming it holds);
     anything else ends it."""
     var num_states = len(nfa.states)
     for i in range(num_states):
         if nfa.states[i].kind != NFAStateKind.anchor:
             continue
-        if (seed_mask >> nfa.states[i].anchor_type) & 1 == 0:
+        if (seed_mask >> nfa.states[i].anchor_type.code()) & 1 == 0:
             continue
         var visited = List[Bool](length=num_states, fill=False)
         var stack: List[Int] = [nfa.states[i].out1]
@@ -639,7 +635,9 @@ def _anchor_cont_hits[
                 case .save:
                     stack.append(nfa.states[s].out1)
                 case .anchor:
-                    if (hit_anchor_mask >> nfa.states[s].anchor_type) & 1 != 0:
+                    if (
+                        hit_anchor_mask >> nfa.states[s].anchor_type.code()
+                    ) & 1 != 0:
                         return True
                     stack.append(nfa.states[s].out1)
                 case .char | .charset | .any | .backref if hit_consuming:
@@ -649,11 +647,14 @@ def _anchor_cont_hits[
     return False
 
 
-comptime _EOL_KINDS = (1 << AnchorKind.EOL) | (1 << AnchorKind.EOL_MULTILINE)
+comptime _EOL_KINDS = (1 << AnchorKind.eol.code()) | (
+    1 << AnchorKind.eol_multiline.code()
+)
 
 comptime _wb_cont_reaches_bol = _anchor_cont_hits[
-    (1 << AnchorKind.WORD_BOUNDARY) | (1 << AnchorKind.NOT_WORD_BOUNDARY),
-    (1 << AnchorKind.BOL) | (1 << AnchorKind.BOL_MULTILINE),
+    (1 << AnchorKind.word_boundary.code())
+    | (1 << AnchorKind.not_word_boundary.code()),
+    (1 << AnchorKind.bol.code()) | (1 << AnchorKind.bol_multiline.code()),
     False,
 ]
 """Does some word anchor's continuation reach a BOL kind (`\\b^`,
@@ -662,7 +663,7 @@ anchor resolves, without the position context a BOL kind needs, so such
 patterns stay off them."""
 
 comptime _eol_ml_continuation_consumes = _anchor_cont_hits[
-    1 << AnchorKind.EOL_MULTILINE, 0, True
+    1 << AnchorKind.eol_multiline.code(), 0, True
 ]
 """Does any EOL_MULTILINE anchor's continuation consume? The DFA lanes keep
 EOL anchors unresolved in state sets and resolve them via per-state flags,
@@ -818,7 +819,7 @@ struct _FlatNFA:
     var kinds: List[NFAStateKind]
     var out1s: List[Int]
     var out2s: List[Int]
-    var anchors: List[Int]
+    var anchors: List[AnchorKind]
     # Each state's accepted-class mask (classes are byte intervals wholly
     # inside or outside every accept set, so a class bitmask per state
     # captures acceptance exactly).
@@ -838,7 +839,7 @@ struct _FlatNFA:
         self.kinds = List[NFAStateKind]()
         self.out1s = List[Int]()
         self.out2s = List[Int]()
-        self.anchors = List[Int]()
+        self.anchors = List[AnchorKind]()
         self.cls_mask = List[SIMD[DType.uint64, 4]]()
         self.consuming_bits = _StateBits(0)
         self.match_bits = _StateBits(0)
@@ -901,10 +902,13 @@ struct _FlatNFA:
                 case .match:
                     _bs_set(self.match_bits, i)
                 case .anchor:
-                    if at == AnchorKind.EOL or at == AnchorKind.EOL_MULTILINE:
-                        _bs_set(self.eol_bits, i)
-                    elif at == AnchorKind.BOL_MULTILINE:
-                        self.has_bol_ml = True
+                    match at:
+                        case .eol | .eol_multiline:
+                            _bs_set(self.eol_bits, i)
+                        case .bol_multiline:
+                            self.has_bol_ml = True
+                        case _:
+                            pass
                 case _:
                     pass
             self.cls_mask.append(cm)
@@ -954,7 +958,7 @@ def _eol_ok_bits(
             continue
         if _reaches_match(nfa, f.out1s[s], True):
             _bs_set(eol_end_ok, s)
-        if f.anchors[s] == AnchorKind.EOL_MULTILINE and _reaches_match(
+        if f.anchors[s] == AnchorKind.eol_multiline and _reaches_match(
             nfa, f.out1s[s], False
         ):
             _bs_set(eol_nl_ok, s)

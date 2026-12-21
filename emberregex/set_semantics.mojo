@@ -26,7 +26,6 @@ they cost nothing per byte.
 from std.collections import Array
 from std.math import max
 
-from .ast import AnchorKind
 from .nfa import NFA, NFAStateKind
 from .set_pike import SetMatch, SetSpan
 
@@ -226,8 +225,7 @@ def _only_at_eod(nfa: NFA, match_state: Int) -> Bool:
         found = True
         if kind != NFAStateKind.anchor:
             return False
-        var at = nfa.states[s].anchor_type
-        if at != AnchorKind.EOL and at != AnchorKind.EOL_MULTILINE:
+        if not nfa.states[s].anchor_type.is_eol_kind():
             return False
     return found
 

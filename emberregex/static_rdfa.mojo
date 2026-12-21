@@ -134,7 +134,7 @@ struct RDFA(Copyable, Movable):
 
 def _rev_bol_reaches_start(
     kinds: List[NFAStateKind],
-    anchors: List[Int],
+    anchors: List[AnchorKind],
     pred_data: List[Int],
     pred_off: List[Int],
     pred_len: List[Int],
@@ -158,14 +158,14 @@ def _rev_bol_reaches_start(
             w &= w - 1
             if kinds.unsafe_get(s) != NFAStateKind.anchor:
                 continue
-            var at = anchors.unsafe_get(s)
-            var holds: Bool
-            if at_zero:
-                holds = at == AnchorKind.BOL or at == AnchorKind.BOL_MULTILINE
-            else:
-                holds = at == AnchorKind.BOL_MULTILINE
-            if holds:
-                stack.append(s)
+            match anchors.unsafe_get(s):
+                case .bol:
+                    if at_zero:
+                        stack.append(s)
+                case .bol_multiline:
+                    stack.append(s)
+                case _:
+                    pass
     while len(stack) > 0:
         var s = stack.pop()
         if s < 0 or s >= n:
@@ -183,17 +183,14 @@ def _rev_bol_reaches_start(
                 case .split | .save:
                     stack.append(p)
                 case .anchor:
-                    var at2 = anchors.unsafe_get(p)
-                    var h2: Bool
-                    if at_zero:
-                        h2 = (
-                            at2 == AnchorKind.BOL
-                            or at2 == AnchorKind.BOL_MULTILINE
-                        )
-                    else:
-                        h2 = at2 == AnchorKind.BOL_MULTILINE
-                    if h2:
-                        stack.append(p)
+                    match anchors.unsafe_get(p):
+                        case .bol:
+                            if at_zero:
+                                stack.append(p)
+                        case .bol_multiline:
+                            stack.append(p)
+                        case _:
+                            pass
                 case _:
                     pass
     return False
@@ -201,7 +198,7 @@ def _rev_bol_reaches_start(
 
 def _rev_wb_resolve(
     kinds: List[NFAStateKind],
-    anchors: List[Int],
+    anchors: List[AnchorKind],
     pred_data: List[Int],
     pred_off: List[Int],
     pred_len: List[Int],
@@ -329,11 +326,14 @@ def build_reverse_dfa(nfa: NFA, enabled: Bool) -> RDFA:
     for s in range(n):
         if kinds.unsafe_get(s) != NFAStateKind.anchor:
             continue
-        var at = anchors.unsafe_get(s)
-        if at == AnchorKind.BOL or at == AnchorKind.BOL_MULTILINE:
-            _bs_set(bol_bits, s)
-        if at == AnchorKind.BOL_MULTILINE:
-            _bs_set(bol_ml_bits, s)
+        match anchors.unsafe_get(s):
+            case .bol:
+                _bs_set(bol_bits, s)
+            case .bol_multiline:
+                _bs_set(bol_bits, s)
+                _bs_set(bol_ml_bits, s)
+            case _:
+                pass
     var has_wb = _nfa_has_word_anchor(nfa)
     var wb_bits = _word_anchor_bits(kinds, anchors)
     var st = nfa.start
@@ -553,13 +553,8 @@ def build_reverse_dfa(nfa: NFA, enabled: Bool) -> RDFA:
     var flags = List[Int]()
     var st_kind = nfa.states[st].kind
     var st_at = nfa.states[st].anchor_type
-    var st_is_bol = st_kind == NFAStateKind.anchor and (
-        st_at == AnchorKind.BOL or st_at == AnchorKind.BOL_MULTILINE
-    )
-    var st_is_wb = st_kind == NFAStateKind.anchor and (
-        st_at == AnchorKind.WORD_BOUNDARY
-        or st_at == AnchorKind.NOT_WORD_BOUNDARY
-    )
+    var st_is_bol = st_kind == NFAStateKind.anchor and st_at.is_bol_kind()
+    var st_is_wb = st_kind == NFAStateKind.anchor and st_at.is_word_kind()
     # Pending anchors are the only members a resolution walk starts
     # from; a set without one (most, in most patterns) needs no walk.
     for si in range(n_sets):

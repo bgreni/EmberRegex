@@ -418,7 +418,7 @@ def _leads_with_word_boundary(nfa: NFA) -> Bool:
     return (
         s >= 0
         and nfa.states[s].kind == NFAStateKind.anchor
-        and nfa.states[s].anchor_type == AnchorKind.WORD_BOUNDARY
+        and nfa.states[s].anchor_type == AnchorKind.word_boundary
     )
 
 
@@ -593,11 +593,8 @@ def _reaches_consuming_before_match(nfa: NFA, start: Int) -> Bool:
             continue  # reached MATCH without consuming — this path is fine
         if (
             kind == NFAStateKind.anchor
-            and nfa.start_anchor < 0
-            and (
-                nfa.states[idx].anchor_type == AnchorKind.EOL
-                or nfa.states[idx].anchor_type == AnchorKind.EOL_MULTILINE
-            )
+            and nfa.start_anchor == AnchorKind.none
+            and nfa.states[idx].anchor_type.is_eol_kind()
         ):
             # A line-end check after the loop fails for every run that
             # does not end a line: unanchored `(?m)\\w+$` attempts each
@@ -1176,7 +1173,7 @@ struct MatchStrategy:
     var use_teddy_prefix: Bool
     var use_sandwich_match: Bool
     var sandwich_suffix_len: Int
-    var start_anchor: Int
+    var start_anchor: AnchorKind
     var prefix_len: Int
     var fprefix_len: Int
     var first_byte_useful: Bool
@@ -1257,7 +1254,7 @@ def _compute_strategy(
     var required_byte: Int
     if (
         use_simd_literal
-        or nfa.start_anchor == AnchorKind.BOL
+        or nfa.start_anchor == AnchorKind.bol
         or pivot_ok
         or use_teddy
         or use_teddy_prefix
@@ -1574,7 +1571,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                     < LF_STOP_MAX_WEIGHT
                 )
             )
-            and Self._strategy.start_anchor != AnchorKind.BOL
+            and Self._strategy.start_anchor != AnchorKind.bol
         ) else SIMD[
             DType.int32, 4
         ](
@@ -2258,7 +2255,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         """
         comptime if Self._use_lazy_lf:
             return self._llf_next_match(input, pos)
-        elif Self._strategy.start_anchor == AnchorKind.BOL:
+        elif Self._strategy.start_anchor == AnchorKind.bol:
             if pos > 0:
                 return (-1, -1)
             comptime if Self._use_dfa_span:
@@ -2944,7 +2941,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 # BOL anchor: matches can only start at position 0, so one
                 # anchored attempt replaces the whole scan (mirrors the
                 # backtracker lane and the findall() DFA lane).
-                comptime if Self._strategy.start_anchor == AnchorKind.BOL:
+                comptime if Self._strategy.start_anchor == AnchorKind.bol:
                     if start_pos > 0:
                         return MatchResult[Self._num_slots].no_match()
                     var match_end = self._dfa_match_at(input_bytes, 0)
@@ -2956,7 +2953,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
 
                 # BOL_MULTILINE: matches start only at position 0 or right
                 # after a newline — attempt those and SIMD-skip between them.
-                elif Self._strategy.start_anchor == AnchorKind.BOL_MULTILINE:
+                elif Self._strategy.start_anchor == AnchorKind.bol_multiline:
                     var pos = start_pos
                     while pos <= input_len:
                         var match_end = self._dfa_match_at(input_bytes, pos)
@@ -3031,7 +3028,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         var input_len = input.byte_length()
 
         # BOL anchor: only try position 0
-        comptime if Self._strategy.start_anchor == AnchorKind.BOL:
+        comptime if Self._strategy.start_anchor == AnchorKind.bol:
             if start_pos > 0:
                 return MatchResult[Self._num_slots].no_match()
             # One attempt, so the buffer lives in this branch alone; the
@@ -3049,7 +3046,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             return MatchResult[Self._num_slots].no_match()
 
         else:
-            comptime if Self._strategy.start_anchor == AnchorKind.BOL_MULTILINE:
+            comptime if Self._strategy.start_anchor == AnchorKind.bol_multiline:
                 return self._search_bol_multiline(
                     input_bytes, input_len, start_pos
                 )
@@ -3200,7 +3197,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
 
             try:
                 # BOL: only position 0
-                comptime if Self._strategy.start_anchor == AnchorKind.BOL:
+                comptime if Self._strategy.start_anchor == AnchorKind.bol:
                     var match_end = self._dfa_match_at(input_bytes, 0)
                     if match_end >= 0:
                         var end = self._lf_end_at(input_bytes, 0, match_end)
@@ -3208,7 +3205,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                     return results^
 
                 # BOL_MULTILINE: skip to BOL positions via SIMD newline scan
-                elif Self._strategy.start_anchor == AnchorKind.BOL_MULTILINE:
+                elif Self._strategy.start_anchor == AnchorKind.bol_multiline:
                     while pos <= input_len:
                         var match_end = self._dfa_match_at(input_bytes, pos)
                         if match_end >= 0:
@@ -3395,7 +3392,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
 
             try:
                 # BOL: only position 0
-                comptime if Self._strategy.start_anchor == AnchorKind.BOL:
+                comptime if Self._strategy.start_anchor == AnchorKind.bol:
                     var match_end = self._dfa_match_at(input_bytes, 0)
                     if match_end >= 0:
                         var end = self._lf_end_at(input_bytes, 0, match_end)
@@ -3403,7 +3400,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                     return results^
 
                 # BOL_MULTILINE: skip to BOL positions via SIMD newline scan
-                elif Self._strategy.start_anchor == AnchorKind.BOL_MULTILINE:
+                elif Self._strategy.start_anchor == AnchorKind.bol_multiline:
                     while pos <= input_len:
                         var match_end = self._dfa_match_at(input_bytes, pos)
                         if match_end >= 0:
@@ -3511,7 +3508,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         var input_len = input.byte_length()
 
         # BOL anchor: only position 0
-        comptime if Self._strategy.start_anchor == AnchorKind.BOL:
+        comptime if Self._strategy.start_anchor == AnchorKind.bol:
             var slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
             var end = self._bt(input_bytes, 0, slots, sbt_memo)
             if end >= 0:
@@ -3519,7 +3516,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             return results^
 
         else:
-            comptime if Self._strategy.start_anchor == AnchorKind.BOL_MULTILINE:
+            comptime if Self._strategy.start_anchor == AnchorKind.bol_multiline:
                 # Skip to BOL positions using SIMD newline scan
                 var pos = 0
                 while pos <= input_len:
@@ -3621,7 +3618,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         var input_len = input.byte_length()
 
         # BOL anchor: only position 0
-        comptime if Self._strategy.start_anchor == AnchorKind.BOL:
+        comptime if Self._strategy.start_anchor == AnchorKind.bol:
             var slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
             var end = self._bt(input_bytes, 0, slots, sbt_memo)
             if end >= 0:
@@ -3633,7 +3630,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             return results^
 
         else:
-            comptime if Self._strategy.start_anchor == AnchorKind.BOL_MULTILINE:
+            comptime if Self._strategy.start_anchor == AnchorKind.bol_multiline:
                 # Skip to BOL positions using SIMD newline scan
                 var pos = 0
                 while pos <= input_len:

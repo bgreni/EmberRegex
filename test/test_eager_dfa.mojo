@@ -700,8 +700,8 @@ def _wb_closure(
     var a = -1
     for s in range(len(kinds)):
         if kinds[s] == NFAStateKind.anchor and (
-            anchors[s] == AnchorKind.WORD_BOUNDARY
-            or anchors[s] == AnchorKind.NOT_WORD_BOUNDARY
+            anchors[s] == AnchorKind.word_boundary
+            or anchors[s] == AnchorKind.not_word_boundary
         ):
             a = s
             break

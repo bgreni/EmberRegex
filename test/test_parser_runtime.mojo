@@ -14,7 +14,7 @@ placeholder node behind, so `(?i)X` parses as `CONCAT[CONCAT[], X]`
 leaves no node.
 """
 
-from emberregex.ast import AST, ASTNodeKind, AnchorKind
+from emberregex.ast import AST, ASTNodeKind, AstAnchor
 from emberregex.charset import CharSet
 from emberregex.flags import RegexFlags
 from emberregex.parser import parse, Parser
@@ -397,23 +397,23 @@ def test_parse_backreferences() raises:
 
 
 def test_parse_anchors() raises:
-    def anchor(pattern: String) raises -> Int:
+    def anchor(pattern: String) raises -> AstAnchor:
         var a = parse(pattern)
         assert_equal(_kind(a, a.root), ASTNodeKind.anchor)
         return a.nodes[a.root].anchor_type
 
-    assert_equal(anchor("^"), AnchorKind.BOL)
-    assert_equal(anchor("$"), AnchorKind.EOL)
-    assert_equal(anchor("\\A"), AnchorKind.BOS)
-    assert_equal(anchor("\\z"), AnchorKind.EOS)
-    assert_equal(anchor("\\Z"), AnchorKind.EOS)
-    assert_equal(anchor("\\b"), AnchorKind.WORD_BOUNDARY)
-    assert_equal(anchor("\\B"), AnchorKind.NOT_WORD_BOUNDARY)
+    assert_equal(anchor("^"), AstAnchor.bol)
+    assert_equal(anchor("$"), AstAnchor.eol)
+    assert_equal(anchor("\\A"), AstAnchor.bos)
+    assert_equal(anchor("\\z"), AstAnchor.eos)
+    assert_equal(anchor("\\Z"), AstAnchor.eos)
+    assert_equal(anchor("\\b"), AstAnchor.word_boundary)
+    assert_equal(anchor("\\B"), AstAnchor.not_word_boundary)
     # (?m) is a flag on the AST, not a different anchor node: the NFA
     # builder does the multiline promotion.
     var m = parse("(?m)^")
     assert_true(m.flags.multiline())
-    assert_equal(m.nodes[_after_flags(m)].anchor_type, AnchorKind.BOL)
+    assert_equal(m.nodes[_after_flags(m)].anchor_type, AstAnchor.bol)
 
 
 def test_parse_escape_classes() raises:

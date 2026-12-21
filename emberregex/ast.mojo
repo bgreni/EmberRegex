@@ -27,20 +27,95 @@ enum ASTNodeKind(Writable):
     case scoped_flags
 
 
-struct AnchorKind:
-    """Constants for anchor types."""
+enum AstAnchor(Writable):
+    """An anchor as the parser reads it, before the flags are applied.
 
-    comptime BOL = 0  # Beginning of line/string (^)
-    comptime EOL = 1  # End of line/string ($)
-    comptime WORD_BOUNDARY = 2  # \b
-    comptime NOT_WORD_BOUNDARY = 3  # \B
-    comptime BOL_MULTILINE = 4  # ^ with MULTILINE — matches after \n too
-    comptime EOL_MULTILINE = 5  # $ with MULTILINE — matches before \n too
-    # AST-only markers. \A and \z/\Z mean "string start/end" regardless of
-    # (?m), so the NFA builder lowers them to plain BOL/EOL and SKIPS the
-    # multiline promotion. No engine ever sees these values.
-    comptime BOS = 6  # \A
-    comptime EOS = 7  # \z, \Z
+    The NFA builder lowers it to an `AnchorKind` (`_build_fragment`, the
+    one place the two enums meet): `(?m)` promotes `bol`/`eol` to their
+    multiline kinds, and `bos`/`eos` — "string start/end" regardless of
+    `(?m)` — lower to plain `bol`/`eol` and skip that promotion. No
+    engine ever sees an `AstAnchor`.
+    """
+
+    case bol
+    """Beginning of line/string (`^`)."""
+    case eol
+    """End of line/string (`$`)."""
+    case word_boundary
+    """A word boundary (`\\b`)."""
+    case not_word_boundary
+    """Not a word boundary (`\\B`)."""
+    case bos
+    """Beginning of the string, whatever the flags (`\\A`)."""
+    case eos
+    """End of the string, whatever the flags (`\\z`, `\\Z`)."""
+
+
+enum AnchorKind(Writable):
+    """The kind of an NFA anchor state, with MULTILINE baked in.
+
+    `none` is the "no anchor" value: `NFAState.anchor_type` of a state
+    that is not an anchor, and `NFA.start_anchor` of a pattern without a
+    dominating leading anchor.
+    """
+
+    case none
+    """Not an anchor."""
+    case bol
+    """Beginning of the string (`^`)."""
+    case eol
+    """End of the string (`$`)."""
+    case word_boundary
+    """A word boundary (`\\b`)."""
+    case not_word_boundary
+    """Not a word boundary (`\\B`)."""
+    case bol_multiline
+    """`^` with MULTILINE: matches after a `\\n` too."""
+    case eol_multiline
+    """`$` with MULTILINE: matches before a `\\n` too."""
+
+    def code(self) -> Int:
+        """A dense integer for the kind (`none` is -1), for the passes that
+        keep sets of anchor kinds as bit masks (`1 << kind.code()`)."""
+        match self:
+            case .none:
+                return -1
+            case .bol:
+                return 0
+            case .eol:
+                return 1
+            case .word_boundary:
+                return 2
+            case .not_word_boundary:
+                return 3
+            case .bol_multiline:
+                return 4
+            case .eol_multiline:
+                return 5
+
+    def is_bol_kind(self) -> Bool:
+        """`bol` or `bol_multiline`: holds at position 0."""
+        match self:
+            case .bol | .bol_multiline:
+                return True
+            case _:
+                return False
+
+    def is_eol_kind(self) -> Bool:
+        """`eol` or `eol_multiline`: holds at end of input."""
+        match self:
+            case .eol | .eol_multiline:
+                return True
+            case _:
+                return False
+
+    def is_word_kind(self) -> Bool:
+        """`word_boundary` or `not_word_boundary`."""
+        match self:
+            case .word_boundary | .not_word_boundary:
+                return True
+            case _:
+                return False
 
 
 struct ASTNode(Copyable, Movable):
@@ -55,7 +130,7 @@ struct ASTNode(Copyable, Movable):
     var charset_index: Int  # Index into AST's charset pool (-1 = none)
     var children: List[Int]  # Indices into AST node pool
     var negated: Bool
-    var anchor_type: Int  # For ANCHOR
+    var anchor_type: AstAnchor  # For ANCHOR; `.bol` (unread) on every other kind
     var flags_val: Int  # For SCOPED_FLAGS
 
     def __init__(out self, kind: ASTNodeKind):
@@ -68,7 +143,7 @@ struct ASTNode(Copyable, Movable):
         self.charset_index = -1
         self.children = List[Int]()
         self.negated = False
-        self.anchor_type = -1
+        self.anchor_type = AstAnchor.bol
         self.flags_val = 0
 
     @staticmethod
@@ -115,7 +190,7 @@ struct ASTNode(Copyable, Movable):
         node.group_index = group_index
 
     @staticmethod
-    def anchor(anchor_type: Int, out node: ASTNode):
+    def anchor(anchor_type: AstAnchor, out node: ASTNode):
         node = ASTNode(ASTNodeKind.anchor)
         node.anchor_type = anchor_type
 

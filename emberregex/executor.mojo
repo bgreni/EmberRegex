@@ -295,7 +295,7 @@ struct PikeVM[num_slots: Int](Copyable):
             if len(bufs.current_states) == 0 and (
                 matched
                 or not unanchored
-                or self.nfa.start_anchor == AnchorKind.BOL
+                or self.nfa.start_anchor == AnchorKind.bol
             ):
                 break
 
@@ -751,24 +751,23 @@ def _heapbt_core[
 def _bt_check_anchor[
     origin: Origin, //
 ](
-    anchor_type: Int,
+    anchor_type: AnchorKind,
     input: Span[Byte, origin],
     input_len: Int,
     pos: Int,
 ) -> Bool:
-    if anchor_type == AnchorKind.BOL:
-        return pos == 0
-    elif anchor_type == AnchorKind.BOL_MULTILINE:
-        return pos == 0 or input.unsafe_get(pos - 1) == CHAR_NEWLINE
-    elif anchor_type == AnchorKind.EOL:
-        return pos == input_len
-    elif anchor_type == AnchorKind.EOL_MULTILINE:
-        return pos == input_len or input.unsafe_get(pos) == CHAR_NEWLINE
-    elif (
-        anchor_type == AnchorKind.WORD_BOUNDARY
-        or anchor_type == AnchorKind.NOT_WORD_BOUNDARY
-    ):
-        var left = pos > 0 and is_word_byte(input.unsafe_get(pos - 1))
-        var right = pos < input_len and is_word_byte(input.unsafe_get(pos))
-        return (left != right) == (anchor_type == AnchorKind.WORD_BOUNDARY)
-    return False
+    match anchor_type:
+        case .bol:
+            return pos == 0
+        case .bol_multiline:
+            return pos == 0 or input.unsafe_get(pos - 1) == CHAR_NEWLINE
+        case .eol:
+            return pos == input_len
+        case .eol_multiline:
+            return pos == input_len or input.unsafe_get(pos) == CHAR_NEWLINE
+        case .word_boundary | .not_word_boundary:
+            var left = pos > 0 and is_word_byte(input.unsafe_get(pos - 1))
+            var right = pos < input_len and is_word_byte(input.unsafe_get(pos))
+            return (left != right) == (anchor_type == AnchorKind.word_boundary)
+        case .none:
+            return False

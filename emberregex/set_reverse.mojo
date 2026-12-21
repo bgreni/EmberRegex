@@ -161,8 +161,7 @@ def _rev_closure(
         out.append(s)
         var kind = nfa.states[s].kind
         if kind == NFAStateKind.anchor:
-            var sat = nfa.states[s].anchor_type
-            if sat == AnchorKind.BOL or sat == AnchorKind.BOL_MULTILINE:
+            if nfa.states[s].anchor_type.is_bol_kind():
                 # Terminal: kept IN the set but not walked past, exactly
                 # as the forward closure parks an unresolved EOL anchor.
                 # `_bol_start_ids` continues from here once the walker
@@ -176,17 +175,17 @@ def _rev_closure(
                 case .split | .save:
                     stack.append(p)
                 case .anchor:
-                    var at = nfa.states[p].anchor_type
-                    if at == AnchorKind.EOL:
-                        if at_end:
+                    match nfa.states[p].anchor_type:
+                        case .eol:
+                            if at_end:
+                                stack.append(p)
+                        case .eol_multiline:
+                            if at_end or on_newline:
+                                stack.append(p)
+                        case _:
+                            # BOL kinds: keep them so the slices can find
+                            # them, but the pop above stops the walk there.
                             stack.append(p)
-                    elif at == AnchorKind.EOL_MULTILINE:
-                        if at_end or on_newline:
-                            stack.append(p)
-                    else:
-                        # BOL kinds: keep them so the slices can find them,
-                        # but the pop above stops the walk there.
-                        stack.append(p)
                 case _:
                     pass
     sort(out)
@@ -220,8 +219,7 @@ def _nfa_has_bol(nfa: NFA) -> Bool:
     for i in range(len(nfa.states)):
         if nfa.states[i].kind != NFAStateKind.anchor:
             continue
-        var at = nfa.states[i].anchor_type
-        if at == AnchorKind.BOL or at == AnchorKind.BOL_MULTILINE:
+        if nfa.states[i].anchor_type.is_bol_kind():
             return True
     return False
 
@@ -244,14 +242,14 @@ def _bol_start_ids(
     for s in states:
         if nfa.states[s].kind != NFAStateKind.anchor:
             continue
-        var at = nfa.states[s].anchor_type
-        var holds: Bool
-        if at_zero:
-            holds = at == AnchorKind.BOL or at == AnchorKind.BOL_MULTILINE
-        else:
-            holds = at == AnchorKind.BOL_MULTILINE
-        if holds:
-            stack.append(s)
+        match nfa.states[s].anchor_type:
+            case .bol:
+                if at_zero:
+                    stack.append(s)
+            case .bol_multiline:
+                stack.append(s)
+            case _:
+                pass
     while len(stack) > 0:
         var s = stack.pop()
         if s < 0 or s >= n or visited[s]:
@@ -266,17 +264,14 @@ def _bol_start_ids(
                 case .split | .save:
                     stack.append(p)
                 case .anchor:
-                    var at2 = nfa.states[p].anchor_type
-                    var h2: Bool
-                    if at_zero:
-                        h2 = (
-                            at2 == AnchorKind.BOL
-                            or at2 == AnchorKind.BOL_MULTILINE
-                        )
-                    else:
-                        h2 = at2 == AnchorKind.BOL_MULTILINE
-                    if h2:
-                        stack.append(p)
+                    match nfa.states[p].anchor_type:
+                        case .bol:
+                            if at_zero:
+                                stack.append(p)
+                        case .bol_multiline:
+                            stack.append(p)
+                        case _:
+                            pass
                 case _:
                     pass
     return _sorted_dedup(ids^)
@@ -302,11 +297,14 @@ def _rev_step(
         # predecessors must not feed the step otherwise, or `(?:x^y|y)`
         # on "xy" walks to start 0 through an anchor that never held.
         if nfa.states[t].kind == NFAStateKind.anchor:
-            var tat = nfa.states[t].anchor_type
-            if tat == AnchorKind.BOL:
-                continue
-            if tat == AnchorKind.BOL_MULTILINE and byte != Int(CHAR_NEWLINE):
-                continue
+            match nfa.states[t].anchor_type:
+                case .bol:
+                    continue
+                case .bol_multiline:
+                    if byte != Int(CHAR_NEWLINE):
+                        continue
+                case _:
+                    pass
         for p in preds[t]:
             var pk = nfa.states[p].kind
             var ok: Bool
@@ -341,7 +339,7 @@ def _rev_find_or_add(
 
 def _rev_flat_closure(
     kinds: List[NFAStateKind],
-    anchors: List[Int],
+    anchors: List[AnchorKind],
     pred_data: List[Int],
     pred_off: List[Int],
     pred_len: List[Int],
@@ -381,24 +379,24 @@ def _rev_flat_closure(
         var kind = kinds.unsafe_get(s)
         if kind == NFAStateKind.anchor:
             var sat = anchors.unsafe_get(s)
-            if sat == AnchorKind.BOL or sat == AnchorKind.BOL_MULTILINE:
-                continue  # kept, not walked past
-            if (
-                sat == AnchorKind.WORD_BOUNDARY
-                or sat == AnchorKind.NOT_WORD_BOUNDARY
-            ):
-                match wb_mode:
-                    case .pending:
-                        continue  # kept, not walked past
-                    case .resolve:
-                        if not _wb_holds(sat, left_word, right_word):
-                            # Dropped: clear the membership set above.
-                            bits[s >> 6] = bits[s >> 6] & ~(
-                                UInt64(1) << UInt64(s & 63)
-                            )
-                            continue
-                    case .drop:
-                        pass
+            match sat:
+                case .bol | .bol_multiline:
+                    continue  # kept, not walked past
+                case .word_boundary | .not_word_boundary:
+                    match wb_mode:
+                        case .pending:
+                            continue  # kept, not walked past
+                        case .resolve:
+                            if not _wb_holds(sat, left_word, right_word):
+                                # Dropped: clear the membership set above.
+                                bits[s >> 6] = bits[s >> 6] & ~(
+                                    UInt64(1) << UInt64(s & 63)
+                                )
+                                continue
+                        case .drop:
+                            pass
+                case _:
+                    pass
         var off = pred_off.unsafe_get(s)
         for k in range(pred_len.unsafe_get(s)):
             var p = pred_data.unsafe_get(off + k)
@@ -407,15 +405,15 @@ def _rev_flat_closure(
                 case .split | .save:
                     stack.append(p)
                 case .anchor:
-                    var at = anchors.unsafe_get(p)
-                    if at == AnchorKind.EOL:
-                        if at_end:
+                    match anchors.unsafe_get(p):
+                        case .eol:
+                            if at_end:
+                                stack.append(p)
+                        case .eol_multiline:
+                            if at_end or on_newline:
+                                stack.append(p)
+                        case _:
                             stack.append(p)
-                    elif at == AnchorKind.EOL_MULTILINE:
-                        if at_end or on_newline:
-                            stack.append(p)
-                    else:
-                        stack.append(p)
                 case _:
                     pass
     return bits
@@ -552,11 +550,14 @@ def build_reverse_dfa(nfa: NFA, enabled: Bool) -> ReverseDFA:
     for s in range(n):
         if kinds.unsafe_get(s) != NFAStateKind.anchor:
             continue
-        var at = anchors.unsafe_get(s)
-        if at == AnchorKind.BOL or at == AnchorKind.BOL_MULTILINE:
-            _bs_set(bol_bits, s)
-        if at == AnchorKind.BOL_MULTILINE:
-            _bs_set(bol_ml_bits, s)
+        match anchors.unsafe_get(s):
+            case .bol:
+                _bs_set(bol_bits, s)
+            case .bol_multiline:
+                _bs_set(bol_bits, s)
+                _bs_set(bol_ml_bits, s)
+            case _:
+                pass
 
     var rows = List[SIMD[DType.int32, 256]]()
     var cur = 0

@@ -107,7 +107,7 @@ def _lf_closure(
     kinds: List[NFAStateKind],
     out1s: List[Int],
     out2s: List[Int],
-    anchors: List[Int],
+    anchors: List[AnchorKind],
     seed: Int,
     at_start: Bool,
     after_newline: Bool,
@@ -148,28 +148,28 @@ def _lf_closure(
                 stack.append(out1s.unsafe_get(s))
             case .anchor:
                 var at = anchors.unsafe_get(s)
-                if at == AnchorKind.BOL:
-                    if at_start:
-                        stack.append(out1s.unsafe_get(s))
-                elif at == AnchorKind.BOL_MULTILINE:
-                    if at_start or after_newline:
-                        stack.append(out1s.unsafe_get(s))
-                elif at == AnchorKind.EOL or at == AnchorKind.EOL_MULTILINE:
-                    pool.append(s)
-                    count += 1
-                elif (
-                    at == AnchorKind.WORD_BOUNDARY
-                    or at == AnchorKind.NOT_WORD_BOUNDARY
-                ):
-                    match wb_mode:
-                        case .pending:
-                            pool.append(s)
-                            count += 1
-                        case .resolve:
-                            if _wb_holds(at, prev_word, next_word):
-                                stack.append(out1s.unsafe_get(s))
-                        case .drop:
-                            pass
+                match at:
+                    case .bol:
+                        if at_start:
+                            stack.append(out1s.unsafe_get(s))
+                    case .bol_multiline:
+                        if at_start or after_newline:
+                            stack.append(out1s.unsafe_get(s))
+                    case .eol | .eol_multiline:
+                        pool.append(s)
+                        count += 1
+                    case .word_boundary | .not_word_boundary:
+                        match wb_mode:
+                            case .pending:
+                                pool.append(s)
+                                count += 1
+                            case .resolve:
+                                if _wb_holds(at, prev_word, next_word):
+                                    stack.append(out1s.unsafe_get(s))
+                            case .drop:
+                                pass
+                    case .none:
+                        pass  # not an anchor kind: contributes nothing
             case .match:
                 pool.append(s)
                 count += 1
@@ -199,7 +199,7 @@ def _lf_memo_closure(
     kinds: List[NFAStateKind],
     out1s: List[Int],
     out2s: List[Int],
-    anchors: List[Int],
+    anchors: List[AnchorKind],
     t: Int,
     after_newline: Bool,
     mut pool: List[Int],

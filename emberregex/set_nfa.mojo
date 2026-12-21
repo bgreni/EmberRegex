@@ -88,7 +88,7 @@ def matches_empty_buffer(nfa: NFA, start: Int) -> Bool:
                 stack.append(nfa.states[s].out1)
             case .anchor:
                 var at = nfa.states[s].anchor_type
-                if at != AnchorKind.WORD_BOUNDARY:
+                if at != AnchorKind.word_boundary:
                     stack.append(nfa.states[s].out1)
             case _:
                 pass

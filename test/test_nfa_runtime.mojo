@@ -80,7 +80,7 @@ def test_empty_ast_is_lone_match_state() raises:
     assert_equal(len(nfa.states), 1)
     assert_equal(nfa.states[0].kind, NFAStateKind.match)
     assert_equal(nfa.start, 0)
-    assert_equal(nfa.start_anchor, -1)
+    assert_equal(nfa.start_anchor, AnchorKind.none)
 
     var parsed = _nfa("")
     assert_equal(len(parsed.states), 2)
@@ -139,8 +139,8 @@ def test_leading_anchor_detection() raises:
     var bol = _nfa("^abc")
     assert_equal(bol.start, 0)
     assert_equal(bol.states[0].kind, NFAStateKind.anchor)
-    assert_equal(bol.states[0].anchor_type, AnchorKind.BOL)
-    assert_equal(bol.start_anchor, AnchorKind.BOL)
+    assert_equal(bol.states[0].anchor_type, AnchorKind.bol)
+    assert_equal(bol.start_anchor, AnchorKind.bol)
     assert_equal(bol.start_after_leading_anchor, 1)
 
     # `^a|b`: the anchor sits behind a real alternation SPLIT, so it does
@@ -148,28 +148,28 @@ def test_leading_anchor_detection() raises:
     var alt = _nfa("^a|b")
     assert_equal(alt.states[alt.start].kind, NFAStateKind.split)
     assert_equal(alt.states[alt.start].out2, 2)
-    assert_equal(alt.start_anchor, -1)
+    assert_equal(alt.start_anchor, AnchorKind.none)
     assert_equal(alt.start_after_leading_anchor, -1)
 
     # `(?m)^a`: the empty inline-flag group is a no-op SPLIT (out2 == -1)
     # the walk steps over; MULTILINE is baked into the anchor kind.
     var ml = _nfa("(?m)^a")
     _assert_state(ml, 0, NFAStateKind.split, 1, -1)
-    assert_equal(ml.states[1].anchor_type, AnchorKind.BOL_MULTILINE)
-    assert_equal(ml.start_anchor, AnchorKind.BOL_MULTILINE)
+    assert_equal(ml.states[1].anchor_type, AnchorKind.bol_multiline)
+    assert_equal(ml.start_anchor, AnchorKind.bol_multiline)
     assert_equal(ml.start_after_leading_anchor, 2)
     # A trailing anchor is promoted the same way but is not a leading one.
     var eol = _nfa("(?m)a$")
     assert_equal(eol.states[2].kind, NFAStateKind.anchor)
-    assert_equal(eol.states[2].anchor_type, AnchorKind.EOL_MULTILINE)
-    assert_equal(eol.start_anchor, -1)
+    assert_equal(eol.states[2].anchor_type, AnchorKind.eol_multiline)
+    assert_equal(eol.start_anchor, AnchorKind.none)
 
     # `\bx\B`: word boundaries are leading anchors too, flag the NFA, and
     # do not clear can_use_dfa for a single pattern.
     var wb = _nfa("\\bx\\B")
-    assert_equal(wb.start_anchor, AnchorKind.WORD_BOUNDARY)
+    assert_equal(wb.start_anchor, AnchorKind.word_boundary)
     assert_equal(wb.start_after_leading_anchor, 1)
-    assert_equal(wb.states[2].anchor_type, AnchorKind.NOT_WORD_BOUNDARY)
+    assert_equal(wb.states[2].anchor_type, AnchorKind.not_word_boundary)
     assert_true(wb.has_word_boundary)
     assert_true(wb.can_use_dfa)
     assert_false(bol.has_word_boundary)

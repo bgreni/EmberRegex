@@ -75,7 +75,7 @@ from .constants import (
     CHAR_r,
     CHAR_t,
 )
-from .ast import AST, ASTNode, ASTNodeKind, AnchorKind
+from .ast import AST, ASTNode, ASTNodeKind, AstAnchor
 from .charset import CharSet, CharRange
 from .utf8 import negate_ranges, unicode_property
 from .flags import RegexFlags
@@ -486,10 +486,10 @@ struct Parser[origin: Origin](Movable):
             return self._parse_escape()
         elif ch == CHAR_CARET:
             self.pos += 1
-            return self.ast.add_node(ASTNode.anchor(AnchorKind.BOL))
+            return self.ast.add_node(ASTNode.anchor(AstAnchor.bol))
         elif ch == CHAR_DOLLAR:
             self.pos += 1
-            return self.ast.add_node(ASTNode.anchor(AnchorKind.EOL))
+            return self.ast.add_node(ASTNode.anchor(AstAnchor.eol))
         elif ch == CHAR_STAR or ch == CHAR_PLUS or ch == CHAR_QUESTION:
             raise _regex_error(
                 "Quantifier without preceding element",
@@ -761,12 +761,12 @@ struct Parser[origin: Origin](Movable):
         var ch = self._advance()
 
         # String anchors: \A, \z, \Z. Unlike ^ and $ these pin to the
-        # STRING, so (?m) does not promote them (see AnchorKind.BOS/EOS).
+        # STRING, so (?m) does not promote them (see AstAnchor.bos/EOS).
         # \Z is Python's (end of string), not PCRE's before-trailing-\n.
         if ch == CHAR_A_UPPER:
-            return self.ast.add_node(ASTNode.anchor(AnchorKind.BOS))
+            return self.ast.add_node(ASTNode.anchor(AstAnchor.bos))
         elif ch == CHAR_Z_LOWER or ch == CHAR_Z_UPPER:
-            return self.ast.add_node(ASTNode.anchor(AnchorKind.EOS))
+            return self.ast.add_node(ASTNode.anchor(AstAnchor.eos))
 
         # Shorthand classes \h \v \d \w \s; the uppercase forms (\H \V \D
         # \W \S) are their complements. \h / \v are the horizontal /
@@ -808,10 +808,10 @@ struct Parser[origin: Origin](Movable):
 
         # Word boundary anchors
         if ch == CHAR_B_LOWER:
-            return self.ast.add_node(ASTNode.anchor(AnchorKind.WORD_BOUNDARY))
+            return self.ast.add_node(ASTNode.anchor(AstAnchor.word_boundary))
         elif ch == CHAR_B_UPPER:
             return self.ast.add_node(
-                ASTNode.anchor(AnchorKind.NOT_WORD_BOUNDARY)
+                ASTNode.anchor(AstAnchor.not_word_boundary)
             )
 
         # Octal escapes: \0 plus up to two octal digits (Python's
