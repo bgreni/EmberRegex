@@ -1,8 +1,8 @@
 """Compile-time specialized backtracking engine.
 
 Each NFA state index becomes a distinct function instantiation via comptime
-parameters. The body is a `comptime if` chain over the state kind, so every
-branch belonging to the other kinds is eliminated and what remains is
+parameters. The body is an exhaustive `comptime match` over the state kind,
+so every arm belonging to the other kinds is eliminated and what remains is
 straight-line code for that one state with its fields baked in — no runtime
 dispatch on kind. The leaf helpers below are `@always_inline` and fold into
 that code, and the acyclic parts of the call graph are small and terminating,
@@ -356,7 +356,7 @@ def _sbt_counted_shape(nfa: NFA, state_idx: Int) -> SbtCounted:
     key off the same predicate.
 
     The gate lives in the CALLERS (`_sbt_try_match`'s short-circuited
-    `comptime if`, and `sbt_counted_shapes`) rather than here, and every
+    `comptime guard`, and `sbt_counted_shapes`) rather than here, and every
     walk below is written out instead of delegated to the
     `_sbt_is_body_state` / `_sbt_body_eq` predicates. Both are comptime
     cost, not style: `_sbt_needs_depth_guard` runs a whole Tarjan pass, a
@@ -1552,6 +1552,15 @@ def _sbt_try_match[
     that handles exactly one NFA state kind with all fields baked in.
     Charset membership uses bitmaps extracted at compile time.
 
+    The kind dispatch is an exhaustive `comptime match` with no `case _`,
+    and it is the last statement of the function: there is no fallthrough
+    `return -1` behind it. A new `NFAStateKind` therefore fails to compile
+    here ("'match' is not exhaustive", then "return expected at end of
+    function") instead of silently meaning "no match". Two `comptime
+    guard`s sit in front of it — `state_idx < 0` (an absent out), and the
+    counted-repetition rewrite — and each leaves the function, so neither
+    the preamble nor the dispatch is elaborated for those instantiations.
+
     When `anchored_end` is True, MATCH only accepts at end of input
     (fullmatch semantics). This must be enforced inside the engine rather
     than by filtering the result: a leftmost-first engine may prefer a
@@ -1575,177 +1584,184 @@ def _sbt_try_match[
     if budget < 0:
         return -1
 
-    comptime if state_idx < 0:
+    comptime guard state_idx >= 0 else:
         return -1
-    else:
-        comptime state = nfa.states[state_idx]
-        comptime kind = state.kind
-        # Stack tracking is free for NFAs that cannot recurse without
-        # bound: GUARD folds to False, `stack_floor` stays the constant
-        # 0 its callers pass, and every check below compiles out.
-        # Decl-level applies on the memoized NFA: the same cache entries
-        # `Regex._cyclic` / `Regex._sbt_plan` filled, so neither pass
-        # re-runs per state instantiation (see `sbt_depth_plan`).
-        comptime CYC = split_cycle_flags(nfa)
-        comptime PLAN = sbt_depth_plan(nfa, CYC)
-        comptime GUARD = PLAN.needs_guard
-        # Where the check goes. General SPLITs are a feedback vertex set
-        # of the call graph for every shape seen so far, so the check
-        # normally lives in that one (already-recursive) branch and the
-        # hot chain states — CHAR/CHARSET/SAVE, whose calls are in tail
-        # position — keep the exact code they had. Checking every state
-        # measured ~1.6x on recursion-heavy patterns, so the walker only
-        # falls back to that when the analysis says the narrow placement
-        # would leave a cycle unchecked.
-        comptime GUARD_AT_SPLIT = GUARD and PLAN.splits_are_fvs
-        comptime GUARD_AT_ENTRY = GUARD and not PLAN.splits_are_fvs
-        # NOTE: GUARD_AT_ENTRY has never been exercised. No pattern in
-        # the tree — and none I could construct — makes `splits_are_fvs`
-        # False, because any loop containing another loop's SPLIT has a
-        # non-simple body and so is itself a general SPLIT on the cycle.
-        # It is kept rather than turned into a comptime error because it
-        # is the strictly-safe direction (check more often, never fewer),
-        # and a regex library must not refuse to compile a pattern. Treat
-        # it as untested code if it ever starts firing.
-        comptime if GUARD_AT_ENTRY:
-            if sbt_stack_here() < stack_floor:
-                budget = -1
-                return -1
-        # A counted repetition (`x{n,m}`) with a single-state body is
-        # compiled to a bounded loop instead of the chain of copies the NFA
-        # holds: `hi` bytes consumed iteratively, then handed back one at a
-        # time down to `lo`. Recognised at the chain's FIRST state, so the
-        # rest of the chain gets no instantiation at all — that is what
-        # makes `a{1,2000}` compile in seconds rather than minutes, and
-        # what keeps its walk one frame deep instead of 2000.
-        #
-        # `not GUARD` is both a correctness gate and a compile-time one:
-        # `_sbt_counted_shape` must not be asked about an NFA that recurses
-        # per input byte, and it takes the NFA by value, which a comptime
-        # call copies (~0.7 ms per 100 states) once per instantiated state.
-        #
-        # This shape is deliberate and was measured. Only `comptime if A
-        # and B` actually short-circuits B; a `comptime` decl in a function
-        # body does not memoize and is re-evaluated per instantiation, so
-        # every "tidier" form pays the call on NFAs that can never use it.
-        # Cold compile of `(?u)\p{L}+`, `(?u)\p{Han}+`, `(?u)\p{Greek}`,
-        # each in an isolated MODULAR_CACHE_DIR (the on-disk cache makes any
-        # other A/B a lie):
-        #
-        #   no branch at all                        137.6 s
-        #   this form                               140.3 s   (+1.9%)
-        #   hoisted to one `comptime` decl          149.2 s   (+8.4%)
-        #
-        # The second call below is NOT redundant work per state: an untaken
-        # `comptime if` body is never elaborated, so the decl only runs
-        # where the branch actually fires — at most one extra evaluation
-        # per counted chain, versus one per state for the hoisted form.
-        comptime if not GUARD and _sbt_counted_shape(nfa, state_idx).ok:
-            comptime counted = _sbt_counted_shape(nfa, state_idx)
-            comptime clo = counted.lo
-            comptime chi = counted.hi  # -1 = unbounded
-            comptime cexit = counted.exit
-            comptime bkind = nfa.states[counted.body].kind
-            comptime bchar = nfa.states[counted.body].char_value
-            comptime bbits = _sbt_body_bits(nfa, counted.body)
-            comptime bneg = _sbt_body_negated(nfa, counted.body)
-            var input_len = len(input)
-            var min_pos = pos + clo
+    comptime state = nfa.states[state_idx]
+    comptime kind = state.kind
+    # Stack tracking is free for NFAs that cannot recurse without
+    # bound: GUARD folds to False, `stack_floor` stays the constant
+    # 0 its callers pass, and every check below compiles out.
+    # Decl-level applies on the memoized NFA: the same cache entries
+    # `Regex._cyclic` / `Regex._sbt_plan` filled, so neither pass
+    # re-runs per state instantiation (see `sbt_depth_plan`).
+    comptime CYC = split_cycle_flags(nfa)
+    comptime PLAN = sbt_depth_plan(nfa, CYC)
+    comptime GUARD = PLAN.needs_guard
+    # Where the check goes. General SPLITs are a feedback vertex set
+    # of the call graph for every shape seen so far, so the check
+    # normally lives in that one (already-recursive) branch and the
+    # hot chain states — CHAR/CHARSET/SAVE, whose calls are in tail
+    # position — keep the exact code they had. Checking every state
+    # measured ~1.6x on recursion-heavy patterns, so the walker only
+    # falls back to that when the analysis says the narrow placement
+    # would leave a cycle unchecked.
+    comptime GUARD_AT_SPLIT = GUARD and PLAN.splits_are_fvs
+    comptime GUARD_AT_ENTRY = GUARD and not PLAN.splits_are_fvs
+    # NOTE: GUARD_AT_ENTRY has never been exercised. No pattern in
+    # the tree — and none I could construct — makes `splits_are_fvs`
+    # False, because any loop containing another loop's SPLIT has a
+    # non-simple body and so is itself a general SPLIT on the cycle.
+    # It is kept rather than turned into a comptime error because it
+    # is the strictly-safe direction (check more often, never fewer),
+    # and a regex library must not refuse to compile a pattern. Treat
+    # it as untested code if it ever starts firing.
+    comptime if GUARD_AT_ENTRY:
+        if sbt_stack_here() < stack_floor:
+            budget = -1
+            return -1
+    # A counted repetition (`x{n,m}`) with a single-state body is
+    # compiled to a bounded loop instead of the chain of copies the NFA
+    # holds: `hi` bytes consumed iteratively, then handed back one at a
+    # time down to `lo`. Recognised at the chain's FIRST state, so the
+    # rest of the chain gets no instantiation at all — that is what
+    # makes `a{1,2000}` compile in seconds rather than minutes, and
+    # what keeps its walk one frame deep instead of 2000.
+    #
+    # `not GUARD` is both a correctness gate and a compile-time one:
+    # `_sbt_counted_shape` must not be asked about an NFA that recurses
+    # per input byte, and it takes the NFA by value, which a comptime
+    # call copies (~0.7 ms per 100 states) once per instantiated state.
+    #
+    # This shape is deliberate and was measured. Only a comptime
+    # condition `A and B` actually short-circuits B; a `comptime` decl in
+    # a function body does not memoize and is re-evaluated per
+    # instantiation, so every "tidier" form pays the call on NFAs that can
+    # never use it. The timings were taken with the condition spelled
+    # `comptime if A and B:`; the guard below negates that same
+    # conjunction and short-circuits identically.
+    # Cold compile of `(?u)\p{L}+`, `(?u)\p{Han}+`, `(?u)\p{Greek}`,
+    # each in an isolated MODULAR_CACHE_DIR (the on-disk cache makes any
+    # other A/B a lie):
+    #
+    #   no branch at all                        137.6 s
+    #   this form                               140.3 s   (+1.9%)
+    #   hoisted to one `comptime` decl          149.2 s   (+8.4%)
+    #
+    # The second call below is NOT redundant work per state: the `else`
+    # body of a `comptime guard` that holds is never elaborated, so the
+    # decl only runs where the branch actually fires — at most one extra
+    # evaluation per counted chain, versus one per state for the hoisted
+    # form. And when it does fire, every path of it returns, so nothing
+    # below the guard — the kind dispatch — is elaborated for that state.
+    comptime guard not (
+        not GUARD and _sbt_counted_shape(nfa, state_idx).ok
+    ) else:
+        comptime counted = _sbt_counted_shape(nfa, state_idx)
+        comptime clo = counted.lo
+        comptime chi = counted.hi  # -1 = unbounded
+        comptime cexit = counted.exit
+        comptime bkind = nfa.states[counted.body].kind
+        comptime bchar = nfa.states[counted.body].char_value
+        comptime bbits = _sbt_body_bits(nfa, counted.body)
+        comptime bneg = _sbt_body_negated(nfa, counted.body)
+        var input_len = len(input)
+        var min_pos = pos + clo
 
-            # `hi != lo` is guaranteed by the gate, so both forms below
-            # really do hand positions to the exit one at a time. Where
-            # they call it per position they use the simple loop's
-            # giveback analysis (`_sbt_loop_filter`): a position holding a
-            # byte the body ate that the exit cannot START on is a
-            # guaranteed failure and is skipped without being run. The
-            # greedy form only needs that analysis on the path that
-            # actually calls the exit, so it is scoped into that branch.
-            comptime if counted.greedy:
-                var limit = input_len
-                comptime if chi >= 0:
-                    if pos + chi < limit:
-                        limit = pos + chi
-                var max_pos = pos
-                while max_pos < limit and _sbt_body_byte[
+        # `hi != lo` is guaranteed by the gate, so both forms below
+        # really do hand positions to the exit one at a time. Where
+        # they call it per position they use the simple loop's
+        # giveback analysis (`_sbt_loop_filter`): a position holding a
+        # byte the body ate that the exit cannot START on is a
+        # guaranteed failure and is skipped without being run. The
+        # greedy form only needs that analysis on the path that
+        # actually calls the exit, so it is scoped into that branch.
+        comptime if counted.greedy:
+            var limit = input_len
+            comptime if chi >= 0:
+                if pos + chi < limit:
+                    limit = pos + chi
+            var max_pos = pos
+            while max_pos < limit and _sbt_body_byte[bkind, bchar, bbits, bneg](
+                input.unsafe_get(max_pos)
+            ):
+                max_pos += 1
+            if max_pos < min_pos:
+                return -1
+            # The simple loop's giveback, floored at `min_pos`: the
+            # chain may not hand back past its required copies.
+            return _sbt_giveback[
+                pattern=pattern,
+                body_idx=counted.body,
+                exit_idx=cexit,
+                num_slots=num_slots,
+                anchored_end=anchored_end,
+                memo_on=memo_on,
+            ](
+                input,
+                min_pos,
+                max_pos,
+                slots,
+                budget,
+                memo_addr,
+                stack_floor,
+                end_at,
+            )
+        else:
+            # Lazy: take the required copies, then try the exit after
+            # each further copy — shortest count first, the mirror of
+            # the greedy giveback and of the simple lazy loop.
+            comptime lf = _sbt_loop_filter(nfa, counted.body, cexit)
+            var limit = input_len
+            comptime if chi >= 0:
+                if pos + chi < limit:
+                    limit = pos + chi
+            var cur = pos
+            while cur < min_pos:
+                if cur >= input_len or not _sbt_body_byte[
                     bkind, bchar, bbits, bneg
-                ](input.unsafe_get(max_pos)):
-                    max_pos += 1
-                if max_pos < min_pos:
+                ](input.unsafe_get(cur)):
                     return -1
-                # The simple loop's giveback, floored at `min_pos`: the
-                # chain may not hand back past its required copies.
-                return _sbt_giveback[
+                cur += 1
+            comptime skip = lf.mode != SbtGiveback.all
+            comptime stop_bits = lf.stop_bits
+            while True:
+                comptime if skip:
+                    cur = _sbt_class_skip[stop_bitmap=stop_bits](input, cur)
+                    # Past `limit` every remaining candidate was a body
+                    # byte the exit cannot start on, so all of them are
+                    # refuted at once.
+                    if cur >= input_len or cur > limit:
+                        return -1
+                if budget < 0:
+                    return -1
+                var result = _sbt_try_match[
                     pattern=pattern,
-                    body_idx=counted.body,
-                    exit_idx=cexit,
+                    state_idx=cexit,
                     num_slots=num_slots,
                     anchored_end=anchored_end,
                     memo_on=memo_on,
                 ](
                     input,
-                    min_pos,
-                    max_pos,
+                    cur,
                     slots,
                     budget,
                     memo_addr,
                     stack_floor,
                     end_at,
                 )
-            else:
-                # Lazy: take the required copies, then try the exit after
-                # each further copy — shortest count first, the mirror of
-                # the greedy giveback and of the simple lazy loop.
-                comptime lf = _sbt_loop_filter(nfa, counted.body, cexit)
-                var limit = input_len
-                comptime if chi >= 0:
-                    if pos + chi < limit:
-                        limit = pos + chi
-                var cur = pos
-                while cur < min_pos:
-                    if cur >= input_len or not _sbt_body_byte[
-                        bkind, bchar, bbits, bneg
-                    ](input.unsafe_get(cur)):
-                        return -1
-                    cur += 1
-                comptime skip = lf.mode != SbtGiveback.all
-                comptime stop_bits = lf.stop_bits
-                while True:
-                    comptime if skip:
-                        cur = _sbt_class_skip[stop_bitmap=stop_bits](input, cur)
-                        # Past `limit` every remaining candidate was a body
-                        # byte the exit cannot start on, so all of them are
-                        # refuted at once.
-                        if cur >= input_len or cur > limit:
-                            return -1
-                    if budget < 0:
-                        return -1
-                    var result = _sbt_try_match[
-                        pattern=pattern,
-                        state_idx=cexit,
-                        num_slots=num_slots,
-                        anchored_end=anchored_end,
-                        memo_on=memo_on,
-                    ](
-                        input,
-                        cur,
-                        slots,
-                        budget,
-                        memo_addr,
-                        stack_floor,
-                        end_at,
-                    )
-                    if result >= 0:
-                        return result
-                    if cur >= limit:
-                        break
-                    if not _sbt_body_byte[bkind, bchar, bbits, bneg](
-                        input.unsafe_get(cur)
-                    ):
-                        break
-                    cur += 1
-                return -1
+                if result >= 0:
+                    return result
+                if cur >= limit:
+                    break
+                if not _sbt_body_byte[bkind, bchar, bbits, bneg](
+                    input.unsafe_get(cur)
+                ):
+                    break
+                cur += 1
+            return -1
 
-        elif kind == NFAStateKind.match:
+    comptime match kind:
+        case .match:
             comptime if anchored_end:
                 # `end_at` lets a caller demand a match ending at a
                 # specific offset while still seeing the WHOLE input, so
@@ -1757,7 +1773,7 @@ def _sbt_try_match[
             else:
                 return pos
 
-        elif kind == NFAStateKind.char:
+        case .char:
             if pos >= len(input):
                 return -1
             if UInt32(input.unsafe_get(pos)) == state.char_value:
@@ -1778,7 +1794,7 @@ def _sbt_try_match[
                 )
             return -1
 
-        elif kind == NFAStateKind.any:
+        case .any:
             if pos >= len(input):
                 return -1
             if input.unsafe_get(pos) != CHAR_NEWLINE:
@@ -1799,7 +1815,7 @@ def _sbt_try_match[
                 )
             return -1
 
-        elif kind == NFAStateKind.charset:
+        case .charset:
             # Extract bitmap and negated flag at compile time.
             # The SIMD bitmap materializes correctly from comptime to runtime,
             # giving O(1) ASCII membership without needing the full CharSet.
@@ -1827,7 +1843,7 @@ def _sbt_try_match[
                 )
             return -1
 
-        elif kind == NFAStateKind.split:
+        case .split:
             comptime out1 = state.out1
             comptime out2 = state.out2
             # Detect a simple single-state body loop: SPLIT → body → SPLIT
@@ -2133,7 +2149,7 @@ def _sbt_try_match[
                     memo_on=memo_on,
                 ](input, pos, slots, budget, memo_addr, stack_floor, end_at)
 
-        elif kind == NFAStateKind.save:
+        case .save:
             comptime slot = state.save_slot
             comptime if slot >= 0:
                 var old_val = slots[slot]
@@ -2157,7 +2173,7 @@ def _sbt_try_match[
                     memo_on=memo_on,
                 ](input, pos, slots, budget, memo_addr, stack_floor, end_at)
 
-        elif kind == NFAStateKind.anchor:
+        case .anchor:
             if _sbt_check_anchor[anchor_type=state.anchor_type](
                 input, len(input), pos
             ):
@@ -2170,9 +2186,7 @@ def _sbt_try_match[
                 ](input, pos, slots, budget, memo_addr, stack_floor, end_at)
             return -1
 
-        elif (
-            kind == NFAStateKind.lookahead or kind == NFAStateKind.lookbehind
-        ):
+        case .lookahead | .lookbehind:
             var matched = False
             var sub_slots = slots.copy()
             comptime if kind == NFAStateKind.lookahead:
@@ -2249,7 +2263,7 @@ def _sbt_try_match[
                     return cont
                 return -1
 
-        elif kind == NFAStateKind.backref:
+        case .backref:
             comptime group = state.backref_group
             comptime slot_start = 2 * group - 2
             comptime slot_end = 2 * group - 1
@@ -2295,5 +2309,3 @@ def _sbt_try_match[
                 stack_floor,
                 end_at,
             )
-
-    return -1
