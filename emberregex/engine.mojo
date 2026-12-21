@@ -1887,6 +1887,13 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         else:
             self._stack_lo = 0
             self._stack_hi = 0
+        # These fields keep their `rebind` casts: Mojo 1.3 refines a
+        # conditional type inside `comptime if <cond>` only when the
+        # type's condition is a single conjunct of it, and `_use_lazy_dfa`
+        # / `_use_lazy_lf` are themselves short-circuit conjunctions,
+        # which are never refined as a whole (not after a `comptime
+        # assert` either). `_simd_lit` and the `_SpanPike` fields do
+        # refine and are read plainly.
         comptime if Self._use_lazy_dfa:
             var nfa = materialize[Self.nfa]()
             self._dfa_nfa = rebind_var[type_of(self._dfa_nfa)](nfa^)
