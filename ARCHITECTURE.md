@@ -380,7 +380,7 @@ The **specialized backtracker** is comptime-specialized per NFA state: each
 `_sbt_try_match[pattern, state_idx]` instantiation (the NFA is re-derived
 inside via the memoized `_build_static_nfa(pattern)`, so symbol names carry
 the pattern string rather than a printed NFA) handles exactly one state kind
-with all fields baked in. The body is a `comptime if` chain over the kind, so
+with all fields baked in. The body is an exhaustive `comptime match` over the kind, so
 every branch belonging to the other kinds is eliminated — what survives is
 straight-line code for that state, with no runtime dispatch on kind and no
 field loads for branches that no longer exist. The leaf primitives

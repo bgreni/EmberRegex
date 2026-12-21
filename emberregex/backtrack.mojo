@@ -1557,9 +1557,10 @@ def _sbt_try_match[
     `return -1` behind it. A new `NFAStateKind` therefore fails to compile
     here ("'match' is not exhaustive", then "return expected at end of
     function") instead of silently meaning "no match". Two `comptime
-    guard`s sit in front of it — `state_idx < 0` (an absent out), and the
-    counted-repetition rewrite — and each leaves the function, so neither
-    the preamble nor the dispatch is elaborated for those instantiations.
+    guard`s sit in front of it and each leaves the function: `state_idx <
+    0` (an absent out) elaborates neither the preamble nor the dispatch,
+    and the counted-repetition rewrite elaborates the preamble but not the
+    dispatch.
 
     When `anchored_end` is True, MATCH only accepts at end of input
     (fullmatch semantics). This must be enforced inside the engine rather
