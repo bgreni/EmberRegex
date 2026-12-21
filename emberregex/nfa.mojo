@@ -33,34 +33,73 @@ from .parser import parse
 from std.os import abort
 
 
-struct NFAStateKind:
-    """Constants for NFA state types."""
+enum NFAStateKind(Writable):
+    """The kind of an NFA state."""
 
-    comptime CHAR = 0  # Match single character
-    comptime CHARSET = 1  # Match character in charset
-    comptime ANY = 2  # Match any character (dot)
-    comptime SPLIT = 3  # Epsilon fork (two out-edges)
-    comptime MATCH = 4  # Accept state
-    comptime SAVE = 5  # Capture group boundary
-    comptime ANCHOR = 6  # Zero-width assertion
-    comptime LOOKAHEAD = 7  # Zero-width lookahead assertion
-    comptime LOOKBEHIND = 8  # Zero-width lookbehind assertion
-    comptime BACKREF = 9  # Backreference to captured group
+    case char
+    """Match a single character."""
+    case charset
+    """Match a character in a charset."""
+    case any
+    """Match any character but a newline (dot)."""
+    case split
+    """Epsilon fork (two out-edges)."""
+    case `match`
+    """Accept state."""
+    case save
+    """Capture group boundary."""
+    case anchor
+    """Zero-width assertion."""
+    case lookahead
+    """Zero-width lookahead assertion."""
+    case lookbehind
+    """Zero-width lookbehind assertion."""
+    case backref
+    """Backreference to a captured group."""
+
+    def code(self) -> Int:
+        """A dense integer for the kind (its declaration order), for the
+        analysis passes that keep the state kinds as SIMD lanes."""
+        match self:
+            case .char:
+                return 0
+            case .charset:
+                return 1
+            case .any:
+                return 2
+            case .split:
+                return 3
+            case .match:
+                return 4
+            case .save:
+                return 5
+            case .anchor:
+                return 6
+            case .lookahead:
+                return 7
+            case .lookbehind:
+                return 8
+            case .backref:
+                return 9
+
+    def is_consuming(self) -> Bool:
+        """Does a state of this kind consume an input byte?"""
+        match self:
+            case .char | .charset | .any:
+                return True
+            case _:
+                return False
 
 
-def is_consuming_kind(kind: Int) -> Bool:
+def is_consuming_kind(kind: NFAStateKind) -> Bool:
     """Does a state of this kind consume an input byte?"""
-    return (
-        kind == NFAStateKind.CHAR
-        or kind == NFAStateKind.CHARSET
-        or kind == NFAStateKind.ANY
-    )
+    return kind.is_consuming()
 
 
 struct NFAState(Copyable, Movable):
     """A single state in the NFA."""
 
-    var kind: Int
+    var kind: NFAStateKind
     var char_value: UInt32  # For CHAR states
     var charset_index: Int  # For CHARSET states (-1 = none)
     var out1: Int  # First output state (-1 = dangling)
@@ -76,7 +115,7 @@ struct NFAState(Copyable, Movable):
     var icase_unicode: Bool  # For BACKREF under (?iu): codepoint-wise lowercase compare
     var report_id: Int  # For MATCH in union NFAs: pattern id (-1 = single-pattern)
 
-    def __init__(out self, kind: Int):
+    def __init__(out self, kind: NFAStateKind):
         self.kind = kind
         self.char_value = 0
         self.charset_index = -1
@@ -95,23 +134,23 @@ struct NFAState(Copyable, Movable):
 
     @staticmethod
     def char_state(ch: UInt32) -> NFAState:
-        var s = NFAState(NFAStateKind.CHAR)
+        var s = NFAState(NFAStateKind.char)
         s.char_value = ch
         return s^
 
     @staticmethod
     def charset_state(cs_idx: Int) -> NFAState:
-        var s = NFAState(NFAStateKind.CHARSET)
+        var s = NFAState(NFAStateKind.charset)
         s.charset_index = cs_idx
         return s^
 
     @staticmethod
     def any_state() -> NFAState:
-        return NFAState(NFAStateKind.ANY)
+        return NFAState(NFAStateKind.any)
 
     @staticmethod
     def split_state(out1: Int, out2: Int, greedy: Bool = True) -> NFAState:
-        var s = NFAState(NFAStateKind.SPLIT)
+        var s = NFAState(NFAStateKind.split)
         s.out1 = out1
         s.out2 = out2
         s.greedy = greedy
@@ -119,23 +158,23 @@ struct NFAState(Copyable, Movable):
 
     @staticmethod
     def match_state() -> NFAState:
-        return NFAState(NFAStateKind.MATCH)
+        return NFAState(NFAStateKind.match)
 
     @staticmethod
     def save_state(slot: Int) -> NFAState:
-        var s = NFAState(NFAStateKind.SAVE)
+        var s = NFAState(NFAStateKind.save)
         s.save_slot = slot
         return s^
 
     @staticmethod
     def anchor_state(anchor_type: Int) -> NFAState:
-        var s = NFAState(NFAStateKind.ANCHOR)
+        var s = NFAState(NFAStateKind.anchor)
         s.anchor_type = anchor_type
         return s^
 
     @staticmethod
     def lookahead_state(sub_start: Int, negated: Bool) -> NFAState:
-        var s = NFAState(NFAStateKind.LOOKAHEAD)
+        var s = NFAState(NFAStateKind.lookahead)
         s.sub_start = sub_start
         s.negated = negated
         return s^
@@ -144,7 +183,7 @@ struct NFAState(Copyable, Movable):
     def lookbehind_state(
         sub_start: Int, negated: Bool, length: Int
     ) -> NFAState:
-        var s = NFAState(NFAStateKind.LOOKBEHIND)
+        var s = NFAState(NFAStateKind.lookbehind)
         s.sub_start = sub_start
         s.negated = negated
         s.lookbehind_len = length
@@ -152,7 +191,7 @@ struct NFAState(Copyable, Movable):
 
     @staticmethod
     def backref_state(group: Int) -> NFAState:
-        var s = NFAState(NFAStateKind.BACKREF)
+        var s = NFAState(NFAStateKind.backref)
         s.backref_group = group
         return s^
 
@@ -333,12 +372,12 @@ def _split_cycle_flags_list(nfa: NFA) -> List[Bool]:
             var kind = nfa.states[v].kind
             # Next child of v, or -2 when exhausted.
             var child = -2
-            if kind == NFAStateKind.SPLIT:
+            if kind == NFAStateKind.split:
                 if c == 0:
                     child = nfa.states[v].out1
                 elif c == 1:
                     child = nfa.states[v].out2
-            elif kind != NFAStateKind.MATCH:
+            elif kind != NFAStateKind.match:
                 if c == 0:
                     child = nfa.states[v].out1
             if child == -2:
@@ -364,11 +403,11 @@ def _split_cycle_flags_list(nfa: NFA) -> List[Bool]:
                         # Singleton: on a cycle only via a self-edge.
                         var w = members[0]
                         var k2 = nfa.states[w].kind
-                        if k2 != NFAStateKind.MATCH:
+                        if k2 != NFAStateKind.match:
                             if nfa.states[w].out1 == w:
                                 oncycle[w] = True
                             elif (
-                                k2 == NFAStateKind.SPLIT
+                                k2 == NFAStateKind.split
                                 and nfa.states[w].out2 == w
                             ):
                                 oncycle[w] = True
@@ -406,11 +445,11 @@ def _split_cycle_flags_simd[W: Int](nfa: NFA) -> List[Bool]:
     var out2 = SIMD[DType.int32, W](-1)
     for i in range(n):
         ref st = nfa.states[i]
-        kind[i] = Int32(st.kind)
+        kind[i] = Int32(st.kind.code())
         out1[i] = Int32(st.out1)
         out2[i] = Int32(st.out2)
-    comptime KSPLIT = Int32(NFAStateKind.SPLIT)
-    comptime KMATCH = Int32(NFAStateKind.MATCH)
+    comptime KSPLIT = Int32(NFAStateKind.split.code())
+    comptime KMATCH = Int32(NFAStateKind.match.code())
     var idx = SIMD[DType.int32, W](-1)  # discovery order, -1 = unvisited
     var low = SIMD[DType.int32, W](0)
     var on = SIMD[DType.int32, W](0)  # on the Tarjan stack
@@ -505,7 +544,7 @@ def _nfa_has_backref(nfa: NFA) -> Bool:
     and continue on the heap-stack backtracker when the stack guard
     trips, because the Pike VM cannot execute a backreference."""
     for i in range(len(nfa.states)):
-        if nfa.states[i].kind == NFAStateKind.BACKREF:
+        if nfa.states[i].kind == NFAStateKind.backref:
             return True
     return False
 
@@ -557,26 +596,27 @@ def _detect_start_anchor(mut nfa: NFA):
     while idx >= 0 and idx < len(nfa.states) and visited < 20:
         visited += 1
         var kind = nfa.states[idx].kind
-        if kind == NFAStateKind.ANCHOR:
-            # An anchor reached through a real alternation SPLIT does not
-            # dominate every match path (`^a|b` matches mid-input via the
-            # `b` arm), so it must not be recorded: search paths use
-            # start_anchor to restrict candidate start positions.
-            if ambiguous_split:
+        match kind:
+            case .anchor:
+                # An anchor reached through a real alternation SPLIT does not
+                # dominate every match path (`^a|b` matches mid-input via the
+                # `b` arm), so it must not be recorded: search paths use
+                # start_anchor to restrict candidate start positions.
+                if ambiguous_split:
+                    return
+                nfa.start_anchor = nfa.states[idx].anchor_type
+                nfa.start_after_leading_anchor = nfa.states[idx].out1
                 return
-            nfa.start_anchor = nfa.states[idx].anchor_type
-            nfa.start_after_leading_anchor = nfa.states[idx].out1
-            return
-        elif kind == NFAStateKind.SAVE:
-            idx = nfa.states[idx].out1
-        elif kind == NFAStateKind.SPLIT:
-            # Only no-op SPLITs (out2 == -1, e.g. from empty inline-flag groups
-            # like `(?m)`) are safe to walk past — they have a single live arm.
-            if nfa.states[idx].out2 != -1:
-                ambiguous_split = True
-            idx = nfa.states[idx].out1
-        else:
-            return  # consuming state or other — no anchor
+            case .save:
+                idx = nfa.states[idx].out1
+            case .split:
+                # Only no-op SPLITs (out2 == -1, e.g. from empty inline-flag groups
+                # like `(?m)`) are safe to walk past — they have a single live arm.
+                if nfa.states[idx].out2 != -1:
+                    ambiguous_split = True
+                idx = nfa.states[idx].out1
+            case _:
+                return  # consuming state or other — no anchor
 
 
 def _byte_range_charset(mut nfa: NFA, lo: Int, hi: Int) -> Int:
@@ -838,37 +878,68 @@ def _build_fragment(
     """Recursively build an NFA fragment for an AST node."""
     ref node = ast.nodes[node_idx]
 
-    if node.kind == ASTNodeKind.LITERAL:
-        var ch = node.char_value
-        if flags.unicode() and flags.ignorecase():
-            # Python str-pattern IGNORECASE: the literal matches its whole
-            # case orbit (`Ш`/`ш`, and `k` also the Kelvin sign). An orbit
-            # that is all ASCII takes the byte-level fold below.
-            var orbit = case_orbit(Int(ch))
-            if orbit[len(orbit) - 1] > 0x7F and len(orbit) > 1:
+    match node.kind:
+        case .literal:
+            var ch = node.char_value
+            if flags.unicode() and flags.ignorecase():
+                # Python str-pattern IGNORECASE: the literal matches its whole
+                # case orbit (`Ш`/`ш`, and `k` also the Kelvin sign). An orbit
+                # that is all ASCII takes the byte-level fold below.
+                var orbit = case_orbit(Int(ch))
+                if orbit[len(orbit) - 1] > 0x7F and len(orbit) > 1:
+                    var cp = List[Int]()
+                    for m in orbit:
+                        cp.append(m)
+                        cp.append(m)
+                    return _utf8_class_fragment(nfa, cp)
+            if ch > 255 or (flags.unicode() and ch > 0x7F):
+                # A codepoint literal has exactly one byte-level meaning: its
+                # UTF-8 encoding. That includes U+0080..U+00FF under (?u) —
+                # lowering those to a raw single byte never matches the
+                # encoded character and falsely matches stray continuation
+                # bytes. Byte-mode patterns keep the raw-byte reading for
+                # 0x80..0xFF; the parser refuses cp > 255 without (?u).
+                var one = List[Int]()
+                one.append(Int(ch))
+                one.append(Int(ch))
+                return _utf8_class_fragment(nfa, one)
+            if flags.ignorecase():
+                var lo = ascii_to_lower(ch)
+                var up = _to_upper(ch)
+                if lo != up:
+                    var cs = CharSet()
+                    cs.add_range(lo, lo)
+                    cs.add_range(up, up)
+                    cs.build_bitmap()
+                    var cs_idx = len(nfa.charsets)
+                    nfa.charsets.append(cs^)
+                    var state_idx = nfa.add_state(
+                        NFAState.charset_state(cs_idx)
+                    )
+                    var frag = NFAFragment(state_idx)
+                    frag.add_out(state_idx, 1)
+                    return frag^
+            var state_idx = nfa.add_state(NFAState.char_state(ch))
+            var frag = NFAFragment(state_idx)
+            frag.add_out(state_idx, 1)
+            return frag^
+
+        case .dot:
+            if flags.unicode():
+                # One CODEPOINT, not one byte.
                 var cp = List[Int]()
-                for m in orbit:
-                    cp.append(m)
-                    cp.append(m)
+                if flags.dotall():
+                    cp.append(0)
+                    cp.append(0x10FFFF)
+                else:
+                    cp.append(0)
+                    cp.append(0x09)
+                    cp.append(0x0B)
+                    cp.append(0x10FFFF)
                 return _utf8_class_fragment(nfa, cp)
-        if ch > 255 or (flags.unicode() and ch > 0x7F):
-            # A codepoint literal has exactly one byte-level meaning: its
-            # UTF-8 encoding. That includes U+0080..U+00FF under (?u) —
-            # lowering those to a raw single byte never matches the
-            # encoded character and falsely matches stray continuation
-            # bytes. Byte-mode patterns keep the raw-byte reading for
-            # 0x80..0xFF; the parser refuses cp > 255 without (?u).
-            var one = List[Int]()
-            one.append(Int(ch))
-            one.append(Int(ch))
-            return _utf8_class_fragment(nfa, one)
-        if flags.ignorecase():
-            var lo = ascii_to_lower(ch)
-            var up = _to_upper(ch)
-            if lo != up:
+            if flags.dotall():
                 var cs = CharSet()
-                cs.add_range(lo, lo)
-                cs.add_range(up, up)
+                cs.add_range(0, 0x10FFFF)
                 cs.build_bitmap()
                 var cs_idx = len(nfa.charsets)
                 nfa.charsets.append(cs^)
@@ -876,249 +947,232 @@ def _build_fragment(
                 var frag = NFAFragment(state_idx)
                 frag.add_out(state_idx, 1)
                 return frag^
-        var state_idx = nfa.add_state(NFAState.char_state(ch))
-        var frag = NFAFragment(state_idx)
-        frag.add_out(state_idx, 1)
-        return frag^
+            var state_idx = nfa.add_state(NFAState.any_state())
+            var frag = NFAFragment(state_idx)
+            frag.add_out(state_idx, 1)
+            return frag^
 
-    elif node.kind == ASTNodeKind.DOT:
-        if flags.unicode():
-            # One CODEPOINT, not one byte.
-            var cp = List[Int]()
-            if flags.dotall():
-                cp.append(0)
-                cp.append(0x10FFFF)
-            else:
-                cp.append(0)
-                cp.append(0x09)
-                cp.append(0x0B)
-                cp.append(0x10FFFF)
-            return _utf8_class_fragment(nfa, cp)
-        if flags.dotall():
-            var cs = CharSet()
-            cs.add_range(0, 0x10FFFF)
-            cs.build_bitmap()
-            var cs_idx = len(nfa.charsets)
-            nfa.charsets.append(cs^)
+        case .char_class if flags.unicode():
+            # Fold the positive ranges, then negate: Python's `(?i)[^...]`
+            # rejects every orbit member of every listed character.
+            ref ucs = nfa.charsets[node.charset_index]
+            var cp_ranges = List[Int]()
+            for r in ucs.ranges:
+                cp_ranges.append(Int(r.lo))
+                cp_ranges.append(Int(r.hi))
+            if flags.ignorecase():
+                cp_ranges = case_fold_ranges(cp_ranges)
+            if ucs.negated:
+                cp_ranges = negate_ranges(cp_ranges)
+            return _utf8_class_fragment(nfa, cp_ranges)
+
+        case .char_class:
+            # Case-fold at the use site with the effective (possibly scoped)
+            # flags. Folding a copy keeps the pooled original intact; negation
+            # stays a flag on the set, so folding the positive ranges first
+            # matches Python ((?i)[^a-z] rejects 'A').
+            var cs_idx = node.charset_index
+            if flags.ignorecase():
+                var folded = nfa.charsets[cs_idx].copy()
+                _add_case_folding(folded)
+                folded.build_bitmap()
+                cs_idx = len(nfa.charsets)
+                nfa.charsets.append(folded^)
             var state_idx = nfa.add_state(NFAState.charset_state(cs_idx))
             var frag = NFAFragment(state_idx)
             frag.add_out(state_idx, 1)
             return frag^
-        var state_idx = nfa.add_state(NFAState.any_state())
-        var frag = NFAFragment(state_idx)
-        frag.add_out(state_idx, 1)
-        return frag^
 
-    elif node.kind == ASTNodeKind.CHAR_CLASS and flags.unicode():
-        # Fold the positive ranges, then negate: Python's `(?i)[^...]`
-        # rejects every orbit member of every listed character.
-        ref ucs = nfa.charsets[node.charset_index]
-        var cp_ranges = List[Int]()
-        for r in ucs.ranges:
-            cp_ranges.append(Int(r.lo))
-            cp_ranges.append(Int(r.hi))
-        if flags.ignorecase():
-            cp_ranges = case_fold_ranges(cp_ranges)
-        if ucs.negated:
-            cp_ranges = negate_ranges(cp_ranges)
-        return _utf8_class_fragment(nfa, cp_ranges)
+        case .concat:
+            if len(node.children) == 0:
+                # Empty concat — epsilon transition
+                var state_idx = nfa.add_state(NFAState(NFAStateKind.split))
+                nfa.states[state_idx].out1 = -1
+                var frag = NFAFragment(state_idx)
+                frag.add_out(state_idx, 1)
+                return frag^
 
-    elif node.kind == ASTNodeKind.CHAR_CLASS:
-        # Case-fold at the use site with the effective (possibly scoped)
-        # flags. Folding a copy keeps the pooled original intact; negation
-        # stays a flag on the set, so folding the positive ranges first
-        # matches Python ((?i)[^a-z] rejects 'A').
-        var cs_idx = node.charset_index
-        if flags.ignorecase():
-            var folded = nfa.charsets[cs_idx].copy()
-            _add_case_folding(folded)
-            folded.build_bitmap()
-            cs_idx = len(nfa.charsets)
-            nfa.charsets.append(folded^)
-        var state_idx = nfa.add_state(NFAState.charset_state(cs_idx))
-        var frag = NFAFragment(state_idx)
-        frag.add_out(state_idx, 1)
-        return frag^
+            var result = _build_fragment(nfa, ast, node.children[0], flags)
+            for i in range(1, len(node.children)):
+                var next_frag = _build_fragment(
+                    nfa, ast, node.children[i], flags
+                )
+                nfa.patch(result, next_frag.start)
+                # Replace result's outputs with next_frag's outputs
+                result.outs.clear()
+                result.out_slots.clear()
+                for j in range(len(next_frag.outs)):
+                    result.outs.append(next_frag.outs[j])
+                    result.out_slots.append(next_frag.out_slots[j])
+            return result^
 
-    elif node.kind == ASTNodeKind.CONCAT:
-        if len(node.children) == 0:
-            # Empty concat — epsilon transition
-            var state_idx = nfa.add_state(NFAState(NFAStateKind.SPLIT))
-            nfa.states[state_idx].out1 = -1
+        case .alternation:
+            if len(node.children) == 2:
+                var frag1 = _build_fragment(nfa, ast, node.children[0], flags)
+                var frag2 = _build_fragment(nfa, ast, node.children[1], flags)
+                var split_idx = nfa.add_state(
+                    NFAState.split_state(frag1.start, frag2.start)
+                )
+                var frag = NFAFragment(split_idx)
+                for i in range(len(frag1.outs)):
+                    frag.add_out(frag1.outs[i], frag1.out_slots[i])
+                for i in range(len(frag2.outs)):
+                    frag.add_out(frag2.outs[i], frag2.out_slots[i])
+                return frag^
+            else:
+                # Multi-way alternation: build right-to-left chain of splits
+                var last_frag = _build_fragment(
+                    nfa, ast, node.children[len(node.children) - 1], flags
+                )
+                for i in range(len(node.children) - 2, -1, -1):
+                    var alt_frag = _build_fragment(
+                        nfa, ast, node.children[i], flags
+                    )
+                    var split_idx = nfa.add_state(
+                        NFAState.split_state(alt_frag.start, last_frag.start)
+                    )
+                    var combined = NFAFragment(split_idx)
+                    for j in range(len(alt_frag.outs)):
+                        combined.add_out(
+                            alt_frag.outs[j], alt_frag.out_slots[j]
+                        )
+                    for j in range(len(last_frag.outs)):
+                        combined.add_out(
+                            last_frag.outs[j], last_frag.out_slots[j]
+                        )
+                    last_frag = combined^
+                return last_frag^
+
+        case .group:
+            var child_idx = node.children[0]
+            var gi = node.group_index
+            var body = _build_fragment(nfa, ast, child_idx, flags)
+
+            if gi == -1:
+                # Non-capturing group — just return the body
+                return body^
+
+            # Capturing group: wrap body with SAVE states
+            # SAVE(2*gi - 2) before, SAVE(2*gi - 1) after
+            var open_slot = 2 * gi - 2
+            var close_slot = 2 * gi - 1
+
+            var save_open_idx = nfa.add_state(NFAState.save_state(open_slot))
+            var save_close_idx = nfa.add_state(NFAState.save_state(close_slot))
+
+            # Chain: save_open -> body -> save_close
+            nfa.states[save_open_idx].out1 = body.start
+            nfa.patch(body, save_close_idx)
+
+            var frag = NFAFragment(save_open_idx)
+            frag.add_out(save_close_idx, 1)
+            return frag^
+
+        case .anchor:
+            # Bake MULTILINE into the anchor kind so engines need no runtime flag check
+            var anchor_type = node.anchor_type
+            # \A and \z pin to the STRING, so they lower to the non-multiline
+            # kinds and never promote — that is the whole point of having them
+            # as separate syntax from ^ and $.
+            if anchor_type == AnchorKind.BOS:
+                anchor_type = AnchorKind.BOL
+            elif anchor_type == AnchorKind.EOS:
+                anchor_type = AnchorKind.EOL
+            elif flags.multiline():
+                if anchor_type == AnchorKind.BOL:
+                    anchor_type = AnchorKind.BOL_MULTILINE
+                elif anchor_type == AnchorKind.EOL:
+                    anchor_type = AnchorKind.EOL_MULTILINE
+            # Line anchors and word boundaries are both DFA-representable for
+            # a single pattern (the DFA lanes carry the look-behind byte class
+            # per state); the flag lets engine selection and the set lanes
+            # tell the two apart.
+            if (
+                anchor_type == AnchorKind.WORD_BOUNDARY
+                or anchor_type == AnchorKind.NOT_WORD_BOUNDARY
+            ):
+                nfa.has_word_boundary = True
+            var state_idx = nfa.add_state(NFAState.anchor_state(anchor_type))
             var frag = NFAFragment(state_idx)
             frag.add_out(state_idx, 1)
             return frag^
 
-        var result = _build_fragment(nfa, ast, node.children[0], flags)
-        for i in range(1, len(node.children)):
-            var next_frag = _build_fragment(nfa, ast, node.children[i], flags)
-            nfa.patch(result, next_frag.start)
-            # Replace result's outputs with next_frag's outputs
-            result.outs.clear()
-            result.out_slots.clear()
-            for j in range(len(next_frag.outs)):
-                result.outs.append(next_frag.outs[j])
-                result.out_slots.append(next_frag.out_slots[j])
-        return result^
+        case .quantifier:
+            var child_idx = node.children[0]
+            var min_rep = node.quantifier_min
+            var max_rep = node.quantifier_max
+            var greedy = node.greedy
 
-    elif node.kind == ASTNodeKind.ALTERNATION:
-        if len(node.children) == 2:
-            var frag1 = _build_fragment(nfa, ast, node.children[0], flags)
-            var frag2 = _build_fragment(nfa, ast, node.children[1], flags)
-            var split_idx = nfa.add_state(
-                NFAState.split_state(frag1.start, frag2.start)
+            if not greedy:
+                nfa.has_lazy = True
+
+            if max_rep == -1 and min_rep <= 1:
+                return _build_loop(
+                    nfa,
+                    ast,
+                    child_idx,
+                    greedy,
+                    flags,
+                    at_least_one=min_rep == 1,
+                )
+            elif min_rep == 0 and max_rep == 1:
+                return _build_question(nfa, ast, child_idx, greedy, flags)
+            else:
+                return _build_repetition(
+                    nfa, ast, child_idx, min_rep, max_rep, greedy, flags
+                )
+
+        case .lookahead:
+            nfa.can_use_dfa = False
+            var child_idx = node.children[0]
+            var sub_frag = _build_fragment(nfa, ast, child_idx, flags)
+            # Add a match state at end of the sub-pattern
+            var sub_match = nfa.add_state(NFAState.match_state())
+            nfa.patch(sub_frag, sub_match)
+            # Create lookahead state
+            var la_idx = nfa.add_state(
+                NFAState.lookahead_state(sub_frag.start, node.negated)
             )
-            var frag = NFAFragment(split_idx)
-            for i in range(len(frag1.outs)):
-                frag.add_out(frag1.outs[i], frag1.out_slots[i])
-            for i in range(len(frag2.outs)):
-                frag.add_out(frag2.outs[i], frag2.out_slots[i])
+            var frag = NFAFragment(la_idx)
+            frag.add_out(la_idx, 1)
             return frag^
-        else:
-            # Multi-way alternation: build right-to-left chain of splits
-            var last_frag = _build_fragment(
-                nfa, ast, node.children[len(node.children) - 1], flags
-            )
-            for i in range(len(node.children) - 2, -1, -1):
-                var alt_frag = _build_fragment(
-                    nfa, ast, node.children[i], flags
+
+        case .lookbehind:
+            nfa.can_use_dfa = False
+            if flags.unicode():
+                # Lookbehind needs a fixed BYTE width, and a codepoint class
+                # spans 1..4 bytes. Refusing beats guessing.
+                raise Error("Lookbehind is not supported in UTF-8 mode")
+            var child_idx = node.children[0]
+            var fixed_len = _compute_fixed_length(ast, child_idx)
+            if fixed_len < 0:
+                raise Error("Lookbehind requires a fixed-length pattern")
+            var sub_frag = _build_fragment(nfa, ast, child_idx, flags)
+            var sub_match = nfa.add_state(NFAState.match_state())
+            nfa.patch(sub_frag, sub_match)
+            var lb_idx = nfa.add_state(
+                NFAState.lookbehind_state(
+                    sub_frag.start, node.negated, fixed_len
                 )
-                var split_idx = nfa.add_state(
-                    NFAState.split_state(alt_frag.start, last_frag.start)
-                )
-                var combined = NFAFragment(split_idx)
-                for j in range(len(alt_frag.outs)):
-                    combined.add_out(alt_frag.outs[j], alt_frag.out_slots[j])
-                for j in range(len(last_frag.outs)):
-                    combined.add_out(last_frag.outs[j], last_frag.out_slots[j])
-                last_frag = combined^
-            return last_frag^
-
-    elif node.kind == ASTNodeKind.GROUP:
-        var child_idx = node.children[0]
-        var gi = node.group_index
-        var body = _build_fragment(nfa, ast, child_idx, flags)
-
-        if gi == -1:
-            # Non-capturing group — just return the body
-            return body^
-
-        # Capturing group: wrap body with SAVE states
-        # SAVE(2*gi - 2) before, SAVE(2*gi - 1) after
-        var open_slot = 2 * gi - 2
-        var close_slot = 2 * gi - 1
-
-        var save_open_idx = nfa.add_state(NFAState.save_state(open_slot))
-        var save_close_idx = nfa.add_state(NFAState.save_state(close_slot))
-
-        # Chain: save_open -> body -> save_close
-        nfa.states[save_open_idx].out1 = body.start
-        nfa.patch(body, save_close_idx)
-
-        var frag = NFAFragment(save_open_idx)
-        frag.add_out(save_close_idx, 1)
-        return frag^
-
-    elif node.kind == ASTNodeKind.ANCHOR:
-        # Bake MULTILINE into the anchor kind so engines need no runtime flag check
-        var anchor_type = node.anchor_type
-        # \A and \z pin to the STRING, so they lower to the non-multiline
-        # kinds and never promote — that is the whole point of having them
-        # as separate syntax from ^ and $.
-        if anchor_type == AnchorKind.BOS:
-            anchor_type = AnchorKind.BOL
-        elif anchor_type == AnchorKind.EOS:
-            anchor_type = AnchorKind.EOL
-        elif flags.multiline():
-            if anchor_type == AnchorKind.BOL:
-                anchor_type = AnchorKind.BOL_MULTILINE
-            elif anchor_type == AnchorKind.EOL:
-                anchor_type = AnchorKind.EOL_MULTILINE
-        # Line anchors and word boundaries are both DFA-representable for
-        # a single pattern (the DFA lanes carry the look-behind byte class
-        # per state); the flag lets engine selection and the set lanes
-        # tell the two apart.
-        if (
-            anchor_type == AnchorKind.WORD_BOUNDARY
-            or anchor_type == AnchorKind.NOT_WORD_BOUNDARY
-        ):
-            nfa.has_word_boundary = True
-        var state_idx = nfa.add_state(NFAState.anchor_state(anchor_type))
-        var frag = NFAFragment(state_idx)
-        frag.add_out(state_idx, 1)
-        return frag^
-
-    elif node.kind == ASTNodeKind.QUANTIFIER:
-        var child_idx = node.children[0]
-        var min_rep = node.quantifier_min
-        var max_rep = node.quantifier_max
-        var greedy = node.greedy
-
-        if not greedy:
-            nfa.has_lazy = True
-
-        if max_rep == -1 and min_rep <= 1:
-            return _build_loop(
-                nfa, ast, child_idx, greedy, flags, at_least_one=min_rep == 1
             )
-        elif min_rep == 0 and max_rep == 1:
-            return _build_question(nfa, ast, child_idx, greedy, flags)
-        else:
-            return _build_repetition(
-                nfa, ast, child_idx, min_rep, max_rep, greedy, flags
-            )
+            var frag = NFAFragment(lb_idx)
+            frag.add_out(lb_idx, 1)
+            return frag^
 
-    elif node.kind == ASTNodeKind.LOOKAHEAD:
-        nfa.can_use_dfa = False
-        var child_idx = node.children[0]
-        var sub_frag = _build_fragment(nfa, ast, child_idx, flags)
-        # Add a match state at end of the sub-pattern
-        var sub_match = nfa.add_state(NFAState.match_state())
-        nfa.patch(sub_frag, sub_match)
-        # Create lookahead state
-        var la_idx = nfa.add_state(
-            NFAState.lookahead_state(sub_frag.start, node.negated)
-        )
-        var frag = NFAFragment(la_idx)
-        frag.add_out(la_idx, 1)
-        return frag^
+        case .backreference:
+            var br_state = NFAState.backref_state(node.group_index)
+            br_state.icase = flags.ignorecase()
+            br_state.icase_unicode = flags.ignorecase() and flags.unicode()
+            var br_idx = nfa.add_state(br_state^)
+            var frag = NFAFragment(br_idx)
+            frag.add_out(br_idx, 1)
+            return frag^
 
-    elif node.kind == ASTNodeKind.LOOKBEHIND:
-        nfa.can_use_dfa = False
-        if flags.unicode():
-            # Lookbehind needs a fixed BYTE width, and a codepoint class
-            # spans 1..4 bytes. Refusing beats guessing.
-            raise Error("Lookbehind is not supported in UTF-8 mode")
-        var child_idx = node.children[0]
-        var fixed_len = _compute_fixed_length(ast, child_idx)
-        if fixed_len < 0:
-            raise Error("Lookbehind requires a fixed-length pattern")
-        var sub_frag = _build_fragment(nfa, ast, child_idx, flags)
-        var sub_match = nfa.add_state(NFAState.match_state())
-        nfa.patch(sub_frag, sub_match)
-        var lb_idx = nfa.add_state(
-            NFAState.lookbehind_state(sub_frag.start, node.negated, fixed_len)
-        )
-        var frag = NFAFragment(lb_idx)
-        frag.add_out(lb_idx, 1)
-        return frag^
-
-    elif node.kind == ASTNodeKind.BACKREFERENCE:
-        var br_state = NFAState.backref_state(node.group_index)
-        br_state.icase = flags.ignorecase()
-        br_state.icase_unicode = flags.ignorecase() and flags.unicode()
-        var br_idx = nfa.add_state(br_state^)
-        var frag = NFAFragment(br_idx)
-        frag.add_out(br_idx, 1)
-        return frag^
-
-    elif node.kind == ASTNodeKind.SCOPED_FLAGS:
-        var add_val = node.flags_val
-        var remove_val = node.charset_index  # repurposed field
-        var scoped_flags = RegexFlags((flags.value | add_val) & ~remove_val)
-        return _build_fragment(nfa, ast, node.children[0], scoped_flags)
-
-    raise Error("Unknown AST node kind: " + String(node.kind))
+        case .scoped_flags:
+            var add_val = node.flags_val
+            var remove_val = node.charset_index  # repurposed field
+            var scoped_flags = RegexFlags((flags.value | add_val) & ~remove_val)
+            return _build_fragment(nfa, ast, node.children[0], scoped_flags)
 
 
 def _compute_fixed_length(
@@ -1131,71 +1185,74 @@ def _compute_fixed_length(
     recursing forever."""
     ref node = ast.nodes[node_idx]
 
-    if node.kind == ASTNodeKind.LITERAL:
-        return 1
-    elif node.kind == ASTNodeKind.DOT:
-        return 1
-    elif node.kind == ASTNodeKind.CHAR_CLASS:
-        return 1
-    elif node.kind == ASTNodeKind.CONCAT:
-        var total = 0
-        for i in range(len(node.children)):
-            var child_len = _compute_fixed_length(ast, node.children[i], depth)
-            if child_len < 0:
-                return -1
-            total += child_len
-        return total
-    elif node.kind == ASTNodeKind.ALTERNATION:
-        # Always >= 2 arms from the parser; `_build_fragment` indexes the
-        # last child of the same node, so a childless one cannot be built
-        # either way.
-        var first_len = _compute_fixed_length(ast, node.children[0], depth)
-        if first_len < 0:
-            return -1
-        for i in range(1, len(node.children)):
-            var alt_len = _compute_fixed_length(ast, node.children[i], depth)
-            if alt_len != first_len:
-                return -1
-        return first_len
-    elif node.kind == ASTNodeKind.QUANTIFIER:
-        if node.quantifier_min == 0 and node.quantifier_max == 0:
-            # {0} contributes nothing whatever its body's width is.
-            return 0
-        if node.quantifier_min == node.quantifier_max:
-            var child_len = _compute_fixed_length(ast, node.children[0], depth)
-            if child_len < 0:
-                return -1
-            return child_len * node.quantifier_min
-        return -1
-    elif node.kind == ASTNodeKind.GROUP:
-        return _compute_fixed_length(ast, node.children[0], depth)
-    elif node.kind == ASTNodeKind.ANCHOR:
-        return 0
-    elif (
-        node.kind == ASTNodeKind.LOOKAHEAD
-        or node.kind == ASTNodeKind.LOOKBEHIND
-    ):
-        # Nested assertions are zero-width (Python agrees:
-        # (?<=\d{3}(?!999))foo is a fixed-width lookbehind).
-        return 0
-    elif node.kind == ASTNodeKind.SCOPED_FLAGS:
-        return _compute_fixed_length(ast, node.children[0], depth)
-    elif node.kind == ASTNodeKind.BACKREFERENCE:
-        # A backref is as wide as its group's fixed width (Python
-        # accepts ([ab])...(?<=\1)z). Cap the hop depth so a
-        # self-referential group resolves to -1, not infinite recursion.
-        if depth >= 8:
-            return -1
-        for i in range(len(ast.nodes)):
-            if (
-                ast.nodes[i].kind == ASTNodeKind.GROUP
-                and ast.nodes[i].group_index == node.group_index
-            ):
-                return _compute_fixed_length(
-                    ast, ast.nodes[i].children[0], depth + 1
+    match node.kind:
+        case .literal:
+            return 1
+        case .dot:
+            return 1
+        case .char_class:
+            return 1
+        case .concat:
+            var total = 0
+            for i in range(len(node.children)):
+                var child_len = _compute_fixed_length(
+                    ast, node.children[i], depth
                 )
-        return -1
-    return -1
+                if child_len < 0:
+                    return -1
+                total += child_len
+            return total
+        case .alternation:
+            # Always >= 2 arms from the parser; `_build_fragment` indexes the
+            # last child of the same node, so a childless one cannot be built
+            # either way.
+            var first_len = _compute_fixed_length(ast, node.children[0], depth)
+            if first_len < 0:
+                return -1
+            for i in range(1, len(node.children)):
+                var alt_len = _compute_fixed_length(
+                    ast, node.children[i], depth
+                )
+                if alt_len != first_len:
+                    return -1
+            return first_len
+        case .quantifier:
+            if node.quantifier_min == 0 and node.quantifier_max == 0:
+                # {0} contributes nothing whatever its body's width is.
+                return 0
+            if node.quantifier_min == node.quantifier_max:
+                var child_len = _compute_fixed_length(
+                    ast, node.children[0], depth
+                )
+                if child_len < 0:
+                    return -1
+                return child_len * node.quantifier_min
+            return -1
+        case .group:
+            return _compute_fixed_length(ast, node.children[0], depth)
+        case .anchor:
+            return 0
+        case .lookahead | .lookbehind:
+            # Nested assertions are zero-width (Python agrees:
+            # (?<=\d{3}(?!999))foo is a fixed-width lookbehind).
+            return 0
+        case .scoped_flags:
+            return _compute_fixed_length(ast, node.children[0], depth)
+        case .backreference:
+            # A backref is as wide as its group's fixed width (Python
+            # accepts ([ab])...(?<=\1)z). Cap the hop depth so a
+            # self-referential group resolves to -1, not infinite recursion.
+            if depth >= 8:
+                return -1
+            for i in range(len(ast.nodes)):
+                if (
+                    ast.nodes[i].kind == ASTNodeKind.group
+                    and ast.nodes[i].group_index == node.group_index
+                ):
+                    return _compute_fixed_length(
+                        ast, ast.nodes[i].children[0], depth + 1
+                    )
+            return -1
 
 
 def _build_loop(
@@ -1218,7 +1275,7 @@ def _wrap_loop(
     mut nfa: NFA, var body: NFAFragment, greedy: Bool, at_least_one: Bool
 ) -> NFAFragment:
     """`body*` (or `body+` with `at_least_one`) around a built body."""
-    var split_idx = nfa.add_state(NFAState(NFAStateKind.SPLIT))
+    var split_idx = nfa.add_state(NFAState(NFAStateKind.split))
 
     ref state = nfa.states.unsafe_get(split_idx)
 
@@ -1258,7 +1315,7 @@ def _wrap_question(
     mut nfa: NFA, var body: NFAFragment, greedy: Bool
 ) -> NFAFragment:
     """`body?` around a built body."""
-    var split_idx = nfa.add_state(NFAState(NFAStateKind.SPLIT))
+    var split_idx = nfa.add_state(NFAState(NFAStateKind.split))
 
     ref state = nfa.states.unsafe_get(split_idx)
 
@@ -1354,7 +1411,7 @@ def _build_repetition(
     """
     if min_rep == 0 and max_rep == 0:
         # {0} — matches empty; create epsilon transition
-        var state_idx = nfa.add_state(NFAState(NFAStateKind.SPLIT))
+        var state_idx = nfa.add_state(NFAState(NFAStateKind.split))
         nfa.states.unsafe_get(state_idx).out1 = -1
         var frag = NFAFragment(state_idx)
         frag.add_out(state_idx, 1)
@@ -1428,7 +1485,7 @@ def _build_repetition(
         var optional_count = max_rep - min_rep
         for _ in range(optional_count):
             var body = _rep_copy(nfa, ast, child_idx, flags, tmpl, t0, t1)
-            var sp = nfa.add_state(NFAState(NFAStateKind.SPLIT))
+            var sp = nfa.add_state(NFAState(NFAStateKind.split))
             ref sps = nfa.states.unsafe_get(sp)
             sps.greedy = greedy
             if greedy:
@@ -1551,19 +1608,19 @@ def single_class_repeat(pattern: String, flags: Int = 0) -> Bool:
             while True:
                 ref nd = ast.nodes[n]
                 if (
-                    nd.kind == ASTNodeKind.GROUP
+                    nd.kind == ASTNodeKind.group
                     and nd.group_index < 0
                     and len(nd.children) == 1
                 ):
                     n = nd.children[0]
                     continue
-                if nd.kind != ASTNodeKind.CONCAT:
+                if nd.kind != ASTNodeKind.concat:
                     return n
                 var only = -1
                 var parts = 0
                 for c in nd.children:
                     ref cn = ast.nodes[c]
-                    if cn.kind == ASTNodeKind.CONCAT and len(cn.children) == 0:
+                    if cn.kind == ASTNodeKind.concat and len(cn.children) == 0:
                         continue
                     only = c
                     parts += 1
@@ -1574,7 +1631,7 @@ def single_class_repeat(pattern: String, flags: Int = 0) -> Bool:
         n = unwrap(ast, n)
         ref q = ast.nodes[n]
         if (
-            q.kind != ASTNodeKind.QUANTIFIER
+            q.kind != ASTNodeKind.quantifier
             or not q.greedy
             or q.quantifier_min < 1
             or len(q.children) != 1
@@ -1583,9 +1640,9 @@ def single_class_repeat(pattern: String, flags: Int = 0) -> Bool:
         var c = unwrap(ast, q.children[0])
         var k = ast.nodes[c].kind
         return (
-            k == ASTNodeKind.CHAR_CLASS
-            or k == ASTNodeKind.DOT
-            or k == ASTNodeKind.LITERAL
+            k == ASTNodeKind.char_class
+            or k == ASTNodeKind.dot
+            or k == ASTNodeKind.literal
         )
     except:
         return False

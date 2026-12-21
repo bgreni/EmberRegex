@@ -121,7 +121,7 @@ def _norm_report_ids(nfa: NFA, states: List[Int]) -> List[Int]:
     """Report ids of MATCH states in the closed set."""
     var ids = List[Int]()
     for s in states:
-        if nfa.states[s].kind == NFAStateKind.MATCH:
+        if nfa.states[s].kind == NFAStateKind.match:
             if nfa.states[s].report_id >= 0:
                 ids.append(nfa.states[s].report_id)
     return _sorted_dedup(ids^)
@@ -143,7 +143,7 @@ def _eol_report_ids(
     var ids = List[Int]()
     var num_states = len(nfa.states)
     for s0 in states:
-        if nfa.states[s0].kind != NFAStateKind.ANCHOR:
+        if nfa.states[s0].kind != NFAStateKind.anchor:
             continue
         var at = nfa.states[s0].anchor_type
         var applicable: Bool
@@ -161,15 +161,15 @@ def _eol_report_ids(
                 continue
             visited[s] = True
             var kind = nfa.states[s].kind
-            if kind == NFAStateKind.MATCH:
+            if kind == NFAStateKind.match:
                 if nfa.states[s].report_id >= 0:
                     ids.append(nfa.states[s].report_id)
-            elif kind == NFAStateKind.SPLIT:
+            elif kind == NFAStateKind.split:
                 stack.append(nfa.states[s].out1)
                 stack.append(nfa.states[s].out2)
-            elif kind == NFAStateKind.SAVE:
+            elif kind == NFAStateKind.save:
                 stack.append(nfa.states[s].out1)
-            elif kind == NFAStateKind.ANCHOR:
+            elif kind == NFAStateKind.anchor:
                 var at2 = nfa.states[s].anchor_type
                 var holds: Bool
                 if at_end:
@@ -607,16 +607,17 @@ def _build_multi_dfa_list(nfa: NFA) -> MultiDFA:
                 var s = sets[cur][i]
                 var kind = nfa.states[s].kind
                 var ok: Bool
-                if kind == NFAStateKind.CHAR:
-                    ok = UInt32(byte) == nfa.states[s].char_value
-                elif kind == NFAStateKind.ANY:
-                    ok = byte != Int(CHAR_NEWLINE)
-                elif kind == NFAStateKind.CHARSET:
-                    ok = nfa.charsets[nfa.states[s].charset_index].contains(
-                        UInt32(byte)
-                    )
-                else:
-                    ok = False
+                match kind:
+                    case .char:
+                        ok = UInt32(byte) == nfa.states[s].char_value
+                    case .any:
+                        ok = byte != Int(CHAR_NEWLINE)
+                    case .charset:
+                        ok = nfa.charsets[nfa.states[s].charset_index].contains(
+                            UInt32(byte)
+                        )
+                    case _:
+                        ok = False
                 if ok:
                     nxt.append(nfa.states[s].out1)
             # Fold the unanchored restart: every position may start a

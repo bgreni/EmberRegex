@@ -161,11 +161,7 @@ def expression_info(nfa: NFA, id: Int) -> ExprInfo:
     var consuming = List[Bool](fill=False, length=n)
     for s in range(n):
         var k = nfa.states[s].kind
-        consuming[s] = (
-            k == NFAStateKind.CHAR
-            or k == NFAStateKind.CHARSET
-            or k == NFAStateKind.ANY
-        )
+        consuming[s] = k.is_consuming()
 
     var unbounded = False
     for it in range(n + 1):
@@ -174,12 +170,12 @@ def expression_info(nfa: NFA, id: Int) -> ExprInfo:
             if dmin[s] >= INF and dmax[s] < 0:
                 continue
             var kind = nfa.states[s].kind
-            if kind == NFAStateKind.MATCH:
+            if kind == NFAStateKind.match:
                 continue
             var cost = 1 if consuming[s] else 0
             var outs = List[Int]()
             outs.append(nfa.states[s].out1)
-            if kind == NFAStateKind.SPLIT:
+            if kind == NFAStateKind.split:
                 outs.append(nfa.states[s].out2)
             for t in outs:
                 if t < 0 or t >= n:
@@ -198,7 +194,7 @@ def expression_info(nfa: NFA, id: Int) -> ExprInfo:
     # This pattern's MATCH state is the one tagged with its id.
     var m = -1
     for s in range(n):
-        if nfa.states[s].kind == NFAStateKind.MATCH:
+        if nfa.states[s].kind == NFAStateKind.match:
             if nfa.states[s].report_id == id:
                 m = s
                 break
@@ -223,12 +219,12 @@ def _only_at_eod(nfa: NFA, match_state: Int) -> Bool:
     for s in range(n):
         var kind = nfa.states[s].kind
         var hits = nfa.states[s].out1 == match_state or (
-            kind == NFAStateKind.SPLIT and nfa.states[s].out2 == match_state
+            kind == NFAStateKind.split and nfa.states[s].out2 == match_state
         )
         if not hits:
             continue
         found = True
-        if kind != NFAStateKind.ANCHOR:
+        if kind != NFAStateKind.anchor:
             return False
         var at = nfa.states[s].anchor_type
         if at != AnchorKind.EOL and at != AnchorKind.EOL_MULTILINE:

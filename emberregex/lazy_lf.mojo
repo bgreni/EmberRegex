@@ -83,10 +83,10 @@ def lazy_lf_eligible(nfa: NFA) -> Bool:
     for i in range(len(nfa.states)):
         var k = nfa.states[i].kind
         if (
-            k == NFAStateKind.ANCHOR
-            or k == NFAStateKind.LOOKAHEAD
-            or k == NFAStateKind.LOOKBEHIND
-            or k == NFAStateKind.BACKREF
+            k == NFAStateKind.anchor
+            or k == NFAStateKind.lookahead
+            or k == NFAStateKind.lookbehind
+            or k == NFAStateKind.backref
         ):
             return False
     return True
@@ -95,12 +95,15 @@ def lazy_lf_eligible(nfa: NFA) -> Bool:
 @always_inline
 def _consumes(nfa: NFA, s: Int, b: UInt8) -> Bool:
     ref st = nfa.states.unsafe_get(s)
-    if st.kind == NFAStateKind.CHAR:
-        return UInt32(b) == st.char_value
-    elif st.kind == NFAStateKind.ANY:
-        return b != 10
-    elif st.kind == NFAStateKind.CHARSET:
-        return nfa.charsets.unsafe_get(st.charset_index).contains(UInt32(b))
+    match st.kind:
+        case .char:
+            return UInt32(b) == st.char_value
+        case .any:
+            return b != 10
+        case .charset:
+            return nfa.charsets.unsafe_get(st.charset_index).contains(UInt32(b))
+        case _:
+            pass
     return False
 
 
@@ -258,38 +261,39 @@ struct LazyLF(Copyable, Movable):
         var seen_cs = List[Bool](fill=False, length=len(nfa.charsets))
         for s in range(n):
             ref st = nfa.states.unsafe_get(s)
-            if st.kind == NFAStateKind.SPLIT:
-                if st.out1 >= 0 and st.out1 < n:
-                    self.eps_pred[st.out1].append(s)
-                if st.out2 >= 0 and st.out2 < n:
-                    self.eps_pred[st.out2].append(s)
-            elif st.kind == NFAStateKind.SAVE:
-                if st.out1 >= 0 and st.out1 < n:
-                    self.eps_pred[st.out1].append(s)
-            elif st.kind == NFAStateKind.MATCH:
-                self.matches.append(s)
-            else:
-                if st.out1 >= 0 and st.out1 < n:
-                    self.con_pred[st.out1].append(s)
-                if st.kind == NFAStateKind.CHAR:
-                    var c = Int(st.char_value)
-                    if c < 256:
-                        boundary[c] = True
-                        boundary[c + 1] = True
-                elif st.kind == NFAStateKind.ANY:
-                    boundary[10] = True
-                    boundary[11] = True
-                elif st.kind == NFAStateKind.CHARSET:
-                    var ci = st.charset_index
-                    if not seen_cs[ci]:
-                        seen_cs[ci] = True
-                        ref cs = nfa.charsets.unsafe_get(ci)
-                        var prev = cs.contains(0)
-                        for b in range(1, 256):
-                            var cur = cs.contains(UInt32(b))
-                            if cur != prev:
-                                boundary[b] = True
-                            prev = cur
+            match st.kind:
+                case .split:
+                    if st.out1 >= 0 and st.out1 < n:
+                        self.eps_pred[st.out1].append(s)
+                    if st.out2 >= 0 and st.out2 < n:
+                        self.eps_pred[st.out2].append(s)
+                case .save:
+                    if st.out1 >= 0 and st.out1 < n:
+                        self.eps_pred[st.out1].append(s)
+                case .match:
+                    self.matches.append(s)
+                case _:
+                    if st.out1 >= 0 and st.out1 < n:
+                        self.con_pred[st.out1].append(s)
+                    if st.kind == NFAStateKind.char:
+                        var c = Int(st.char_value)
+                        if c < 256:
+                            boundary[c] = True
+                            boundary[c + 1] = True
+                    elif st.kind == NFAStateKind.any:
+                        boundary[10] = True
+                        boundary[11] = True
+                    elif st.kind == NFAStateKind.charset:
+                        var ci = st.charset_index
+                        if not seen_cs[ci]:
+                            seen_cs[ci] = True
+                            ref cs = nfa.charsets.unsafe_get(ci)
+                            var prev = cs.contains(0)
+                            for b in range(1, 256):
+                                var cur = cs.contains(UInt32(b))
+                                if cur != prev:
+                                    boundary[b] = True
+                                prev = cur
         var c = 0
         for b in range(256):
             if b > 0 and boundary[b]:
@@ -315,16 +319,17 @@ struct LazyLF(Copyable, Movable):
                 continue
             self.mark.unsafe_get(s) = self.stamp
             ref st = nfa.states.unsafe_get(s)
-            if st.kind == NFAStateKind.SPLIT:
-                self.stack.append(st.out2)
-                self.stack.append(st.out1)
-            elif st.kind == NFAStateKind.SAVE:
-                self.stack.append(st.out1)
-            elif st.kind == NFAStateKind.MATCH:
-                self.members.append(s)
-                return True
-            else:
-                self.members.append(s)
+            match st.kind:
+                case .split:
+                    self.stack.append(st.out2)
+                    self.stack.append(st.out1)
+                case .save:
+                    self.stack.append(st.out1)
+                case .match:
+                    self.members.append(s)
+                    return True
+                case _:
+                    self.members.append(s)
         return False
 
     def _f_build_start(mut self, nfa: NFA):
@@ -406,7 +411,7 @@ struct LazyLF(Copyable, Movable):
         var o = self.fwd.off.unsafe_get(cur)
         for i in range(self.fwd.cnt.unsafe_get(cur)):
             var m = Int(self.fwd.pool.unsafe_get(o + i))
-            if nfa.states.unsafe_get(m).kind == NFAStateKind.MATCH:
+            if nfa.states.unsafe_get(m).kind == NFAStateKind.match:
                 break
             if _consumes(nfa, m, b):
                 if self._closure(nfa, nfa.states.unsafe_get(m).out1):

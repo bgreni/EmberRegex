@@ -172,33 +172,34 @@ def _set_add_state[
         ref state = nfa.states.unsafe_get(idx)
         var kind = state.kind
 
-        if kind == NFAStateKind.SPLIT:
-            _set_add_state(
-                nfa,
-                state_list,
-                gen,
-                gen_val,
-                state.out1,
-                input,
-                input_len,
-                pos,
-                ids,
-            )
-            idx = state.out2
-        elif kind == NFAStateKind.SAVE:
-            idx = state.out1
-        elif kind == NFAStateKind.ANCHOR:
-            if _bt_check_anchor(state.anchor_type, input, input_len, pos):
+        match kind:
+            case .split:
+                _set_add_state(
+                    nfa,
+                    state_list,
+                    gen,
+                    gen_val,
+                    state.out1,
+                    input,
+                    input_len,
+                    pos,
+                    ids,
+                )
+                idx = state.out2
+            case .save:
                 idx = state.out1
-            else:
+            case .anchor:
+                if _bt_check_anchor(state.anchor_type, input, input_len, pos):
+                    idx = state.out1
+                else:
+                    return
+            case .match:
+                ids.append(state.report_id)
                 return
-        elif kind == NFAStateKind.MATCH:
-            ids.append(state.report_id)
-            return
-        else:
-            # Consuming state (CHAR, CHARSET, ANY)
-            state_list.append(idx)
-            return
+            case _:
+                # Consuming state (CHAR, CHARSET, ANY)
+                state_list.append(idx)
+                return
 
 
 @always_inline
@@ -400,14 +401,17 @@ def _pike_scan[
             ref state = nfa.states.unsafe_get(s)
             var kind = state.kind
             var ok: Bool
-            if kind == NFAStateKind.CHAR:
-                ok = ch == state.char_value
-            elif kind == NFAStateKind.ANY:
-                ok = ch != UInt32(CHAR_NEWLINE)
-            elif kind == NFAStateKind.CHARSET:
-                ok = nfa.charsets.unsafe_get(state.charset_index).contains(ch)
-            else:
-                ok = False
+            match kind:
+                case .char:
+                    ok = ch == state.char_value
+                case .any:
+                    ok = ch != UInt32(CHAR_NEWLINE)
+                case .charset:
+                    ok = nfa.charsets.unsafe_get(state.charset_index).contains(
+                        ch
+                    )
+                case _:
+                    ok = False
             if ok:
                 var start = 0
                 comptime if som:

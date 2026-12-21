@@ -41,7 +41,7 @@ def _demote_captures(mut ast: AST):
     in the shared pool.
     """
     for i in range(len(ast.nodes)):
-        if ast.nodes[i].kind == ASTNodeKind.GROUP:
+        if ast.nodes[i].kind == ASTNodeKind.group:
             ast.nodes[i].group_index = -1
 
 
@@ -78,17 +78,20 @@ def matches_empty_buffer(nfa: NFA, start: Int) -> Bool:
             continue
         visited[s] = True
         var kind = nfa.states[s].kind
-        if kind == NFAStateKind.MATCH:
-            return True
-        elif kind == NFAStateKind.SPLIT:
-            stack.append(nfa.states[s].out1)
-            stack.append(nfa.states[s].out2)
-        elif kind == NFAStateKind.SAVE:
-            stack.append(nfa.states[s].out1)
-        elif kind == NFAStateKind.ANCHOR:
-            var at = nfa.states[s].anchor_type
-            if at != AnchorKind.WORD_BOUNDARY:
+        match kind:
+            case .match:
+                return True
+            case .split:
                 stack.append(nfa.states[s].out1)
+                stack.append(nfa.states[s].out2)
+            case .save:
+                stack.append(nfa.states[s].out1)
+            case .anchor:
+                var at = nfa.states[s].anchor_type
+                if at != AnchorKind.WORD_BOUNDARY:
+                    stack.append(nfa.states[s].out1)
+            case _:
+                pass
         # CHAR/CHARSET/ANY/BACKREF consume — path cannot match empty
     return False
 
@@ -190,7 +193,7 @@ def build_union_subset_nfa(
             var mark = len(nfa.states)
             var spliced = splice_nfa(nfa, approx)
             for si in range(mark, len(nfa.states)):
-                if nfa.states[si].kind == NFAStateKind.MATCH:
+                if nfa.states[si].kind == NFAStateKind.match:
                     nfa.states[si].report_id = i
             if not allow_empty and matches_empty_buffer(nfa, spliced):
                 raise Error(
@@ -210,7 +213,7 @@ def build_union_subset_nfa(
         for j in range(len(ast.charsets)):
             nfa.charsets.append(ast.charsets[j].copy())
         for j in range(len(ast.nodes)):
-            if ast.nodes[j].kind == ASTNodeKind.CHAR_CLASS:
+            if ast.nodes[j].kind == ASTNodeKind.char_class:
                 ast.nodes[j].charset_index += cs_offset
 
         # `parse()` always sets a root (an empty pattern is an empty

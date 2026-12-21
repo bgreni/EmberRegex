@@ -157,59 +157,60 @@ def _bit_walk(
             continue
         visited[4 * s + flags] = True
         var kind = nfa.states[s].kind
-        if kind == NFAStateKind.SPLIT:
-            stack.append(nfa.states[s].out1 * 4 + flags)
-            stack.append(nfa.states[s].out2 * 4 + flags)
-        elif kind == NFAStateKind.SAVE:
-            stack.append(nfa.states[s].out1 * 4 + flags)
-        elif kind == NFAStateKind.ANCHOR:
-            var at = nfa.states[s].anchor_type
-            if at == AnchorKind.BOL or at == AnchorKind.BOL_MULTILINE:
-                if flags != 0:
-                    # BOL after an EOL crossing: a cross-line zero-width
-                    # chain this encoding cannot express — invalidate.
+        match kind:
+            case .split:
+                stack.append(nfa.states[s].out1 * 4 + flags)
+                stack.append(nfa.states[s].out2 * 4 + flags)
+            case .save:
+                stack.append(nfa.states[s].out1 * 4 + flags)
+            case .anchor:
+                var at = nfa.states[s].anchor_type
+                if at == AnchorKind.BOL or at == AnchorKind.BOL_MULTILINE:
+                    if flags != 0:
+                        # BOL after an EOL crossing: a cross-line zero-width
+                        # chain this encoding cannot express — invalidate.
+                        out.ok = False
+                        return out^
+                    var holds: Bool
+                    if at == AnchorKind.BOL:
+                        holds = at_start
+                    else:
+                        holds = at_start or ctx_nl
+                    if holds:
+                        stack.append(nfa.states[s].out1 * 4 + flags)
+                elif at == AnchorKind.EOL:
+                    stack.append(nfa.states[s].out1 * 4 + (flags | _F_STRICT))
+                elif at == AnchorKind.EOL_MULTILINE:
+                    stack.append(nfa.states[s].out1 * 4 + (flags | _F_ML))
+                else:
+                    # Word boundaries never reach here (can_use_dfa gates
+                    # the lane); stay defensive.
                     out.ok = False
                     return out^
-                var holds: Bool
-                if at == AnchorKind.BOL:
-                    holds = at_start
-                else:
-                    holds = at_start or ctx_nl
-                if holds:
-                    stack.append(nfa.states[s].out1 * 4 + flags)
-            elif at == AnchorKind.EOL:
-                stack.append(nfa.states[s].out1 * 4 + (flags | _F_STRICT))
-            elif at == AnchorKind.EOL_MULTILINE:
-                stack.append(nfa.states[s].out1 * 4 + (flags | _F_ML))
-            else:
-                # Word boundaries never reach here (can_use_dfa gates
-                # the lane); stay defensive.
-                out.ok = False
-                return out^
-        elif kind == NFAStateKind.MATCH:
-            var id = nfa.states[s].report_id
-            if id >= 0:
+            case .match:
+                var id = nfa.states[s].report_id
+                if id >= 0:
+                    if flags == 0:
+                        out.norm_ids.append(id)
+                    elif flags & _F_STRICT != 0:
+                        out.end_ids.append(id)
+                    else:
+                        # EOL_MULTILINE crossings only: holds before a
+                        # newline and at end of input.
+                        out.nl_ids.append(id)
+                        out.end_ids.append(id)
+            case _:
+                # Consuming state
+                var p = pos_of[s]
+                if p < 0:
+                    out.ok = False
+                    return out^
                 if flags == 0:
-                    out.norm_ids.append(id)
+                    out.followers.append(p)
                 elif flags & _F_STRICT != 0:
-                    out.end_ids.append(id)
+                    pass  # strict-EOL-crossed follower is provably dead
                 else:
-                    # EOL_MULTILINE crossings only: holds before a
-                    # newline and at end of input.
-                    out.nl_ids.append(id)
-                    out.end_ids.append(id)
-        else:
-            # Consuming state
-            var p = pos_of[s]
-            if p < 0:
-                out.ok = False
-                return out^
-            if flags == 0:
-                out.followers.append(p)
-            elif flags & _F_STRICT != 0:
-                pass  # strict-EOL-crossed follower is provably dead
-            else:
-                out.gated.append(p)  # consumes only at a '\n' step
+                    out.gated.append(p)  # consumes only at a '\n' step
     return out^
 
 
@@ -253,11 +254,7 @@ def build_bitnfa(nfa: NFA, enabled: Bool) -> BitNFA:
     var state_of = List[Int]()
     for s in range(num_states):
         var kind = nfa.states[s].kind
-        if (
-            kind == NFAStateKind.CHAR
-            or kind == NFAStateKind.CHARSET
-            or kind == NFAStateKind.ANY
-        ):
+        if kind.is_consuming():
             pos_of[s] = len(state_of)
             state_of.append(s)
     var num_pos = len(state_of)
@@ -276,14 +273,15 @@ def build_bitnfa(nfa: NFA, enabled: Bool) -> BitNFA:
         var bit = UInt64(1) << UInt64(p & 63)
         for byte in range(256):
             var ok: Bool
-            if kind == NFAStateKind.CHAR:
-                ok = UInt32(byte) == nfa.states[s].char_value
-            elif kind == NFAStateKind.ANY:
-                ok = byte != Int(CHAR_NEWLINE)
-            else:
-                ok = nfa.charsets[nfa.states[s].charset_index].contains(
-                    UInt32(byte)
-                )
+            match kind:
+                case .char:
+                    ok = UInt32(byte) == nfa.states[s].char_value
+                case .any:
+                    ok = byte != Int(CHAR_NEWLINE)
+                case _:
+                    ok = nfa.charsets[nfa.states[s].charset_index].contains(
+                        UInt32(byte)
+                    )
             if ok:
                 reach[byte * lanes + word] |= bit
 

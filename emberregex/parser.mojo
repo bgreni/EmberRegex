@@ -574,7 +574,7 @@ struct Parser[origin: Origin](Movable):
                 while not self._at_end() and self._peek() != CHAR_RPAREN:
                     self.pos += 1
                 self._expect(CHAR_RPAREN)
-                var empty = ASTNode(ASTNodeKind.CONCAT)
+                var empty = ASTNode(ASTNodeKind.concat)
                 return self.ast.add_node(empty^)
             if modifier == CHAR_COLON:
                 self.pos += 1  # consume ':'

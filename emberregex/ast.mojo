@@ -9,22 +9,21 @@ from .charset import CharSet
 from .flags import RegexFlags
 
 
-struct ASTNodeKind(Copyable, Movable):
-    """Constants for AST node types."""
+enum ASTNodeKind(Writable):
+    """The kind of an AST node."""
 
-    comptime LITERAL = 0
-    comptime DOT = 1
-    comptime CHAR_CLASS = 2
-    comptime ALTERNATION = 3
-    comptime CONCAT = 4
-    comptime QUANTIFIER = 5
-    # Future milestones:
-    comptime GROUP = 6
-    comptime ANCHOR = 7
-    comptime LOOKAHEAD = 8
-    comptime LOOKBEHIND = 9
-    comptime BACKREFERENCE = 10
-    comptime SCOPED_FLAGS = 11
+    case literal
+    case dot
+    case char_class
+    case alternation
+    case concat
+    case quantifier
+    case group
+    case anchor
+    case lookahead
+    case lookbehind
+    case backreference
+    case scoped_flags
 
 
 struct AnchorKind:
@@ -46,7 +45,7 @@ struct AnchorKind:
 struct ASTNode(Copyable, Movable):
     """A single node in the regex AST."""
 
-    var kind: Int
+    var kind: ASTNodeKind
     var char_value: UInt32  # For LITERAL
     var quantifier_min: Int  # For QUANTIFIER
     var quantifier_max: Int  # -1 = unbounded
@@ -58,7 +57,7 @@ struct ASTNode(Copyable, Movable):
     var anchor_type: Int  # For ANCHOR
     var flags_val: Int  # For SCOPED_FLAGS
 
-    def __init__(out self, kind: Int):
+    def __init__(out self, kind: ASTNodeKind):
         self.kind = kind
         self.char_value = 0
         self.quantifier_min = 0
@@ -73,35 +72,35 @@ struct ASTNode(Copyable, Movable):
 
     @staticmethod
     def literal(ch: UInt32, out node: ASTNode):
-        node = ASTNode(ASTNodeKind.LITERAL)
+        node = ASTNode(ASTNodeKind.literal)
         node.char_value = ch
 
     @staticmethod
     def dot() -> ASTNode:
-        return ASTNode(ASTNodeKind.DOT)
+        return ASTNode(ASTNodeKind.dot)
 
     @staticmethod
     def char_class(charset_idx: Int, out node: ASTNode):
         """Negation lives on the pooled CharSet (`cs.negate()`), which is
         all the NFA builder reads; `negated` stays False here."""
-        node = ASTNode(ASTNodeKind.CHAR_CLASS)
+        node = ASTNode(ASTNodeKind.char_class)
         node.charset_index = charset_idx
 
     @staticmethod
     def alternation(var children: List[Int], out node: ASTNode):
-        node = ASTNode(ASTNodeKind.ALTERNATION)
+        node = ASTNode(ASTNodeKind.alternation)
         node.children = children^
 
     @staticmethod
     def concat(var children: List[Int], out node: ASTNode):
-        node = ASTNode(ASTNodeKind.CONCAT)
+        node = ASTNode(ASTNodeKind.concat)
         node.children = children^
 
     @staticmethod
     def quantifier(
         child: Int, min_rep: Int, max_rep: Int, greedy: Bool, out node: ASTNode
     ):
-        node = ASTNode(ASTNodeKind.QUANTIFIER)
+        node = ASTNode(ASTNodeKind.quantifier)
         node.children = [child]
         node.quantifier_min = min_rep
         node.quantifier_max = max_rep
@@ -110,30 +109,30 @@ struct ASTNode(Copyable, Movable):
     @staticmethod
     def group(child: Int, group_index: Int, out node: ASTNode):
         """Create a group node. group_index=-1 for non-capturing."""
-        node = ASTNode(ASTNodeKind.GROUP)
+        node = ASTNode(ASTNodeKind.group)
         node.children = [child]
         node.group_index = group_index
 
     @staticmethod
     def anchor(anchor_type: Int, out node: ASTNode):
-        node = ASTNode(ASTNodeKind.ANCHOR)
+        node = ASTNode(ASTNodeKind.anchor)
         node.anchor_type = anchor_type
 
     @staticmethod
     def lookahead(child: Int, negated: Bool, out node: ASTNode):
-        node = ASTNode(ASTNodeKind.LOOKAHEAD)
+        node = ASTNode(ASTNodeKind.lookahead)
         node.children = [child]
         node.negated = negated
 
     @staticmethod
     def lookbehind(child: Int, negated: Bool, out node: ASTNode):
-        node = ASTNode(ASTNodeKind.LOOKBEHIND)
+        node = ASTNode(ASTNodeKind.lookbehind)
         node.children = [child]
         node.negated = negated
 
     @staticmethod
     def backreference(group_index: Int, out node: ASTNode):
-        node = ASTNode(ASTNodeKind.BACKREFERENCE)
+        node = ASTNode(ASTNodeKind.backreference)
         node.group_index = group_index
 
     @staticmethod
@@ -143,7 +142,7 @@ struct ASTNode(Copyable, Movable):
         flags_remove: RegexFlags,
         out node: ASTNode,
     ):
-        node = ASTNode(ASTNodeKind.SCOPED_FLAGS)
+        node = ASTNode(ASTNodeKind.scoped_flags)
         node.children = [child]
         node.flags_val = flags_add.value
         node.charset_index = flags_remove.value  # repurposed: flags to remove

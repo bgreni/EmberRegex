@@ -107,7 +107,7 @@ def _exit_is_match(nfa: NFA, out2: Int) -> Bool:
     """Compile-time helper: True if `out2` is a valid MATCH state."""
     if out2 < 0 or out2 >= len(nfa.states):
         return False
-    return nfa.states[out2].kind == NFAStateKind.MATCH
+    return nfa.states[out2].kind == NFAStateKind.match
 
 
 def _exit_is_eol_then_match(nfa: NFA, out2: Int) -> Bool:
@@ -116,7 +116,7 @@ def _exit_is_eol_then_match(nfa: NFA, out2: Int) -> Bool:
     if out2 < 0 or out2 >= len(nfa.states):
         return False
     ref s = nfa.states[out2]
-    if s.kind != NFAStateKind.ANCHOR:
+    if s.kind != NFAStateKind.anchor:
         return False
     if (
         s.anchor_type != AnchorKind.EOL
@@ -126,7 +126,7 @@ def _exit_is_eol_then_match(nfa: NFA, out2: Int) -> Bool:
     var nxt = s.out1
     if nxt < 0 or nxt >= len(nfa.states):
         return False
-    return nfa.states[nxt].kind == NFAStateKind.MATCH
+    return nfa.states[nxt].kind == NFAStateKind.match
 
 
 def _sbt_is_simple_body(nfa: NFA, split_idx: Int, body_idx: Int) -> Bool:
@@ -142,9 +142,9 @@ def _sbt_is_simple_body(nfa: NFA, split_idx: Int, body_idx: Int) -> Bool:
         and body_idx < len(nfa.states)
         and nfa.states[body_idx].out1 == split_idx
         and (
-            nfa.states[body_idx].kind == NFAStateKind.ANY
-            or nfa.states[body_idx].kind == NFAStateKind.CHAR
-            or nfa.states[body_idx].kind == NFAStateKind.CHARSET
+            nfa.states[body_idx].kind == NFAStateKind.any
+            or nfa.states[body_idx].kind == NFAStateKind.char
+            or nfa.states[body_idx].kind == NFAStateKind.charset
         )
     )
 
@@ -217,7 +217,7 @@ def sbt_loop_modes(nfa: NFA) -> List[Int]:
     var modes = List[Int]()
     for i in range(len(nfa.states)):
         ref s = nfa.states[i]
-        if s.kind != NFAStateKind.SPLIT or s.out2 == -1:
+        if s.kind != NFAStateKind.split or s.out2 == -1:
             continue
         # Greedy loops carry the body in out1 and the exit in out2; lazy
         # loops the other way round.
@@ -256,14 +256,10 @@ def _sbt_is_body_state(nfa: NFA, idx: Int) -> Bool:
     if idx < 0 or idx >= len(nfa.states):
         return False
     var k = nfa.states[idx].kind
-    return (
-        k == NFAStateKind.CHAR
-        or k == NFAStateKind.CHARSET
-        or k == NFAStateKind.ANY
-    )
+    return k.is_consuming()
 
 
-def _sbt_body_eq(nfa: NFA, a: Int, b: Int, kind: Int) -> Bool:
+def _sbt_body_eq(nfa: NFA, a: Int, b: Int, kind: NFAStateKind) -> Bool:
     """Compile-time: True when two states of the SAME `kind` consume exactly
     the same byte set. The caller has already compared kinds.
 
@@ -272,9 +268,9 @@ def _sbt_body_eq(nfa: NFA, a: Int, b: Int, kind: Int) -> Bool:
     entry in the charset pool, so `[a-z]{3}`'s three states carry three
     different `charset_index` values for the same 256-bit set.
     """
-    if kind == NFAStateKind.CHAR:
+    if kind == NFAStateKind.char:
         return nfa.states[a].char_value == nfa.states[b].char_value
-    if kind == NFAStateKind.CHARSET:
+    if kind == NFAStateKind.charset:
         var ia = nfa.states[a].charset_index
         var ib = nfa.states[b].charset_index
         if ia == ib:
@@ -291,7 +287,7 @@ def _sbt_body_bits(nfa: NFA, idx: Int) -> SIMD[DType.uint8, BITMAP_WIDTH]:
     """Compile-time: the charset bitmap a CHARSET body tests against, or an
     empty one for CHAR/ANY bodies (which the walker tests differently)."""
     if _sbt_is_body_state(nfa, idx):
-        if nfa.states[idx].kind == NFAStateKind.CHARSET:
+        if nfa.states[idx].kind == NFAStateKind.charset:
             return nfa.charsets[nfa.states[idx].charset_index].bitmap
     return SIMD[DType.uint8, BITMAP_WIDTH](0)
 
@@ -299,7 +295,7 @@ def _sbt_body_bits(nfa: NFA, idx: Int) -> SIMD[DType.uint8, BITMAP_WIDTH]:
 def _sbt_body_negated(nfa: NFA, idx: Int) -> Bool:
     """Compile-time companion to `_sbt_body_bits`."""
     if _sbt_is_body_state(nfa, idx):
-        if nfa.states[idx].kind == NFAStateKind.CHARSET:
+        if nfa.states[idx].kind == NFAStateKind.charset:
             return nfa.charsets[nfa.states[idx].charset_index].negated
     return False
 
@@ -395,15 +391,12 @@ def _sbt_counted_shape(nfa: NFA, state_idx: Int) -> SbtCounted:
     var k0 = nfa.states[state_idx].kind
 
     var body = -1
-    var body_kind = -1
+    # Meaningful only once `body >= 0`; `k0` is just a typed placeholder.
+    var body_kind = k0
     var lo = 0
     var cur = state_idx
 
-    if (
-        k0 == NFAStateKind.CHAR
-        or k0 == NFAStateKind.CHARSET
-        or k0 == NFAStateKind.ANY
-    ):
+    if k0.is_consuming():
         body = state_idx
         body_kind = k0
         # Required copies: a straight out1-chain of identical body states.
@@ -418,7 +411,7 @@ def _sbt_counted_shape(nfa: NFA, state_idx: Int) -> SbtCounted:
                 break
             lo += 1
             cur = nfa.states[cur].out1
-    elif k0 != NFAStateKind.SPLIT:
+    elif k0 != NFAStateKind.split:
         return none^
 
     if cur < 0 or cur >= n:
@@ -437,7 +430,7 @@ def _sbt_counted_shape(nfa: NFA, state_idx: Int) -> SbtCounted:
         cur >= 0
         and cur < n
         and steps < n
-        and nfa.states[cur].kind == NFAStateKind.SPLIT
+        and nfa.states[cur].kind == NFAStateKind.split
     ):
         steps += 1
         var sg = nfa.states[cur].greedy
@@ -448,11 +441,7 @@ def _sbt_counted_shape(nfa: NFA, state_idx: Int) -> SbtCounted:
         if nxt < 0 or nxt >= n or arm < 0 or arm >= n:
             break
         var ka = nfa.states[arm].kind
-        if (
-            ka != NFAStateKind.CHAR
-            and ka != NFAStateKind.CHARSET
-            and ka != NFAStateKind.ANY
-        ):
+        if not ka.is_consuming():
             break
         if body < 0:
             body = arm
@@ -549,31 +538,28 @@ def sbt_last_bytes(nfa: NFA) -> SbtLastBytes:
             ref st = nfa.states[s]
             var ne = SIMD[DType.uint8, 32](0)
             var ep = False
-            if st.kind == NFAStateKind.MATCH:
-                ep = True
-            elif st.kind == NFAStateKind.SPLIT:
-                for o in [st.out1, st.out2]:
+            match st.kind:
+                case .match:
+                    ep = True
+                case .split:
+                    for o in [st.out1, st.out2]:
+                        if o >= 0 and o < n:
+                            ne |= lb.ne[o]
+                            ep = ep or lb.ep[o]
+                case .save | .anchor:
+                    if st.out1 >= 0 and st.out1 < n:
+                        ne = lb.ne[st.out1]
+                        ep = lb.ep[st.out1]
+                case .char | .charset | .any:
+                    var o = st.out1
                     if o >= 0 and o < n:
-                        ne |= lb.ne[o]
-                        ep = ep or lb.ep[o]
-            elif st.kind == NFAStateKind.SAVE or st.kind == NFAStateKind.ANCHOR:
-                if st.out1 >= 0 and st.out1 < n:
-                    ne = lb.ne[st.out1]
-                    ep = lb.ep[st.out1]
-            elif (
-                st.kind == NFAStateKind.CHAR
-                or st.kind == NFAStateKind.CHARSET
-                or st.kind == NFAStateKind.ANY
-            ):
-                var o = st.out1
-                if o >= 0 and o < n:
-                    ne = lb.ne[o]
-                    if lb.ep[o]:
-                        ne |= _state_bytes(nfa, s)
-            else:
-                # Lookaround, backreference: unknown.
-                ne = ALL
-                ep = True
+                        ne = lb.ne[o]
+                        if lb.ep[o]:
+                            ne |= _state_bytes(nfa, s)
+                case _:
+                    # Lookaround, backreference: unknown.
+                    ne = ALL
+                    ep = True
             if ne.ne(lb.ne[s]).reduce_or() or ep != lb.ep[s]:
                 lb.ne[s] = ne | lb.ne[s]
                 lb.ep[s] = ep or lb.ep[s]
@@ -633,13 +619,13 @@ def sbt_counted_shapes(nfa: NFA) -> List[Int]:
             stack.append(c.exit)
             continue
         var kind = nfa.states[s].kind
-        if kind == NFAStateKind.MATCH:
+        if kind == NFAStateKind.match:
             continue
-        if kind == NFAStateKind.SPLIT:
+        if kind == NFAStateKind.split:
             stack.append(nfa.states[s].out1)
             stack.append(nfa.states[s].out2)
             continue
-        if kind == NFAStateKind.LOOKAHEAD or kind == NFAStateKind.LOOKBEHIND:
+        if kind == NFAStateKind.lookahead or kind == NFAStateKind.lookbehind:
             stack.append(nfa.states[s].sub_start)
         stack.append(nfa.states[s].out1)
     var out = List[Int]()
@@ -653,18 +639,19 @@ def sbt_counted_shapes(nfa: NFA) -> List[Int]:
 
 @always_inline
 def _sbt_body_byte[
-    bkind: Int,
+    bkind: NFAStateKind,
     bchar: UInt32,
     bbits: SIMD[DType.uint8, BITMAP_WIDTH],
     bneg: Bool,
 ](b: Byte) -> Bool:
     """One counted-chain body copy's byte test, with its class baked in."""
-    comptime if bkind == NFAStateKind.ANY:
-        return b != CHAR_NEWLINE
-    elif bkind == NFAStateKind.CHAR:
-        return UInt32(b) == bchar
-    else:
-        return _sbt_bitmap_check(bbits, bneg, UInt32(b))
+    comptime match bkind:
+        case .any:
+            return b != CHAR_NEWLINE
+        case .char:
+            return UInt32(b) == bchar
+        case _:
+            return _sbt_bitmap_check(bbits, bneg, UInt32(b))
 
 
 def _sbt_single_byte(bitmap: SIMD[DType.uint8, BITMAP_WIDTH]) -> Int:
@@ -968,18 +955,18 @@ def _sbt_depth_plan_list(nfa: NFA, cyclic: List[Bool]) -> SbtDepthPlan:
     for i in range(n):
         ref s = nfa.states[i]
         var kind = s.kind
-        if kind == NFAStateKind.MATCH:
+        if kind == NFAStateKind.match:
             continue
-        if kind == NFAStateKind.SPLIT:
+        if kind == NFAStateKind.split:
             # Greedy loops carry the body in out1, lazy ones in out2.
             var b = s.out1 if s.greedy else s.out2
             var simple = False
             if b >= 0 and b < n and nfa.states[b].out1 == i:
                 var bk = nfa.states[b].kind
                 simple = (
-                    bk == NFAStateKind.ANY
-                    or bk == NFAStateKind.CHAR
-                    or bk == NFAStateKind.CHARSET
+                    bk == NFAStateKind.any
+                    or bk == NFAStateKind.char
+                    or bk == NFAStateKind.charset
                 )
             if simple:
                 # Iterative: the body is never called, only the exit.
@@ -989,7 +976,7 @@ def _sbt_depth_plan_list(nfa: NFA, cyclic: List[Bool]) -> SbtDepthPlan:
                 c0[i] = s.out1
                 c1[i] = s.out2
             continue
-        if kind == NFAStateKind.LOOKAHEAD or kind == NFAStateKind.LOOKBEHIND:
+        if kind == NFAStateKind.lookahead or kind == NFAStateKind.lookbehind:
             c0[i] = s.sub_start
             c1[i] = s.out1
             continue
@@ -1063,13 +1050,13 @@ def _sbt_depth_plan_simd[W: Int](nfa: NFA, cyclic: List[Bool]) -> SbtDepthPlan:
     lanes — see `_split_cycle_flags_simd` for the interpreter cost model.
     """
     var n = len(nfa.states)
-    comptime KSPLIT = Int32(NFAStateKind.SPLIT)
-    comptime KMATCH = Int32(NFAStateKind.MATCH)
-    comptime KANY = Int32(NFAStateKind.ANY)
-    comptime KCHAR = Int32(NFAStateKind.CHAR)
-    comptime KCHARSET = Int32(NFAStateKind.CHARSET)
-    comptime KLOOKAHEAD = Int32(NFAStateKind.LOOKAHEAD)
-    comptime KLOOKBEHIND = Int32(NFAStateKind.LOOKBEHIND)
+    comptime KSPLIT = Int32(NFAStateKind.split.code())
+    comptime KMATCH = Int32(NFAStateKind.match.code())
+    comptime KANY = Int32(NFAStateKind.any.code())
+    comptime KCHAR = Int32(NFAStateKind.char.code())
+    comptime KCHARSET = Int32(NFAStateKind.charset.code())
+    comptime KLOOKAHEAD = Int32(NFAStateKind.lookahead.code())
+    comptime KLOOKBEHIND = Int32(NFAStateKind.lookbehind.code())
     var kind = SIMD[DType.int32, W](0)
     var out1 = SIMD[DType.int32, W](-1)
     var out2 = SIMD[DType.int32, W](-1)
@@ -1078,13 +1065,13 @@ def _sbt_depth_plan_simd[W: Int](nfa: NFA, cyclic: List[Bool]) -> SbtDepthPlan:
     for i in range(n):
         ref s = nfa.states[i]
         var k = s.kind
-        kind[i] = Int32(k)
+        kind[i] = Int32(k.code())
         out1[i] = Int32(s.out1)
         out2[i] = Int32(s.out2)
-        if k == NFAStateKind.SPLIT:
+        if k == NFAStateKind.split:
             if s.greedy:
                 greedy[i] = 1
-        elif k == NFAStateKind.LOOKAHEAD or k == NFAStateKind.LOOKBEHIND:
+        elif k == NFAStateKind.lookahead or k == NFAStateKind.lookbehind:
             sub[i] = Int32(s.sub_start)
     var c0 = SIMD[DType.int32, W](-1)
     var c1 = SIMD[DType.int32, W](-1)
@@ -1348,9 +1335,9 @@ def sbt_memo_ok(nfa: NFA) -> Bool:
     for i in range(len(nfa.states)):
         var kind = nfa.states[i].kind
         if (
-            kind == NFAStateKind.BACKREF
-            or kind == NFAStateKind.LOOKAHEAD
-            or kind == NFAStateKind.LOOKBEHIND
+            kind == NFAStateKind.backref
+            or kind == NFAStateKind.lookahead
+            or kind == NFAStateKind.lookbehind
         ):
             return False
     return True
@@ -1760,7 +1747,7 @@ def _sbt_try_match[
                     cur += 1
                 return -1
 
-        elif kind == NFAStateKind.MATCH:
+        elif kind == NFAStateKind.match:
             comptime if anchored_end:
                 # `end_at` lets a caller demand a match ending at a
                 # specific offset while still seeing the WHOLE input, so
@@ -1772,7 +1759,7 @@ def _sbt_try_match[
             else:
                 return pos
 
-        elif kind == NFAStateKind.CHAR:
+        elif kind == NFAStateKind.char:
             if pos >= len(input):
                 return -1
             if UInt32(input.unsafe_get(pos)) == state.char_value:
@@ -1793,7 +1780,7 @@ def _sbt_try_match[
                 )
             return -1
 
-        elif kind == NFAStateKind.ANY:
+        elif kind == NFAStateKind.any:
             if pos >= len(input):
                 return -1
             if input.unsafe_get(pos) != CHAR_NEWLINE:
@@ -1814,7 +1801,7 @@ def _sbt_try_match[
                 )
             return -1
 
-        elif kind == NFAStateKind.CHARSET:
+        elif kind == NFAStateKind.charset:
             # Extract bitmap and negated flag at compile time.
             # The SIMD bitmap materializes correctly from comptime to runtime,
             # giving O(1) ASCII membership without needing the full CharSet.
@@ -1842,7 +1829,7 @@ def _sbt_try_match[
                 )
             return -1
 
-        elif kind == NFAStateKind.SPLIT:
+        elif kind == NFAStateKind.split:
             comptime out1 = state.out1
             comptime out2 = state.out2
             # Detect a simple single-state body loop: SPLIT → body → SPLIT
@@ -1860,27 +1847,30 @@ def _sbt_try_match[
                 comptime body = nfa.states[out1]
                 var input_len = len(input)
                 var max_pos = pos
-                comptime if body.kind == NFAStateKind.ANY:
-                    while (
-                        max_pos < input_len
-                        and input.unsafe_get(max_pos) != CHAR_NEWLINE
-                    ):
-                        max_pos += 1
-                elif body.kind == NFAStateKind.CHAR:
-                    comptime bv = body.char_value
-                    while (
-                        max_pos < input_len
-                        and UInt32(input.unsafe_get(max_pos)) == bv
-                    ):
-                        max_pos += 1
-                elif body.kind == NFAStateKind.CHARSET:
-                    comptime cs = nfa.charsets[body.charset_index]
-                    comptime bitmap = cs.bitmap
-                    comptime negated = cs.negated
-                    while max_pos < input_len and _sbt_bitmap_check(
-                        bitmap, negated, UInt32(input.unsafe_get(max_pos))
-                    ):
-                        max_pos += 1
+                comptime match body.kind:
+                    case .any:
+                        while (
+                            max_pos < input_len
+                            and input.unsafe_get(max_pos) != CHAR_NEWLINE
+                        ):
+                            max_pos += 1
+                    case .char:
+                        comptime bv = body.char_value
+                        while (
+                            max_pos < input_len
+                            and UInt32(input.unsafe_get(max_pos)) == bv
+                        ):
+                            max_pos += 1
+                    case .charset:
+                        comptime cs = nfa.charsets[body.charset_index]
+                        comptime bitmap = cs.bitmap
+                        comptime negated = cs.negated
+                        while max_pos < input_len and _sbt_bitmap_check(
+                            bitmap, negated, UInt32(input.unsafe_get(max_pos))
+                        ):
+                            max_pos += 1
+                    case _:
+                        pass
                 return _sbt_giveback[
                     pattern=pattern,
                     body_idx=out1,
@@ -1944,24 +1934,27 @@ def _sbt_try_match[
                         return result
                     if cur >= input_len:
                         break
-                    comptime if body.kind == NFAStateKind.ANY:
-                        if input.unsafe_get(cur) == CHAR_NEWLINE:
-                            break
-                        cur += 1
-                    elif body.kind == NFAStateKind.CHAR:
-                        comptime bv = body.char_value
-                        if UInt32(input.unsafe_get(cur)) != bv:
-                            break
-                        cur += 1
-                    elif body.kind == NFAStateKind.CHARSET:
-                        comptime cs = nfa.charsets[body.charset_index]
-                        comptime bitmap = cs.bitmap
-                        comptime negated = cs.negated
-                        if not _sbt_bitmap_check(
-                            bitmap, negated, UInt32(input.unsafe_get(cur))
-                        ):
-                            break
-                        cur += 1
+                    comptime match body.kind:
+                        case .any:
+                            if input.unsafe_get(cur) == CHAR_NEWLINE:
+                                break
+                            cur += 1
+                        case .char:
+                            comptime bv = body.char_value
+                            if UInt32(input.unsafe_get(cur)) != bv:
+                                break
+                            cur += 1
+                        case .charset:
+                            comptime cs = nfa.charsets[body.charset_index]
+                            comptime bitmap = cs.bitmap
+                            comptime negated = cs.negated
+                            if not _sbt_bitmap_check(
+                                bitmap, negated, UInt32(input.unsafe_get(cur))
+                            ):
+                                break
+                            cur += 1
+                        case _:
+                            pass
                 return -1
             else:
                 # General SPLIT (alternation, complex bodies).
@@ -2142,7 +2135,7 @@ def _sbt_try_match[
                     memo_on=memo_on,
                 ](input, pos, slots, budget, memo_addr, stack_floor, end_at)
 
-        elif kind == NFAStateKind.SAVE:
+        elif kind == NFAStateKind.save:
             comptime slot = state.save_slot
             comptime if slot >= 0:
                 var old_val = slots[slot]
@@ -2166,7 +2159,7 @@ def _sbt_try_match[
                     memo_on=memo_on,
                 ](input, pos, slots, budget, memo_addr, stack_floor, end_at)
 
-        elif kind == NFAStateKind.ANCHOR:
+        elif kind == NFAStateKind.anchor:
             if _sbt_check_anchor[anchor_type=state.anchor_type](
                 input, len(input), pos
             ):
@@ -2180,11 +2173,11 @@ def _sbt_try_match[
             return -1
 
         elif (
-            kind == NFAStateKind.LOOKAHEAD or kind == NFAStateKind.LOOKBEHIND
+            kind == NFAStateKind.lookahead or kind == NFAStateKind.lookbehind
         ):
             var matched = False
             var sub_slots = slots.copy()
-            comptime if kind == NFAStateKind.LOOKAHEAD:
+            comptime if kind == NFAStateKind.lookahead:
                 var sub_result = _sbt_try_match[
                     pattern=pattern,
                     state_idx=state.sub_start,
@@ -2258,7 +2251,7 @@ def _sbt_try_match[
                     return cont
                 return -1
 
-        elif kind == NFAStateKind.BACKREF:
+        elif kind == NFAStateKind.backref:
             comptime group = state.backref_group
             comptime slot_start = 2 * group - 2
             comptime slot_end = 2 * group - 1

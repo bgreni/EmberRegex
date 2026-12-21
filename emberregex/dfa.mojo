@@ -388,16 +388,19 @@ struct LazyDFA(Copyable, Movable):
         for i in range(len(cur_nfa_states)):
             var s = cur_nfa_states.unsafe_get(i)
             var kind = nfa.states.unsafe_get(s).kind
-            if kind == NFAStateKind.CHAR:
-                if UInt32(byte) == nfa.states.unsafe_get(s).char_value:
-                    next_nfa.append(nfa.states.unsafe_get(s).out1)
-            elif kind == NFAStateKind.ANY:
-                if UInt32(byte) != UInt32(CHAR_NEWLINE):
-                    next_nfa.append(nfa.states.unsafe_get(s).out1)
-            elif kind == NFAStateKind.CHARSET:
-                var cs_idx = nfa.states.unsafe_get(s).charset_index
-                if nfa.charsets.unsafe_get(cs_idx).contains(UInt32(byte)):
-                    next_nfa.append(nfa.states.unsafe_get(s).out1)
+            match kind:
+                case .char:
+                    if UInt32(byte) == nfa.states.unsafe_get(s).char_value:
+                        next_nfa.append(nfa.states.unsafe_get(s).out1)
+                case .any:
+                    if UInt32(byte) != UInt32(CHAR_NEWLINE):
+                        next_nfa.append(nfa.states.unsafe_get(s).out1)
+                case .charset:
+                    var cs_idx = nfa.states.unsafe_get(s).charset_index
+                    if nfa.charsets.unsafe_get(cs_idx).contains(UInt32(byte)):
+                        next_nfa.append(nfa.states.unsafe_get(s).out1)
+                case _:
+                    pass
             # ANCHOR and MATCH states: not consuming, skip in byte step
 
         if len(next_nfa) == 0:
@@ -472,40 +475,41 @@ def _epsilon_closure(
             continue
         visited.unsafe_get(s) = True
         var kind = nfa.states.unsafe_get(s).kind
-        if kind == NFAStateKind.SPLIT:
-            seeds.append(nfa.states.unsafe_get(s).out1)
-            seeds.append(nfa.states.unsafe_get(s).out2)
-            stack_top = len(seeds)
-        elif kind == NFAStateKind.SAVE:
-            seeds.append(nfa.states.unsafe_get(s).out1)
-            stack_top = len(seeds)
-        elif kind == NFAStateKind.ANCHOR:
-            var anchor_type = nfa.states.unsafe_get(s).anchor_type
-            if anchor_type == AnchorKind.BOL:
-                # Non-multiline ^: only at string start
-                if at_start:
-                    seeds.append(nfa.states.unsafe_get(s).out1)
-                    stack_top = len(seeds)
-            elif anchor_type == AnchorKind.BOL_MULTILINE:
-                # Multiline ^: at string start or after newline
-                if at_start or after_newline:
-                    seeds.append(nfa.states.unsafe_get(s).out1)
-                    stack_top = len(seeds)
-            elif (
-                anchor_type == AnchorKind.EOL
-                or anchor_type == AnchorKind.EOL_MULTILINE
-            ):
-                # EOL anchors: keep in state set for runtime resolution
+        match kind:
+            case .split:
+                seeds.append(nfa.states.unsafe_get(s).out1)
+                seeds.append(nfa.states.unsafe_get(s).out2)
+                stack_top = len(seeds)
+            case .save:
+                seeds.append(nfa.states.unsafe_get(s).out1)
+                stack_top = len(seeds)
+            case .anchor:
+                var anchor_type = nfa.states.unsafe_get(s).anchor_type
+                if anchor_type == AnchorKind.BOL:
+                    # Non-multiline ^: only at string start
+                    if at_start:
+                        seeds.append(nfa.states.unsafe_get(s).out1)
+                        stack_top = len(seeds)
+                elif anchor_type == AnchorKind.BOL_MULTILINE:
+                    # Multiline ^: at string start or after newline
+                    if at_start or after_newline:
+                        seeds.append(nfa.states.unsafe_get(s).out1)
+                        stack_top = len(seeds)
+                elif (
+                    anchor_type == AnchorKind.EOL
+                    or anchor_type == AnchorKind.EOL_MULTILINE
+                ):
+                    # EOL anchors: keep in state set for runtime resolution
+                    out.append(s)
+                # WORD_BOUNDARY etc. — not modelled by the LazyDFA; engine
+                # selection keeps word-anchor patterns off it (they need the
+                # eager tables, which carry the look-behind class per state).
+            case .match:
+                has_match = True
                 out.append(s)
-            # WORD_BOUNDARY etc. — not modelled by the LazyDFA; engine
-            # selection keeps word-anchor patterns off it (they need the
-            # eager tables, which carry the look-behind class per state).
-        elif kind == NFAStateKind.MATCH:
-            has_match = True
-            out.append(s)
-        else:
-            # CHAR, CHARSET, ANY — consuming states
-            out.append(s)
+            case _:
+                # CHAR, CHARSET, ANY — consuming states
+                out.append(s)
 
     sort(out)
     return has_match
@@ -519,7 +523,7 @@ def _check_eol_match(nfa: NFA, nfa_states: List[Int], at_end: Bool) -> Bool:
     """
     for s in nfa_states:
         var kind = nfa.states.unsafe_get(s).kind
-        if kind == NFAStateKind.ANCHOR:
+        if kind == NFAStateKind.anchor:
             var anchor_type = nfa.states.unsafe_get(s).anchor_type
             var applicable = False
             if at_end and (
@@ -559,22 +563,27 @@ def _reaches_match(nfa: NFA, start: Int, at_end: Bool) -> Bool:
             continue
         visited.unsafe_set(s, True)
         var kind = nfa.states.unsafe_get(s).kind
-        if kind == NFAStateKind.MATCH:
-            return True
-        elif kind == NFAStateKind.SPLIT:
-            stack.append(nfa.states.unsafe_get(s).out1)
-            stack.append(nfa.states.unsafe_get(s).out2)
-        elif kind == NFAStateKind.SAVE:
-            stack.append(nfa.states.unsafe_get(s).out1)
-        elif kind == NFAStateKind.ANCHOR:
-            var at = nfa.states.unsafe_get(s).anchor_type
-            var holds: Bool
-            if at_end:
-                holds = at == AnchorKind.EOL or at == AnchorKind.EOL_MULTILINE
-            else:
-                holds = at == AnchorKind.EOL_MULTILINE
-            if holds:
+        match kind:
+            case .match:
+                return True
+            case .split:
                 stack.append(nfa.states.unsafe_get(s).out1)
+                stack.append(nfa.states.unsafe_get(s).out2)
+            case .save:
+                stack.append(nfa.states.unsafe_get(s).out1)
+            case .anchor:
+                var at = nfa.states.unsafe_get(s).anchor_type
+                var holds: Bool
+                if at_end:
+                    holds = (
+                        at == AnchorKind.EOL or at == AnchorKind.EOL_MULTILINE
+                    )
+                else:
+                    holds = at == AnchorKind.EOL_MULTILINE
+                if holds:
+                    stack.append(nfa.states.unsafe_get(s).out1)
+            case _:
+                pass
     return False
 
 

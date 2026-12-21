@@ -171,7 +171,7 @@ def _nfa_has_word_anchor(nfa: NFA) -> Bool:
     the states rather than `nfa.has_word_boundary` so every determinizer
     agrees with what it is actually given."""
     for i in range(len(nfa.states)):
-        if nfa.states[i].kind != NFAStateKind.ANCHOR:
+        if nfa.states[i].kind != NFAStateKind.anchor:
             continue
         var at = nfa.states[i].anchor_type
         if at == AnchorKind.WORD_BOUNDARY or at == AnchorKind.NOT_WORD_BOUNDARY:
@@ -214,7 +214,7 @@ def _bs_hash(b: _StateBits) -> UInt64:
 
 
 def _flat_closure(
-    kinds: List[Int],
+    kinds: List[NFAStateKind],
     out1s: List[Int],
     out2s: List[Int],
     anchors: List[Int],
@@ -252,39 +252,40 @@ def _flat_closure(
             continue
         _bs_set(visited, s)
         var kind = kinds.unsafe_get(s)
-        if kind == NFAStateKind.SPLIT:
-            stack.append(out1s.unsafe_get(s))
-            stack.append(out2s.unsafe_get(s))
-        elif kind == NFAStateKind.SAVE:
-            stack.append(out1s.unsafe_get(s))
-        elif kind == NFAStateKind.ANCHOR:
-            var at = anchors.unsafe_get(s)
-            if at == AnchorKind.BOL:
-                if at_start:
-                    stack.append(out1s.unsafe_get(s))
-            elif at == AnchorKind.BOL_MULTILINE:
-                if at_start or after_newline:
-                    stack.append(out1s.unsafe_get(s))
-            elif at == AnchorKind.EOL or at == AnchorKind.EOL_MULTILINE:
-                _bs_set(bits, s)
-            elif (
-                at == AnchorKind.WORD_BOUNDARY
-                or at == AnchorKind.NOT_WORD_BOUNDARY
-            ):
-                if wb_mode == WB_PENDING:
+        match kind:
+            case .split:
+                stack.append(out1s.unsafe_get(s))
+                stack.append(out2s.unsafe_get(s))
+            case .save:
+                stack.append(out1s.unsafe_get(s))
+            case .anchor:
+                var at = anchors.unsafe_get(s)
+                if at == AnchorKind.BOL:
+                    if at_start:
+                        stack.append(out1s.unsafe_get(s))
+                elif at == AnchorKind.BOL_MULTILINE:
+                    if at_start or after_newline:
+                        stack.append(out1s.unsafe_get(s))
+                elif at == AnchorKind.EOL or at == AnchorKind.EOL_MULTILINE:
                     _bs_set(bits, s)
-                elif wb_mode == WB_RESOLVE and _wb_holds(
-                    at, prev_word, next_word
+                elif (
+                    at == AnchorKind.WORD_BOUNDARY
+                    or at == AnchorKind.NOT_WORD_BOUNDARY
                 ):
-                    stack.append(out1s.unsafe_get(s))
-        else:
-            # CHAR, CHARSET, ANY, MATCH, and non-DFA kinds
-            _bs_set(bits, s)
+                    if wb_mode == WB_PENDING:
+                        _bs_set(bits, s)
+                    elif wb_mode == WB_RESOLVE and _wb_holds(
+                        at, prev_word, next_word
+                    ):
+                        stack.append(out1s.unsafe_get(s))
+            case _:
+                # CHAR, CHARSET, ANY, MATCH, and non-DFA kinds
+                _bs_set(bits, s)
     return bits
 
 
 def _closure_pool(
-    kinds: List[Int],
+    kinds: List[NFAStateKind],
     out1s: List[Int],
     out2s: List[Int],
     anchors: List[Int],
@@ -320,39 +321,40 @@ def _closure_pool(
     var expands = List[Bool](fill=False, length=n)
     for s in range(n):
         var kind = kinds.unsafe_get(s)
-        if kind == NFAStateKind.SPLIT:
-            expands[s] = True
-            ch1[s] = out1s.unsafe_get(s)
-            ch2[s] = out2s.unsafe_get(s)
-        elif kind == NFAStateKind.SAVE:
-            expands[s] = True
-            ch1[s] = out1s.unsafe_get(s)
-        elif kind == NFAStateKind.ANCHOR:
-            var at = anchors.unsafe_get(s)
-            if at == AnchorKind.BOL:
-                expands[s] = True  # dead: no children, empty closure
-            elif at == AnchorKind.BOL_MULTILINE:
+        match kind:
+            case .split:
                 expands[s] = True
-                if after_newline:
-                    ch1[s] = out1s.unsafe_get(s)
-            elif (
-                at == AnchorKind.EOL
-                or at == AnchorKind.EOL_MULTILINE
-                or at == AnchorKind.WORD_BOUNDARY
-                or at == AnchorKind.NOT_WORD_BOUNDARY
-            ):
-                # EOL kinds and word anchors: pending self members.
+                ch1[s] = out1s.unsafe_get(s)
+                ch2[s] = out2s.unsafe_get(s)
+            case .save:
+                expands[s] = True
+                ch1[s] = out1s.unsafe_get(s)
+            case .anchor:
+                var at = anchors.unsafe_get(s)
+                if at == AnchorKind.BOL:
+                    expands[s] = True  # dead: no children, empty closure
+                elif at == AnchorKind.BOL_MULTILINE:
+                    expands[s] = True
+                    if after_newline:
+                        ch1[s] = out1s.unsafe_get(s)
+                elif (
+                    at == AnchorKind.EOL
+                    or at == AnchorKind.EOL_MULTILINE
+                    or at == AnchorKind.WORD_BOUNDARY
+                    or at == AnchorKind.NOT_WORD_BOUNDARY
+                ):
+                    # EOL kinds and word anchors: pending self members.
+                    _bs_set(clo[s], s)
+                else:
+                    # Any other anchor kind contributes NOTHING, exactly as
+                    # `_flat_closure`'s if/elif chain does by falling off its
+                    # end. Only the AST-only BOS/EOS markers can land here and
+                    # the NFA builder lowers those to BOL/EOL, so this is
+                    # unreachable today — it is written out so the pool cannot
+                    # silently diverge from the reference if that changes.
+                    expands[s] = True  # no children => empty closure
+            case _:
                 _bs_set(clo[s], s)
-            else:
-                # Any other anchor kind contributes NOTHING, exactly as
-                # `_flat_closure`'s if/elif chain does by falling off its
-                # end. Only the AST-only BOS/EOS markers can land here and
-                # the NFA builder lowers those to BOL/EOL, so this is
-                # unreachable today — it is written out so the pool cannot
-                # silently diverge from the reference if that changes.
-                expands[s] = True  # no children => empty closure
-        else:
-            _bs_set(clo[s], s)
 
     # Iterative Tarjan over the expanding states. A non-expanding child
     # contributes its self bit directly; a child in an already-closed
@@ -426,11 +428,13 @@ def _closure_pool(
     return clo^
 
 
-def _word_anchor_bits(kinds: List[Int], anchors: List[Int]) -> _StateBits:
+def _word_anchor_bits(
+    kinds: List[NFAStateKind], anchors: List[Int]
+) -> _StateBits:
     """Comptime: bitset of the WORD_BOUNDARY / NOT_WORD_BOUNDARY states."""
     var bits = _StateBits(0)
     for s in range(len(kinds)):
-        if kinds.unsafe_get(s) != NFAStateKind.ANCHOR:
+        if kinds.unsafe_get(s) != NFAStateKind.anchor:
             continue
         var at = anchors.unsafe_get(s)
         if at == AnchorKind.WORD_BOUNDARY or at == AnchorKind.NOT_WORD_BOUNDARY:
@@ -439,7 +443,7 @@ def _word_anchor_bits(kinds: List[Int], anchors: List[Int]) -> _StateBits:
 
 
 def _wb_resolve(
-    kinds: List[Int],
+    kinds: List[NFAStateKind],
     out1s: List[Int],
     out2s: List[Int],
     anchors: List[Int],
@@ -477,7 +481,7 @@ def _wb_resolve(
 
 
 def _wb_anchor_flags(
-    kinds: List[Int],
+    kinds: List[NFAStateKind],
     out1s: List[Int],
     out2s: List[Int],
     anchors: List[Int],
@@ -609,7 +613,7 @@ def _anchor_cont_hits[
     anything else ends it."""
     var num_states = len(nfa.states)
     for i in range(num_states):
-        if nfa.states[i].kind != NFAStateKind.ANCHOR:
+        if nfa.states[i].kind != NFAStateKind.anchor:
             continue
         if (seed_mask >> nfa.states[i].anchor_type) & 1 == 0:
             continue
@@ -621,20 +625,17 @@ def _anchor_cont_hits[
                 continue
             visited[s] = True
             var kind = nfa.states[s].kind
-            if kind == NFAStateKind.SPLIT:
+            if kind == NFAStateKind.split:
                 stack.append(nfa.states[s].out1)
                 stack.append(nfa.states[s].out2)
-            elif kind == NFAStateKind.SAVE:
+            elif kind == NFAStateKind.save:
                 stack.append(nfa.states[s].out1)
-            elif kind == NFAStateKind.ANCHOR:
+            elif kind == NFAStateKind.anchor:
                 if (hit_anchor_mask >> nfa.states[s].anchor_type) & 1 != 0:
                     return True
                 stack.append(nfa.states[s].out1)
             elif hit_consuming and (
-                kind == NFAStateKind.CHAR
-                or kind == NFAStateKind.CHARSET
-                or kind == NFAStateKind.ANY
-                or kind == NFAStateKind.BACKREF
+                kind.is_consuming() or kind == NFAStateKind.backref
             ):
                 return True
     return False
@@ -756,13 +757,13 @@ def _byte_classes(nfa: NFA, mut class_of: List[Int]) -> List[Int]:
         mark[0x7B] = 1
     for i in range(len(nfa.states)):
         var kind = nfa.states[i].kind
-        if kind == NFAStateKind.CHAR:
+        if kind == NFAStateKind.char:
             var c = Int(nfa.states[i].char_value)
             if c < 256:
                 mark[c] = 1
                 if c + 1 < 256:
                     mark[c + 1] = 1
-        elif kind == NFAStateKind.CHARSET:
+        elif kind == NFAStateKind.charset:
             var cs = nfa.states[i].charset_index
             for r in range(len(nfa.charsets[cs].ranges)):
                 var lo = Int(nfa.charsets[cs].ranges[r].lo)
@@ -803,7 +804,7 @@ struct _FlatNFA:
     var nclasses: Int
     var nl_class: Int  # the class of '\n'
     # Flat views for the closure walks.
-    var kinds: List[Int]
+    var kinds: List[NFAStateKind]
     var out1s: List[Int]
     var out2s: List[Int]
     var anchors: List[Int]
@@ -823,7 +824,7 @@ struct _FlatNFA:
         var nl_class = self.class_of[Int(CHAR_NEWLINE)]
         self.nclasses = nclasses
         self.nl_class = nl_class
-        self.kinds = List[Int]()
+        self.kinds = List[NFAStateKind]()
         self.out1s = List[Int]()
         self.out2s = List[Int]()
         self.anchors = List[Int]()
@@ -841,51 +842,60 @@ struct _FlatNFA:
             var at = nfa.states[i].anchor_type
             self.anchors.append(at)
             var cm = SIMD[DType.uint64, 4](0)
-            if kind == NFAStateKind.CHAR:
-                var c = Int(nfa.states[i].char_value)
-                if c < 256:
-                    var ci = self.class_of[c]
-                    cm[ci >> 6] = cm[ci >> 6] | (UInt64(1) << UInt64(ci & 63))
-                _bs_set(self.consuming_bits, i)
-            elif kind == NFAStateKind.ANY:
-                for ci in range(nclasses):
-                    cm[ci >> 6] = cm[ci >> 6] | (UInt64(1) << UInt64(ci & 63))
-                cm[nl_class >> 6] = cm[nl_class >> 6] & ~(
-                    UInt64(1) << UInt64(nl_class & 63)
-                )
-                _bs_set(self.consuming_bits, i)
-            elif kind == NFAStateKind.CHARSET:
-                var cs = nfa.states[i].charset_index
-                for r in range(len(nfa.charsets[cs].ranges)):
-                    var lo = Int(nfa.charsets[cs].ranges[r].lo)
-                    var hi = Int(nfa.charsets[cs].ranges[r].hi)
-                    if lo > hi or lo > 255:
-                        continue
-                    if hi > 255:
-                        hi = 255
-                    # _byte_classes marked lo and hi+1, so the classes of
-                    # lo and hi bound exactly the classes inside [lo, hi].
-                    for ci in range(self.class_of[lo], self.class_of[hi] + 1):
+            match kind:
+                case .char:
+                    var c = Int(nfa.states[i].char_value)
+                    if c < 256:
+                        var ci = self.class_of[c]
                         cm[ci >> 6] = cm[ci >> 6] | (
                             UInt64(1) << UInt64(ci & 63)
                         )
-                if nfa.charsets[cs].negated:
-                    # Classes are pure w.r.t. this charset, so negation is
-                    # exact at class granularity.
-                    for w in range(4):
-                        cm[w] = ~cm[w]
-                    for ci in range(nclasses, 256):
-                        cm[ci >> 6] = cm[ci >> 6] & ~(
+                    _bs_set(self.consuming_bits, i)
+                case .any:
+                    for ci in range(nclasses):
+                        cm[ci >> 6] = cm[ci >> 6] | (
                             UInt64(1) << UInt64(ci & 63)
                         )
-                _bs_set(self.consuming_bits, i)
-            elif kind == NFAStateKind.MATCH:
-                _bs_set(self.match_bits, i)
-            elif kind == NFAStateKind.ANCHOR:
-                if at == AnchorKind.EOL or at == AnchorKind.EOL_MULTILINE:
-                    _bs_set(self.eol_bits, i)
-                elif at == AnchorKind.BOL_MULTILINE:
-                    self.has_bol_ml = True
+                    cm[nl_class >> 6] = cm[nl_class >> 6] & ~(
+                        UInt64(1) << UInt64(nl_class & 63)
+                    )
+                    _bs_set(self.consuming_bits, i)
+                case .charset:
+                    var cs = nfa.states[i].charset_index
+                    for r in range(len(nfa.charsets[cs].ranges)):
+                        var lo = Int(nfa.charsets[cs].ranges[r].lo)
+                        var hi = Int(nfa.charsets[cs].ranges[r].hi)
+                        if lo > hi or lo > 255:
+                            continue
+                        if hi > 255:
+                            hi = 255
+                        # _byte_classes marked lo and hi+1, so the classes of
+                        # lo and hi bound exactly the classes inside [lo, hi].
+                        for ci in range(
+                            self.class_of[lo], self.class_of[hi] + 1
+                        ):
+                            cm[ci >> 6] = cm[ci >> 6] | (
+                                UInt64(1) << UInt64(ci & 63)
+                            )
+                    if nfa.charsets[cs].negated:
+                        # Classes are pure w.r.t. this charset, so negation is
+                        # exact at class granularity.
+                        for w in range(4):
+                            cm[w] = ~cm[w]
+                        for ci in range(nclasses, 256):
+                            cm[ci >> 6] = cm[ci >> 6] & ~(
+                                UInt64(1) << UInt64(ci & 63)
+                            )
+                    _bs_set(self.consuming_bits, i)
+                case .match:
+                    _bs_set(self.match_bits, i)
+                case .anchor:
+                    if at == AnchorKind.EOL or at == AnchorKind.EOL_MULTILINE:
+                        _bs_set(self.eol_bits, i)
+                    elif at == AnchorKind.BOL_MULTILINE:
+                        self.has_bol_ml = True
+                case _:
+                    pass
             self.cls_mask.append(cm)
 
 

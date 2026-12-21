@@ -511,35 +511,38 @@ def _class_words(nfa: NFA, state: Int) -> List[Int]:
     """
     var out = List[Int](fill=0, length=8)
     var kind = nfa.states[state].kind
-    if kind == NFAStateKind.CHAR:
-        var cv = Int(nfa.states[state].char_value)
-        if cv >= 256:
-            return List[Int]()  # a codepoint, not a byte
-        out[cv >> 5] = 1 << (cv & 31)
-        return out^
-    elif kind == NFAStateKind.ANY:
-        for w in range(8):
-            out[w] = 0xFFFFFFFF
-        var nl = Int(CHAR_NEWLINE)
-        out[nl >> 5] &= 0xFFFFFFFF ^ (1 << (nl & 31))
-        return out^
-    elif kind == NFAStateKind.CHARSET:
-        ref cs = nfa.charsets[nfa.states[state].charset_index]
-        if cs.bitmap_valid:
-            # 32 bytes, byte j holding chars 8j..8j+7.
-            for j in range(BITMAP_WIDTH):
-                out[j >> 2] |= Int(cs.bitmap[j]) << (8 * (j & 3))
-            if cs.negated:
-                for w in range(8):
-                    out[w] ^= 0xFFFFFFFF
-        else:
-            # parse() finalizes every bitmap, so this never runs; kept
-            # because `contains` is the authority and a wrong class here
-            # would UNDER-report rather than merely lose filtering.
-            for b in range(256):
-                if cs.contains(UInt32(b)):
-                    out[b >> 5] |= 1 << (b & 31)
-        return out^
+    match kind:
+        case .char:
+            var cv = Int(nfa.states[state].char_value)
+            if cv >= 256:
+                return List[Int]()  # a codepoint, not a byte
+            out[cv >> 5] = 1 << (cv & 31)
+            return out^
+        case .any:
+            for w in range(8):
+                out[w] = 0xFFFFFFFF
+            var nl = Int(CHAR_NEWLINE)
+            out[nl >> 5] &= 0xFFFFFFFF ^ (1 << (nl & 31))
+            return out^
+        case .charset:
+            ref cs = nfa.charsets[nfa.states[state].charset_index]
+            if cs.bitmap_valid:
+                # 32 bytes, byte j holding chars 8j..8j+7.
+                for j in range(BITMAP_WIDTH):
+                    out[j >> 2] |= Int(cs.bitmap[j]) << (8 * (j & 3))
+                if cs.negated:
+                    for w in range(8):
+                        out[w] ^= 0xFFFFFFFF
+            else:
+                # parse() finalizes every bitmap, so this never runs; kept
+                # because `contains` is the authority and a wrong class here
+                # would UNDER-report rather than merely lose filtering.
+                for b in range(256):
+                    if cs.contains(UInt32(b)):
+                        out[b >> 5] |= 1 << (b & 31)
+            return out^
+        case _:
+            pass
     return List[Int]()
 
 
@@ -629,7 +632,7 @@ def _best_run(nfa: NFA, head: Int, ranks: List[Int]) -> _Run:
         if steps > num_states or s < 0 or s >= num_states:
             break
         var kind = nfa.states[s].kind
-        if kind == NFAStateKind.CHAR:
+        if kind == NFAStateKind.char:
             var cv = nfa.states[s].char_value
             if cv >= 256:
                 # A non-ASCII codepoint is not a byte: neither the run nor
@@ -646,7 +649,7 @@ def _best_run(nfa: NFA, head: Int, ranks: List[Int]) -> _Run:
             chain.append(s)
             offset += 1
             s = nfa.states[s].out1
-        elif kind == NFAStateKind.CHARSET:
+        elif kind == NFAStateKind.charset:
             var fb = _charset_filter_byte(nfa, nfa.states[s].charset_index)
             if fb[0] < 0:
                 _flush_run(
@@ -664,14 +667,14 @@ def _best_run(nfa: NFA, head: Int, ranks: List[Int]) -> _Run:
             chain.append(s)
             offset += 1
             s = nfa.states[s].out1
-        elif kind == NFAStateKind.ANY:
+        elif kind == NFAStateKind.any:
             _flush_run(cur_bytes, cur_cl, cur_off, ranks, result, best_score)
             chain.append(s)
             offset += 1
             s = nfa.states[s].out1
-        elif kind == NFAStateKind.SAVE or kind == NFAStateKind.ANCHOR:
+        elif kind == NFAStateKind.save or kind == NFAStateKind.anchor:
             s = nfa.states[s].out1
-        elif kind == NFAStateKind.SPLIT and nfa.states[s].out2 == -1:
+        elif kind == NFAStateKind.split and nfa.states[s].out2 == -1:
             s = nfa.states[s].out1
         else:
             break
@@ -708,7 +711,7 @@ def _var_offset_run(nfa: NFA, head: Int, ranks: List[Int]) -> _Run:
     if is_consuming_kind(kind):
         # `X+`: X -> SPLIT(back to X, exit)
         var sp = nfa.states[head].out1
-        if sp < 0 or sp >= n or nfa.states[sp].kind != NFAStateKind.SPLIT:
+        if sp < 0 or sp >= n or nfa.states[sp].kind != NFAStateKind.split:
             return result^
         if nfa.states[sp].out1 == head:
             loop_state = head
@@ -718,7 +721,7 @@ def _var_offset_run(nfa: NFA, head: Int, ranks: List[Int]) -> _Run:
             exit_state = nfa.states[sp].out1
         else:
             return result^
-    elif kind == NFAStateKind.SPLIT:
+    elif kind == NFAStateKind.split:
         # `X*`: SPLIT(X, exit) with X -> back to the SPLIT
         var a = nfa.states[head].out1
         var b = nfa.states[head].out2
@@ -783,30 +786,27 @@ def _extract_factors(nfa: NFA, ranks: List[Int]) -> _Factors:
         if s < 0 or s >= num_states:
             return result^
         var kind = nfa.states[s].kind
-        if kind == NFAStateKind.SPLIT:
-            if nfa.states[s].out2 == -1:
+        match kind:
+            case .split:
+                if nfa.states[s].out2 == -1:
+                    stack.append(nfa.states[s].out1)
+                else:
+                    stack.append(nfa.states[s].out2)
+                    stack.append(nfa.states[s].out1)
+            case .save | .anchor:
                 stack.append(nfa.states[s].out1)
-            else:
-                stack.append(nfa.states[s].out2)
-                stack.append(nfa.states[s].out1)
-        elif kind == NFAStateKind.SAVE or kind == NFAStateKind.ANCHOR:
-            stack.append(nfa.states[s].out1)
-        elif (
-            kind == NFAStateKind.CHAR
-            or kind == NFAStateKind.CHARSET
-            or kind == NFAStateKind.ANY
-        ):
-            var seen = False
-            for h in heads:
-                if h == s:
-                    seen = True
-                    break
-            if not seen:
-                heads.append(s)
-        else:
-            # MATCH reachable without consuming (a vacuous arm), BACKREF,
-            # lookaround: no required factor exists.
-            return result^
+            case .char | .charset | .any:
+                var seen = False
+                for h in heads:
+                    if h == s:
+                        seen = True
+                        break
+                if not seen:
+                    heads.append(s)
+            case _:
+                # MATCH reachable without consuming (a vacuous arm), BACKREF,
+                # lookaround: no required factor exists.
+                return result^
     if len(heads) == 0 or len(heads) > ROSE_MAX_ENTRIES:
         return result^
 

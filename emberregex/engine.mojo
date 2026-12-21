@@ -413,11 +413,11 @@ def _word_bytes() -> List[Int]:
 def _leads_with_word_boundary(nfa: NFA) -> Bool:
     """Comptime: the start reaches a `\\b` through SAVEs alone."""
     var s = nfa.start
-    while s >= 0 and nfa.states[s].kind == NFAStateKind.SAVE:
+    while s >= 0 and nfa.states[s].kind == NFAStateKind.save:
         s = nfa.states[s].out1
     return (
         s >= 0
-        and nfa.states[s].kind == NFAStateKind.ANCHOR
+        and nfa.states[s].kind == NFAStateKind.anchor
         and nfa.states[s].anchor_type == AnchorKind.WORD_BOUNDARY
     )
 
@@ -447,12 +447,12 @@ def _lead_loop_class(
         return none
     var n = len(nfa.states)
     var s = nfa.start
-    while s >= 0 and s < n and nfa.states[s].kind == NFAStateKind.SAVE:
+    while s >= 0 and s < n and nfa.states[s].kind == NFAStateKind.save:
         s = nfa.states[s].out1
     if s < 0 or s >= n:
         return none
     var body = -1
-    if nfa.states[s].kind == NFAStateKind.SPLIT:
+    if nfa.states[s].kind == NFAStateKind.split:
         var b = nfa.states[s].out1
         if nfa.states[s].greedy and b >= 0 and nfa.states[b].out1 == s:
             body = b  # C*
@@ -460,7 +460,7 @@ def _lead_loop_class(
         var sp = nfa.states[s].out1
         if (
             sp >= 0
-            and nfa.states[sp].kind == NFAStateKind.SPLIT
+            and nfa.states[sp].kind == NFAStateKind.split
             and nfa.states[sp].greedy
             and nfa.states[sp].out1 == s
         ):
@@ -469,14 +469,14 @@ def _lead_loop_class(
         return none
     var kind = nfa.states[body].kind
     var c = SIMD[DType.uint8, BITMAP_WIDTH](0)
-    if kind == NFAStateKind.CHAR and nfa.states[body].char_value < 256:
+    if kind == NFAStateKind.char and nfa.states[body].char_value < 256:
         var v = Int(nfa.states[body].char_value)
         c[v >> 3] = UInt8(1) << UInt8(v & 7)
-    elif kind == NFAStateKind.CHARSET:
+    elif kind == NFAStateKind.charset:
         c = nfa.charsets[nfa.states[body].charset_index].bitmap
         if nfa.charsets[nfa.states[body].charset_index].negated:
             c = ~c
-    elif kind == NFAStateKind.ANY:
+    elif kind == NFAStateKind.any:
         c = ~c
         c[1] = c[1] & ~UInt8(1 << 2)  # not `\\n` (byte 10)
     else:
@@ -539,7 +539,7 @@ def _has_alternation_splits(nfa: NFA, cyclic: List[Bool]) -> Bool:
     have only one live arm and don't create real branching, so they're skipped.
     """
     for i in range(len(nfa.states)):
-        if nfa.states[i].kind != NFAStateKind.SPLIT:
+        if nfa.states[i].kind != NFAStateKind.split:
             continue
         if nfa.states[i].out2 == -1:
             continue
@@ -559,7 +559,7 @@ def _quantifier_has_suffix(nfa: NFA, cyclic: List[Bool]) -> Bool:
     """
     var num_states = len(nfa.states)
     for i in range(num_states):
-        if nfa.states[i].kind != NFAStateKind.SPLIT:
+        if nfa.states[i].kind != NFAStateKind.split:
             continue
         if not cyclic[i]:
             continue
@@ -586,16 +586,12 @@ def _reaches_consuming_before_match(nfa: NFA, start: Int) -> Bool:
             continue
         visited[idx] = True
         var kind = nfa.states[idx].kind
-        if (
-            kind == NFAStateKind.CHAR
-            or kind == NFAStateKind.CHARSET
-            or kind == NFAStateKind.ANY
-        ):
+        if kind.is_consuming():
             return True
-        if kind == NFAStateKind.MATCH:
+        if kind == NFAStateKind.match:
             continue  # reached MATCH without consuming — this path is fine
         if (
-            kind == NFAStateKind.ANCHOR
+            kind == NFAStateKind.anchor
             and nfa.start_anchor < 0
             and (
                 nfa.states[idx].anchor_type == AnchorKind.EOL
@@ -608,10 +604,10 @@ def _reaches_consuming_before_match(nfa: NFA, start: Int) -> Bool:
             # one pass. (A `^`-led pattern is attempted once per line
             # anyway.)
             return True
-        if kind == NFAStateKind.SPLIT:
+        if kind == NFAStateKind.split:
             stack.append(nfa.states[idx].out1)
             stack.append(nfa.states[idx].out2)
-        elif kind == NFAStateKind.SAVE or kind == NFAStateKind.ANCHOR:
+        elif kind == NFAStateKind.save or kind == NFAStateKind.anchor:
             stack.append(nfa.states[idx].out1)
     return False
 
@@ -660,7 +656,7 @@ def _lf_end_single_loop(nfa: NFA, cyclic: List[Bool]) -> Bool:
     var num_states = len(nfa.states)
     var cycle_split = -1
     for i in range(num_states):
-        if nfa.states[i].kind != NFAStateKind.SPLIT:
+        if nfa.states[i].kind != NFAStateKind.split:
             continue
         if nfa.states[i].out2 == -1:
             continue  # single-armed epsilon SPLIT
@@ -680,17 +676,15 @@ def _lf_end_single_loop(nfa: NFA, cyclic: List[Bool]) -> Bool:
         if steps > num_states:
             return False
         var kind = nfa.states[idx].kind
-        if kind == NFAStateKind.MATCH:
+        if kind == NFAStateKind.match:
             return True
         if (
-            kind == NFAStateKind.CHAR
-            or kind == NFAStateKind.CHARSET
-            or kind == NFAStateKind.ANY
-            or kind == NFAStateKind.ANCHOR
-            or kind == NFAStateKind.SAVE
+            kind.is_consuming()
+            or kind == NFAStateKind.anchor
+            or kind == NFAStateKind.save
         ):
             idx = nfa.states[idx].out1
-        elif kind == NFAStateKind.SPLIT and nfa.states[idx].out2 == -1:
+        elif kind == NFAStateKind.split and nfa.states[idx].out2 == -1:
             idx = nfa.states[idx].out1
         else:
             return False
@@ -712,29 +706,30 @@ def _lf_end_deterministic_list(nfa: NFA) -> Bool:
     # are treated conservatively so any SPLIT reaching them is unsafe).
     for i in range(num_states):
         var k = nfa.states[i].kind
-        if k == NFAStateKind.CHAR:
-            var ch = Int(nfa.states[i].char_value)
-            if ch < 256:
-                fb[i][ch >> 3] = fb[i][ch >> 3] | (UInt8(1) << UInt8(ch & 7))
-            else:
+        match k:
+            case .char:
+                var ch = Int(nfa.states[i].char_value)
+                if ch < 256:
+                    fb[i][ch >> 3] = fb[i][ch >> 3] | (
+                        UInt8(1) << UInt8(ch & 7)
+                    )
+                else:
+                    fb[i] = SIMD[DType.uint8, BITMAP_WIDTH](0xFF)
+            case .charset:
+                var cs_idx = nfa.states[i].charset_index
+                var bm = nfa.charsets[cs_idx].bitmap
+                if nfa.charsets[cs_idx].negated:
+                    bm = ~bm
+                fb[i] = bm
+            case .any:
                 fb[i] = SIMD[DType.uint8, BITMAP_WIDTH](0xFF)
-        elif k == NFAStateKind.CHARSET:
-            var cs_idx = nfa.states[i].charset_index
-            var bm = nfa.charsets[cs_idx].bitmap
-            if nfa.charsets[cs_idx].negated:
-                bm = ~bm
-            fb[i] = bm
-        elif k == NFAStateKind.ANY:
-            fb[i] = SIMD[DType.uint8, BITMAP_WIDTH](0xFF)
-        elif k == NFAStateKind.MATCH:
-            rm[i] = True
-        elif (
-            k == NFAStateKind.BACKREF
-            or k == NFAStateKind.LOOKAHEAD
-            or k == NFAStateKind.LOOKBEHIND
-        ):
-            fb[i] = SIMD[DType.uint8, BITMAP_WIDTH](0xFF)
-            rm[i] = True
+            case .match:
+                rm[i] = True
+            case .backref | .lookahead | .lookbehind:
+                fb[i] = SIMD[DType.uint8, BITMAP_WIDTH](0xFF)
+                rm[i] = True
+            case _:
+                pass
     # Fixpoint: epsilon states (SPLIT/SAVE/ANCHOR) take the union of their
     # successors. Monotonic (sets only grow), so it converges. The sweep
     # alternates direction: the UTF-8 trie numbers a split's targets
@@ -753,19 +748,20 @@ def _lf_end_deterministic_list(nfa: NFA) -> Bool:
             var o2 = nfa.states[i].out2
             var nb = SIMD[DType.uint8, BITMAP_WIDTH](0)
             var nrm = False
-            if k == NFAStateKind.SPLIT:
-                if o1 >= 0 and o1 < num_states:
-                    nb = fb[o1]
-                    nrm = rm[o1]
-                if o2 >= 0 and o2 < num_states:
-                    nb = nb | fb[o2]
-                    nrm = nrm or rm[o2]
-            elif k == NFAStateKind.SAVE or k == NFAStateKind.ANCHOR:
-                if o1 >= 0 and o1 < num_states:
-                    nb = fb[o1]
-                    nrm = rm[o1]
-            else:
-                continue
+            match k:
+                case .split:
+                    if o1 >= 0 and o1 < num_states:
+                        nb = fb[o1]
+                        nrm = rm[o1]
+                    if o2 >= 0 and o2 < num_states:
+                        nb = nb | fb[o2]
+                        nrm = nrm or rm[o2]
+                case .save | .anchor:
+                    if o1 >= 0 and o1 < num_states:
+                        nb = fb[o1]
+                        nrm = rm[o1]
+                case _:
+                    continue
             if (nb != fb[i]) or (nrm != rm[i]):
                 fb[i] = nb
                 rm[i] = nrm
@@ -773,7 +769,7 @@ def _lf_end_deterministic_list(nfa: NFA) -> Bool:
         forward = not forward
     # Every greedy two-armed SPLIT must branch deterministically.
     for i in range(num_states):
-        if nfa.states[i].kind != NFAStateKind.SPLIT:
+        if nfa.states[i].kind != NFAStateKind.split:
             continue
         var o2 = nfa.states[i].out2
         if o2 == -1:
@@ -806,9 +802,9 @@ def _lf_end_deterministic_simd[W: Int](nfa: NFA) -> Bool:
     entry changes — see `_split_cycle_flags_simd` for the cost model.
     """
     var n = len(nfa.states)
-    comptime KSPLIT = Int32(NFAStateKind.SPLIT)
-    comptime KSAVE = Int32(NFAStateKind.SAVE)
-    comptime KANCHOR = Int32(NFAStateKind.ANCHOR)
+    comptime KSPLIT = Int32(NFAStateKind.split.code())
+    comptime KSAVE = Int32(NFAStateKind.save.code())
+    comptime KANCHOR = Int32(NFAStateKind.anchor.code())
     var kind = SIMD[DType.int32, W](0)
     var out1 = SIMD[DType.int32, W](-1)
     var out2 = SIMD[DType.int32, W](-1)
@@ -821,56 +817,55 @@ def _lf_end_deterministic_simd[W: Int](nfa: NFA) -> Bool:
     for i in range(n):
         ref st = nfa.states[i]
         var k = st.kind
-        kind[i] = Int32(k)
+        kind[i] = Int32(k.code())
         out1[i] = Int32(st.out1)
         out2[i] = Int32(st.out2)
-        if k == NFAStateKind.CHAR:
-            var ch = Int(st.char_value)
-            if ch < 256:
-                var bit = UInt64(1) << UInt64(ch & 63)
-                var w = ch >> 6
-                if w == 0:
-                    f0[i] = bit
-                elif w == 1:
-                    f1[i] = bit
-                elif w == 2:
-                    f2[i] = bit
+        match k:
+            case .char:
+                var ch = Int(st.char_value)
+                if ch < 256:
+                    var bit = UInt64(1) << UInt64(ch & 63)
+                    var w = ch >> 6
+                    if w == 0:
+                        f0[i] = bit
+                    elif w == 1:
+                        f1[i] = bit
+                    elif w == 2:
+                        f2[i] = bit
+                    else:
+                        f3[i] = bit
                 else:
-                    f3[i] = bit
-            else:
+                    f0[i] = ~UInt64(0)
+                    f1[i] = ~UInt64(0)
+                    f2[i] = ~UInt64(0)
+                    f3[i] = ~UInt64(0)
+            case .charset:
+                var cs_idx = st.charset_index
+                var bm = nfa.charsets[cs_idx].bitmap
+                if nfa.charsets[cs_idx].negated:
+                    bm = ~bm
+                f0[i] = _bm_word(bm, 0)
+                f1[i] = _bm_word(bm, 1)
+                f2[i] = _bm_word(bm, 2)
+                f3[i] = _bm_word(bm, 3)
+            case .any:
                 f0[i] = ~UInt64(0)
                 f1[i] = ~UInt64(0)
                 f2[i] = ~UInt64(0)
                 f3[i] = ~UInt64(0)
-        elif k == NFAStateKind.CHARSET:
-            var cs_idx = st.charset_index
-            var bm = nfa.charsets[cs_idx].bitmap
-            if nfa.charsets[cs_idx].negated:
-                bm = ~bm
-            f0[i] = _bm_word(bm, 0)
-            f1[i] = _bm_word(bm, 1)
-            f2[i] = _bm_word(bm, 2)
-            f3[i] = _bm_word(bm, 3)
-        elif k == NFAStateKind.ANY:
-            f0[i] = ~UInt64(0)
-            f1[i] = ~UInt64(0)
-            f2[i] = ~UInt64(0)
-            f3[i] = ~UInt64(0)
-        elif k == NFAStateKind.MATCH:
-            rm[i] = 1
-        elif (
-            k == NFAStateKind.BACKREF
-            or k == NFAStateKind.LOOKAHEAD
-            or k == NFAStateKind.LOOKBEHIND
-        ):
-            f0[i] = ~UInt64(0)
-            f1[i] = ~UInt64(0)
-            f2[i] = ~UInt64(0)
-            f3[i] = ~UInt64(0)
-            rm[i] = 1
-        elif k == NFAStateKind.SPLIT:
-            if st.greedy:
-                greedy[i] = 1
+            case .match:
+                rm[i] = 1
+            case .backref | .lookahead | .lookbehind:
+                f0[i] = ~UInt64(0)
+                f1[i] = ~UInt64(0)
+                f2[i] = ~UInt64(0)
+                f3[i] = ~UInt64(0)
+                rm[i] = 1
+            case .split:
+                if st.greedy:
+                    greedy[i] = 1
+            case _:
+                pass
     var changed = True
     var forward = True
     while changed:
@@ -1059,19 +1054,16 @@ def _min_match_len(nfa: NFA, cap: Int) -> Int:
                 continue
             seen[s] = True
             var kind = nfa.states[s].kind
-            if kind == NFAStateKind.MATCH:
+            if kind == NFAStateKind.match:
                 return d
-            if kind == NFAStateKind.SPLIT:
-                layer.append(nfa.states[s].out1)
-                layer.append(nfa.states[s].out2)
-            elif (
-                kind == NFAStateKind.CHAR
-                or kind == NFAStateKind.CHARSET
-                or kind == NFAStateKind.ANY
-            ):
-                nxt.append(nfa.states[s].out1)
-            else:
-                layer.append(nfa.states[s].out1)
+            match kind:
+                case .split:
+                    layer.append(nfa.states[s].out1)
+                    layer.append(nfa.states[s].out2)
+                case .char | .charset | .any:
+                    nxt.append(nfa.states[s].out1)
+                case _:
+                    layer.append(nfa.states[s].out1)
         if len(nxt) == 0:
             return cap
         layer = nxt^

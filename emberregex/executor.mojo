@@ -189,7 +189,7 @@ struct PikeVM[num_slots: Int](Copyable):
                         self.nfa.states.unsafe_get(
                             bufs.current_states.unsafe_get(i)
                         ).kind
-                        == NFAStateKind.MATCH
+                        == NFAStateKind.match
                     ):
                         matched = True
                         best_match_end = pos
@@ -227,14 +227,17 @@ struct PikeVM[num_slots: Int](Copyable):
                     )
 
                 var ok = False
-                if kind == NFAStateKind.CHAR:
-                    ok = ch == state.char_value
-                elif kind == NFAStateKind.ANY:
-                    ok = ch != UInt32(CHAR_NEWLINE)
-                elif kind == NFAStateKind.CHARSET:
-                    ok = self.nfa.charsets.unsafe_get(
-                        state.charset_index
-                    ).contains(ch)
+                match kind:
+                    case .char:
+                        ok = ch == state.char_value
+                    case .any:
+                        ok = ch != UInt32(CHAR_NEWLINE)
+                    case .charset:
+                        ok = self.nfa.charsets.unsafe_get(
+                            state.charset_index
+                        ).contains(ch)
+                    case _:
+                        pass
                 if ok:
                     self._add_state(
                         bufs.next_states,
@@ -343,114 +346,114 @@ struct PikeVM[num_slots: Int](Copyable):
             ref state = self.nfa.states.unsafe_get(state_idx)
             var kind = state.kind
 
-            if kind == NFAStateKind.SPLIT:
-                gen.unsafe_set(state_idx, gen_val)
-                # Recurse on out1 (higher priority), loop on out2 (lower priority)
-                self._add_state(
-                    state_list,
-                    slot_data,
-                    gen,
-                    gen_val,
-                    state.out1,
-                    slots,
-                    input,
-                    input_len,
-                    pos,
-                )
-                state_idx = state.out2
-                continue
-
-            elif kind == NFAStateKind.SAVE:
-                gen.unsafe_set(state_idx, gen_val)
-                var slot = state.save_slot
-                var out1 = state.out1
-                if slot >= 0 and slot < Self.num_slots:
-                    var old_val = slots.unsafe_get(slot)
-                    slots.unsafe_set(slot, pos)
-                    # Cannot tail-call — must restore slot after subtree.
+            match kind:
+                case .split:
+                    gen.unsafe_set(state_idx, gen_val)
+                    # Recurse on out1 (higher priority), loop on out2 (lower priority)
                     self._add_state(
                         state_list,
                         slot_data,
                         gen,
                         gen_val,
-                        out1,
+                        state.out1,
                         slots,
                         input,
                         input_len,
                         pos,
                     )
-                    slots.unsafe_set(slot, old_val)
-                else:
-                    state_idx = out1
+                    state_idx = state.out2
                     continue
-                return
 
-            elif kind == NFAStateKind.ANCHOR:
-                gen.unsafe_set(state_idx, gen_val)
-                if _bt_check_anchor(state.anchor_type, input, input_len, pos):
-                    state_idx = state.out1
-                    continue
-                return
-
-            elif (
-                kind == NFAStateKind.LOOKAHEAD
-                or kind == NFAStateKind.LOOKBEHIND
-            ):
-                gen.unsafe_set(state_idx, gen_val)
-                var matched = False
-                var sub_slots = slots.copy()
-                if kind == NFAStateKind.LOOKAHEAD:
-                    matched = (
-                        _bt_try_match(
-                            self.nfa, input, state.sub_start, pos, sub_slots
-                        )
-                        >= 0
-                    )
-                else:
-                    var lb_len = state.lookbehind_len
-                    if pos >= lb_len:
-                        matched = (
-                            _bt_try_match(
-                                self.nfa,
-                                input,
-                                state.sub_start,
-                                pos - lb_len,
-                                sub_slots,
-                            )
-                            == pos
-                        )
-                if matched != state.negated:
-                    if matched:
-                        # Successful POSITIVE assertion: the continuation
-                        # sees its capture writes; restore after the
-                        # subtree so sibling threads are unaffected
-                        # (mirrors the SAVE branch above).
-                        var saved_slots = slots.copy()
-                        slots = sub_slots^
+                case .save:
+                    gen.unsafe_set(state_idx, gen_val)
+                    var slot = state.save_slot
+                    var out1 = state.out1
+                    if slot >= 0 and slot < Self.num_slots:
+                        var old_val = slots.unsafe_get(slot)
+                        slots.unsafe_set(slot, pos)
+                        # Cannot tail-call — must restore slot after subtree.
                         self._add_state(
                             state_list,
                             slot_data,
                             gen,
                             gen_val,
-                            state.out1,
+                            out1,
                             slots,
                             input,
                             input_len,
                             pos,
                         )
-                        slots = saved_slots^
-                        return
-                    state_idx = state.out1
-                    continue
-                return
+                        slots.unsafe_set(slot, old_val)
+                    else:
+                        state_idx = out1
+                        continue
+                    return
 
-            else:
-                # Consuming state (CHAR, CHARSET, ANY, MATCH) — commit to flat array
-                gen.unsafe_set(state_idx, gen_val)
-                state_list.append(state_idx)
-                for s in range(Self._stride):
-                    slot_data.append(slots.unsafe_get(s))
-                return
+                case .anchor:
+                    gen.unsafe_set(state_idx, gen_val)
+                    if _bt_check_anchor(
+                        state.anchor_type, input, input_len, pos
+                    ):
+                        state_idx = state.out1
+                        continue
+                    return
+
+                case .lookahead | .lookbehind:
+                    gen.unsafe_set(state_idx, gen_val)
+                    var matched = False
+                    var sub_slots = slots.copy()
+                    if kind == NFAStateKind.lookahead:
+                        matched = (
+                            _bt_try_match(
+                                self.nfa, input, state.sub_start, pos, sub_slots
+                            )
+                            >= 0
+                        )
+                    else:
+                        var lb_len = state.lookbehind_len
+                        if pos >= lb_len:
+                            matched = (
+                                _bt_try_match(
+                                    self.nfa,
+                                    input,
+                                    state.sub_start,
+                                    pos - lb_len,
+                                    sub_slots,
+                                )
+                                == pos
+                            )
+                    if matched != state.negated:
+                        if matched:
+                            # Successful POSITIVE assertion: the continuation
+                            # sees its capture writes; restore after the
+                            # subtree so sibling threads are unaffected
+                            # (mirrors the SAVE branch above).
+                            var saved_slots = slots.copy()
+                            slots = sub_slots^
+                            self._add_state(
+                                state_list,
+                                slot_data,
+                                gen,
+                                gen_val,
+                                state.out1,
+                                slots,
+                                input,
+                                input_len,
+                                pos,
+                            )
+                            slots = saved_slots^
+                            return
+                        state_idx = state.out1
+                        continue
+                    return
+
+                case _:
+                    # Consuming state (CHAR, CHARSET, ANY, MATCH) — commit to flat array
+                    gen.unsafe_set(state_idx, gen_val)
+                    state_list.append(state_idx)
+                    for s in range(Self._stride):
+                        slot_data.append(slots.unsafe_get(s))
+                    return
 
 
 def _bt_try_match[
@@ -595,149 +598,148 @@ def _heapbt_core[
         while s >= 0 and s < num_states:
             ref state = nfa.states.unsafe_get(s)
             var kind = state.kind
-            if kind == NFAStateKind.MATCH:
-                if anchored_end and pos != target:
-                    break
-                return pos
-            elif kind == NFAStateKind.CHAR:
-                if (
-                    pos >= input_len
-                    or UInt32(input.unsafe_get(pos)) != state.char_value
-                ):
-                    break
-                pos += 1
-                s = state.out1
-            elif kind == NFAStateKind.ANY:
-                if pos >= input_len or input.unsafe_get(pos) == CHAR_NEWLINE:
-                    break
-                pos += 1
-                s = state.out1
-            elif kind == NFAStateKind.CHARSET:
-                if pos >= input_len or not nfa.charsets.unsafe_get(
-                    state.charset_index
-                ).contains(UInt32(input.unsafe_get(pos))):
-                    break
-                pos += 1
-                s = state.out1
-            elif kind == NFAStateKind.SPLIT:
-                if entry_pos[s] == pos:
-                    # Re-entered without consuming: an empty iteration.
-                    break
-                stack.append(_HBT_LEAVE)
-                stack.append(s)
-                stack.append(entry_pos[s])
-                entry_pos[s] = pos
-                stack.append(_HBT_TRY)
-                stack.append(state.out2)
-                stack.append(pos)
-                s = state.out1
-            elif kind == NFAStateKind.SAVE:
-                var slot = state.save_slot
-                if slot >= 0 and slot < num_slots:
-                    stack.append(_HBT_RESTORE)
-                    stack.append(slot)
-                    stack.append(sl[unsafe_offset=slot])
-                    sl[unsafe_offset=slot] = pos
-                s = state.out1
-            elif kind == NFAStateKind.ANCHOR:
-                if not _bt_check_anchor(
-                    state.anchor_type, input, input_len, pos
-                ):
-                    break
-                s = state.out1
-            elif (
-                kind == NFAStateKind.LOOKAHEAD
-                or kind == NFAStateKind.LOOKBEHIND
-            ):
-                # The sub-walk gets its own copy of the slots (its own
-                # frame list too — one native level per nesting level
-                # of the pattern).
-                var sub = List[Int](capacity=num_slots)
-                for i in range(num_slots):
-                    sub.append(sl[unsafe_offset=i])
-                var matched = False
-                if kind == NFAStateKind.LOOKAHEAD:
-                    matched = (
-                        _heapbt_core(
-                            nfa,
-                            input,
-                            state.sub_start,
-                            pos,
-                            Int(sub.unsafe_ptr()),
-                            num_slots,
-                        )
-                        >= 0
-                    )
-                else:
-                    var lb = state.lookbehind_len
-                    if pos >= lb:
+            match kind:
+                case .match:
+                    if anchored_end and pos != target:
+                        break
+                    return pos
+                case .char:
+                    if (
+                        pos >= input_len
+                        or UInt32(input.unsafe_get(pos)) != state.char_value
+                    ):
+                        break
+                    pos += 1
+                    s = state.out1
+                case .any:
+                    if (
+                        pos >= input_len
+                        or input.unsafe_get(pos) == CHAR_NEWLINE
+                    ):
+                        break
+                    pos += 1
+                    s = state.out1
+                case .charset:
+                    if pos >= input_len or not nfa.charsets.unsafe_get(
+                        state.charset_index
+                    ).contains(UInt32(input.unsafe_get(pos))):
+                        break
+                    pos += 1
+                    s = state.out1
+                case .split:
+                    if entry_pos[s] == pos:
+                        # Re-entered without consuming: an empty iteration.
+                        break
+                    stack.append(_HBT_LEAVE)
+                    stack.append(s)
+                    stack.append(entry_pos[s])
+                    entry_pos[s] = pos
+                    stack.append(_HBT_TRY)
+                    stack.append(state.out2)
+                    stack.append(pos)
+                    s = state.out1
+                case .save:
+                    var slot = state.save_slot
+                    if slot >= 0 and slot < num_slots:
+                        stack.append(_HBT_RESTORE)
+                        stack.append(slot)
+                        stack.append(sl[unsafe_offset=slot])
+                        sl[unsafe_offset=slot] = pos
+                    s = state.out1
+                case .anchor:
+                    if not _bt_check_anchor(
+                        state.anchor_type, input, input_len, pos
+                    ):
+                        break
+                    s = state.out1
+                case .lookahead | .lookbehind:
+                    # The sub-walk gets its own copy of the slots (its own
+                    # frame list too — one native level per nesting level
+                    # of the pattern).
+                    var sub = List[Int](capacity=num_slots)
+                    for i in range(num_slots):
+                        sub.append(sl[unsafe_offset=i])
+                    var matched = False
+                    if kind == NFAStateKind.lookahead:
                         matched = (
                             _heapbt_core(
                                 nfa,
                                 input,
                                 state.sub_start,
-                                pos - lb,
+                                pos,
                                 Int(sub.unsafe_ptr()),
                                 num_slots,
                             )
-                            == pos
+                            >= 0
                         )
-                if matched == state.negated:
-                    break
-                if matched:
-                    # A successful positive assertion keeps its capture
-                    # writes (Python/PCRE semantics); the snapshot puts
-                    # the old slots back if the continuation fails.
-                    var base = len(snapshots)
-                    for i in range(num_slots):
-                        snapshots.append(sl[unsafe_offset=i])
-                    stack.append(_HBT_SNAPSHOT)
-                    stack.append(base)
-                    stack.append(0)
-                    for i in range(num_slots):
-                        sl[unsafe_offset=i] = sub[i]
-                s = state.out1
-            elif kind == NFAStateKind.BACKREF:
-                var group = state.backref_group
-                var s0 = 2 * group - 2
-                var s1 = 2 * group - 1
-                if s0 < 0 or s1 >= num_slots:
-                    break
-                var gs = sl[unsafe_offset=s0]
-                var ge = sl[unsafe_offset=s1]
-                if gs < 0 or ge < 0:
-                    break
-                var n = ge - gs
-                if state.icase_unicode:
-                    var bend = backref_icase_unicode(input, gs, ge, pos)
-                    if bend < 0:
+                    else:
+                        var lb = state.lookbehind_len
+                        if pos >= lb:
+                            matched = (
+                                _heapbt_core(
+                                    nfa,
+                                    input,
+                                    state.sub_start,
+                                    pos - lb,
+                                    Int(sub.unsafe_ptr()),
+                                    num_slots,
+                                )
+                                == pos
+                            )
+                    if matched == state.negated:
                         break
-                    pos = bend
+                    if matched:
+                        # A successful positive assertion keeps its capture
+                        # writes (Python/PCRE semantics); the snapshot puts
+                        # the old slots back if the continuation fails.
+                        var base = len(snapshots)
+                        for i in range(num_slots):
+                            snapshots.append(sl[unsafe_offset=i])
+                        stack.append(_HBT_SNAPSHOT)
+                        stack.append(base)
+                        stack.append(0)
+                        for i in range(num_slots):
+                            sl[unsafe_offset=i] = sub[i]
                     s = state.out1
-                    continue
-                if pos + n > input_len:
-                    break
-                var same = True
-                if state.icase:
-                    for i in range(n):
-                        if ascii_to_lower(
-                            input.unsafe_get(gs + i)
-                        ) != ascii_to_lower(input.unsafe_get(pos + i)):
-                            same = False
+                case .backref:
+                    var group = state.backref_group
+                    var s0 = 2 * group - 2
+                    var s1 = 2 * group - 1
+                    if s0 < 0 or s1 >= num_slots:
+                        break
+                    var gs = sl[unsafe_offset=s0]
+                    var ge = sl[unsafe_offset=s1]
+                    if gs < 0 or ge < 0:
+                        break
+                    var n = ge - gs
+                    if state.icase_unicode:
+                        var bend = backref_icase_unicode(input, gs, ge, pos)
+                        if bend < 0:
                             break
-                else:
-                    for i in range(n):
-                        if input.unsafe_get(gs + i) != input.unsafe_get(
-                            pos + i
-                        ):
-                            same = False
-                            break
-                if not same:
-                    break
-                pos += n
-                s = state.out1
-            else:
-                break
+                        pos = bend
+                        s = state.out1
+                        continue
+                    if pos + n > input_len:
+                        break
+                    var same = True
+                    if state.icase:
+                        for i in range(n):
+                            if ascii_to_lower(
+                                input.unsafe_get(gs + i)
+                            ) != ascii_to_lower(input.unsafe_get(pos + i)):
+                                same = False
+                                break
+                    else:
+                        for i in range(n):
+                            if input.unsafe_get(gs + i) != input.unsafe_get(
+                                pos + i
+                            ):
+                                same = False
+                                break
+                    if not same:
+                        break
+                    pos += n
+                    s = state.out1
     return -1
 
 

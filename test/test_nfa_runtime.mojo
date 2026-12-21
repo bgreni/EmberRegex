@@ -40,7 +40,9 @@ def _nfa(pattern: String) raises -> NFA:
     return build_nfa(ast^, flags)
 
 
-def _assert_state(nfa: NFA, idx: Int, kind: Int, out1: Int, out2: Int) raises:
+def _assert_state(
+    nfa: NFA, idx: Int, kind: NFAStateKind, out1: Int, out2: Int
+) raises:
     assert_equal(nfa.states[idx].kind, kind)
     assert_equal(nfa.states[idx].out1, out1)
     assert_equal(nfa.states[idx].out2, out2)
@@ -60,7 +62,7 @@ def _lookbehind_len(nfa: NFA) raises -> Int:
     var found = -1
     var count = 0
     for i in range(len(nfa.states)):
-        if nfa.states[i].kind == NFAStateKind.LOOKBEHIND:
+        if nfa.states[i].kind == NFAStateKind.lookbehind:
             found = nfa.states[i].lookbehind_len
             count += 1
     assert_equal(count, 1)
@@ -76,22 +78,15 @@ def test_empty_ast_is_lone_match_state() raises:
     # SPLIT (out2 == -1) in front of MATCH.
     var nfa = build_nfa(AST())
     assert_equal(len(nfa.states), 1)
-    assert_equal(nfa.states[0].kind, NFAStateKind.MATCH)
+    assert_equal(nfa.states[0].kind, NFAStateKind.match)
     assert_equal(nfa.start, 0)
     assert_equal(nfa.start_anchor, -1)
 
     var parsed = _nfa("")
     assert_equal(len(parsed.states), 2)
-    _assert_state(parsed, 0, NFAStateKind.SPLIT, 1, -1)
-    assert_equal(parsed.states[1].kind, NFAStateKind.MATCH)
+    _assert_state(parsed, 0, NFAStateKind.split, 1, -1)
+    assert_equal(parsed.states[1].kind, NFAStateKind.match)
     assert_equal(parsed.start, 0)
-
-
-def test_unknown_ast_node_kind_raises() raises:
-    var ast = AST()
-    ast.root = ast.add_node(ASTNode(99))
-    with assert_raises(contains="Unknown AST node kind: 99"):
-        _ = build_nfa(ast^)
 
 
 def test_noncapturing_group_node_is_transparent() raises:
@@ -104,8 +99,8 @@ def test_noncapturing_group_node_is_transparent() raises:
     var nfa = build_nfa(ast^)
     assert_equal(len(nfa.states), 2)
     assert_equal(nfa.start, 0)
-    _assert_state(nfa, 0, NFAStateKind.CHAR, 1, -1)
-    assert_equal(nfa.states[1].kind, NFAStateKind.MATCH)
+    _assert_state(nfa, 0, NFAStateKind.char, 1, -1)
+    assert_equal(nfa.states[1].kind, NFAStateKind.match)
     assert_equal(nfa.group_count, 0)
 
 
@@ -116,15 +111,15 @@ def test_multiway_alternation_is_right_to_left_split_chain() raises:
     var nfa = _nfa("a|b|c")
     assert_equal(len(nfa.states), 6)
     assert_equal(nfa.start, 4)
-    _assert_state(nfa, 0, NFAStateKind.CHAR, 5, -1)
+    _assert_state(nfa, 0, NFAStateKind.char, 5, -1)
     assert_equal(nfa.states[0].char_value, 99)
-    _assert_state(nfa, 1, NFAStateKind.CHAR, 5, -1)
+    _assert_state(nfa, 1, NFAStateKind.char, 5, -1)
     assert_equal(nfa.states[1].char_value, 98)
-    _assert_state(nfa, 2, NFAStateKind.SPLIT, 1, 0)
-    _assert_state(nfa, 3, NFAStateKind.CHAR, 5, -1)
+    _assert_state(nfa, 2, NFAStateKind.split, 1, 0)
+    _assert_state(nfa, 3, NFAStateKind.char, 5, -1)
     assert_equal(nfa.states[3].char_value, 97)
-    _assert_state(nfa, 4, NFAStateKind.SPLIT, 3, 2)
-    assert_equal(nfa.states[5].kind, NFAStateKind.MATCH)
+    _assert_state(nfa, 4, NFAStateKind.split, 3, 2)
+    assert_equal(nfa.states[5].kind, NFAStateKind.match)
     assert_true(nfa.states[4].greedy)
     assert_true(nfa.can_use_dfa)
     assert_false(nfa.has_lazy)
@@ -143,7 +138,7 @@ def test_leading_anchor_detection() raises:
     # out1 once it has checked BOL itself.
     var bol = _nfa("^abc")
     assert_equal(bol.start, 0)
-    assert_equal(bol.states[0].kind, NFAStateKind.ANCHOR)
+    assert_equal(bol.states[0].kind, NFAStateKind.anchor)
     assert_equal(bol.states[0].anchor_type, AnchorKind.BOL)
     assert_equal(bol.start_anchor, AnchorKind.BOL)
     assert_equal(bol.start_after_leading_anchor, 1)
@@ -151,7 +146,7 @@ def test_leading_anchor_detection() raises:
     # `^a|b`: the anchor sits behind a real alternation SPLIT, so it does
     # not dominate every match path and must NOT be recorded.
     var alt = _nfa("^a|b")
-    assert_equal(alt.states[alt.start].kind, NFAStateKind.SPLIT)
+    assert_equal(alt.states[alt.start].kind, NFAStateKind.split)
     assert_equal(alt.states[alt.start].out2, 2)
     assert_equal(alt.start_anchor, -1)
     assert_equal(alt.start_after_leading_anchor, -1)
@@ -159,13 +154,13 @@ def test_leading_anchor_detection() raises:
     # `(?m)^a`: the empty inline-flag group is a no-op SPLIT (out2 == -1)
     # the walk steps over; MULTILINE is baked into the anchor kind.
     var ml = _nfa("(?m)^a")
-    _assert_state(ml, 0, NFAStateKind.SPLIT, 1, -1)
+    _assert_state(ml, 0, NFAStateKind.split, 1, -1)
     assert_equal(ml.states[1].anchor_type, AnchorKind.BOL_MULTILINE)
     assert_equal(ml.start_anchor, AnchorKind.BOL_MULTILINE)
     assert_equal(ml.start_after_leading_anchor, 2)
     # A trailing anchor is promoted the same way but is not a leading one.
     var eol = _nfa("(?m)a$")
-    assert_equal(eol.states[2].kind, NFAStateKind.ANCHOR)
+    assert_equal(eol.states[2].kind, NFAStateKind.anchor)
     assert_equal(eol.states[2].anchor_type, AnchorKind.EOL_MULTILINE)
     assert_equal(eol.start_anchor, -1)
 
@@ -189,8 +184,8 @@ def test_lazy_star_and_question_prefer_skip_arm() raises:
     var star = _nfa("a*?")
     assert_equal(len(star.states), 3)
     assert_equal(star.start, 1)
-    _assert_state(star, 0, NFAStateKind.CHAR, 1, -1)
-    _assert_state(star, 1, NFAStateKind.SPLIT, 2, 0)
+    _assert_state(star, 0, NFAStateKind.char, 1, -1)
+    _assert_state(star, 1, NFAStateKind.split, 2, 0)
     assert_false(star.states[1].greedy)
     assert_true(star.has_lazy)
     var cyc = split_cycle_flags[fast=False](star)
@@ -202,7 +197,7 @@ def test_lazy_star_and_question_prefer_skip_arm() raises:
     var greedy = _nfa("a{0,}")
     assert_equal(len(greedy.states), 3)
     assert_equal(greedy.start, 1)
-    _assert_state(greedy, 1, NFAStateKind.SPLIT, 0, 2)
+    _assert_state(greedy, 1, NFAStateKind.split, 0, 2)
     assert_true(greedy.states[1].greedy)
     assert_false(greedy.has_lazy)
 
@@ -210,8 +205,8 @@ def test_lazy_star_and_question_prefer_skip_arm() raises:
     var q = _nfa("a??")
     assert_equal(len(q.states), 3)
     assert_equal(q.start, 1)
-    _assert_state(q, 0, NFAStateKind.CHAR, 2, -1)
-    _assert_state(q, 1, NFAStateKind.SPLIT, 2, 0)
+    _assert_state(q, 0, NFAStateKind.char, 2, -1)
+    _assert_state(q, 1, NFAStateKind.split, 2, 0)
     assert_false(q.states[1].greedy)
     assert_true(q.has_lazy)
     var qcyc = split_cycle_flags[fast=False](q)
@@ -225,11 +220,11 @@ def test_plus_loops_body_back_to_split() raises:
     var plus = _nfa("(?:ab)+")
     assert_equal(len(plus.states), 4)
     assert_equal(plus.start, 0)
-    _assert_state(plus, 0, NFAStateKind.CHAR, 1, -1)
-    _assert_state(plus, 1, NFAStateKind.CHAR, 2, -1)
-    _assert_state(plus, 2, NFAStateKind.SPLIT, 0, 3)
+    _assert_state(plus, 0, NFAStateKind.char, 1, -1)
+    _assert_state(plus, 1, NFAStateKind.char, 2, -1)
+    _assert_state(plus, 2, NFAStateKind.split, 0, 3)
     assert_true(plus.states[2].greedy)
-    assert_equal(plus.states[3].kind, NFAStateKind.MATCH)
+    assert_equal(plus.states[3].kind, NFAStateKind.match)
     assert_false(plus.has_lazy)
     var cyc = split_cycle_flags[fast=False](plus)
     assert_true(cyc[0])
@@ -241,8 +236,8 @@ def test_plus_loops_body_back_to_split() raises:
     var lazy = _nfa("a+?")
     assert_equal(len(lazy.states), 3)
     assert_equal(lazy.start, 0)
-    _assert_state(lazy, 0, NFAStateKind.CHAR, 1, -1)
-    _assert_state(lazy, 1, NFAStateKind.SPLIT, 2, 0)
+    _assert_state(lazy, 0, NFAStateKind.char, 1, -1)
+    _assert_state(lazy, 1, NFAStateKind.split, 2, 0)
     assert_false(lazy.states[1].greedy)
     assert_true(lazy.has_lazy)
     assert_true(split_cycle_flags[fast=False](lazy)[1])
@@ -253,19 +248,19 @@ def test_counted_repetition_lowering() raises:
     var zero = _nfa("a{0}")
     assert_equal(len(zero.states), 2)
     assert_equal(zero.start, 0)
-    _assert_state(zero, 0, NFAStateKind.SPLIT, 1, -1)
-    assert_equal(zero.states[1].kind, NFAStateKind.MATCH)
+    _assert_state(zero, 0, NFAStateKind.split, 1, -1)
+    assert_equal(zero.states[1].kind, NFAStateKind.match)
 
     # {2,}: two required copies chained, then a star loop on a third.
     var open_ = _nfa("a{2,}")
     assert_equal(len(open_.states), 5)
     assert_equal(open_.start, 0)
-    _assert_state(open_, 0, NFAStateKind.CHAR, 1, -1)
-    _assert_state(open_, 1, NFAStateKind.CHAR, 3, -1)
-    _assert_state(open_, 2, NFAStateKind.CHAR, 3, -1)
-    _assert_state(open_, 3, NFAStateKind.SPLIT, 2, 4)
+    _assert_state(open_, 0, NFAStateKind.char, 1, -1)
+    _assert_state(open_, 1, NFAStateKind.char, 3, -1)
+    _assert_state(open_, 2, NFAStateKind.char, 3, -1)
+    _assert_state(open_, 3, NFAStateKind.split, 2, 4)
     assert_true(open_.states[3].greedy)
-    assert_equal(open_.states[4].kind, NFAStateKind.MATCH)
+    assert_equal(open_.states[4].kind, NFAStateKind.match)
     var cyc = split_cycle_flags[fast=False](open_)
     assert_false(cyc[0])
     assert_false(cyc[1])
@@ -279,12 +274,12 @@ def test_counted_repetition_lowering() raises:
     var nest = _nfa("a{1,3}")
     assert_equal(len(nest.states), 6)
     assert_equal(nest.start, 0)
-    _assert_state(nest, 0, NFAStateKind.CHAR, 2, -1)
-    _assert_state(nest, 2, NFAStateKind.SPLIT, 1, 5)
-    _assert_state(nest, 1, NFAStateKind.CHAR, 4, -1)
-    _assert_state(nest, 4, NFAStateKind.SPLIT, 3, 5)
-    _assert_state(nest, 3, NFAStateKind.CHAR, 5, -1)
-    assert_equal(nest.states[5].kind, NFAStateKind.MATCH)
+    _assert_state(nest, 0, NFAStateKind.char, 2, -1)
+    _assert_state(nest, 2, NFAStateKind.split, 1, 5)
+    _assert_state(nest, 1, NFAStateKind.char, 4, -1)
+    _assert_state(nest, 4, NFAStateKind.split, 3, 5)
+    _assert_state(nest, 3, NFAStateKind.char, 5, -1)
+    assert_equal(nest.states[5].kind, NFAStateKind.match)
     var ncyc = split_cycle_flags[fast=False](nest)
     assert_false(ncyc[2])
     assert_false(ncyc[4])
@@ -293,11 +288,11 @@ def test_counted_repetition_lowering() raises:
     var opt = _nfa("a{0,2}")
     assert_equal(len(opt.states), 5)
     assert_equal(opt.start, 1)
-    _assert_state(opt, 1, NFAStateKind.SPLIT, 0, 4)
-    _assert_state(opt, 0, NFAStateKind.CHAR, 3, -1)
-    _assert_state(opt, 3, NFAStateKind.SPLIT, 2, 4)
-    _assert_state(opt, 2, NFAStateKind.CHAR, 4, -1)
-    assert_equal(opt.states[4].kind, NFAStateKind.MATCH)
+    _assert_state(opt, 1, NFAStateKind.split, 0, 4)
+    _assert_state(opt, 0, NFAStateKind.char, 3, -1)
+    _assert_state(opt, 3, NFAStateKind.split, 2, 4)
+    _assert_state(opt, 2, NFAStateKind.char, 4, -1)
+    assert_equal(opt.states[4].kind, NFAStateKind.match)
 
 
 # --- IGNORECASE --------------------------------------------------------------
@@ -310,7 +305,7 @@ def test_ignorecase_folds_charsets_at_use_site() raises:
     assert_equal(len(lower.charsets), 2)
     assert_equal(_ranges(lower, 0), "[97-122]")
     assert_equal(_ranges(lower, 1), "[97-122][65-90]")
-    assert_equal(lower.states[1].kind, NFAStateKind.CHARSET)
+    assert_equal(lower.states[1].kind, NFAStateKind.charset)
     assert_equal(lower.states[1].charset_index, 1)
 
     var upper = _nfa("(?i)[A-Z]")
@@ -320,15 +315,15 @@ def test_ignorecase_folds_charsets_at_use_site() raises:
     var lit = _nfa("(?i)a")
     assert_equal(len(lit.charsets), 1)
     assert_equal(_ranges(lit, 0), "[97-97][65-65]")
-    assert_equal(lit.states[1].kind, NFAStateKind.CHARSET)
+    assert_equal(lit.states[1].kind, NFAStateKind.charset)
 
     # Scoped flags fold only their subtree: `b` stays a CHAR.
     var scoped = _nfa("(?i:a)b")
     assert_equal(len(scoped.states), 3)
     assert_equal(scoped.start, 0)
-    assert_equal(scoped.states[0].kind, NFAStateKind.CHARSET)
+    assert_equal(scoped.states[0].kind, NFAStateKind.charset)
     assert_equal(_ranges(scoped, 0), "[97-97][65-65]")
-    _assert_state(scoped, 1, NFAStateKind.CHAR, 2, -1)
+    _assert_state(scoped, 1, NFAStateKind.char, 2, -1)
     assert_equal(scoped.states[1].char_value, 98)
 
 
@@ -342,10 +337,10 @@ def test_unicode_literals_lower_to_utf8_byte_chains() raises:
     assert_true(cp.is_unicode)
     assert_equal(len(cp.states), 4)
     assert_equal(len(cp.charsets), 2)
-    _assert_state(cp, 0, NFAStateKind.SPLIT, 2, -1)
-    _assert_state(cp, 2, NFAStateKind.CHARSET, 1, -1)
+    _assert_state(cp, 0, NFAStateKind.split, 2, -1)
+    _assert_state(cp, 2, NFAStateKind.charset, 1, -1)
     assert_equal(cp.states[2].charset_index, 1)
-    _assert_state(cp, 1, NFAStateKind.CHARSET, 3, -1)
+    _assert_state(cp, 1, NFAStateKind.charset, 3, -1)
     assert_equal(cp.states[1].charset_index, 0)
     assert_equal(_ranges(cp, 1), "[196-196]")
     assert_equal(_ranges(cp, 0), "[128-128]")
@@ -359,7 +354,7 @@ def test_unicode_literals_lower_to_utf8_byte_chains() raises:
     # ASCII is its own encoding: still a CHAR state.
     var ascii = _nfa("(?u)a")
     assert_equal(len(ascii.states), 3)
-    _assert_state(ascii, 1, NFAStateKind.CHAR, 2, -1)
+    _assert_state(ascii, 1, NFAStateKind.char, 2, -1)
     assert_equal(ascii.states[1].char_value, 97)
 
 
@@ -382,11 +377,11 @@ def test_unicode_dot_is_one_codepoint() raises:
             "[241-243][244-244]"
         ),
     )
-    _assert_state(dot, 0, NFAStateKind.SPLIT, 22, -1)
-    _assert_state(dot, 22, NFAStateKind.SPLIT, 8, 21)
-    _assert_state(dot, 8, NFAStateKind.CHARSET, 23, -1)
+    _assert_state(dot, 0, NFAStateKind.split, 22, -1)
+    _assert_state(dot, 22, NFAStateKind.split, 8, 21)
+    _assert_state(dot, 8, NFAStateKind.charset, 23, -1)
     assert_equal(dot.states[8].charset_index, 5)
-    assert_equal(dot.states[23].kind, NFAStateKind.MATCH)
+    assert_equal(dot.states[23].kind, NFAStateKind.match)
 
     # DOTALL: the ASCII class takes `\\n` back; same shape otherwise.
     var dotall = _nfa("(?us).")
@@ -400,12 +395,12 @@ def test_unicode_dot_is_one_codepoint() raises:
     var bytes_all = _nfa("(?s).")
     assert_equal(len(bytes_all.states), 3)
     assert_equal(len(bytes_all.charsets), 1)
-    _assert_state(bytes_all, 1, NFAStateKind.CHARSET, 2, -1)
+    _assert_state(bytes_all, 1, NFAStateKind.charset, 2, -1)
     assert_equal(_ranges(bytes_all, 0), "[0-1114111]")
     assert_false(bytes_all.is_unicode)
     var bytes_dot = _nfa(".")
     assert_equal(len(bytes_dot.states), 2)
-    _assert_state(bytes_dot, 0, NFAStateKind.ANY, 1, -1)
+    _assert_state(bytes_dot, 0, NFAStateKind.any, 1, -1)
 
 
 def test_unicode_negated_class_complements_codepoints() raises:
@@ -450,12 +445,12 @@ def test_unicode_empty_class_is_dead_charset() raises:
     var dead = _nfa("(?u)[^\\x00-\\x{10FFFF}]")
     assert_equal(len(dead.states), 3)
     assert_equal(len(dead.charsets), 2)
-    _assert_state(dead, 0, NFAStateKind.SPLIT, 1, -1)
-    _assert_state(dead, 1, NFAStateKind.CHARSET, 2, -1)
+    _assert_state(dead, 0, NFAStateKind.split, 1, -1)
+    _assert_state(dead, 1, NFAStateKind.charset, 2, -1)
     assert_equal(dead.states[1].charset_index, 1)
     assert_equal(_ranges(dead, 1), "[1-0]")
     assert_true(dead.charsets[1].bitmap_valid)
-    assert_equal(dead.states[2].kind, NFAStateKind.MATCH)
+    assert_equal(dead.states[2].kind, NFAStateKind.match)
 
 
 def test_unicode_class_ranges_normalized_into_one_charset() raises:
@@ -467,10 +462,10 @@ def test_unicode_class_ranges_normalized_into_one_charset() raises:
     assert_equal(len(cls.charsets), 2)
     assert_equal(_ranges(cls, 0), "[97-99][65-67][48-51]")
     assert_equal(_ranges(cls, 1), "[48-51][65-67][97-99]")
-    _assert_state(cls, 0, NFAStateKind.SPLIT, 1, -1)
-    _assert_state(cls, 1, NFAStateKind.CHARSET, 2, -1)
+    _assert_state(cls, 0, NFAStateKind.split, 1, -1)
+    _assert_state(cls, 1, NFAStateKind.charset, 2, -1)
     assert_equal(cls.states[1].charset_index, 1)
-    assert_equal(cls.states[2].kind, NFAStateKind.MATCH)
+    assert_equal(cls.states[2].kind, NFAStateKind.match)
 
 
 def test_unicode_trie_merges_equal_continuations() raises:
@@ -485,12 +480,12 @@ def test_unicode_trie_merges_equal_continuations() raises:
     assert_equal(len(t.charsets), 3)
     assert_equal(_ranges(t, 1), "[128-191]")
     assert_equal(_ranges(t, 2), "[194-194][196-196]")
-    _assert_state(t, 0, NFAStateKind.SPLIT, 2, -1)
-    _assert_state(t, 2, NFAStateKind.CHARSET, 1, -1)
+    _assert_state(t, 0, NFAStateKind.split, 2, -1)
+    _assert_state(t, 2, NFAStateKind.charset, 1, -1)
     assert_equal(t.states[2].charset_index, 2)
-    _assert_state(t, 1, NFAStateKind.CHARSET, 3, -1)
+    _assert_state(t, 1, NFAStateKind.charset, 3, -1)
     assert_equal(t.states[1].charset_index, 1)
-    assert_equal(t.states[3].kind, NFAStateKind.MATCH)
+    assert_equal(t.states[3].kind, NFAStateKind.match)
 
 
 def test_unicode_icase_class_folds_before_encoding() raises:
@@ -501,7 +496,7 @@ def test_unicode_icase_class_folds_before_encoding() raises:
     assert_equal(len(cls.charsets), 2)
     assert_equal(_ranges(cls, 0), "[97-99]")
     assert_equal(_ranges(cls, 1), "[65-67][97-99]")
-    _assert_state(cls, 1, NFAStateKind.CHARSET, 2, -1)
+    _assert_state(cls, 1, NFAStateKind.charset, 2, -1)
     assert_equal(cls.states[1].charset_index, 1)
 
 
@@ -512,20 +507,20 @@ def test_lookbehind_state_fields() raises:
     assert_equal(len(pos.states), 6)
     assert_equal(pos.start, 3)
     assert_false(pos.can_use_dfa)
-    _assert_state(pos, 0, NFAStateKind.CHAR, 1, -1)
-    _assert_state(pos, 1, NFAStateKind.CHAR, 2, -1)
-    assert_equal(pos.states[2].kind, NFAStateKind.MATCH)
-    _assert_state(pos, 3, NFAStateKind.LOOKBEHIND, 4, -1)
+    _assert_state(pos, 0, NFAStateKind.char, 1, -1)
+    _assert_state(pos, 1, NFAStateKind.char, 2, -1)
+    assert_equal(pos.states[2].kind, NFAStateKind.match)
+    _assert_state(pos, 3, NFAStateKind.lookbehind, 4, -1)
     assert_equal(pos.states[3].sub_start, 0)
     assert_false(pos.states[3].negated)
     assert_equal(pos.states[3].lookbehind_len, 2)
-    _assert_state(pos, 4, NFAStateKind.CHAR, 5, -1)
-    assert_equal(pos.states[5].kind, NFAStateKind.MATCH)
+    _assert_state(pos, 4, NFAStateKind.char, 5, -1)
+    assert_equal(pos.states[5].kind, NFAStateKind.match)
 
     var neg = _nfa("(?<!a)b")
     assert_equal(len(neg.states), 5)
     assert_equal(neg.start, 2)
-    _assert_state(neg, 2, NFAStateKind.LOOKBEHIND, 3, -1)
+    _assert_state(neg, 2, NFAStateKind.lookbehind, 3, -1)
     assert_equal(neg.states[2].sub_start, 0)
     assert_true(neg.states[2].negated)
     assert_equal(neg.states[2].lookbehind_len, 1)
@@ -548,10 +543,10 @@ def test_lookbehind_fixed_width_by_node_kind() raises:
     # state (5) is width 1, the inner (2) width 1 and negated.
     var nested = _nfa("(?<=(?<!a)b)c")
     assert_equal(len(nested.states), 8)
-    assert_equal(nested.states[5].kind, NFAStateKind.LOOKBEHIND)
+    assert_equal(nested.states[5].kind, NFAStateKind.lookbehind)
     assert_equal(nested.states[5].lookbehind_len, 1)
     assert_equal(nested.states[5].sub_start, 2)
-    assert_equal(nested.states[2].kind, NFAStateKind.LOOKBEHIND)
+    assert_equal(nested.states[2].kind, NFAStateKind.lookbehind)
     assert_equal(nested.states[2].lookbehind_len, 1)
     assert_true(nested.states[2].negated)
 
@@ -593,29 +588,29 @@ def test_backref_state_bakes_icase() raises:
     var plain = _nfa("(a)\\1")
     assert_equal(len(plain.states), 5)
     assert_equal(plain.start, 1)
-    _assert_state(plain, 1, NFAStateKind.SAVE, 0, -1)
+    _assert_state(plain, 1, NFAStateKind.save, 0, -1)
     assert_equal(plain.states[1].save_slot, 0)
-    _assert_state(plain, 0, NFAStateKind.CHAR, 2, -1)
-    _assert_state(plain, 2, NFAStateKind.SAVE, 3, -1)
+    _assert_state(plain, 0, NFAStateKind.char, 2, -1)
+    _assert_state(plain, 2, NFAStateKind.save, 3, -1)
     assert_equal(plain.states[2].save_slot, 1)
-    _assert_state(plain, 3, NFAStateKind.BACKREF, 4, -1)
+    _assert_state(plain, 3, NFAStateKind.backref, 4, -1)
     assert_equal(plain.states[3].backref_group, 1)
     assert_false(plain.states[3].icase)
-    assert_equal(plain.states[4].kind, NFAStateKind.MATCH)
+    assert_equal(plain.states[4].kind, NFAStateKind.match)
     assert_equal(plain.group_count, 1)
     assert_true(_nfa_has_backref(plain))
     # A backref does not clear can_use_dfa; `_dfa_candidate` scans for it.
     assert_true(plain.can_use_dfa)
 
     var icase = _nfa("(?i)(a)\\1")
-    assert_equal(icase.states[4].kind, NFAStateKind.BACKREF)
+    assert_equal(icase.states[4].kind, NFAStateKind.backref)
     assert_true(icase.states[4].icase)
 
     # A backref to its own (still open) group is accepted and wires to
     # the group's closing SAVE.
     var open_ = _nfa("(a\\1)")
     assert_equal(len(open_.states), 5)
-    _assert_state(open_, 1, NFAStateKind.BACKREF, 3, -1)
+    _assert_state(open_, 1, NFAStateKind.backref, 3, -1)
     assert_equal(open_.states[1].backref_group, 1)
     assert_equal(open_.states[3].save_slot, 1)
 

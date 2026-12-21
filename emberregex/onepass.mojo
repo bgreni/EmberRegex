@@ -203,12 +203,12 @@ def _op_loop_has_alternation(nfa: NFA, body: Int, split_idx: Int) -> Bool:
             continue
         seen[s] = True
         ref st = nfa.states[s]
-        if st.kind == NFAStateKind.MATCH:
+        if st.kind == NFAStateKind.match:
             continue
-        if st.kind == NFAStateKind.SPLIT and st.out2 != -1:
+        if st.kind == NFAStateKind.split and st.out2 != -1:
             return True
         stack.append(st.out1)
-        if st.kind == NFAStateKind.SPLIT:
+        if st.kind == NFAStateKind.split:
             stack.append(st.out2)
     return False
 
@@ -239,7 +239,7 @@ def onepass_shape(nfa: NFA, cyclic: List[Bool]) -> Bool:
     var found = False
     for i in range(len(nfa.states)):
         ref st = nfa.states[i]
-        if st.kind != NFAStateKind.SPLIT or st.out2 == -1:
+        if st.kind != NFAStateKind.split or st.out2 == -1:
             continue
         if not cyclic[i]:
             continue
@@ -319,12 +319,12 @@ def build_onepass(nfa: NFA, enabled: Bool) -> OnePass:
     for i in range(n):
         var kind = nfa.states[i].kind
         if (
-            kind == NFAStateKind.LOOKAHEAD
-            or kind == NFAStateKind.LOOKBEHIND
-            or kind == NFAStateKind.BACKREF
+            kind == NFAStateKind.lookahead
+            or kind == NFAStateKind.lookbehind
+            or kind == NFAStateKind.backref
         ):
             return result^
-        if kind == NFAStateKind.ANCHOR:
+        if kind == NFAStateKind.anchor:
             var at = nfa.states[i].anchor_type
             if at == AnchorKind.BOL:
                 has_bol = True
@@ -453,111 +453,109 @@ def build_onepass(nfa: NFA, enabled: Bool) -> OnePass:
             _bs_set(seen, s)
             seen_need[s] = need
             var kind = kinds[s]
-            if kind == NFAStateKind.SPLIT:
-                stk_s.append(out2s[s])
-                stk_sl.append(sl)
-                stk_need.append(need)
-                stk_s.append(out1s[s])
-                stk_sl.append(sl)
-                stk_need.append(need)
-            elif kind == NFAStateKind.SAVE:
-                var slot = save_slots[s]
-                var sl2 = sl
-                if slot >= 0 and slot < ONEPASS_MAX_SLOTS:
-                    sl2 = sl | (UInt64(1) << UInt64(slot))
-                stk_s.append(out1s[s])
-                stk_sl.append(sl2)
-                stk_need.append(need)
-            elif kind == NFAStateKind.ANCHOR:
-                var at = anchors[s]
-                var need2 = need
-                var live = True
-                if at == AnchorKind.BOL:
-                    live = ctx == _CTX_AT0
-                elif at == AnchorKind.BOL_MULTILINE:
-                    live = ctx == _CTX_AT0 or ctx == _CTX_NL
-                elif at == AnchorKind.EOL:
-                    need2 |= Int(OP_NEED_EOL)
-                elif at == AnchorKind.EOL_MULTILINE:
-                    need2 |= Int(OP_NEED_EOL_ML)
-                elif (
-                    at == AnchorKind.WORD_BOUNDARY
-                    or at == AnchorKind.NOT_WORD_BOUNDARY
-                ):
-                    var prev_word = ctx == _CTX_WORD
-                    var if_word = _wb_holds(at, prev_word, True)
-                    var if_nonword = _wb_holds(at, prev_word, False)
-                    if if_word and not if_nonword:
-                        need2 |= Int(OP_NEED_WORD)
-                    elif if_nonword and not if_word:
-                        need2 |= Int(OP_NEED_NONWORD)
-                    elif not if_word and not if_nonword:
-                        live = False
-                else:
-                    live = False
-                # Contradictory conditions are dead paths.
-                if (
-                    need2 & Int(OP_NEED_WORD) != 0
-                    and need2 & (Int(OP_NEED_NONWORD) | Int(OP_NEED_EOL)) != 0
-                ):
-                    live = False
-                if live:
+            match kind:
+                case .split:
+                    stk_s.append(out2s[s])
+                    stk_sl.append(sl)
+                    stk_need.append(need)
                     stk_s.append(out1s[s])
                     stk_sl.append(sl)
-                    stk_need.append(need2)
-            elif kind == NFAStateKind.MATCH:
-                # First visit only (`seen`): the highest-priority path to
-                # MATCH from this state.
-                var eid = _op_intern_eps(eps_sets, sl)
-                if eid < 0:
-                    return result^
-                match_eps[d] = eid
-                match_flags[d] = Int(OP_MATCH) | need
-            elif (
-                kind == NFAStateKind.CHAR
-                or kind == NFAStateKind.CHARSET
-                or kind == NFAStateKind.ANY
-            ):
-                var cm = cls_mask[s]
-                if need & Int(OP_NEED_EOL) != 0:
-                    cm = SIMD[DType.uint64, 4](0)
-                if need & Int(OP_NEED_EOL_ML) != 0:
-                    cm = cm & nl_mask
-                if need & Int(OP_NEED_WORD) != 0:
-                    cm = cm & word_mask
-                if need & Int(OP_NEED_NONWORD) != 0:
-                    cm = cm & ~word_mask
-                if cm.reduce_or() == 0:
-                    continue
-                var eid = _op_intern_eps(eps_sets, sl)
-                if eid < 0:
-                    return result^
-                var target = out1s[s]
-                for c in range(nclasses):
-                    if (cm[c >> 6] >> UInt64(c & 63)) & 1 == 0:
+                    stk_need.append(need)
+                case .save:
+                    var slot = save_slots[s]
+                    var sl2 = sl
+                    if slot >= 0 and slot < ONEPASS_MAX_SLOTS:
+                        sl2 = sl | (UInt64(1) << UInt64(slot))
+                    stk_s.append(out1s[s])
+                    stk_sl.append(sl2)
+                    stk_need.append(need)
+                case .anchor:
+                    var at = anchors[s]
+                    var need2 = need
+                    var live = True
+                    if at == AnchorKind.BOL:
+                        live = ctx == _CTX_AT0
+                    elif at == AnchorKind.BOL_MULTILINE:
+                        live = ctx == _CTX_AT0 or ctx == _CTX_NL
+                    elif at == AnchorKind.EOL:
+                        need2 |= Int(OP_NEED_EOL)
+                    elif at == AnchorKind.EOL_MULTILINE:
+                        need2 |= Int(OP_NEED_EOL_ML)
+                    elif (
+                        at == AnchorKind.WORD_BOUNDARY
+                        or at == AnchorKind.NOT_WORD_BOUNDARY
+                    ):
+                        var prev_word = ctx == _CTX_WORD
+                        var if_word = _wb_holds(at, prev_word, True)
+                        var if_nonword = _wb_holds(at, prev_word, False)
+                        if if_word and not if_nonword:
+                            need2 |= Int(OP_NEED_WORD)
+                        elif if_nonword and not if_word:
+                            need2 |= Int(OP_NEED_NONWORD)
+                        elif not if_word and not if_nonword:
+                            live = False
+                    else:
+                        live = False
+                    # Contradictory conditions are dead paths.
+                    if (
+                        need2 & Int(OP_NEED_WORD) != 0
+                        and need2 & (Int(OP_NEED_NONWORD) | Int(OP_NEED_EOL))
+                        != 0
+                    ):
+                        live = False
+                    if live:
+                        stk_s.append(out1s[s])
+                        stk_sl.append(sl)
+                        stk_need.append(need2)
+                case .match:
+                    # First visit only (`seen`): the highest-priority path to
+                    # MATCH from this state.
+                    var eid = _op_intern_eps(eps_sets, sl)
+                    if eid < 0:
+                        return result^
+                    match_eps[d] = eid
+                    match_flags[d] = Int(OP_MATCH) | need
+                case .char | .charset | .any:
+                    var cm = cls_mask[s]
+                    if need & Int(OP_NEED_EOL) != 0:
+                        cm = SIMD[DType.uint64, 4](0)
+                    if need & Int(OP_NEED_EOL_ML) != 0:
+                        cm = cm & nl_mask
+                    if need & Int(OP_NEED_WORD) != 0:
+                        cm = cm & word_mask
+                    if need & Int(OP_NEED_NONWORD) != 0:
+                        cm = cm & ~word_mask
+                    if cm.reduce_or() == 0:
                         continue
-                    var tctx = _CTX_OTHER
-                    if c == nl_class:
-                        tctx = _CTX_NL
-                    elif class_is_word[c]:
-                        tctx = _CTX_WORD
-                    tctx = _op_norm_ctx(tctx, has_bol, has_bol_ml, has_wb)
-                    var tid = _op_intern_state(
-                        key_to_id, st_nfa, st_ctx, target, tctx
-                    )
-                    if tid < 0:
+                    var eid = _op_intern_eps(eps_sets, sl)
+                    if eid < 0:
                         return result^
-                    var cell = d * nclasses + c
-                    if trans_next[cell] < 0:
-                        trans_next[cell] = tid
-                        trans_eps[cell] = eid
-                    elif trans_next[cell] != tid or trans_eps[cell] != eid:
-                        # A lower-priority thread wants a byte an earlier
-                        # one already consumes: NOT one-pass.
-                        return result^
-            else:
-                # LOOKAHEAD / LOOKBEHIND / BACKREF were rejected above.
-                return result^
+                    var target = out1s[s]
+                    for c in range(nclasses):
+                        if (cm[c >> 6] >> UInt64(c & 63)) & 1 == 0:
+                            continue
+                        var tctx = _CTX_OTHER
+                        if c == nl_class:
+                            tctx = _CTX_NL
+                        elif class_is_word[c]:
+                            tctx = _CTX_WORD
+                        tctx = _op_norm_ctx(tctx, has_bol, has_bol_ml, has_wb)
+                        var tid = _op_intern_state(
+                            key_to_id, st_nfa, st_ctx, target, tctx
+                        )
+                        if tid < 0:
+                            return result^
+                        var cell = d * nclasses + c
+                        if trans_next[cell] < 0:
+                            trans_next[cell] = tid
+                            trans_eps[cell] = eid
+                        elif trans_next[cell] != tid or trans_eps[cell] != eid:
+                            # A lower-priority thread wants a byte an earlier
+                            # one already consumes: NOT one-pass.
+                            return result^
+                case _:
+                    # LOOKAHEAD / LOOKBEHIND / BACKREF were rejected above.
+                    return result^
         d += 1
 
     var num_states = len(st_nfa)

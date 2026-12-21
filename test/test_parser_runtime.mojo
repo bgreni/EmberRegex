@@ -53,7 +53,7 @@ def _bytes(prefix: String, extra: List[UInt8]) -> List[UInt8]:
     return raw^
 
 
-def _kind(ast: AST, idx: Int) -> Int:
+def _kind(ast: AST, idx: Int) -> ASTNodeKind:
     return ast.nodes[idx].kind
 
 
@@ -67,7 +67,7 @@ def _nchildren(ast: AST, idx: Int) -> Int:
 
 def _lit(ast: AST, idx: Int) raises -> Int:
     """Code point of a LITERAL node; fails when the node is not one."""
-    assert_equal(ast.nodes[idx].kind, ASTNodeKind.LITERAL)
+    assert_equal(ast.nodes[idx].kind, ASTNodeKind.literal)
     return Int(ast.nodes[idx].char_value)
 
 
@@ -75,9 +75,9 @@ def _literals(ast: AST, idx: Int, skip: Int = 0) raises -> String:
     """The code points of a lone LITERAL or a CONCAT of LITERALs as a
     string, skipping the first `skip` children of the CONCAT."""
     ref node = ast.nodes[idx]
-    if node.kind == ASTNodeKind.LITERAL:
+    if node.kind == ASTNodeKind.literal:
         return chr(Int(node.char_value))
-    assert_equal(node.kind, ASTNodeKind.CONCAT)
+    assert_equal(node.kind, ASTNodeKind.concat)
     var out = String("")
     for i in range(skip, len(node.children)):
         out += chr(_lit(ast, node.children[i]))
@@ -88,10 +88,10 @@ def _after_flags(ast: AST) raises -> Int:
     """The single construct following a leading bare flag group:
     `(?i)X` is CONCAT[CONCAT[], X]."""
     ref root = ast.nodes[ast.root]
-    assert_equal(root.kind, ASTNodeKind.CONCAT)
+    assert_equal(root.kind, ASTNodeKind.concat)
     assert_equal(len(root.children), 2)
     ref placeholder = ast.nodes[root.children[0]]
-    assert_equal(placeholder.kind, ASTNodeKind.CONCAT)
+    assert_equal(placeholder.kind, ASTNodeKind.concat)
     assert_equal(len(placeholder.children), 0)
     return root.children[1]
 
@@ -100,7 +100,7 @@ def _assert_quant(
     ast: AST, idx: Int, lo: Int, hi: Int, greedy: Bool = True
 ) raises:
     ref node = ast.nodes[idx]
-    assert_equal(node.kind, ASTNodeKind.QUANTIFIER)
+    assert_equal(node.kind, ASTNodeKind.quantifier)
     assert_equal(node.quantifier_min, lo)
     assert_equal(node.quantifier_max, hi)
     assert_equal(node.greedy, greedy)
@@ -109,12 +109,12 @@ def _assert_quant(
 
 def _has(ast: AST, idx: Int, ch: Int) raises -> Bool:
     """Membership of `ch` in the charset of CHAR_CLASS node `idx`."""
-    assert_equal(ast.nodes[idx].kind, ASTNodeKind.CHAR_CLASS)
+    assert_equal(ast.nodes[idx].kind, ASTNodeKind.char_class)
     return ast.charsets[ast.nodes[idx].charset_index].contains(UInt32(ch))
 
 
 def _nranges(ast: AST, idx: Int) raises -> Int:
-    assert_equal(ast.nodes[idx].kind, ASTNodeKind.CHAR_CLASS)
+    assert_equal(ast.nodes[idx].kind, ASTNodeKind.char_class)
     return len(ast.charsets[ast.nodes[idx].charset_index].ranges)
 
 
@@ -188,15 +188,15 @@ def test_parse_quantifier_without_operand() raises:
 
 def test_parse_alternation_dot_and_simple_quantifiers() raises:
     var a = parse("a|bc|")
-    assert_equal(_kind(a, a.root), ASTNodeKind.ALTERNATION)
+    assert_equal(_kind(a, a.root), ASTNodeKind.alternation)
     assert_equal(_nchildren(a, a.root), 3)
     assert_equal(_lit(a, _child(a, a.root, 0)), 97)
     assert_equal(_literals(a, _child(a, a.root, 1)), "bc")
     # An empty alternative is an empty CONCAT.
-    assert_equal(_kind(a, _child(a, a.root, 2)), ASTNodeKind.CONCAT)
+    assert_equal(_kind(a, _child(a, a.root, 2)), ASTNodeKind.concat)
     assert_equal(_nchildren(a, _child(a, a.root, 2)), 0)
     a = parse(".")
-    assert_equal(_kind(a, a.root), ASTNodeKind.DOT)
+    assert_equal(_kind(a, a.root), ASTNodeKind.dot)
     a = parse("a*")
     _assert_quant(a, a.root, 0, -1)
     a = parse("a+?")
@@ -354,7 +354,7 @@ def test_parse_backreferences() raises:
     assert_equal(a.group_count, 12)
     assert_equal(_nchildren(a, a.root), 13)
     var br = _child(a, a.root, 12)
-    assert_equal(_kind(a, br), ASTNodeKind.BACKREFERENCE)
+    assert_equal(_kind(a, br), ASTNodeKind.backreference)
     assert_equal(a.nodes[br].group_index, 12)
     assert_equal(
         _err("(a)\\18"),
@@ -366,7 +366,7 @@ def test_parse_backreferences() raises:
     # \g<N> and \g<name>
     a = parse("(a)\\g<1>")
     br = _child(a, a.root, 1)
-    assert_equal(_kind(a, br), ASTNodeKind.BACKREFERENCE)
+    assert_equal(_kind(a, br), ASTNodeKind.backreference)
     assert_equal(a.nodes[br].group_index, 1)
     a = parse("(?P<first>a)(?P<second>b)\\g<second>\\g<first>")
     assert_equal(a.group_count, 2)
@@ -399,7 +399,7 @@ def test_parse_backreferences() raises:
 def test_parse_anchors() raises:
     def anchor(pattern: String) raises -> Int:
         var a = parse(pattern)
-        assert_equal(_kind(a, a.root), ASTNodeKind.ANCHOR)
+        assert_equal(_kind(a, a.root), ASTNodeKind.anchor)
         return a.nodes[a.root].anchor_type
 
     assert_equal(anchor("^"), AnchorKind.BOL)
@@ -421,7 +421,7 @@ def test_parse_escape_classes() raises:
     # negate the CharSet itself (which is what the NFA builder reads).
     def cls(pattern: String, negated: Bool) raises -> AST:
         var a = parse(pattern)
-        assert_equal(_kind(a, a.root), ASTNodeKind.CHAR_CLASS)
+        assert_equal(_kind(a, a.root), ASTNodeKind.char_class)
         assert_equal(a.charsets[a.nodes[a.root].charset_index].negated, negated)
         return a^
 
@@ -471,7 +471,7 @@ def test_parse_literal_escapes() raises:
 
 def test_parse_unicode_property() raises:
     var a = parse("\\p{Nd}")
-    assert_equal(_kind(a, a.root), ASTNodeKind.CHAR_CLASS)
+    assert_equal(_kind(a, a.root), ASTNodeKind.char_class)
     assert_false(a.charsets[0].negated)
     # ASCII digits, an Arabic-Indic digit (above the bitmap), no letters.
     _assert_class(a, a.root, [48, 57, 0x663], [47, 58, 97, 0x3B1])
@@ -492,13 +492,13 @@ def test_parse_unicode_property() raises:
 
 def test_parse_groups() raises:
     var a = parse("(a)")
-    assert_equal(_kind(a, a.root), ASTNodeKind.GROUP)
+    assert_equal(_kind(a, a.root), ASTNodeKind.group)
     assert_equal(a.nodes[a.root].group_index, 1)
     assert_equal(a.group_count, 1)
     assert_equal(_lit(a, _child(a, a.root, 0)), 97)
     # Non-capturing groups return the inner node directly: no GROUP node.
     a = parse("(?:a)")
-    assert_equal(_kind(a, a.root), ASTNodeKind.LITERAL)
+    assert_equal(_kind(a, a.root), ASTNodeKind.literal)
     assert_equal(len(a.nodes), 1)
     assert_equal(a.group_count, 0)
     # Groups number by opening paren, nested included.
@@ -506,9 +506,9 @@ def test_parse_groups() raises:
     assert_equal(a.group_count, 3)
     assert_equal(a.nodes[a.root].group_index, 1)
     var inner = _child(a, a.root, 0)
-    assert_equal(_kind(a, inner), ASTNodeKind.CONCAT)
+    assert_equal(_kind(a, inner), ASTNodeKind.concat)
     assert_equal(a.nodes[_child(a, inner, 0)].group_index, 2)
-    assert_equal(_kind(a, _child(a, inner, 1)), ASTNodeKind.LITERAL)
+    assert_equal(_kind(a, _child(a, inner, 1)), ASTNodeKind.literal)
     assert_equal(a.nodes[_child(a, inner, 2)].group_index, 3)
     assert_equal(a.group_names["n"], 3)
     assert_equal(len(a.group_names), 1)
@@ -533,16 +533,16 @@ def test_parse_groups() raises:
 
 
 def test_parse_lookaround() raises:
-    def look(pattern: String, kind: Int, negated: Bool) raises:
+    def look(pattern: String, kind: ASTNodeKind, negated: Bool) raises:
         var a = parse(pattern)
         assert_equal(_kind(a, a.root), kind)
         assert_equal(a.nodes[a.root].negated, negated)
         assert_equal(_lit(a, _child(a, a.root, 0)), 97)
 
-    look("(?=a)", ASTNodeKind.LOOKAHEAD, False)
-    look("(?!a)", ASTNodeKind.LOOKAHEAD, True)
-    look("(?<=a)", ASTNodeKind.LOOKBEHIND, False)
-    look("(?<!a)", ASTNodeKind.LOOKBEHIND, True)
+    look("(?=a)", ASTNodeKind.lookahead, False)
+    look("(?!a)", ASTNodeKind.lookahead, True)
+    look("(?<=a)", ASTNodeKind.lookbehind, False)
+    look("(?<!a)", ASTNodeKind.lookbehind, True)
     assert_equal(
         _err("(?<"), "RegexError at position 3: Unexpected end after '(?<'"
     )
@@ -559,7 +559,7 @@ def test_parse_comments() raises:
     # A comment at group position parses to an empty CONCAT node.
     var a = parse("(?#c)ab")
     assert_equal(_nchildren(a, a.root), 3)
-    assert_equal(_kind(a, _child(a, a.root, 0)), ASTNodeKind.CONCAT)
+    assert_equal(_kind(a, _child(a, a.root, 0)), ASTNodeKind.concat)
     assert_equal(_nchildren(a, _child(a, a.root, 0)), 0)
     assert_equal(_literals(a, a.root, skip=1), "ab")
     # Between an atom and its quantifier the comment is quantifier
@@ -612,7 +612,7 @@ def test_parse_scoped_flags() raises:
     assert_equal(a.flags.value, 0)
     assert_equal(_nchildren(a, a.root), 2)
     var s = _child(a, a.root, 0)
-    assert_equal(_kind(a, s), ASTNodeKind.SCOPED_FLAGS)
+    assert_equal(_kind(a, s), ASTNodeKind.scoped_flags)
     assert_equal(a.nodes[s].flags_val, RegexFlags.IGNORECASE)
     assert_equal(a.nodes[s].charset_index, 0)  # repurposed: flags to remove
     assert_equal(_literals(a, _child(a, s, 0)), "ab")
@@ -660,7 +660,7 @@ def test_parse_verbs() raises:
     # (*UTF8) / (*UTF) set UNICODE and leave no node behind.
     var a = parse("(*UTF8)a")
     assert_equal(a.flags.value, RegexFlags.UNICODE)
-    assert_equal(_kind(a, a.root), ASTNodeKind.LITERAL)
+    assert_equal(_kind(a, a.root), ASTNodeKind.literal)
     assert_equal(len(a.nodes), 1)
     assert_equal(parse("(*UTF)a").flags.value, RegexFlags.UNICODE)
     assert_equal(parse("(*UTF8)(*UTF)a").flags.value, RegexFlags.UNICODE)
@@ -797,7 +797,7 @@ def test_parse_class_shorthands() raises:
     # codepoint (so [\D] under (?u) accepts α), added as positive ranges.
     def cls(pattern: String) raises -> AST:
         var a = parse(pattern)
-        assert_equal(_kind(a, a.root), ASTNodeKind.CHAR_CLASS)
+        assert_equal(_kind(a, a.root), ASTNodeKind.char_class)
         assert_false(a.charsets[0].negated)
         return a^
 

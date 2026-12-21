@@ -24,16 +24,16 @@ def extract_literal_prefix(nfa: NFA) -> List[UInt8]:
     var state_idx = nfa.start
     while state_idx >= 0 and state_idx < len(nfa.states):
         var kind = nfa.states[state_idx].kind
-        if kind == NFAStateKind.CHAR:
+        if kind == NFAStateKind.char:
             prefix.append(UInt8(nfa.states[state_idx].char_value))
             state_idx = nfa.states[state_idx].out1
-        elif kind == NFAStateKind.SAVE:
+        elif kind == NFAStateKind.save:
             # Skip capture markers, follow through
             state_idx = nfa.states[state_idx].out1
-        elif kind == NFAStateKind.ANCHOR:
+        elif kind == NFAStateKind.anchor:
             # Skip anchors, follow through
             state_idx = nfa.states[state_idx].out1
-        elif kind == NFAStateKind.SPLIT and nfa.states[state_idx].out2 == -1:
+        elif kind == NFAStateKind.split and nfa.states[state_idx].out2 == -1:
             # No-op SPLIT — single live arm, follow it
             state_idx = nfa.states[state_idx].out1
         else:
@@ -117,13 +117,13 @@ def _filter_prefix_from(nfa: NFA, start: Int, depth: Int, mut fp: FilterPrefix):
     var state_idx = start
     while state_idx >= 0 and state_idx < len(nfa.states):
         var kind = nfa.states[state_idx].kind
-        if kind == NFAStateKind.CHAR:
+        if kind == NFAStateKind.char:
             if nfa.states[state_idx].char_value >= 256:
                 break
             fp.bytes.append(UInt8(nfa.states[state_idx].char_value))
             fp.caseless.append(False)
             state_idx = nfa.states[state_idx].out1
-        elif kind == NFAStateKind.CHARSET:
+        elif kind == NFAStateKind.charset:
             var fb = _charset_filter_byte(
                 nfa, nfa.states[state_idx].charset_index
             )
@@ -132,11 +132,11 @@ def _filter_prefix_from(nfa: NFA, start: Int, depth: Int, mut fp: FilterPrefix):
             fp.bytes.append(UInt8(fb[0]))
             fp.caseless.append(fb[1])
             state_idx = nfa.states[state_idx].out1
-        elif kind == NFAStateKind.SAVE or kind == NFAStateKind.ANCHOR:
+        elif kind == NFAStateKind.save or kind == NFAStateKind.anchor:
             state_idx = nfa.states[state_idx].out1
-        elif kind == NFAStateKind.SPLIT and nfa.states[state_idx].out2 == -1:
+        elif kind == NFAStateKind.split and nfa.states[state_idx].out2 == -1:
             state_idx = nfa.states[state_idx].out1
-        elif kind == NFAStateKind.SPLIT and depth > 0:
+        elif kind == NFAStateKind.split and depth > 0:
             var a = FilterPrefix()
             var b = FilterPrefix()
             _filter_prefix_from(nfa, nfa.states[state_idx].out1, depth - 1, a)
@@ -162,12 +162,13 @@ def is_pure_literal(nfa: NFA) -> Bool:
     var state_idx = nfa.start
     while state_idx >= 0 and state_idx < len(nfa.states):
         var kind = nfa.states[state_idx].kind
-        if kind == NFAStateKind.CHAR:
-            state_idx = nfa.states[state_idx].out1
-        elif kind == NFAStateKind.SAVE:
-            state_idx = nfa.states[state_idx].out1
-        else:
-            return kind == NFAStateKind.MATCH
+        match kind:
+            case .char:
+                state_idx = nfa.states[state_idx].out1
+            case .save:
+                state_idx = nfa.states[state_idx].out1
+            case _:
+                return kind == NFAStateKind.match
     return False
 
 
@@ -215,18 +216,18 @@ def _alt_heads(nfa: NFA) -> List[Int]:
         if s < 0 or s >= num_states:
             return List[Int]()
         var kind = nfa.states[s].kind
-        if kind == NFAStateKind.SPLIT:
+        if kind == NFAStateKind.split:
             if nfa.states[s].out2 == -1:
                 stack.append(nfa.states[s].out1)
             else:
                 stack.append(nfa.states[s].out2)
                 stack.append(nfa.states[s].out1)
-        elif kind == NFAStateKind.SAVE:
+        elif kind == NFAStateKind.save:
             stack.append(nfa.states[s].out1)
-        elif kind == NFAStateKind.CHAR:
+        elif kind == NFAStateKind.char:
             heads.append(s)
         elif (
-            kind == NFAStateKind.CHARSET
+            kind == NFAStateKind.charset
             and _charset_filter_byte(nfa, nfa.states[s].charset_index)[0] >= 0
         ):
             heads.append(s)  # (?i) case pair or single-member charset
@@ -241,9 +242,9 @@ def _chain_byte(nfa: NFA, s: Int) -> Tuple[Int, Int]:
     """Comptime: (byte, fold) of a CHAR / filterable-CHARSET state, or
     (-1, 0)."""
     var kind = nfa.states[s].kind
-    if kind == NFAStateKind.CHAR and nfa.states[s].char_value < 256:
+    if kind == NFAStateKind.char and nfa.states[s].char_value < 256:
         return (Int(nfa.states[s].char_value), 0)
-    if kind == NFAStateKind.CHARSET:
+    if kind == NFAStateKind.charset:
         var fb = _charset_filter_byte(nfa, nfa.states[s].charset_index)
         if fb[0] >= 0:
             return (fb[0], 0x20 if fb[1] else 0)
@@ -280,11 +281,11 @@ def _lit_chain[
             bytes.append(cb[0])
             fold.append(cb[1])
             s = nfa.states[s].out1
-        elif kind == NFAStateKind.SAVE:
+        elif kind == NFAStateKind.save:
             s = nfa.states[s].out1
-        elif kind == NFAStateKind.SPLIT and nfa.states[s].out2 == -1:
+        elif kind == NFAStateKind.split and nfa.states[s].out2 == -1:
             s = nfa.states[s].out1
-        elif lossy and kind == NFAStateKind.SPLIT:
+        elif lossy and kind == NFAStateKind.split:
             var a = nfa.states[s].out1
             var b = nfa.states[s].out2
             var rb = List[Int]()
@@ -314,7 +315,7 @@ def _lit_chain[
             exact = False
             s = a
         else:
-            ended_at_match = kind == NFAStateKind.MATCH
+            ended_at_match = kind == NFAStateKind.match
             break
     return ended_at_match and exact
 
@@ -408,12 +409,12 @@ def _match_unreachable_without_byte(nfa: NFA, byte: Int) -> Bool:
             continue
         var kind = nfa.states[s].kind
         # Block CHAR states matching the candidate byte
-        if kind == NFAStateKind.CHAR and Int(nfa.states[s].char_value) == byte:
+        if kind == NFAStateKind.char and Int(nfa.states[s].char_value) == byte:
             continue
         visited[s] = True
-        if kind == NFAStateKind.MATCH:
+        if kind == NFAStateKind.match:
             return False
-        if kind == NFAStateKind.SPLIT:
+        if kind == NFAStateKind.split:
             stack.append(nfa.states[s].out1)
             stack.append(nfa.states[s].out2)
         else:
@@ -441,7 +442,7 @@ def extract_required_byte(
     var seen = SIMD[DType.uint8, BITMAP_WIDTH](0)
     for i in range(num_states):
         ref st = nfa.states[i]
-        if st.kind == NFAStateKind.CHAR and st.char_value < 256:
+        if st.kind == NFAStateKind.char and st.char_value < 256:
             var ch = Int(st.char_value)
             seen[ch >> 3] = seen[ch >> 3] | (UInt8(1) << UInt8(ch & 7))
     # Test each candidate byte
@@ -472,9 +473,9 @@ def extract_required_literals(nfa: NFA, byte: Int) -> LiteralAlt:
     for i in range(n):
         var kind = nfa.states[i].kind
         var outs: List[Int] = [nfa.states[i].out1]
-        if kind == NFAStateKind.SPLIT:
+        if kind == NFAStateKind.split:
             outs.append(nfa.states[i].out2)
-        elif kind == NFAStateKind.MATCH:
+        elif kind == NFAStateKind.match:
             outs = []
         for o in outs:
             if o >= 0 and o < n:
@@ -482,7 +483,7 @@ def extract_required_literals(nfa: NFA, byte: Int) -> LiteralAlt:
     comptime CAP = 8
     for s in range(n):
         if (
-            nfa.states[s].kind != NFAStateKind.CHAR
+            nfa.states[s].kind != NFAStateKind.char
             or Int(nfa.states[s].char_value) != byte
         ):
             continue
@@ -492,18 +493,18 @@ def extract_required_literals(nfa: NFA, byte: Int) -> LiteralAlt:
         while p != nfa.start and pred[p] >= 0:
             var q = pred[p]
             var qk = nfa.states[q].kind
-            if qk == NFAStateKind.CHAR and nfa.states[q].char_value < 256:
+            if qk == NFAStateKind.char and nfa.states[q].char_value < 256:
                 first = q
-            elif qk != NFAStateKind.SAVE:
+            elif qk != NFAStateKind.save:
                 break
             p = q
         var lit = List[Int]()
         var cur = first
         while len(lit) < CAP and cur >= 0 and cur < n:
             var kind = nfa.states[cur].kind
-            if kind == NFAStateKind.CHAR and nfa.states[cur].char_value < 256:
+            if kind == NFAStateKind.char and nfa.states[cur].char_value < 256:
                 lit.append(Int(nfa.states[cur].char_value))
-            elif kind != NFAStateKind.SAVE:
+            elif kind != NFAStateKind.save:
                 break
             cur = nfa.states[cur].out1
         if len(lit) < 2:
@@ -544,7 +545,7 @@ def _is_full_byte_charset(nfa: NFA, state_idx: Int) -> Bool:
     """True if state_idx is a CHARSET state whose bitmap matches every byte."""
     if state_idx < 0 or state_idx >= len(nfa.states):
         return False
-    if nfa.states[state_idx].kind != NFAStateKind.CHARSET:
+    if nfa.states[state_idx].kind != NFAStateKind.charset:
         return False
     var cs_idx = nfa.states[state_idx].charset_index
     ref cs = nfa.charsets[cs_idx]
@@ -580,25 +581,25 @@ def extract_match_sandwich(nfa: NFA) -> MatchSandwich:
     var consumed_prefix_char = False
     while state_idx >= 0 and state_idx < len(nfa.states):
         var kind = nfa.states[state_idx].kind
-        if kind == NFAStateKind.CHAR:
+        if kind == NFAStateKind.char:
             consumed_prefix_char = True
             state_idx = nfa.states[state_idx].out1
-        elif kind == NFAStateKind.SAVE:
+        elif kind == NFAStateKind.save:
             state_idx = nfa.states[state_idx].out1
-        elif kind == NFAStateKind.ANCHOR:
+        elif kind == NFAStateKind.anchor:
             var at = nfa.states[state_idx].anchor_type
             var is_bol = at == AnchorKind.BOL or at == AnchorKind.BOL_MULTILINE
             if not is_bol or consumed_prefix_char:
                 return info^
             state_idx = nfa.states[state_idx].out1
-        elif kind == NFAStateKind.SPLIT and nfa.states[state_idx].out2 == -1:
+        elif kind == NFAStateKind.split and nfa.states[state_idx].out2 == -1:
             state_idx = nfa.states[state_idx].out1
         else:
             break
 
     if state_idx < 0 or state_idx >= len(nfa.states):
         return info^
-    if nfa.states[state_idx].kind != NFAStateKind.SPLIT:
+    if nfa.states[state_idx].kind != NFAStateKind.split:
         return info^
     if not nfa.states[state_idx].greedy:
         return info^
@@ -622,23 +623,23 @@ def extract_match_sandwich(nfa: NFA) -> MatchSandwich:
     var seen_trailing_eol = False
     while state_idx >= 0 and state_idx < len(nfa.states):
         var kind = nfa.states[state_idx].kind
-        if kind == NFAStateKind.CHAR:
+        if kind == NFAStateKind.char:
             if seen_trailing_eol:
                 return info^
             info.suffix.append(UInt8(nfa.states[state_idx].char_value))
             state_idx = nfa.states[state_idx].out1
-        elif kind == NFAStateKind.SAVE:
+        elif kind == NFAStateKind.save:
             state_idx = nfa.states[state_idx].out1
-        elif kind == NFAStateKind.ANCHOR:
+        elif kind == NFAStateKind.anchor:
             var at = nfa.states[state_idx].anchor_type
             var is_eol = at == AnchorKind.EOL or at == AnchorKind.EOL_MULTILINE
             if not is_eol:
                 return info^
             seen_trailing_eol = True
             state_idx = nfa.states[state_idx].out1
-        elif kind == NFAStateKind.SPLIT and nfa.states[state_idx].out2 == -1:
+        elif kind == NFAStateKind.split and nfa.states[state_idx].out2 == -1:
             state_idx = nfa.states[state_idx].out1
-        elif kind == NFAStateKind.MATCH:
+        elif kind == NFAStateKind.match:
             info.valid = True
             return info^
         else:
@@ -677,14 +678,15 @@ def extract_literal_suffix(nfa: NFA) -> List[UInt8]:
             continue
         reachable[s] = True
         var kind = nfa.states[s].kind
-        if kind == NFAStateKind.MATCH:
-            match_idx = s
-            match_count += 1
-        elif kind == NFAStateKind.SPLIT:
-            stack.append(nfa.states[s].out1)
-            stack.append(nfa.states[s].out2)
-        else:
-            stack.append(nfa.states[s].out1)
+        match kind:
+            case .match:
+                match_idx = s
+                match_count += 1
+            case .split:
+                stack.append(nfa.states[s].out1)
+                stack.append(nfa.states[s].out2)
+            case _:
+                stack.append(nfa.states[s].out1)
     if match_count != 1:
         return suffix^
 
@@ -696,13 +698,13 @@ def extract_literal_suffix(nfa: NFA) -> List[UInt8]:
         if not reachable[s]:
             continue
         var kind = nfa.states[s].kind
-        if kind == NFAStateKind.MATCH:
+        if kind == NFAStateKind.match:
             continue
         var t1 = nfa.states[s].out1
         if t1 >= 0 and t1 < num_states:
             pred_count[t1] += 1
             pred[t1] = s
-        if kind == NFAStateKind.SPLIT:
+        if kind == NFAStateKind.split:
             var t2 = nfa.states[s].out2
             if t2 >= 0 and t2 < num_states:
                 pred_count[t2] += 1
@@ -720,19 +722,16 @@ def extract_literal_suffix(nfa: NFA) -> List[UInt8]:
         visited[cur] = True
         var p = pred[cur]
         var kind = nfa.states[p].kind
-        if kind == NFAStateKind.CHAR:
-            if nfa.states[p].char_value >= 256:
+        match kind:
+            case .char:
+                if nfa.states[p].char_value >= 256:
+                    break
+                rev.append(UInt8(nfa.states[p].char_value))
+                cur = p
+            case .save | .anchor | .split:
+                cur = p
+            case _:
                 break
-            rev.append(UInt8(nfa.states[p].char_value))
-            cur = p
-        elif (
-            kind == NFAStateKind.SAVE
-            or kind == NFAStateKind.ANCHOR
-            or kind == NFAStateKind.SPLIT
-        ):
-            cur = p
-        else:
-            break
     for i in range(len(rev) - 1, -1, -1):
         suffix.append(rev[i])
     return suffix^
@@ -818,10 +817,10 @@ def _arm_reaches(nfa: NFA, arm: Int, target: Int) -> Bool:
             continue
         _inner_set(visited, s)
         var kind = nfa.states[s].kind
-        if kind == NFAStateKind.MATCH:
+        if kind == NFAStateKind.match:
             continue
         stack.append(nfa.states[s].out1)
-        if kind == NFAStateKind.SPLIT:
+        if kind == NFAStateKind.split:
             stack.append(nfa.states[s].out2)
     return False
 
@@ -873,62 +872,52 @@ def _seg_walk(
             return _seg_fail()  # a cycle the SPLIT logic did not explain
         _inner_set(res.spine, s)
         var kind = nfa.states[s].kind
-        if kind == NFAStateKind.MATCH:
-            res.end = s
-            break
-        elif (
-            kind == NFAStateKind.CHAR
-            or kind == NFAStateKind.CHARSET
-            or kind == NFAStateKind.ANY
-        ):
-            res.minb += 1
-            res.maxb += 1
-            s = nfa.states[s].out1
-        elif (
-            kind == NFAStateKind.SAVE
-            or kind == NFAStateKind.ANCHOR
-            or kind == NFAStateKind.LOOKAHEAD
-            or kind == NFAStateKind.LOOKBEHIND
-        ):
-            s = nfa.states[s].out1
-        elif kind == NFAStateKind.BACKREF:
-            unbounded = True
-            s = nfa.states[s].out1
-        elif kind == NFAStateKind.SPLIT:
-            var o1 = nfa.states[s].out1
-            var o2 = nfa.states[s].out2
-            if o2 < 0:
-                s = o1
-            elif o1 < 0:
-                s = o2
-            else:
-                var l1 = False
-                var l2 = False
-                if oncycle[s]:
-                    l1 = _arm_reaches(nfa, o1, s)
-                    l2 = _arm_reaches(nfa, o2, s)
-                if l1 and l2:
-                    # An alternation inside a loop body: neither arm is
-                    # mandatory and there is no single exit to follow.
-                    return _seg_fail()
-                elif l1:
-                    unbounded = True
-                    s = o2
-                elif l2:
-                    unbounded = True
+        match kind:
+            case .match:
+                res.end = s
+                break
+            case .char | .charset | .any:
+                res.minb += 1
+                res.maxb += 1
+                s = nfa.states[s].out1
+            case .save | .anchor | .lookahead | .lookbehind:
+                s = nfa.states[s].out1
+            case .backref:
+                unbounded = True
+                s = nfa.states[s].out1
+            case .split:
+                var o1 = nfa.states[s].out1
+                var o2 = nfa.states[s].out2
+                if o2 < 0:
                     s = o1
+                elif o1 < 0:
+                    s = o2
                 else:
-                    var j = _alt_join(nfa, s, stops, oncycle, depth)
-                    if not j.ok:
+                    var l1 = False
+                    var l2 = False
+                    if oncycle[s]:
+                        l1 = _arm_reaches(nfa, o1, s)
+                        l2 = _arm_reaches(nfa, o2, s)
+                    if l1 and l2:
+                        # An alternation inside a loop body: neither arm is
+                        # mandatory and there is no single exit to follow.
                         return _seg_fail()
-                    res.minb += j.minb
-                    if j.maxb < 0:
+                    elif l1:
                         unbounded = True
+                        s = o2
+                    elif l2:
+                        unbounded = True
+                        s = o1
                     else:
-                        res.maxb += j.maxb
-                    s = j.end
-        else:
-            return _seg_fail()
+                        var j = _alt_join(nfa, s, stops, oncycle, depth)
+                        if not j.ok:
+                            return _seg_fail()
+                        res.minb += j.minb
+                        if j.maxb < 0:
+                            unbounded = True
+                        else:
+                            res.maxb += j.maxb
+                        s = j.end
     if unbounded:
         res.maxb = -1
     return res^
@@ -1026,9 +1015,9 @@ def extract_inner_literal[
         # Literal-extendable states.
         var ext_byte = -1
         var ext_cl = False
-        if kind == NFAStateKind.CHAR and nfa.states[s].char_value < 256:
+        if kind == NFAStateKind.char and nfa.states[s].char_value < 256:
             ext_byte = Int(nfa.states[s].char_value)
-        elif kind == NFAStateKind.CHARSET:
+        elif kind == NFAStateKind.charset:
             var fb = _charset_filter_byte(nfa, nfa.states[s].charset_index)
             ext_byte = fb[0]
             ext_cl = fb[1]
@@ -1043,10 +1032,10 @@ def extract_inner_literal[
             continue
 
         # Zero-width pass-throughs that keep the run open.
-        if kind == NFAStateKind.SAVE or kind == NFAStateKind.ANCHOR:
+        if kind == NFAStateKind.save or kind == NFAStateKind.anchor:
             s = nfa.states[s].out1
             continue
-        if kind == NFAStateKind.SPLIT and (
+        if kind == NFAStateKind.split and (
             nfa.states[s].out1 < 0 or nfa.states[s].out2 < 0
         ):
             var o1 = nfa.states[s].out1
@@ -1066,58 +1055,55 @@ def extract_inner_literal[
             buf_b = List[UInt8]()
             buf_c = List[Bool]()
 
-        if kind == NFAStateKind.MATCH:
-            break
-        elif (
-            kind == NFAStateKind.CHAR
-            or kind == NFAStateKind.CHARSET
-            or kind == NFAStateKind.ANY
-        ):
-            # Consuming but not literal-extendable (multi-member charset,
-            # ANY, CHAR >= 256 — the last can never match a byte, so any
-            # accounting is vacuously sound).
-            cur_min += 1
-            cur_max += 1
-            s = nfa.states[s].out1
-        elif kind == NFAStateKind.LOOKAHEAD or kind == NFAStateKind.LOOKBEHIND:
-            s = nfa.states[s].out1
-        elif kind == NFAStateKind.BACKREF:
-            unbounded = True
-            s = nfa.states[s].out1
-        elif kind == NFAStateKind.SPLIT:
-            var o1 = nfa.states[s].out1
-            var o2 = nfa.states[s].out2
-            var l1 = False
-            var l2 = False
-            if oncycle[s]:
-                l1 = _arm_reaches(nfa, o1, s)
-                l2 = _arm_reaches(nfa, o2, s)
-            if l1 and l2:
-                break  # alternation inside a loop body
-            elif l1:
+        match kind:
+            case .match:
+                break
+            case .char | .charset | .any:
+                # Consuming but not literal-extendable (multi-member charset,
+                # ANY, CHAR >= 256 — the last can never match a byte, so any
+                # accounting is vacuously sound).
+                cur_min += 1
+                cur_max += 1
+                s = nfa.states[s].out1
+            case .lookahead | .lookbehind:
+                s = nfa.states[s].out1
+            case .backref:
                 unbounded = True
-                s = o2
-            elif l2:
-                unbounded = True
-                s = o1
-            else:
-                var j = _alt_join(
-                    nfa,
-                    s,
-                    SIMD[DType.uint8, _INNER_BITS](0),
-                    oncycle,
-                    _INNER_MAX_DEPTH,
-                )
-                if not j.ok:
-                    break
-                cur_min += j.minb
-                if j.maxb < 0:
+                s = nfa.states[s].out1
+            case .split:
+                var o1 = nfa.states[s].out1
+                var o2 = nfa.states[s].out2
+                var l1 = False
+                var l2 = False
+                if oncycle[s]:
+                    l1 = _arm_reaches(nfa, o1, s)
+                    l2 = _arm_reaches(nfa, o2, s)
+                if l1 and l2:
+                    break  # alternation inside a loop body
+                elif l1:
                     unbounded = True
+                    s = o2
+                elif l2:
+                    unbounded = True
+                    s = o1
                 else:
-                    cur_max += j.maxb
-                s = j.end
-        else:
-            break
+                    var j = _alt_join(
+                        nfa,
+                        s,
+                        SIMD[DType.uint8, _INNER_BITS](0),
+                        oncycle,
+                        _INNER_MAX_DEPTH,
+                    )
+                    if not j.ok:
+                        break
+                    cur_min += j.minb
+                    if j.maxb < 0:
+                        unbounded = True
+                    else:
+                        cur_max += j.maxb
+                    s = j.end
+            case _:
+                break
 
     # A bailed walk can leave a run open; its bytes were established from
     # mandatory states, so keep it.
@@ -1176,12 +1162,12 @@ def prefix_nfa(nfa: NFA, lit_state: Int) -> NFA:
     using that occurrence can start (the reverse-inner prefilter)."""
     var p = nfa.copy()
     for i in range(len(p.states)):
-        if p.states[i].kind == NFAStateKind.MATCH:
-            p.states[i].kind = NFAStateKind.SPLIT
+        if p.states[i].kind == NFAStateKind.match:
+            p.states[i].kind = NFAStateKind.split
             p.states[i].out1 = -1
             p.states[i].out2 = -1
     if lit_state >= 0 and lit_state < len(p.states):
-        p.states[lit_state].kind = NFAStateKind.MATCH
+        p.states[lit_state].kind = NFAStateKind.match
         p.states[lit_state].out1 = -1
         p.states[lit_state].out2 = -1
     return p^
@@ -1191,17 +1177,20 @@ def _state_bytes(nfa: NFA, s: Int) -> SIMD[DType.uint8, 32]:
     """The bytes a consuming state accepts, as a 256-bit set."""
     ref st = nfa.states[s]
     var bm = SIMD[DType.uint8, 32](0)
-    if st.kind == NFAStateKind.CHAR:
-        var c = Int(st.char_value)
-        if c < 256:
-            bm[c >> 3] = UInt8(1) << UInt8(c & 7)
-    elif st.kind == NFAStateKind.ANY:
-        bm = SIMD[DType.uint8, 32](0xFF)
-        bm[1] = bm[1] & ~(UInt8(1) << 2)  # not '\n' (10)
-    elif st.kind == NFAStateKind.CHARSET:
-        bm = nfa.charsets[st.charset_index].bitmap
-        if nfa.charsets[st.charset_index].negated:
-            bm = ~bm
+    match st.kind:
+        case .char:
+            var c = Int(st.char_value)
+            if c < 256:
+                bm[c >> 3] = UInt8(1) << UInt8(c & 7)
+        case .any:
+            bm = SIMD[DType.uint8, 32](0xFF)
+            bm[1] = bm[1] & ~(UInt8(1) << 2)  # not '\n' (10)
+        case .charset:
+            bm = nfa.charsets[st.charset_index].bitmap
+            if nfa.charsets[st.charset_index].negated:
+                bm = ~bm
+        case _:
+            pass
     return bm
 
 
@@ -1248,23 +1237,20 @@ def rev_inner_safe(nfa: NFA, lit: InnerLiteral) -> Bool:
             continue
         seen[s] = True
         var k = nfa.states[s].kind
-        if k == NFAStateKind.SPLIT:
-            stack.append(nfa.states[s].out1)
-            stack.append(nfa.states[s].out2)
-        elif k == NFAStateKind.SAVE or k == NFAStateKind.ANCHOR:
-            stack.append(nfa.states[s].out1)
-        elif k == NFAStateKind.MATCH:
-            continue
-        elif (
-            k == NFAStateKind.CHAR
-            or k == NFAStateKind.CHARSET
-            or k == NFAStateKind.ANY
-        ):
-            consuming.append(s)
-            consumed |= _state_bytes(nfa, s)
-            stack.append(nfa.states[s].out1)
-        else:
-            return False  # lookaround / backreference
+        match k:
+            case .split:
+                stack.append(nfa.states[s].out1)
+                stack.append(nfa.states[s].out2)
+            case .save | .anchor:
+                stack.append(nfa.states[s].out1)
+            case .match:
+                continue
+            case .char | .charset | .any:
+                consuming.append(s)
+                consumed |= _state_bytes(nfa, s)
+                stack.append(nfa.states[s].out1)
+            case _:
+                return False  # lookaround / backreference
     if (litset & ~consumed).reduce_or() != 0:
         return True
 
@@ -1279,13 +1265,13 @@ def rev_inner_safe(nfa: NFA, lit: InnerLiteral) -> Bool:
                 continue
             var k = nfa.states[s].kind
             var hit = False
-            if k == NFAStateKind.SPLIT:
+            if k == NFAStateKind.split:
                 var o1 = nfa.states[s].out1
                 var o2 = nfa.states[s].out2
                 hit = (o1 >= 0 and o1 < n and into[o1]) or (
                     o2 >= 0 and o2 < n and into[o2]
                 )
-            elif k == NFAStateKind.SAVE or k == NFAStateKind.ANCHOR:
+            elif k == NFAStateKind.save or k == NFAStateKind.anchor:
                 var o = nfa.states[s].out1
                 hit = o >= 0 and o < n and into[o]
             if hit:
@@ -1307,17 +1293,16 @@ def rev_inner_safe(nfa: NFA, lit: InnerLiteral) -> Bool:
             continue
         seen2[s] = True
         var k = nfa.states[s].kind
-        if k == NFAStateKind.SPLIT:
-            stack2.append(nfa.states[s].out1)
-            stack2.append(nfa.states[s].out2)
-        elif k == NFAStateKind.SAVE or k == NFAStateKind.ANCHOR:
-            stack2.append(nfa.states[s].out1)
-        elif (
-            k == NFAStateKind.CHAR
-            or k == NFAStateKind.CHARSET
-            or k == NFAStateKind.ANY
-        ):
-            first[s] = True
+        match k:
+            case .split:
+                stack2.append(nfa.states[s].out1)
+                stack2.append(nfa.states[s].out2)
+            case .save | .anchor:
+                stack2.append(nfa.states[s].out1)
+            case .char | .charset | .any:
+                first[s] = True
+            case _:
+                pass
     return _separator_ok(nfa, consuming, first, litset, lead_in=False)
 
 
@@ -1613,47 +1598,48 @@ def extract_first_byte_bitmap(nfa: NFA) -> SIMD[DType.uint8, BITMAP_WIDTH]:
         visited[s] = True
 
         var kind = nfa.states[s].kind
-        if kind == NFAStateKind.SPLIT:
-            stack.append(nfa.states[s].out1)
-            stack.append(nfa.states[s].out2)
-            stack_top = len(stack)
-        elif kind == NFAStateKind.SAVE:
-            stack.append(nfa.states[s].out1)
-            stack_top = len(stack)
-        elif kind == NFAStateKind.ANCHOR:
-            stack.append(nfa.states[s].out1)
-            stack_top = len(stack)
-        elif kind == NFAStateKind.LOOKAHEAD or kind == NFAStateKind.LOOKBEHIND:
-            stack.append(nfa.states[s].out1)
-            stack_top = len(stack)
-        elif kind == NFAStateKind.CHAR:
-            var ch = Int(nfa.states[s].char_value)
-            if ch < 256:
-                var byte_idx = ch >> 3
-                var bit_idx = ch & 7
-                bitmap[byte_idx] = bitmap[byte_idx] | (
-                    UInt8(1) << UInt8(bit_idx)
-                )
-        elif kind == NFAStateKind.CHARSET:
-            var cs_idx = nfa.states[s].charset_index
-            # Use the pre-built bitmap field — it is a SIMD value that
-            # survives comptime evaluation correctly, whereas the ranges
-            # List is not reliably accessible at comptime.
-            var cs_bitmap = nfa.charsets[cs_idx].bitmap
-            if nfa.charsets[cs_idx].negated:
-                cs_bitmap = ~cs_bitmap
-            bitmap = bitmap | cs_bitmap
-        elif kind == NFAStateKind.ANY:
-            # ANY matches everything except \n — almost all bytes
-            return SIMD[DType.uint8, BITMAP_WIDTH](0xFF)
-        elif kind == NFAStateKind.BACKREF:
-            # A backreference can match empty (empty or unset group), in
-            # which case the continuation supplies the first byte. Be
-            # conservative: allow any first byte.
-            return SIMD[DType.uint8, BITMAP_WIDTH](0xFF)
-        elif kind == NFAStateKind.MATCH:
-            # Empty pattern — can match at any position
-            return SIMD[DType.uint8, BITMAP_WIDTH](0xFF)
+        match kind:
+            case .split:
+                stack.append(nfa.states[s].out1)
+                stack.append(nfa.states[s].out2)
+                stack_top = len(stack)
+            case .save:
+                stack.append(nfa.states[s].out1)
+                stack_top = len(stack)
+            case .anchor:
+                stack.append(nfa.states[s].out1)
+                stack_top = len(stack)
+            case .lookahead | .lookbehind:
+                stack.append(nfa.states[s].out1)
+                stack_top = len(stack)
+            case .char:
+                var ch = Int(nfa.states[s].char_value)
+                if ch < 256:
+                    var byte_idx = ch >> 3
+                    var bit_idx = ch & 7
+                    bitmap[byte_idx] = bitmap[byte_idx] | (
+                        UInt8(1) << UInt8(bit_idx)
+                    )
+            case .charset:
+                var cs_idx = nfa.states[s].charset_index
+                # Use the pre-built bitmap field — it is a SIMD value that
+                # survives comptime evaluation correctly, whereas the ranges
+                # List is not reliably accessible at comptime.
+                var cs_bitmap = nfa.charsets[cs_idx].bitmap
+                if nfa.charsets[cs_idx].negated:
+                    cs_bitmap = ~cs_bitmap
+                bitmap = bitmap | cs_bitmap
+            case .any:
+                # ANY matches everything except \n — almost all bytes
+                return SIMD[DType.uint8, BITMAP_WIDTH](0xFF)
+            case .backref:
+                # A backreference can match empty (empty or unset group), in
+                # which case the continuation supplies the first byte. Be
+                # conservative: allow any first byte.
+                return SIMD[DType.uint8, BITMAP_WIDTH](0xFF)
+            case .match:
+                # Empty pattern — can match at any position
+                return SIMD[DType.uint8, BITMAP_WIDTH](0xFF)
 
     return bitmap
 
@@ -1736,32 +1722,35 @@ def first_byte_bitmap_of(nfa: NFA, state_idx: Int) -> FirstByteSet:
         visited[s] = True
 
         var kind = nfa.states[s].kind
-        if kind == NFAStateKind.SPLIT:
-            stack.append(nfa.states[s].out1)
-            # out2 == -1 marks a no-op SPLIT (single live arm).
-            if nfa.states[s].out2 >= 0:
-                stack.append(nfa.states[s].out2)
-        elif kind == NFAStateKind.SAVE or kind == NFAStateKind.ANCHOR:
-            stack.append(nfa.states[s].out1)
-        elif kind == NFAStateKind.CHAR:
-            var ch = Int(nfa.states[s].char_value)
-            if ch >= 256:
-                # Not nameable in a byte bitmap — stay conservative.
-                bitmap = SIMD[DType.uint8, BITMAP_WIDTH](0xFF)
-            else:
-                bitmap[ch >> 3] = bitmap[ch >> 3] | (UInt8(1) << UInt8(ch & 7))
-        elif kind == NFAStateKind.CHARSET:
-            var cs_idx = nfa.states[s].charset_index
-            var cs_bitmap = nfa.charsets[cs_idx].bitmap
-            if nfa.charsets[cs_idx].negated:
-                cs_bitmap = ~cs_bitmap
-            bitmap = bitmap | cs_bitmap
-        elif kind == NFAStateKind.ANY:
-            bitmap = bitmap | _any_byte_bitmap()
-        else:
-            # MATCH / LOOKAHEAD / LOOKBEHIND / BACKREF (and any kind added
-            # later): reachable without consuming a nameable byte.
-            return _unknown_first_bytes()
+        match kind:
+            case .split:
+                stack.append(nfa.states[s].out1)
+                # out2 == -1 marks a no-op SPLIT (single live arm).
+                if nfa.states[s].out2 >= 0:
+                    stack.append(nfa.states[s].out2)
+            case .save | .anchor:
+                stack.append(nfa.states[s].out1)
+            case .char:
+                var ch = Int(nfa.states[s].char_value)
+                if ch >= 256:
+                    # Not nameable in a byte bitmap — stay conservative.
+                    bitmap = SIMD[DType.uint8, BITMAP_WIDTH](0xFF)
+                else:
+                    bitmap[ch >> 3] = bitmap[ch >> 3] | (
+                        UInt8(1) << UInt8(ch & 7)
+                    )
+            case .charset:
+                var cs_idx = nfa.states[s].charset_index
+                var cs_bitmap = nfa.charsets[cs_idx].bitmap
+                if nfa.charsets[cs_idx].negated:
+                    cs_bitmap = ~cs_bitmap
+                bitmap = bitmap | cs_bitmap
+            case .any:
+                bitmap = bitmap | _any_byte_bitmap()
+            case _:
+                # MATCH / LOOKAHEAD / LOOKBEHIND / BACKREF (and any kind added
+                # later): reachable without consuming a nameable byte.
+                return _unknown_first_bytes()
 
     return FirstByteSet(bitmap, False)
 
@@ -1778,20 +1767,23 @@ def loop_body_bitmap(
     if state_idx < 0 or state_idx >= len(nfa.states):
         return SIMD[DType.uint8, BITMAP_WIDTH](0)
     var kind = nfa.states[state_idx].kind
-    if kind == NFAStateKind.CHAR:
-        var ch = Int(nfa.states[state_idx].char_value)
-        if ch >= 256:
-            # Cannot equal any input byte; matches nothing.
-            return SIMD[DType.uint8, BITMAP_WIDTH](0)
-        var m = SIMD[DType.uint8, BITMAP_WIDTH](0)
-        m[ch >> 3] = UInt8(1) << UInt8(ch & 7)
-        return m
-    elif kind == NFAStateKind.CHARSET:
-        var cs_idx = nfa.states[state_idx].charset_index
-        var cs_bitmap = nfa.charsets[cs_idx].bitmap
-        if nfa.charsets[cs_idx].negated:
-            return ~cs_bitmap
-        return cs_bitmap
-    elif kind == NFAStateKind.ANY:
-        return _any_byte_bitmap()
+    match kind:
+        case .char:
+            var ch = Int(nfa.states[state_idx].char_value)
+            if ch >= 256:
+                # Cannot equal any input byte; matches nothing.
+                return SIMD[DType.uint8, BITMAP_WIDTH](0)
+            var m = SIMD[DType.uint8, BITMAP_WIDTH](0)
+            m[ch >> 3] = UInt8(1) << UInt8(ch & 7)
+            return m
+        case .charset:
+            var cs_idx = nfa.states[state_idx].charset_index
+            var cs_bitmap = nfa.charsets[cs_idx].bitmap
+            if nfa.charsets[cs_idx].negated:
+                return ~cs_bitmap
+            return cs_bitmap
+        case .any:
+            return _any_byte_bitmap()
+        case _:
+            pass
     return SIMD[DType.uint8, BITMAP_WIDTH](0)

@@ -97,6 +97,9 @@ A counted repetition (`x{n,m}`) whose body is a single ANY/CHAR/CHARSET gets the
 - After transferring a field with `^` in a `mut self` method, reinitialize the field before the method returns or the struct will be partially uninitialized.
 - Structs need the explicit `Movable` trait to use the `^` transfer operator.
 - **Never use `String[byte=a:b]` slicing** — it has poor performance. Always fetch a byte span first with `input.as_bytes()` and slice that. To construct a String from a span use `string_of(span[a:b])` (`result.mojo`: `String(StringSpan(unsafe_from_utf8=...))`), and to append a span to a String use `out += StringSpan(unsafe_from_utf8=span[a:b])` — no temporary String. On Mojo 1.3.0 `String(unsafe_from_utf8=span)` itself measured 1.5-1.8x slower than the `StringSpan` spelling (they were equal on 1.1.0), which cost `findall`/`split`/`replace` 15-45% until they stopped using it.
+- **State and node kinds are enums; dispatch on them with `match`.** `NFAStateKind` (nfa.mojo) and `ASTNodeKind` (ast.mojo) are Mojo 1.3 `enum`s, and a chain whose every arm tests the kind is a `match` (or `comptime match`). Leave exhaustive matches without a `case _`: the compiler then warns when a new kind is not handled, and it warns about an unreachable `case _` too. `match` evaluates its subject once — `match nfa.states[i].kind:` is one List read where an `if`/`elif` chain on the same expression re-reads it per arm. Measured in the comptime interpreter: a `match` arm or an `Int` compare is ~free, a derived enum `==`/`!=` is ~3-4 us (a hand-written `__eq__` through `code()` is no faster), so prefer `match` or `kind.is_consuming()` in per-state loops; either way it is noise beside a List element read (35-70 us). At runtime the two spellings compile to the same jump table. SIMD-lane passes take `kind.code()`. The accept kind is declared ``case `match` `` and used as plain `.match`.
+- **`AnchorKind` is still a struct of `Int` constants**: anchors are bit indices in masks (`1 << AnchorKind.EOL`) and `-1` means "no anchor" in `anchor_type` / `start_anchor`.
+- **Engines give up with a typed error**: `raise EngineGaveUp.sbt_budget` under a `raises EngineGaveUp` signature (fallback.mojo), never a string `Error`. A `try` that mixes it with `Error`-raising calls unifies to `Error`; use `except EngineGaveUp as e:` first when the case matters.
 - **Use `elif`/`else` with `comptime if` for exclusive branches** — when a `comptime if` is followed by another `comptime if` testing a mutually exclusive condition (e.g. `comptime if X:` … `comptime if not X:`), use `elif` or `else` instead. The successive branches are still evaluated at compile time. Only use separate `comptime if` blocks when the conditions are truly independent.
 
 
@@ -259,7 +262,11 @@ loops at 35-70 us per element op, spread over every lane. Rules:
   find them with `tools/comptime_pattern_probe.py` before splitting a file.
 - **Measure before and after** with `tools/comptime_pattern_probe.py` /
   `tools/comptime_regex_stages.py` against a precompiled package, solo and
-  cold; load on this machine moves single runs by 10-15 %.
+  cold; load on this machine moves single runs by 10-15 %. Mojo 1.3 can
+  also attribute interpreter time itself: `mojo build --elaboration-stats
+  --timing-json --timing-file out.json` (hidden flags; needs a cold
+  `MODULAR_CACHE_DIR`) lists CPU seconds per comptime callee and per
+  call site, with cache hits.
 
 ## Investigating code behaviour
 

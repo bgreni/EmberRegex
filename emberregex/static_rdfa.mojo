@@ -134,7 +134,7 @@ struct RDFA(Copyable, Movable):
 
 
 def _rev_bol_reaches_start(
-    kinds: List[Int],
+    kinds: List[NFAStateKind],
     anchors: List[Int],
     pred_data: List[Int],
     pred_off: List[Int],
@@ -157,7 +157,7 @@ def _rev_bol_reaches_start(
         while w != 0:
             var s = 64 * l + Int(count_trailing_zeros(w))
             w &= w - 1
-            if kinds.unsafe_get(s) != NFAStateKind.ANCHOR:
+            if kinds.unsafe_get(s) != NFAStateKind.anchor:
                 continue
             var at = anchors.unsafe_get(s)
             var holds: Bool
@@ -180,9 +180,9 @@ def _rev_bol_reaches_start(
         for k in range(pred_len.unsafe_get(s)):
             var p = pred_data.unsafe_get(off + k)
             var pk = kinds.unsafe_get(p)
-            if pk == NFAStateKind.SPLIT or pk == NFAStateKind.SAVE:
+            if pk == NFAStateKind.split or pk == NFAStateKind.save:
                 stack.append(p)
-            elif pk == NFAStateKind.ANCHOR:
+            elif pk == NFAStateKind.anchor:
                 var at2 = anchors.unsafe_get(p)
                 var h2: Bool
                 if at_zero:
@@ -197,7 +197,7 @@ def _rev_bol_reaches_start(
 
 
 def _rev_wb_resolve(
-    kinds: List[Int],
+    kinds: List[NFAStateKind],
     anchors: List[Int],
     pred_data: List[Int],
     pred_off: List[Int],
@@ -311,7 +311,7 @@ def build_reverse_dfa(nfa: NFA, enabled: Bool) -> RDFA:
 
     var match_states = List[Int]()
     for s in range(n):
-        if kinds.unsafe_get(s) == NFAStateKind.MATCH:
+        if kinds.unsafe_get(s) == NFAStateKind.match:
             match_states.append(s)
     if len(match_states) == 0:
         return result^
@@ -324,7 +324,7 @@ def build_reverse_dfa(nfa: NFA, enabled: Bool) -> RDFA:
     var bol_bits = _StateBits(0)
     var bol_ml_bits = _StateBits(0)
     for s in range(n):
-        if kinds.unsafe_get(s) != NFAStateKind.ANCHOR:
+        if kinds.unsafe_get(s) != NFAStateKind.anchor:
             continue
         var at = anchors.unsafe_get(s)
         if at == AnchorKind.BOL or at == AnchorKind.BOL_MULTILINE:
@@ -550,10 +550,10 @@ def build_reverse_dfa(nfa: NFA, enabled: Bool) -> RDFA:
     var flags = List[Int]()
     var st_kind = nfa.states[st].kind
     var st_at = nfa.states[st].anchor_type
-    var st_is_bol = st_kind == NFAStateKind.ANCHOR and (
+    var st_is_bol = st_kind == NFAStateKind.anchor and (
         st_at == AnchorKind.BOL or st_at == AnchorKind.BOL_MULTILINE
     )
-    var st_is_wb = st_kind == NFAStateKind.ANCHOR and (
+    var st_is_wb = st_kind == NFAStateKind.anchor and (
         st_at == AnchorKind.WORD_BOUNDARY
         or st_at == AnchorKind.NOT_WORD_BOUNDARY
     )

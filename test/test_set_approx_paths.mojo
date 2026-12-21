@@ -73,7 +73,7 @@ def fuzzy_reports(
     return out^
 
 
-def count_kind(nfa: NFA, kind: Int) -> Int:
+def count_kind(nfa: NFA, kind: NFAStateKind) -> Int:
     var n = 0
     for i in range(len(nfa.states)):
         if nfa.states[i].kind == kind:
@@ -103,12 +103,12 @@ def test_layered_state_counts() raises:
 
     var e1 = approx_nfa(base, 1, False)
     assert_equal(len(e1.states), 3 * 2 + 2 * 6 + 2)
-    assert_equal(count_kind(e1, NFAStateKind.MATCH), 2)
+    assert_equal(count_kind(e1, NFAStateKind.match), 2)
     # 2 substitutions + 2 insertions + the MATCH insertion all consume
     # through the shared all-bytes class, which is the one charset added
     # to the (empty) base pool.
     assert_equal(len(e1.charsets), 1)
-    assert_equal(count_kind(e1, NFAStateKind.CHARSET), 5)
+    assert_equal(count_kind(e1, NFAStateKind.charset), 5)
     assert_true(e1.charsets[0].contains(0))
     assert_true(e1.charsets[0].contains(10))
     assert_true(e1.charsets[0].contains(255))
@@ -116,15 +116,15 @@ def test_layered_state_counts() raises:
     # consuming state in layer 0.
     var dangling = 0
     for i in range(len(e1.states)):
-        if e1.states[i].kind == NFAStateKind.SPLIT and e1.states[i].out2 == -1:
+        if e1.states[i].kind == NFAStateKind.split and e1.states[i].out2 == -1:
             dangling += 1
     assert_equal(dangling, 2)
     # The start is layer 0's chain head: SPLIT(body of `a`, alternatives).
     ref head = e1.states[e1.start]
-    assert_equal(head.kind, NFAStateKind.SPLIT)
-    assert_equal(e1.states[head.out1].kind, NFAStateKind.CHAR)
+    assert_equal(head.kind, NFAStateKind.split)
+    assert_equal(e1.states[head.out1].kind, NFAStateKind.char)
     assert_equal(Int(e1.states[head.out1].char_value), ord("a"))
-    assert_equal(e1.states[head.out2].kind, NFAStateKind.SPLIT)
+    assert_equal(e1.states[head.out2].kind, NFAStateKind.split)
     assert_equal(e1.group_count, 0)
     assert_true(e1.can_use_dfa)
     assert_false(e1.has_lazy)
@@ -133,12 +133,12 @@ def test_layered_state_counts() raises:
     # and MATCH gets no chain at all.
     var h1 = approx_nfa(base, 1, True)
     assert_equal(len(h1.states), 3 * 2 + 2 * 2)
-    assert_equal(count_kind(h1, NFAStateKind.CHARSET), 2)
+    assert_equal(count_kind(h1, NFAStateKind.charset), 2)
 
     # Two layers below the last, each with the full chain set.
     var e2 = approx_nfa(base, 2, False)
     assert_equal(len(e2.states), 3 * 3 + 2 * (2 * 6 + 2))
-    assert_equal(count_kind(e2, NFAStateKind.MATCH), 3)
+    assert_equal(count_kind(e2, NFAStateKind.match), 3)
 
 
 def test_edit_edges_land_on_the_next_layer_chain_heads() raises:
@@ -152,15 +152,15 @@ def test_edit_edges_land_on_the_next_layer_chain_heads() raises:
 
     # Layer 0, `a`: SPLIT(CHAR a, SPLIT(sub, SPLIT(ins, del))).
     ref head_a0 = e2.states[e2.start]
-    assert_equal(e2.states[head_a0.out1].kind, NFAStateKind.CHAR)
+    assert_equal(e2.states[head_a0.out1].kind, NFAStateKind.char)
     ref c1 = e2.states[head_a0.out2]
     var sub_a0 = c1.out1
     ref c2 = e2.states[c1.out2]
     var ins_a0 = c2.out1
     var del_a0 = c2.out2
-    assert_equal(e2.states[sub_a0].kind, NFAStateKind.CHARSET)
-    assert_equal(e2.states[ins_a0].kind, NFAStateKind.CHARSET)
-    assert_equal(e2.states[del_a0].kind, NFAStateKind.SPLIT)
+    assert_equal(e2.states[sub_a0].kind, NFAStateKind.charset)
+    assert_equal(e2.states[ins_a0].kind, NFAStateKind.charset)
+    assert_equal(e2.states[del_a0].kind, NFAStateKind.split)
     assert_equal(e2.states[del_a0].out2, -1)
 
     # substitute and delete both land on layer 1's head for `b`: a SPLIT
@@ -168,17 +168,17 @@ def test_edit_edges_land_on_the_next_layer_chain_heads() raises:
     # successor is layer 0's head for `b`, wired the same way.
     var head_b1 = e2.states[sub_a0].out1
     assert_equal(e2.states[del_a0].out1, head_b1)
-    assert_equal(e2.states[head_b1].kind, NFAStateKind.SPLIT)
+    assert_equal(e2.states[head_b1].kind, NFAStateKind.split)
     var body_b1 = e2.states[head_b1].out1
-    assert_equal(e2.states[body_b1].kind, NFAStateKind.CHAR)
+    assert_equal(e2.states[body_b1].kind, NFAStateKind.char)
     assert_equal(Int(e2.states[body_b1].char_value), ord("b"))
-    assert_equal(e2.states[e2.states[head_b1].out2].kind, NFAStateKind.SPLIT)
+    assert_equal(e2.states[e2.states[head_b1].out2].kind, NFAStateKind.split)
     var head_b0 = e2.states[head_a0.out1].out1
-    assert_equal(e2.states[head_b0].kind, NFAStateKind.SPLIT)
+    assert_equal(e2.states[head_b0].kind, NFAStateKind.split)
     assert_true(head_b0 != head_b1, "layers keep separate heads")
     # insert stays at `a`, one layer down: layer 1's head for `a`.
     var head_a1 = e2.states[ins_a0].out1
-    assert_equal(e2.states[head_a1].kind, NFAStateKind.SPLIT)
+    assert_equal(e2.states[head_a1].kind, NFAStateKind.split)
     assert_equal(Int(e2.states[e2.states[head_a1].out1].char_value), ord("a"))
 
     # Layer 1's `b` chain spends the last edit, so its edges land on
@@ -187,13 +187,13 @@ def test_edit_edges_land_on_the_next_layer_chain_heads() raises:
     # del_a0 -> head_b1 -> del_b1 -> MATCH.
     ref cb1 = e2.states[e2.states[head_b1].out2]
     var sub_b1 = cb1.out1
-    assert_equal(e2.states[e2.states[sub_b1].out1].kind, NFAStateKind.MATCH)
+    assert_equal(e2.states[e2.states[sub_b1].out1].kind, NFAStateKind.match)
     ref cb2 = e2.states[cb1.out2]
     var ins_b1 = cb2.out1
     var del_b1 = cb2.out2
-    assert_equal(e2.states[e2.states[ins_b1].out1].kind, NFAStateKind.CHAR)
-    assert_equal(e2.states[del_b1].kind, NFAStateKind.SPLIT)
-    assert_equal(e2.states[e2.states[del_b1].out1].kind, NFAStateKind.MATCH)
+    assert_equal(e2.states[e2.states[ins_b1].out1].kind, NFAStateKind.char)
+    assert_equal(e2.states[del_b1].kind, NFAStateKind.split)
+    assert_equal(e2.states[e2.states[del_b1].out1].kind, NFAStateKind.match)
 
 
 def test_zero_or_negative_distance_is_empty() raises:
@@ -439,7 +439,7 @@ def test_splice_remaps_every_index() raises:
             d.charset_index,
             s.charset_index + cs_off if s.charset_index >= 0 else -1,
         )
-        if s.out2 == -1 and s.kind == NFAStateKind.SPLIT:
+        if s.out2 == -1 and s.kind == NFAStateKind.split:
             saw_dangling = True
         if s.charset_index >= 0:
             saw_charset = True

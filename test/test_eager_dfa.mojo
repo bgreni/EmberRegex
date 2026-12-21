@@ -700,7 +700,7 @@ def _wb_closure(
     ref anchors = flat.anchors
     var a = -1
     for s in range(len(kinds)):
-        if kinds[s] == NFAStateKind.ANCHOR and (
+        if kinds[s] == NFAStateKind.anchor and (
             anchors[s] == AnchorKind.WORD_BOUNDARY
             or anchors[s] == AnchorKind.NOT_WORD_BOUNDARY
         ):
@@ -750,10 +750,10 @@ def test_flat_closure_saves_and_out_of_range_seed_at_runtime() raises:
     ref out2s = flat.out2s
     ref anchors = flat.anchors
     var start = nfa.start
-    assert_equal(kinds[start], NFAStateKind.SAVE)
+    assert_equal(kinds[start], NFAStateKind.save)
     var bits = _flat_closure(kinds, out1s, out2s, anchors, start, True, True)
     assert_true(_bs_has(bits, out1s[start]))
-    assert_equal(kinds[out1s[start]], NFAStateKind.CHAR)
+    assert_equal(kinds[out1s[start]], NFAStateKind.char)
     var none = _flat_closure(
         kinds, out1s, out2s, anchors, len(kinds), True, True
     )

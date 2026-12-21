@@ -65,9 +65,9 @@ def approx_supported(base: NFA) -> Bool:
     for i in range(len(base.states)):
         var k = base.states[i].kind
         if (
-            k == NFAStateKind.LOOKAHEAD
-            or k == NFAStateKind.LOOKBEHIND
-            or k == NFAStateKind.BACKREF
+            k == NFAStateKind.lookahead
+            or k == NFAStateKind.lookbehind
+            or k == NFAStateKind.backref
         ):
             return False
     return base.can_use_dfa and not base.has_word_boundary
@@ -140,7 +140,7 @@ def approx_nfa(base: NFA, k: Int, hamming: Bool) -> NFA:
             # pattern has nowhere to go and `hello`@1 would miss `hellol`.
             # Epsilon states need none: their position is the position of
             # the consuming state that follows, which already has one.
-            var accepting = st.kind == NFAStateKind.MATCH
+            var accepting = st.kind == NFAStateKind.match
             if not consuming and not accepting:
                 continue
             var t = st.out1
@@ -186,7 +186,7 @@ def approx_nfa(base: NFA, k: Int, hamming: Bool) -> NFA:
             var t1 = st.out1
             if t1 >= 0 and t1 < n:
                 out.states[me].out1 = entry[layer][t1]
-            if st.kind == NFAStateKind.SPLIT:
+            if st.kind == NFAStateKind.split:
                 var t2 = st.out2
                 if t2 >= 0 and t2 < n:
                     out.states[me].out2 = entry[layer][t2]

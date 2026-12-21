@@ -105,7 +105,7 @@ comptime _LF_SIG_BITS = 56
 
 
 def _lf_closure(
-    kinds: List[Int],
+    kinds: List[NFAStateKind],
     out1s: List[Int],
     out2s: List[Int],
     anchors: List[Int],
@@ -141,40 +141,41 @@ def _lf_closure(
             continue
         _bs_set(visited, s)
         var kind = kinds.unsafe_get(s)
-        if kind == NFAStateKind.SPLIT:
-            stack.append(out2s.unsafe_get(s))
-            stack.append(out1s.unsafe_get(s))
-        elif kind == NFAStateKind.SAVE:
-            stack.append(out1s.unsafe_get(s))
-        elif kind == NFAStateKind.ANCHOR:
-            var at = anchors.unsafe_get(s)
-            if at == AnchorKind.BOL:
-                if at_start:
-                    stack.append(out1s.unsafe_get(s))
-            elif at == AnchorKind.BOL_MULTILINE:
-                if at_start or after_newline:
-                    stack.append(out1s.unsafe_get(s))
-            elif at == AnchorKind.EOL or at == AnchorKind.EOL_MULTILINE:
-                pool.append(s)
-                count += 1
-            elif (
-                at == AnchorKind.WORD_BOUNDARY
-                or at == AnchorKind.NOT_WORD_BOUNDARY
-            ):
-                if wb_mode == WB_PENDING:
+        match kind:
+            case .split:
+                stack.append(out2s.unsafe_get(s))
+                stack.append(out1s.unsafe_get(s))
+            case .save:
+                stack.append(out1s.unsafe_get(s))
+            case .anchor:
+                var at = anchors.unsafe_get(s)
+                if at == AnchorKind.BOL:
+                    if at_start:
+                        stack.append(out1s.unsafe_get(s))
+                elif at == AnchorKind.BOL_MULTILINE:
+                    if at_start or after_newline:
+                        stack.append(out1s.unsafe_get(s))
+                elif at == AnchorKind.EOL or at == AnchorKind.EOL_MULTILINE:
                     pool.append(s)
                     count += 1
-                elif wb_mode == WB_RESOLVE and _wb_holds(
-                    at, prev_word, next_word
+                elif (
+                    at == AnchorKind.WORD_BOUNDARY
+                    or at == AnchorKind.NOT_WORD_BOUNDARY
                 ):
-                    stack.append(out1s.unsafe_get(s))
-        elif kind == NFAStateKind.MATCH:
-            pool.append(s)
-            count += 1
-            break
-        else:
-            pool.append(s)
-            count += 1
+                    if wb_mode == WB_PENDING:
+                        pool.append(s)
+                        count += 1
+                    elif wb_mode == WB_RESOLVE and _wb_holds(
+                        at, prev_word, next_word
+                    ):
+                        stack.append(out1s.unsafe_get(s))
+            case .match:
+                pool.append(s)
+                count += 1
+                break
+            case _:
+                pool.append(s)
+                count += 1
     return count
 
 
@@ -194,7 +195,7 @@ comptime _IOTA64 = iota[DType.uint64, 64]()
 
 
 def _lf_memo_closure(
-    kinds: List[Int],
+    kinds: List[NFAStateKind],
     out1s: List[Int],
     out2s: List[Int],
     anchors: List[Int],

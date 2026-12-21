@@ -124,12 +124,12 @@ def _reverse_edges(nfa: NFA) -> List[List[Int]]:
         preds.append(List[Int]())
     for s in range(n):
         var kind = nfa.states[s].kind
-        if kind == NFAStateKind.MATCH:
+        if kind == NFAStateKind.match:
             continue
         var t1 = nfa.states[s].out1
         if t1 >= 0 and t1 < n:
             preds[t1].append(s)
-        if kind == NFAStateKind.SPLIT:
+        if kind == NFAStateKind.split:
             var t2 = nfa.states[s].out2
             if t2 >= 0 and t2 < n:
                 preds[t2].append(s)
@@ -162,7 +162,7 @@ def _rev_closure(
         visited[s] = True
         out.append(s)
         var kind = nfa.states[s].kind
-        if kind == NFAStateKind.ANCHOR:
+        if kind == NFAStateKind.anchor:
             var sat = nfa.states[s].anchor_type
             if sat == AnchorKind.BOL or sat == AnchorKind.BOL_MULTILINE:
                 # Terminal: kept IN the set but not walked past, exactly
@@ -174,9 +174,9 @@ def _rev_closure(
         # backwards, but only through states that consume nothing.
         for p in preds[s]:
             var pk = nfa.states[p].kind
-            if pk == NFAStateKind.SPLIT or pk == NFAStateKind.SAVE:
+            if pk == NFAStateKind.split or pk == NFAStateKind.save:
                 stack.append(p)
-            elif pk == NFAStateKind.ANCHOR:
+            elif pk == NFAStateKind.anchor:
                 var at = nfa.states[p].anchor_type
                 if at == AnchorKind.EOL:
                     if at_end:
@@ -217,7 +217,7 @@ def _start_ids_mapped(start_id_of: List[Int], states: List[Int]) -> List[Int]:
 
 def _nfa_has_bol(nfa: NFA) -> Bool:
     for i in range(len(nfa.states)):
-        if nfa.states[i].kind != NFAStateKind.ANCHOR:
+        if nfa.states[i].kind != NFAStateKind.anchor:
             continue
         var at = nfa.states[i].anchor_type
         if at == AnchorKind.BOL or at == AnchorKind.BOL_MULTILINE:
@@ -241,7 +241,7 @@ def _bol_start_ids(
     var visited = List[Bool](fill=False, length=n)
     var stack = List[Int]()
     for s in states:
-        if nfa.states[s].kind != NFAStateKind.ANCHOR:
+        if nfa.states[s].kind != NFAStateKind.anchor:
             continue
         var at = nfa.states[s].anchor_type
         var holds: Bool
@@ -261,9 +261,9 @@ def _bol_start_ids(
                 ids.append(i)
         for p in preds[s]:
             var pk = nfa.states[p].kind
-            if pk == NFAStateKind.SPLIT or pk == NFAStateKind.SAVE:
+            if pk == NFAStateKind.split or pk == NFAStateKind.save:
                 stack.append(p)
-            elif pk == NFAStateKind.ANCHOR:
+            elif pk == NFAStateKind.anchor:
                 var at2 = nfa.states[p].anchor_type
                 var h2: Bool
                 if at_zero:
@@ -296,7 +296,7 @@ def _rev_step(
         # one before the anchor's position), BOL never mid-input. Its
         # predecessors must not feed the step otherwise, or `(?:x^y|y)`
         # on "xy" walks to start 0 through an anchor that never held.
-        if nfa.states[t].kind == NFAStateKind.ANCHOR:
+        if nfa.states[t].kind == NFAStateKind.anchor:
             var tat = nfa.states[t].anchor_type
             if tat == AnchorKind.BOL:
                 continue
@@ -305,16 +305,17 @@ def _rev_step(
         for p in preds[t]:
             var pk = nfa.states[p].kind
             var ok: Bool
-            if pk == NFAStateKind.CHAR:
-                ok = UInt32(byte) == nfa.states[p].char_value
-            elif pk == NFAStateKind.ANY:
-                ok = byte != Int(CHAR_NEWLINE)
-            elif pk == NFAStateKind.CHARSET:
-                ok = nfa.charsets[nfa.states[p].charset_index].contains(
-                    UInt32(byte)
-                )
-            else:
-                ok = False
+            match pk:
+                case .char:
+                    ok = UInt32(byte) == nfa.states[p].char_value
+                case .any:
+                    ok = byte != Int(CHAR_NEWLINE)
+                case .charset:
+                    ok = nfa.charsets[nfa.states[p].charset_index].contains(
+                        UInt32(byte)
+                    )
+                case _:
+                    ok = False
             if ok:
                 out.append(p)
     return out^
@@ -334,7 +335,7 @@ def _rev_find_or_add(
 
 
 def _rev_flat_closure(
-    kinds: List[Int],
+    kinds: List[NFAStateKind],
     anchors: List[Int],
     pred_data: List[Int],
     pred_off: List[Int],
@@ -373,7 +374,7 @@ def _rev_flat_closure(
         _bs_set(visited, s)
         _bs_set(bits, s)
         var kind = kinds.unsafe_get(s)
-        if kind == NFAStateKind.ANCHOR:
+        if kind == NFAStateKind.anchor:
             var sat = anchors.unsafe_get(s)
             if sat == AnchorKind.BOL or sat == AnchorKind.BOL_MULTILINE:
                 continue  # kept, not walked past
@@ -393,9 +394,9 @@ def _rev_flat_closure(
         for k in range(pred_len.unsafe_get(s)):
             var p = pred_data.unsafe_get(off + k)
             var pk = kinds.unsafe_get(p)
-            if pk == NFAStateKind.SPLIT or pk == NFAStateKind.SAVE:
+            if pk == NFAStateKind.split or pk == NFAStateKind.save:
                 stack.append(p)
-            elif pk == NFAStateKind.ANCHOR:
+            elif pk == NFAStateKind.anchor:
                 var at = anchors.unsafe_get(p)
                 if at == AnchorKind.EOL:
                     if at_end:
@@ -479,7 +480,7 @@ def build_reverse_dfa(nfa: NFA, enabled: Bool) -> ReverseDFA:
     # Seeds: the MATCH states, closed in each end context.
     var match_states = List[Int]()
     for s in range(n):
-        if kinds.unsafe_get(s) == NFAStateKind.MATCH:
+        if kinds.unsafe_get(s) == NFAStateKind.match:
             match_states.append(s)
     if len(match_states) == 0:
         return result^
@@ -537,7 +538,7 @@ def build_reverse_dfa(nfa: NFA, enabled: Bool) -> ReverseDFA:
     var bol_bits = _StateBits(0)
     var bol_ml_bits = _StateBits(0)
     for s in range(n):
-        if kinds.unsafe_get(s) != NFAStateKind.ANCHOR:
+        if kinds.unsafe_get(s) != NFAStateKind.anchor:
             continue
         var at = anchors.unsafe_get(s)
         if at == AnchorKind.BOL or at == AnchorKind.BOL_MULTILINE:
@@ -656,7 +657,7 @@ def _build_reverse_dfa_list(nfa: NFA) -> ReverseDFA:
     # Seeds: the MATCH states, closed in each end context.
     var match_states = List[Int]()
     for s in range(len(nfa.states)):
-        if nfa.states[s].kind == NFAStateKind.MATCH:
+        if nfa.states[s].kind == NFAStateKind.match:
             match_states.append(s)
     if len(match_states) == 0:
         return result^

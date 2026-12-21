@@ -36,7 +36,7 @@ def _has_byte(bitmap: SIMD[DType.uint8, BITMAP_WIDTH], b: Int) -> Bool:
     return (bitmap[b >> 3] & (UInt8(1) << UInt8(b & 7))) != 0
 
 
-def _state_of_kind(nfa: NFA, kind: Int) -> Int:
+def _state_of_kind(nfa: NFA, kind: NFAStateKind) -> Int:
     """Comptime: index of the first state of `kind`, or -1."""
     for i in range(len(nfa.states)):
         if nfa.states[i].kind == kind:
@@ -116,7 +116,7 @@ def test_first_bytes_can_be_empty_on_lookaround() raises:
 
 def test_first_bytes_can_be_empty_on_backref() raises:
     comptime N = Regex["(a)\\1b"].nfa
-    comptime bi = _state_of_kind(N, NFAStateKind.BACKREF)
+    comptime bi = _state_of_kind(N, NFAStateKind.backref)
     assert_true(bi >= 0)
     # A backreference to an empty/unset group consumes nothing.
     comptime br = first_byte_bitmap_of(N, bi).can_be_empty
@@ -135,19 +135,19 @@ def test_first_bytes_word_boundary_passes_through() raises:
 
 def test_loop_body_bitmap_kinds() raises:
     comptime ND = Regex["(\\d+)x"].nfa
-    comptime cs = _state_of_kind(ND, NFAStateKind.CHARSET)
+    comptime cs = _state_of_kind(ND, NFAStateKind.charset)
     comptime dbits = loop_body_bitmap(ND, cs)
     assert_true(_has_byte(dbits, ord("5")))
     assert_false(_has_byte(dbits, ord("x")))
 
     comptime NC = Regex["(a+)b"].nfa
-    comptime ch = _state_of_kind(NC, NFAStateKind.CHAR)
+    comptime ch = _state_of_kind(NC, NFAStateKind.char)
     comptime cbits = loop_body_bitmap(NC, ch)
     assert_true(_has_byte(cbits, ord("a")))
     assert_false(_has_byte(cbits, ord("b")))
 
     comptime NA = Regex["(.+)>"].nfa
-    comptime an = _state_of_kind(NA, NFAStateKind.ANY)
+    comptime an = _state_of_kind(NA, NFAStateKind.any)
     comptime abits = loop_body_bitmap(NA, an)
     assert_true(_has_byte(abits, ord(">")))
     assert_false(_has_byte(abits, ord("\n")))

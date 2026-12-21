@@ -93,7 +93,7 @@ def _tagged(pattern: String) raises -> NFA:
     var flags = ast.flags
     var nfa = build_nfa(ast^, flags)
     for i in range(len(nfa.states)):
-        if nfa.states[i].kind == NFAStateKind.MATCH:
+        if nfa.states[i].kind == NFAStateKind.match:
             nfa.states[i].report_id = 0
     nfa.pattern_starts = [nfa.start]
     return nfa^
