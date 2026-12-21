@@ -680,7 +680,8 @@ Three constraints shape the code more than anything else:
   printed its 1 MB table into its own symbol name and the link failed.
   An inlined callee must not `materialize` a comptime value its caller
   also materializes, either (a Mojo 1.1.0 bug, reproduced in
-  `tools/repro_inline_materialize_lifetime.mojo`): the two copies share
+  `tools/repro_inline_materialize_lifetime.mojo`, and no longer
+  reproducing on 1.3.0): the two copies share
   one stack slot whose lifetime ends at the caller's last use, and the
   callee reads it anyway. The adaptive walker once handed off to its
   plain instantiation that way and read garbage flags under

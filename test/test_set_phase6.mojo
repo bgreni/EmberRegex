@@ -171,7 +171,7 @@ def test_vectored_equals_contiguous() raises:
     var db = RegexSet[P]()
     var expected = db.scan(Span(data))
     var st = SetStream[P]()
-    var chunks = List[Span[Byte, origin_of(data)]]()
+    var chunks = List[type_of(Span(data))]()
     chunks.append(Span(data)[0:5])
     chunks.append(Span(data)[5:13])
     chunks.append(Span(data)[13 : len(data)])

@@ -53,7 +53,9 @@ def main() raises:
 
 # Minimal reproduction: an inlined callee's `materialize` of a comptime
 # value reuses the caller's stack slot after that slot's lifetime ended.
-# Mojo 1.1.0 (8189361e), macOS arm64.
+# Mojo 1.1.0 (8189361e), macOS arm64 (and linux-64, where it prints
+# "bad 0" lines). Mojo 1.3.0 (421b1046) gives the two materializations
+# separate stack slots and prints no "bad" line.
 #
 # `walk[accel=True]` hands off to a different instantiation of itself,
 # `walk[accel=False]`, which is inlined (@always_inline). Both

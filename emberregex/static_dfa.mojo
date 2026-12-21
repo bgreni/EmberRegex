@@ -2707,7 +2707,9 @@ def _edfa_walk_from[
                         return last_match
                 elif pm:
                     var nxt = Int(
-                        (pmb + (Int(b) << 1) + cur).unsafe_bitcast[UInt16]()[]
+                        pmb.unsafe_offset((Int(b) << 1) + cur).unsafe_bitcast[
+                            UInt16
+                        ]()[]
                     )
                     if nxt == EDFA_PM_DEAD:
                         return last_match

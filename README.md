@@ -32,7 +32,7 @@ platforms = ["osx-arm64"]          # and/or linux-64
 preview = ["pixi-build"]           # required for git/source dependencies
 
 [dependencies]
-mojo = "=1.1.0"
+mojo = "=1.3.0"
 emberregex = { git = "https://github.com/bgreni/EmberRegex.git" }
 ```
 
@@ -61,7 +61,7 @@ emberregex = { git = "https://github.com/bgreni/EmberRegex.git", rev = "28d5baa"
 Notes for consumers:
 
 - The `https://conda.modular.com/max` channel must be in your workspace — the package's
-  build and run dependency is `mojo-compiler ==1.1.0`, and a `.mojoc` is only loadable by
+  build and run dependency is `mojo-compiler ==1.3.0`, and a `.mojoc` is only loadable by
   the compiler version that produced it.
 - `preview = ["pixi-build"]` is required; without it Pixi rejects `git` dependencies.
 

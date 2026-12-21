@@ -209,7 +209,9 @@ loops at 35-70 us per element op, spread over every lane. Rules:
   1.1 MB / 166 KB symbols and ld64 asserted (`name.size() <=
   maxLength`). And an inlined callee must not `materialize` a comptime
   value its caller also materializes (Mojo 1.1.0 bug,
-  `tools/repro_inline_materialize_lifetime.mojo`): the two share one
+  `tools/repro_inline_materialize_lifetime.mojo`; the repro is clean on
+  1.3.0, which gives each materialization its own slot, but the walkers
+  have not been restructured around that): the two share one
   stack slot, the caller's copy gets `llvm.lifetime.end` at its last use,
   and the callee keeps reading the dead slot. The adaptive walker hit it
   handing off to its `accel=False` twin — garbage flags under

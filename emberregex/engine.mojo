@@ -200,7 +200,7 @@ def _sbt_run[
     comptime unbudgeted = _nfa_has_backref(nfa)
     var budget: Int
     comptime if unbudgeted:
-        budget = Int.MAX
+        budget = Int.max
     else:
         budget = SBT_BUDGET
     var result = _sbt_try_match[
@@ -1297,8 +1297,8 @@ def _compute_strategy(
 def _llf_step[
     origin: Origin, //
 ](
-    tb: UnsafePointer[UInt8, _],
-    cls: UnsafePointer[UInt8, _],
+    tb: Pointer[UInt8, _],
+    cls: Pointer[UInt8, _],
     input: Span[Byte, origin],
     s: Int,
     i: Int,
@@ -1308,7 +1308,7 @@ def _llf_step[
     input alone, so the chain from one state to the next is a single
     register-offset load."""
     var c = Int(cls[unsafe_offset=Int(input.unsafe_get(i))]) << 2
-    return Int((tb + c + s).bitcast[Int32]()[])
+    return Int(tb.unsafe_offset(c + s).unsafe_bitcast[Int32]()[])
 
 
 struct _SpanPike[num_slots: Int, span: Bool](Movable):
@@ -2506,12 +2506,14 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         var row = llf.ncls * LLF_ROW_BYTES
         var cur = llf.f_start * row
         var last = p if llf.f_is_match(llf.f_start) else -1
-        var tb = llf.fwd.trans.unsafe_ptr().bitcast[UInt8]()
-        var cls = llf.cls.unsafe_ptr()
-
         var q = p
         var tstart = p
         llf.f_begin(q)
+        # Raw table pointers carry the lists' interior origins, so every
+        # `mut` call on `llf` below invalidates them: both are re-read
+        # after each one (all of them are off the per-byte path).
+        var tb = llf.fwd.trans.unsafe_ptr().unsafe_bitcast[UInt8]()
+        var cls = llf.cls.unsafe_ptr()
         while q < input_len:
             # Plain transitions (no tag, not unknown/dead) four at a time:
             # one unsigned compare per byte, the walk's only branch.
@@ -2543,7 +2545,8 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 t = llf.f_step(nfa, cur // row, input.unsafe_get(q), q)
                 if t < 0:
                     break
-                tb = llf.fwd.trans.unsafe_ptr().bitcast[UInt8]()
+                tb = llf.fwd.trans.unsafe_ptr().unsafe_bitcast[UInt8]()
+                cls = llf.cls.unsafe_ptr()
             q += 1
             cur = t & LLF_ID_MASK
             if t > LLF_ID_MASK:
@@ -2565,6 +2568,8 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                         q = c
                         tstart = c
                         llf.f_begin(q)
+                        tb = llf.fwd.trans.unsafe_ptr().unsafe_bitcast[UInt8]()
+                        cls = llf.cls.unsafe_ptr()
         llf.f_end(q)
         return (last, tstart)
 

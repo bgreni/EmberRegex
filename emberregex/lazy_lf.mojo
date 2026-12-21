@@ -379,9 +379,9 @@ struct LazyLF(Copyable, Movable):
         var n = len(self.fwd.trans)
         var tr = self.fwd.trans.unsafe_ptr()
         for i in range(n):
-            var t = Int(tr[i])
+            var t = Int(tr[unsafe_offset=i])
             if t >= 0 and (t & LLF_START_TAG) != 0:
-                tr[i] = Int32(t & ~LLF_START_TAG)
+                tr[unsafe_offset=i] = Int32(t & ~LLF_START_TAG)
 
     @no_inline
     def f_step(mut self, nfa: NFA, cur: Int, b: UInt8, pos: Int) raises -> Int:
@@ -541,20 +541,21 @@ struct LazyLF(Copyable, Movable):
         var cur = self.r_seed * row
         var pos = end
         var best = end if self.rev.flag.unsafe_get(self.r_seed) else -1
-        var tb = self.rev.trans.unsafe_ptr().bitcast[UInt8]()
+        var tb = self.rev.trans.unsafe_ptr().unsafe_bitcast[UInt8]()
         var cls = self.cls.unsafe_ptr()
         while pos > floor:
             var b = input.unsafe_get(pos - 1)
             # Byte-offset rows, as in the forward walk (LLF_ROW_BYTES).
             var c = Int(cls[unsafe_offset=Int(b)]) << 2
-            var t = Int((tb + c + cur).bitcast[Int32]()[])
+            var t = Int(tb.unsafe_offset(c + cur).unsafe_bitcast[Int32]()[])
             if t < 0:
                 if t == Int(LLF_DEAD):
                     break
                 t = self._r_step(nfa, cur // row, b)
                 if t < 0:
                     break
-                tb = self.rev.trans.unsafe_ptr().bitcast[UInt8]()
+                tb = self.rev.trans.unsafe_ptr().unsafe_bitcast[UInt8]()
+                cls = self.cls.unsafe_ptr()
             pos -= 1
             cur = t & LLF_ID_MASK
             if (t & LLF_MATCH_TAG) != 0:

@@ -56,7 +56,7 @@ def _rdfa(pattern: String) raises -> RDFA:
 
 def _step(d: RDFA, state: Int, byte: String) -> Int:
     """Where `state` goes on the single byte `byte` (EDFA_DEAD = dead)."""
-    return d.table[state * 256 + ord(byte)]
+    return d.table[state * 256 + Int(byte.as_bytes()[0])]
 
 
 def _norm_count(d: RDFA) -> Int:

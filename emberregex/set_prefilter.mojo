@@ -187,7 +187,7 @@ def confirm_span[
         var slots = Array[Int, NS](fill=-1)
         var budget: Int
         comptime if unbudgeted:
-            budget = Int.MAX
+            budget = Int.max
         else:
             budget = SBT_BUDGET
         # Full input, not a slice: `end_at` pins the match end while

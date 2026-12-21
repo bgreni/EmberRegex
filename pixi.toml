@@ -21,10 +21,10 @@ backend = { name = "pixi-build-mojo", version = "0.*" }
 pkg = { name = "emberregex", path = "emberregex" }
 
 [package.build-dependencies]
-mojo-compiler = "==1.1.0"
+mojo-compiler = "==1.3.0"
 
 [package.run-dependencies]
-mojo-compiler = "==1.1.0"
+mojo-compiler = "==1.3.0"
 
 # `mojo format` (mblack) caches its parsed blib2to3 grammar under
 # platformdirs' user cache, keyed on mblack's version string -- which is the
@@ -52,7 +52,7 @@ compare_rust = { cmd = "python3 bench/bench_compare_rust.py" }
 format = "mojo format emberregex test bench"
 
 [dependencies]
-mojo = "==1.1.0"
+mojo = "==1.3.0"
 
 [feature.cov.dependencies]
 # One LLVM for llc (llvm-tools), the link driver (clang), the builtins
