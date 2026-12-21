@@ -31,7 +31,7 @@ from .nfa import (
     NFAStateKind,
 )
 from .ast import AnchorKind
-from .result import MatchResult
+from .result import MatchResult, string_of
 from .flags import RegexFlags
 from .optimize import (
     extract_alt_prefix,
@@ -3380,9 +3380,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 comptime if Self._use_dfa_span:
                     self._findall_append(results, input, rng[0], rng[1], slots)
                 else:
-                    results.append(
-                        String(unsafe_from_utf8=input_bytes[rng[0] : rng[1]])
-                    )
+                    results.append(string_of(input_bytes[rng[0] : rng[1]]))
                 if rng[1] > rng[0]:
                     pos = rng[1]
                 else:
@@ -3400,9 +3398,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                     var match_end = self._dfa_match_at(input_bytes, 0)
                     if match_end >= 0:
                         var end = self._lf_end_at(input_bytes, 0, match_end)
-                        results.append(
-                            String(unsafe_from_utf8=input_bytes[0:end])
-                        )
+                        results.append(string_of(input_bytes[0:end]))
                     return results^
 
                 # BOL_MULTILINE: skip to BOL positions via SIMD newline scan
@@ -3481,9 +3477,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                             var end = self._lf_end_at(
                                 input_bytes, start, range[1]
                             )
-                            results.append(
-                                String(unsafe_from_utf8=input_bytes[start:end])
-                            )
+                            results.append(string_of(input_bytes[start:end]))
                             if end > start:
                                 pos = end
                             else:
@@ -3586,13 +3580,11 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         var input_bytes = input.as_bytes()
         comptime if Self._num_slots >= 2:
             if slots[0] >= 0 and slots[1] >= 0:
-                results.append(
-                    String(unsafe_from_utf8=input_bytes[slots[0] : slots[1]])
-                )
+                results.append(string_of(input_bytes[slots[0] : slots[1]]))
             else:
-                results.append(String(unsafe_from_utf8=input_bytes[pos:end]))
+                results.append(string_of(input_bytes[pos:end]))
         else:
-            results.append(String(unsafe_from_utf8=input_bytes[pos:end]))
+            results.append(string_of(input_bytes[pos:end]))
 
     def _pike_findall(self, input: String) -> List[String]:
         """PikeVM fallback for findall when backtracker exhausts budget."""
@@ -3718,7 +3710,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 if pos < 0:
                     break
                 if pos > prev_end:
-                    output += String(unsafe_from_utf8=input_bytes[prev_end:pos])
+                    output += StringSpan(
+                        unsafe_from_utf8=input_bytes[prev_end:pos]
+                    )
                 if literal_replacement:
                     output += replacement
                 else:
@@ -3730,7 +3724,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                     )
                 prev_end = pos + Self._strategy.prefix_len
             if prev_end < input_len:
-                output += String(
+                output += StringSpan(
                     unsafe_from_utf8=input_bytes[prev_end:input_len]
                 )
             return output^
@@ -3783,7 +3777,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             var start = rng[0]
             var end = rng[1]
             if start > prev_end:
-                output += String(unsafe_from_utf8=input_bytes[prev_end:start])
+                output += StringSpan(
+                    unsafe_from_utf8=input_bytes[prev_end:start]
+                )
             if literal_replacement:
                 output += replacement
             else:
@@ -3802,7 +3798,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 prev_end = start
                 pos = _scan_bump[Self._is_unicode](input_bytes, start)
         if prev_end < input_len:
-            output += String(unsafe_from_utf8=input_bytes[prev_end:input_len])
+            output += StringSpan(
+                unsafe_from_utf8=input_bytes[prev_end:input_len]
+            )
         return output^
 
     def _replace_dfa(
@@ -3843,7 +3841,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 dfa_end = rng[1]
             var end = self._lf_end_at(input_bytes, start, dfa_end)
             if start > prev_end:
-                output += String(unsafe_from_utf8=input_bytes[prev_end:start])
+                output += StringSpan(
+                    unsafe_from_utf8=input_bytes[prev_end:start]
+                )
             if literal_replacement:
                 output += replacement
             else:
@@ -3860,7 +3860,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 prev_end = start
                 pos = _scan_bump[Self._is_unicode](input_bytes, start)
         if prev_end < input_len:
-            output += String(unsafe_from_utf8=input_bytes[prev_end:input_len])
+            output += StringSpan(
+                unsafe_from_utf8=input_bytes[prev_end:input_len]
+            )
         return output^
 
     def _replace_impl(
@@ -3890,7 +3892,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 continue
             # Add text before match
             if pos > prev_end:
-                output += String(unsafe_from_utf8=input_bytes[prev_end:pos])
+                output += StringSpan(unsafe_from_utf8=input_bytes[prev_end:pos])
             if literal_replacement:
                 output += replacement
             else:
@@ -3915,7 +3917,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 pos = _scan_bump[Self._is_unicode](input_bytes, pos)
         # Remaining text
         if prev_end < input_len:
-            output += String(unsafe_from_utf8=input_bytes[prev_end:input_len])
+            output += StringSpan(
+                unsafe_from_utf8=input_bytes[prev_end:input_len]
+            )
         return output^
 
     def split(mut self, input: String) -> List[String]:
@@ -3938,9 +3942,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                     break
                 var start = rng[0]
                 var end = rng[1]
-                parts.append(
-                    String(unsafe_from_utf8=input_bytes[prev_end:start])
-                )
+                parts.append(string_of(input_bytes[prev_end:start]))
                 if end > start:
                     prev_end = end
                     pos = end
@@ -3950,9 +3952,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                     prev_end = start
                     pos = _scan_bump[Self._is_unicode](input_bytes, start)
             if prev_end <= input_len:
-                parts.append(
-                    String(unsafe_from_utf8=input_bytes[prev_end:input_len])
-                )
+                parts.append(string_of(input_bytes[prev_end:input_len]))
             return parts^
         elif Self._strategy.use_teddy or Self._use_lazy_dfa:
             var parts = List[String]()
@@ -3994,9 +3994,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                             break
                         var start = range[0]
                         var end = self._lf_end_at(input_bytes, start, range[1])
-                        parts.append(
-                            String(unsafe_from_utf8=input_bytes[prev_end:start])
-                        )
+                        parts.append(string_of(input_bytes[prev_end:start]))
                         if end > start:
                             prev_end = end
                             pos = end
@@ -4015,9 +4013,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                     assert False, "eager DFA walker raised"
                     return List[String]()
             if prev_end <= input_len:
-                parts.append(
-                    String(unsafe_from_utf8=input_bytes[prev_end:input_len])
-                )
+                parts.append(string_of(input_bytes[prev_end:input_len]))
             return parts^
         else:
             # `else`, not a trailing fallthrough (see match()).
@@ -4050,7 +4046,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             if end < 0:
                 pos = self._bt_fail_next(input_bytes, pos)
                 continue
-            parts.append(String(unsafe_from_utf8=input_bytes[prev_end:pos]))
+            parts.append(string_of(input_bytes[prev_end:pos]))
             if end > pos:
                 prev_end = end
                 pos = end
@@ -4061,9 +4057,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 pos = _scan_bump[Self._is_unicode](input_bytes, pos)
         # Remaining text
         if prev_end <= input_len:
-            parts.append(
-                String(unsafe_from_utf8=input_bytes[prev_end:input_len])
-            )
+            parts.append(string_of(input_bytes[prev_end:input_len]))
         return parts^
 
     @always_inline
@@ -4334,7 +4328,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 var next_ch = rep_bytes[i + 1]
                 if next_ch >= CHAR_ONE and next_ch <= CHAR_NINE:
                     if i > chunk_start:
-                        output += String(
+                        output += StringSpan(
                             unsafe_from_utf8=rep_bytes[chunk_start:i]
                         )
                     var group = Int(next_ch - CHAR_ZERO)
@@ -4344,7 +4338,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                     continue
                 elif next_ch == CHAR_BACKSLASH:
                     if i > chunk_start:
-                        output += String(
+                        output += StringSpan(
                             unsafe_from_utf8=rep_bytes[chunk_start:i]
                         )
                     output += "\\"
@@ -4353,7 +4347,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                     continue
             i += 1
         if chunk_start < rep_len:
-            output += String(unsafe_from_utf8=rep_bytes[chunk_start:rep_len])
+            output += StringSpan(
+                unsafe_from_utf8=rep_bytes[chunk_start:rep_len]
+            )
         return output^
 
     def _lf_end_at[
@@ -4472,7 +4468,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             if not result.matched:
                 break
             if result.start > prev_end:
-                output += String(
+                output += StringSpan(
                     unsafe_from_utf8=input_bytes[prev_end : result.start]
                 )
             output += self._expand_replacement(input_bytes, result, replacement)
@@ -4484,7 +4480,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 # segment (mirrors _replace_impl).
                 pos = _scan_bump[Self._is_unicode](input_bytes, result.end)
         if prev_end < input_len:
-            output += String(unsafe_from_utf8=input_bytes[prev_end:input_len])
+            output += StringSpan(
+                unsafe_from_utf8=input_bytes[prev_end:input_len]
+            )
         return output^
 
     def _pike_split(self, input: String) -> List[String]:
@@ -4504,9 +4502,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             )
             if not result.matched:
                 break
-            parts.append(
-                String(unsafe_from_utf8=input_bytes[prev_end : result.start])
-            )
+            parts.append(string_of(input_bytes[prev_end : result.start]))
             prev_end = result.end
             if result.end > result.start:
                 pos = result.end
@@ -4515,7 +4511,5 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 # segment.
                 pos = _scan_bump[Self._is_unicode](input_bytes, result.end)
         if prev_end <= input_len:
-            parts.append(
-                String(unsafe_from_utf8=input_bytes[prev_end:input_len])
-            )
+            parts.append(string_of(input_bytes[prev_end:input_len]))
         return parts^

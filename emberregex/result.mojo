@@ -3,6 +3,18 @@
 from std.collections import Array
 
 
+@always_inline
+def string_of[origin: Origin, //](bytes: Span[Byte, origin]) -> String:
+    """An owned `String` holding `bytes` (which must be valid UTF-8).
+
+    Spelled through `StringSpan` on purpose. On Mojo 1.3.0
+    `String(unsafe_from_utf8=span)` measured 1.5-1.8x slower than this
+    spelling (13 vs 8.7 ns for a 12-byte span, 55 vs 35 ns for 40 bytes);
+    on 1.1.0 the two were equal. Every match the search verbs hand back as
+    a `String` goes through here."""
+    return String(StringSpan(unsafe_from_utf8=bytes))
+
+
 struct MatchResult[num_slots: Int](Copyable, Movable, Writable):
     """The result of a regex match or search operation.
 
@@ -82,7 +94,7 @@ struct MatchResult[num_slots: Int](Copyable, Movable, Writable):
         var e = self.slots[2 * index - 1]
         if s == -1 or e == -1:
             return ""
-        return String(unsafe_from_utf8=input[s:e])
+        return string_of(input[s:e])
 
     def write_to(self, mut writer: Some[Writer]):
         if self.matched:

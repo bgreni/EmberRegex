@@ -96,7 +96,7 @@ A counted repetition (`x{n,m}`) whose body is a single ANY/CHAR/CHARSET gets the
 - `UInt8(1) << bit_idx` requires `bit_idx: UInt8` — explicit cast needed.
 - After transferring a field with `^` in a `mut self` method, reinitialize the field before the method returns or the struct will be partially uninitialized.
 - Structs need the explicit `Movable` trait to use the `^` transfer operator.
-- **Never use `String[byte=a:b]` slicing** — it has poor performance. Always fetch a byte span first with `input.as_bytes()` and slice that. To construct a String from a span use `String(unsafe_from_utf8=span[a:b])`.
+- **Never use `String[byte=a:b]` slicing** — it has poor performance. Always fetch a byte span first with `input.as_bytes()` and slice that. To construct a String from a span use `string_of(span[a:b])` (`result.mojo`: `String(StringSpan(unsafe_from_utf8=...))`), and to append a span to a String use `out += StringSpan(unsafe_from_utf8=span[a:b])` — no temporary String. On Mojo 1.3.0 `String(unsafe_from_utf8=span)` itself measured 1.5-1.8x slower than the `StringSpan` spelling (they were equal on 1.1.0), which cost `findall`/`split`/`replace` 15-45% until they stopped using it.
 - **Use `elif`/`else` with `comptime if` for exclusive branches** — when a `comptime if` is followed by another `comptime if` testing a mutually exclusive condition (e.g. `comptime if X:` … `comptime if not X:`), use `elif` or `else` instead. The successive branches are still evaluated at compile time. Only use separate `comptime if` blocks when the conditions are truly independent.
 
 
