@@ -44,6 +44,7 @@ dfa.mojo; clearing that stops paying (fewer than
 """
 
 from .nfa import NFA, NFAStateKind
+from .fallback import EngineGaveUp
 
 # The start state's prefilter jumps are judged over this many, and kept
 # while they average this many skipped bytes (`LazyLF.f_jump_skipped`).
@@ -384,7 +385,9 @@ struct LazyLF(Copyable, Movable):
                 tr[unsafe_offset=i] = Int32(t & ~LLF_START_TAG)
 
     @no_inline
-    def f_step(mut self, nfa: NFA, cur: Int, b: UInt8, pos: Int) raises -> Int:
+    def f_step(
+        mut self, nfa: NFA, cur: Int, b: UInt8, pos: Int
+    ) raises EngineGaveUp -> Int:
         """The transition of state `cur` (a plain id) on `b`, computed and
         cached on a miss, as the TAGGED premultiplied value the walker
         reads from the table; -1 when the walk is dead. `pos` is `b`'s
@@ -424,7 +427,7 @@ struct LazyLF(Copyable, Movable):
                 self.fwd.clears >= LLF_MIN_CLEARS
                 and bytes < self.fwd.built * LLF_MIN_BYTES_PER_STATE
             ):
-                raise Error("LLF_STATE_CAP")
+                raise EngineGaveUp.llf_state_cap
             # Keep the walk: re-intern `cur` (and the start) after the
             # clear; the successor list is safe in `scratch`.
             self.scratch.clear()
@@ -483,7 +486,9 @@ struct LazyLF(Copyable, Movable):
         )
 
     @no_inline
-    def _r_step(mut self, nfa: NFA, cur: Int, b: UInt8) raises -> Int:
+    def _r_step(
+        mut self, nfa: NFA, cur: Int, b: UInt8
+    ) raises EngineGaveUp -> Int:
         var col = Int(self.cls.unsafe_get(Int(b)))
         var cached = self.rev.trans.unsafe_get(cur * self.ncls + col)
         if cached >= 0:
@@ -512,7 +517,7 @@ struct LazyLF(Copyable, Movable):
                 self.rev.clears >= LLF_MIN_CLEARS
                 and self.rev.bytes < self.rev.built * LLF_MIN_BYTES_PER_STATE
             ):
-                raise Error("LLF_STATE_CAP")
+                raise EngineGaveUp.llf_state_cap
             self.scratch = self.members.copy()
             self.members.clear()
             var o2 = self.rev.off.unsafe_get(cur)
@@ -534,7 +539,7 @@ struct LazyLF(Copyable, Movable):
 
     def rev_find_start(
         mut self, nfa: NFA, input: Span[Byte, _], end: Int, floor: Int
-    ) raises -> Int:
+    ) raises EngineGaveUp -> Int:
         """Smallest position >= `floor` from which a match ends exactly at
         `end` (walking left until the set dies or `floor`), or -1."""
         var row = self.ncls * LLF_ROW_BYTES

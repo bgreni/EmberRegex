@@ -32,6 +32,7 @@ from .nfa import (
 )
 from .ast import AnchorKind
 from .result import MatchResult, string_of
+from .fallback import EngineGaveUp
 from .flags import RegexFlags
 from .optimize import (
     extract_alt_prefix,
@@ -155,7 +156,7 @@ def _sbt_run[
     end_at: Int = -1,
     stack_lo: Int = 0,
     stack_hi: Int = 0,
-) raises -> Int:
+) raises EngineGaveUp -> Int:
     """Run backtracker with a fresh budget allocation.
 
     Raises if the budget is exhausted (work bound) or the walk ran out
@@ -246,7 +247,7 @@ def _sbt_run[
                         num_slots=num_slots,
                         anchored_end=anchored_end,
                     ](input, pos, slots, memo, end_at, stack_lo, stack_hi)
-            raise Error("SBT_BUDGET_EXHAUSTED")
+            raise EngineGaveUp.sbt_budget
     return result
 
 
@@ -297,7 +298,7 @@ def _sbt_run_memo[
     end_at: Int = -1,
     stack_lo: Int = 0,
     stack_hi: Int = 0,
-) raises -> Int:
+) raises EngineGaveUp -> Int:
     """Second attempt at a run that exhausted SBT_BUDGET, this time with a
     (state, pos) memo (see backtrack.mojo).
 
@@ -328,7 +329,7 @@ def _sbt_run_memo[
     if memo_rows * (len(input) + 1) > SBT_MEMO_BITS:
         # Wider than the memo cap — hand it to the fallback engine rather
         # than allocate an unbounded bitset.
-        raise Error("SBT_BUDGET_EXHAUSTED")
+        raise EngineGaveUp.sbt_budget
     memo = List[UInt64](fill=0, length=_sbt_memo_words(memo_rows, len(input)))
     return _sbt_run_memoized[
         pattern=pattern,
@@ -353,7 +354,7 @@ def _sbt_run_memoized[
     end_at: Int = -1,
     stack_lo: Int = 0,
     stack_hi: Int = 0,
-) raises -> Int:
+) raises EngineGaveUp -> Int:
     """One attempt on the memoized walker, over a buffer that is already
     sized and zeroed for this input.
 
@@ -395,7 +396,7 @@ def _sbt_run_memoized[
         # anyway, and a future caller that retried in-place would silently
         # miss matches.
         memo.clear()
-        raise Error("SBT_BUDGET_EXHAUSTED")
+        raise EngineGaveUp.sbt_budget
     return result
 
 
@@ -1926,7 +1927,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     # MatchStrategy's docstring.
 
     @always_inline
-    def _dfa_full_match(mut self, input: String) raises -> Bool:
+    def _dfa_full_match(mut self, input: String) raises EngineGaveUp -> Bool:
         comptime if Self._strategy.use_teddy:
             return teddy_full_match[alt=Self._lit_alt](input.as_bytes())
         elif Self._strategy.use_sheng:
@@ -1950,7 +1951,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     @always_inline
     def _dfa_match_at[
         origin: Origin, //
-    ](mut self, input: Span[Byte, origin], start: Int) raises -> Int:
+    ](
+        mut self, input: Span[Byte, origin], start: Int
+    ) raises EngineGaveUp -> Int:
         comptime if Self._strategy.use_teddy:
             return teddy_match_at[alt=Self._lit_alt](input, start)
         else:
@@ -1961,9 +1964,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     @always_inline
     def _dfa_search_forward[
         origin: Origin, //
-    ](mut self, input: Span[Byte, origin], start: Int) raises -> Tuple[
-        Int, Int
-    ]:
+    ](
+        mut self, input: Span[Byte, origin], start: Int
+    ) raises EngineGaveUp -> Tuple[Int, Int]:
         comptime if Self._strategy.use_teddy:
             return teddy_search_forward[alt=Self._lit_alt](input, start)
         else:
@@ -2073,7 +2076,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         mut slots: Array[Int, Self._num_slots],
         mut memo: List[UInt64],
         end_at: Int = -1,
-    ) raises -> Int:
+    ) raises EngineGaveUp -> Int:
         """`_sbt_run` on this pattern with this Regex's cached stack range."""
         return _sbt_run[
             pattern=Self._pat,
@@ -2491,7 +2494,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
 
     def _llf_find_end[
         origin: Origin, //
-    ](mut self, input: Span[Byte, origin], p: Int) raises -> Tuple[Int, Int]:
+    ](mut self, input: Span[Byte, origin], p: Int) raises EngineGaveUp -> Tuple[
+        Int, Int
+    ]:
         """Leftmost-first end of the first match starting at or after `p`
         (a candidate), or -1: one unanchored walk of the forward lazy
         DFA. In the bare restart state nothing is live, so the walk jumps
@@ -3019,7 +3024,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
 
     def _search_impl(
         mut self, input: String, start_pos: Int = 0
-    ) raises -> MatchResult[Self._num_slots]:
+    ) raises EngineGaveUp -> MatchResult[Self._num_slots]:
         var input_bytes = input.as_bytes()
         var input_len = input.byte_length()
 
@@ -3053,7 +3058,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         origin: Origin, //
     ](
         mut self, input: Span[Byte, origin], input_len: Int, start_pos: Int
-    ) raises -> MatchResult[Self._num_slots]:
+    ) raises EngineGaveUp -> MatchResult[Self._num_slots]:
         """General search, accelerated by SIMD prefix scan or first-byte bitmap.
         """
         # One (state, pos) memo for this whole walk — see _sbt_run.
@@ -3079,7 +3084,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         origin: Origin, //
     ](
         mut self, input: Span[Byte, origin], input_len: Int, start_pos: Int
-    ) raises -> MatchResult[Self._num_slots]:
+    ) raises EngineGaveUp -> MatchResult[Self._num_slots]:
         """Search skipping to valid BOL_MULTILINE positions.
 
         When `post_leading_anchor_start` is set, the loop verifies the
@@ -3505,7 +3510,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 else:
                     return self._pike_findall(input)
 
-    def _findall_impl(mut self, input: String) raises -> List[String]:
+    def _findall_impl(
+        mut self, input: String
+    ) raises EngineGaveUp -> List[String]:
         """findall() implementation for the backtracker path."""
         # One (state, pos) memo for this whole walk — see _sbt_run.
         var sbt_memo = List[UInt64]()
@@ -3614,7 +3621,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
 
     def _finditer_impl(
         mut self, input: String
-    ) raises -> List[MatchResult[Self._num_slots]]:
+    ) raises EngineGaveUp -> List[MatchResult[Self._num_slots]]:
         """finditer() implementation for the backtracker path (carries the
         real capture slots per match)."""
         # One (state, pos) memo for this whole walk — see _sbt_run.
@@ -3805,7 +3812,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
 
     def _replace_dfa(
         mut self, input: String, replacement: String
-    ) raises -> String:
+    ) raises EngineGaveUp -> String:
         """replace() implementation for the Teddy / LazyDFA lane (the
         leftmost-first lane has _replace_lf), mirroring the split() DFA
         loop: literal-prefix candidate scan when the pattern has one,
@@ -3867,7 +3874,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
 
     def _replace_impl(
         mut self, input: String, replacement: String
-    ) raises -> String:
+    ) raises EngineGaveUp -> String:
         """replace() implementation for the backtracker path."""
         # One (state, pos) memo for this whole walk — see _sbt_run.
         var sbt_memo = List[UInt64]()
@@ -4028,7 +4035,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 else:
                     return self._pike_split(input)
 
-    def _split_impl(mut self, input: String) raises -> List[String]:
+    def _split_impl(
+        mut self, input: String
+    ) raises EngineGaveUp -> List[String]:
         """split() implementation for the backtracker path."""
         # One (state, pos) memo for this whole walk — see _sbt_run.
         var sbt_memo = List[UInt64]()

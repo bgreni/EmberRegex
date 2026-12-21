@@ -13,6 +13,7 @@ are kept in the state set and checked at newline positions and end of input.
 from .constants import CHAR_NEWLINE
 from .nfa import NFA, NFAStateKind
 from .ast import AnchorKind
+from .fallback import EngineGaveUp
 
 
 comptime DFA_STATE_CAP = 4096
@@ -217,10 +218,12 @@ struct LazyDFA(Copyable, Movable):
             key^, cur_states^, cur_is_match, cur_eol_end, cur_eol_nl
         )
 
-    def full_match(mut self, nfa: NFA, input: String) raises -> Bool:
+    def full_match(
+        mut self, nfa: NFA, input: String
+    ) raises EngineGaveUp -> Bool:
         """Full match using lazy DFA. Returns True if entire input matches.
 
-        Raises "DFA_STATE_CAP" when the state cache is thrashing; callers
+        Raises `EngineGaveUp.dfa_state_cap` when the state cache is thrashing; callers
         should fall back to the Pike VM.
         """
         self._ensure_init(nfa)
@@ -252,7 +255,9 @@ struct LazyDFA(Copyable, Movable):
 
     def match_at[
         origin: Origin, //
-    ](mut self, nfa: NFA, input: Span[Byte, origin], start: Int) raises -> Int:
+    ](
+        mut self, nfa: NFA, input: Span[Byte, origin], start: Int
+    ) raises EngineGaveUp -> Int:
         """Try to match at start position. Returns end position or -1.
 
         The returned end is leftmost-longest; callers that need Python's
@@ -267,7 +272,9 @@ struct LazyDFA(Copyable, Movable):
     @always_inline
     def _longest_end[
         origin: Origin, //
-    ](mut self, nfa: NFA, input: Span[Byte, origin], start: Int) raises -> Int:
+    ](
+        mut self, nfa: NFA, input: Span[Byte, origin], start: Int
+    ) raises EngineGaveUp -> Int:
         """`match_at`'s walk, without the init check: inlined into it and
         into `search_forward`'s per-start loop."""
         var input_len = len(input)
@@ -317,7 +324,7 @@ struct LazyDFA(Copyable, Movable):
         start: Int,
         first_byte_bitmap: SIMD[DType.uint8, 32],
         bitmap_useful: Bool,
-    ) raises -> Tuple[Int, Int]:
+    ) raises EngineGaveUp -> Tuple[Int, Int]:
         """Search for first match from start. Returns (match_start, match_end).
 
         match_start is the leftmost possible start; match_end is
@@ -359,7 +366,7 @@ struct LazyDFA(Copyable, Movable):
         current: Int,
         byte: UInt8,
         pos: Int,
-    ) raises -> Int:
+    ) raises EngineGaveUp -> Int:
         """Compute or look up DFA transition for the given byte.
 
         `pos` is the input offset of `byte`; it only feeds the
@@ -425,7 +432,7 @@ struct LazyDFA(Copyable, Movable):
         var src = current
         if len(self.states) >= DFA_STATE_CAP:
             if self._cache_full_gives_up(pos):
-                raise Error("DFA_STATE_CAP")
+                raise EngineGaveUp.dfa_state_cap
             src = self._clear_cache(nfa, current, pos)
 
         var eol_end = _check_eol_match(nfa, closed, at_end=True)

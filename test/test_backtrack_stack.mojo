@@ -27,6 +27,7 @@ from emberregex.backtrack import (
     sbt_stack_low,
 )
 from emberregex.engine import _sbt_run
+from emberregex.fallback import EngineGaveUp
 from std.collections import Array
 from std.testing import assert_true, assert_false, assert_equal, TestSuite
 
@@ -233,8 +234,8 @@ def _check[p: String](text: String) raises:
             assert_equal(got.slots[g], want.slots[g])
 
     # The backtracker, from position 0, on the same bytes. It may return
-    # the right end or concede to the Pike VM (SBT_BUDGET_EXHAUSTED is
-    # raised for both the work bound and the stack bound); it may not
+    # the right end or concede to the Pike VM (`EngineGaveUp.sbt_budget`
+    # is raised for both the work bound and the stack bound); it may not
     # crash, and it may not return a wrong answer.
     var want_end = want.end if (want.matched and want.start == 0) else -1
     var slots = materialize[Array[Int, R._num_slots](fill=-1)]()
@@ -244,8 +245,11 @@ def _check[p: String](text: String) raises:
             pattern=R.pattern, state_idx=R._start, num_slots=R._num_slots
         ](text.as_bytes(), 0, slots, memo)
         assert_equal(end, want_end)
-    except e:
-        assert_equal(String(e), "SBT_BUDGET_EXHAUSTED")
+    except EngineGaveUp as gave_up:
+        assert_true(gave_up == EngineGaveUp.sbt_budget)
+    except as failed:
+        # An assertion from the `try` body, not a concession: pass it on.
+        raise failed
 
 
 def _sweep[p: String]() raises:

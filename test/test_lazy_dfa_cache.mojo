@@ -2,7 +2,7 @@
 
 When the lazy DFA fills its state cache it clears the cache and carries
 the walk on instead of abandoning it to the Pike VM. It only gives up --
-raising `DFA_STATE_CAP`, which `Regex` catches and re-runs on the Pike VM
+raising `EngineGaveUp.dfa_state_cap`, which `Regex` catches and re-runs on the Pike VM
 -- once clearing has stopped paying for itself (`clear_count >=
 MIN_CACHE_CLEARS` *and* fewer than `MIN_BYTES_PER_STATE` input bytes
 consumed per state minted since the last clear).
@@ -28,6 +28,7 @@ thrashes it.
 from emberregex import Regex
 from emberregex.dfa import LazyDFA
 from emberregex.engine import _build_static_nfa
+from emberregex.fallback import EngineGaveUp
 from emberregex.lazy_lf import LazyLF, LLF_MIN_CLEARS
 from emberregex.nfa import NFA
 from std.testing import assert_equal, assert_false, assert_true, TestSuite
@@ -156,7 +157,7 @@ def test_hostile_input_gives_up_and_falls_back() raises:
         _ = dfa.full_match(nfa, input)
     except e:
         raised = True
-        assert_equal(String(e), "DFA_STATE_CAP")
+        assert_true(e == EngineGaveUp.dfa_state_cap)
     assert_true(raised)
     # It gave up only after clearing MIN_CACHE_CLEARS times...
     assert_equal(dfa.clear_count, 3)
