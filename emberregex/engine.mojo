@@ -1333,13 +1333,11 @@ struct _SpanPike[num_slots: Int, span: Bool](Movable):
             # `Optional` of either type measured 86 ns per verb call in
             # construction + destruction alone, on calls that never
             # build anything).
-            self.vm = rebind_var[type_of(self.vm)](
-                List[PikeVM[Self.num_slots]]()
-            )
-            self.bufs = rebind_var[type_of(self.bufs)](List[_VMBuffers]())
+            self.vm = List[PikeVM[Self.num_slots]]()
+            self.bufs = List[_VMBuffers]()
         else:
-            self.vm = rebind_var[type_of(self.vm)](None)
-            self.bufs = rebind_var[type_of(self.bufs)](None)
+            self.vm = None
+            self.bufs = None
 
 
 struct _LFWalk[num_slots: Int, span: Bool, origin: MutOrigin](
@@ -1906,9 +1904,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             comptime vec = Pointer(Self._prefix.unsafe_ptr()).unsafe_load[
                 width=Self._strategy.prefix_len
             ]()
-            self._simd_lit = rebind_var[type_of(self._simd_lit)](vec)
+            self._simd_lit = vec
         else:
-            self._simd_lit = rebind_var[type_of(self._simd_lit)](None)
+            self._simd_lit = None
 
     # --- DFA engine dispatch: comptime table walk or runtime LazyDFA ------
     # Only the lazy branches can raise (EngineGaveUp -> Pike VM fallback);
@@ -2723,8 +2721,11 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         by every later span of the same walk."""
         comptime if Self._use_dfa_span:
             ref store = pike[]
-            ref vm_slot = rebind[List[PikeVM[Self._num_slots]]](store.vm)
-            ref bufs_slot = rebind[List[_VMBuffers]](store.bufs)
+            # `store.vm` / `.bufs` are Lists here: `_use_dfa_span` carries
+            # `_group_count > 0` — `_span_lane`, the condition in both
+            # field types — as a conjunct, so this branch refines them.
+            ref vm_slot = store.vm
+            ref bufs_slot = store.bufs
             if len(vm_slot) == 0:
                 var nfa = materialize[Self.nfa]()
                 var num_states = len(nfa.states)
@@ -2781,9 +2782,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                     return MatchResult[Self._num_slots].no_match()
             return Self._span_result(0, input_len)
         elif Self._strategy.use_simd_literal:
-            var lit = rebind[TypeForPrefixLength[Self._strategy.prefix_len]](
-                self._simd_lit
-            )
+            var lit = self._simd_lit
             if input.byte_length() == Self._strategy.prefix_len:
                 var chunk = Pointer(input.unsafe_ptr()).unsafe_load[
                     width=Self._strategy.prefix_len
@@ -2909,9 +2908,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         if self._required_byte_absent(input):
             return MatchResult[Self._num_slots].no_match()
         comptime if Self._strategy.use_simd_literal:
-            var lit = rebind[TypeForPrefixLength[Self._strategy.prefix_len]](
-                self._simd_lit
-            )
+            var lit = self._simd_lit
             var input_bytes = input.as_bytes()
             var at = self._lit_find(input_bytes, lit, start_pos)
             if at < 0:
@@ -3149,9 +3146,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         if self._required_byte_absent(input):
             return List[MatchResult[Self._num_slots]]()
         comptime if Self._strategy.use_simd_literal:
-            var lit = rebind[TypeForPrefixLength[Self._strategy.prefix_len]](
-                self._simd_lit
-            )
+            var lit = self._simd_lit
             var results = List[MatchResult[Self._num_slots]]()
             var input_bytes = input.as_bytes()
             var pos = 0
@@ -3347,9 +3342,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         if self._required_byte_absent(input):
             return List[String]()
         comptime if Self._strategy.use_simd_literal:
-            var lit = rebind[TypeForPrefixLength[Self._strategy.prefix_len]](
-                self._simd_lit
-            )
+            var lit = self._simd_lit
             var results = List[String]()
             var input_bytes = input.as_bytes()
             var pos = 0
@@ -3692,9 +3685,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         """
 
         comptime if Self._strategy.use_simd_literal:
-            var lit = rebind[TypeForPrefixLength[Self._strategy.prefix_len]](
-                self._simd_lit
-            )
+            var lit = self._simd_lit
             var output = String()
             var input_bytes = input.as_bytes()
             var input_len = len(input_bytes)
