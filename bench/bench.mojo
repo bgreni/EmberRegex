@@ -1974,7 +1974,7 @@ def make_giveback_haystack(n: Int) -> String:
 def bench_counted_repeat_giveback_2KB(mut b: Bench) raises:
     # The counted loop's hand-back path. `[a-z]{3,7}` followed by `[a-z]x`
     # has an exit whose first-byte set is the body's own class, so
-    # `_sbt_loop_filter` proves nothing (SBT_GIVEBACK_ALL) and every
+    # `_sbt_loop_filter` proves nothing (`SbtGiveback.all`) and every
     # position between `hi` and `lo` is really handed to the exit. Against
     # `counted_repeat_search_2KB`, which is possessive, this is the row
     # that would move if the giveback bound or its ordering regressed. The

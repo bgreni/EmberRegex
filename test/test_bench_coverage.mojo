@@ -811,7 +811,7 @@ def test_bench_counted_repeat_giveback_2KB() raises:
     # bench counted_repeat_giveback_2KB: the exit starts on the body's own
     # class, so the counted loop cannot possessify and really hands bytes
     # back. Pin that the row is on the backtracker, that the giveback mode
-    # really is SBT_GIVEBACK_ALL, and that the match is the SHORTER count
+    # really is `SbtGiveback.all`, and that the match is the SHORTER count
     # (6, not 7) — which is exactly what a hand-back produces.
     comptime S = Regex["(?=[a-z])([a-z]{3,7})[a-z]x"]
     assert_false(S._strategy.use_dfa)

@@ -17,12 +17,7 @@ These tests pin three things:
 """
 
 from emberregex import Regex
-from emberregex.backtrack import (
-    SBT_GIVEBACK_ALL,
-    SBT_GIVEBACK_FILTER,
-    SBT_GIVEBACK_POSSESSIVE,
-    sbt_loop_modes,
-)
+from emberregex.backtrack import SbtGiveback, sbt_loop_modes
 from emberregex.charset import BITMAP_WIDTH
 from emberregex.nfa import NFA, NFAStateKind
 from emberregex.optimize import first_byte_bitmap_of, loop_body_bitmap
@@ -162,7 +157,7 @@ def test_mode_possessive_when_exit_is_disjoint() raises:
     comptime NM = len(M)
     comptime M0 = M[0]
     assert_equal(NM, 1)
-    assert_equal(M0, SBT_GIVEBACK_POSSESSIVE)
+    assert_equal(M0, SbtGiveback.possessive)
 
 
 def test_mode_filter_when_exit_overlaps() raises:
@@ -172,7 +167,7 @@ def test_mode_filter_when_exit_overlaps() raises:
     comptime NM = len(M)
     comptime M0 = M[0]
     assert_equal(NM, 1)
-    assert_equal(M0, SBT_GIVEBACK_FILTER)
+    assert_equal(M0, SbtGiveback.filter)
 
 
 def test_mode_off_when_exit_can_be_empty() raises:
@@ -180,7 +175,7 @@ def test_mode_off_when_exit_can_be_empty() raises:
     comptime NM = len(M)
     comptime M0 = M[0]
     assert_equal(NM, 1)
-    assert_equal(M0, SBT_GIVEBACK_ALL)
+    assert_equal(M0, SbtGiveback.all)
 
 
 def test_mode_off_when_exit_covers_the_body() raises:
@@ -191,8 +186,8 @@ def test_mode_off_when_exit_covers_the_body() raises:
     comptime M0 = M[0]
     comptime M1 = M[1]
     assert_equal(NM, 2)
-    assert_equal(M0, SBT_GIVEBACK_ALL)
-    assert_equal(M1, SBT_GIVEBACK_POSSESSIVE)
+    assert_equal(M0, SbtGiveback.all)
+    assert_equal(M1, SbtGiveback.possessive)
 
 
 def test_mode_nested_quantifier_is_fully_possessive() raises:
@@ -204,8 +199,8 @@ def test_mode_nested_quantifier_is_fully_possessive() raises:
     comptime M0 = M[0]
     comptime M1 = M[1]
     assert_equal(NM, 2)
-    assert_equal(M0, SBT_GIVEBACK_POSSESSIVE)
-    assert_equal(M1, SBT_GIVEBACK_POSSESSIVE)
+    assert_equal(M0, SbtGiveback.possessive)
+    assert_equal(M1, SbtGiveback.possessive)
 
 
 def test_mode_lazy_loop_filters() raises:
@@ -213,7 +208,7 @@ def test_mode_lazy_loop_filters() raises:
     comptime NM = len(M)
     comptime M0 = M[0]
     assert_equal(NM, 1)
-    assert_equal(M0, SBT_GIVEBACK_FILTER)
+    assert_equal(M0, SbtGiveback.filter)
 
 
 # --- behaviour (brief's cases, verbatim) ------------------------------------

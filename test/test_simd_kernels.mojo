@@ -11,8 +11,7 @@ including bytes >= 0x80.
 
 from emberregex import Regex
 from emberregex.simd_kernels import (
-    ACCEL_SHUFTI,
-    ACCEL_TRUFFLE,
+    AccelKind,
     HAS_FAST_BYTE_SHUFFLE,
     HAS_WIDE_BYTE_SHUFFLE,
     NIBBLE_TABLE_SIZE,
@@ -81,7 +80,7 @@ def _truffle_t1(stops: List[Int]) -> SIMD[DType.uint8, NIBBLE_TABLE_SIZE]:
 
 
 def _check_all_bytes[
-    kind: Int,
+    kind: AccelKind,
     t0: SIMD[DType.uint8, NIBBLE_TABLE_SIZE],
     t1: SIMD[DType.uint8, NIBBLE_TABLE_SIZE],
 ](stops: List[Int], fill: Byte) raises:
@@ -113,7 +112,9 @@ def test_shufti_kernel_all_bytes() raises:
     comptime assert shufti_encodable(stops)
     comptime t0 = _shufti_t0(stops)
     comptime t1 = _shufti_t1(stops)
-    _check_all_bytes[ACCEL_SHUFTI, t0, t1](_digit_dot_stops(), Byte(ord("x")))
+    _check_all_bytes[AccelKind.shufti, t0, t1](
+        _digit_dot_stops(), Byte(ord("x"))
+    )
 
 
 def test_truffle_kernel_all_bytes() raises:
@@ -121,7 +122,9 @@ def test_truffle_kernel_all_bytes() raises:
     comptime assert not shufti_encodable(stops)
     comptime t0 = _truffle_t0(stops)
     comptime t1 = _truffle_t1(stops)
-    _check_all_bytes[ACCEL_TRUFFLE, t0, t1](_nonword_stops(), Byte(ord("a")))
+    _check_all_bytes[AccelKind.truffle, t0, t1](
+        _nonword_stops(), Byte(ord("a"))
+    )
 
 
 def test_find_in_class_start_offset() raises:
@@ -132,7 +135,7 @@ def test_find_in_class_start_offset() raises:
     var buf = List[Byte](fill=Byte(ord("x")), length=3 * W)
     buf[2] = Byte(ord("7"))
     buf[2 * W + 1] = Byte(ord("."))
-    comptime scan = find_in_class[kind=ACCEL_SHUFTI, t0=t0, t1=t1]
+    comptime scan = find_in_class[kind=AccelKind.shufti, t0=t0, t1=t1]
     assert_equal(scan(Span(buf), 0), 2)
     assert_equal(scan(Span(buf), 2), 2)
     assert_equal(scan(Span(buf), 3), 2 * W + 1)
@@ -174,7 +177,7 @@ def test_shufti_state_pattern() raises:
     comptime E = Regex["[^a-z]*[a-z]+"]
     comptime if HAS_FAST_BYTE_SHUFFLE:
         comptime kinds = E._edfa.accel.nib_kind
-        comptime has_shufti = ACCEL_SHUFTI in kinds
+        comptime has_shufti = AccelKind.shufti in kinds
         assert_true(has_shufti)
     var re = E()
     comptime W = simd_width_of[DType.uint8]()

@@ -145,16 +145,19 @@ def _sbt_is_simple_body(nfa: NFA, split_idx: Int, body_idx: Int) -> Bool:
     )
 
 
-# How much of a simple loop's giveback can be skipped, from comparing the
-# bytes the body eats with the bytes that can START the loop's continuation
-# (PCRE2 calls this auto_possessify).
-comptime SBT_GIVEBACK_ALL = 0
-"""Try the exit at every position — nothing can be proven about it."""
-comptime SBT_GIVEBACK_FILTER = 1
-"""Skip positions whose byte cannot start the exit."""
-comptime SBT_GIVEBACK_POSSESSIVE = 2
-"""The exit's first bytes are disjoint from the body's, so no position the
-body consumed can ever start it: the loop never gives anything back."""
+enum SbtGiveback(Writable):
+    """How much of a simple loop's giveback can be skipped, from comparing
+    the bytes the body eats with the bytes that can START the loop's
+    continuation (PCRE2 calls this auto_possessify)."""
+
+    case all
+    """Try the exit at every position — nothing can be proven about it."""
+    case filter
+    """Skip positions whose byte cannot start the exit."""
+    case possessive
+    """The exit's first bytes are disjoint from the body's, so no position
+    the body consumed can ever start it: the loop never gives anything
+    back."""
 
 
 @fieldwise_init
@@ -162,7 +165,7 @@ struct SbtLoopFilter(Copyable, Movable):
     """Comptime analysis of one simple loop: how far its giveback can be
     skipped, and the byte sets the walkers test against."""
 
-    var mode: Int
+    var mode: SbtGiveback
     var exit_bits: SIMD[DType.uint8, BITMAP_WIDTH]
     """Bytes that can start the loop's continuation (greedy giveback test)."""
     var stop_bits: SIMD[DType.uint8, BITMAP_WIDTH]
@@ -183,7 +186,7 @@ def _sbt_loop_filter(nfa: NFA, body_idx: Int, exit_idx: Int) -> SbtLoopFilter:
     in no first-byte set at all, end of input included.
     """
     var off = SbtLoopFilter(
-        SBT_GIVEBACK_ALL,
+        SbtGiveback.all,
         SIMD[DType.uint8, BITMAP_WIDTH](0xFF),
         SIMD[DType.uint8, BITMAP_WIDTH](0xFF),
     )
@@ -198,11 +201,11 @@ def _sbt_loop_filter(nfa: NFA, body_idx: Int, exit_idx: Int) -> SbtLoopFilter:
         return off^
     var stop_bits = exit_fb.bitmap | ~body
     if (body & exit_fb.bitmap).reduce_or() == 0:
-        return SbtLoopFilter(SBT_GIVEBACK_POSSESSIVE, exit_fb.bitmap, stop_bits)
-    return SbtLoopFilter(SBT_GIVEBACK_FILTER, exit_fb.bitmap, stop_bits)
+        return SbtLoopFilter(SbtGiveback.possessive, exit_fb.bitmap, stop_bits)
+    return SbtLoopFilter(SbtGiveback.filter, exit_fb.bitmap, stop_bits)
 
 
-def sbt_loop_modes(nfa: NFA) -> List[Int]:
+def sbt_loop_modes(nfa: NFA) -> List[SbtGiveback]:
     """Compile-time introspection: the giveback mode of every simple loop in
     `nfa`, in state order.
 
@@ -210,7 +213,7 @@ def sbt_loop_modes(nfa: NFA) -> List[Int]:
     instantiation. It exists so a regression that silently stops
     possessifying a loop fails a test instead of only a benchmark.
     """
-    var modes = List[Int]()
+    var modes = List[SbtGiveback]()
     for i in range(len(nfa.states)):
         ref s = nfa.states[i]
         if s.kind != NFAStateKind.split or s.out2 == -1:
@@ -1468,61 +1471,62 @@ def _sbt_giveback[
         comptime mode = lf.mode
         comptime exit_bits = lf.exit_bits
         comptime exit_byte = _sbt_single_byte(exit_bits)
-        comptime if mode == SBT_GIVEBACK_POSSESSIVE:
-            # Only max_pos can start the exit — and the mode
-            # also proves the exit consumes a byte, so end of
-            # input cannot match either. No first-byte test
-            # here: the exit's own first state runs exactly
-            # that test, specialized, one call deeper.
-            if max_pos < input_len:
-                return _sbt_try_match[
-                    pattern=pattern,
-                    state_idx=exit_idx,
-                    num_slots=num_slots,
-                    anchored_end=anchored_end,
-                    memo_on=memo_on,
-                ](
-                    input,
-                    max_pos,
-                    slots,
-                    budget,
-                    memo_addr,
-                    stack_floor,
-                    end_at,
-                )
-            return -1
-        else:
-            var p = max_pos
-            while p >= lo_pos:
-                if budget < 0:
-                    return -1
-                comptime if mode == SBT_GIVEBACK_FILTER:
-                    # p == input_len is skipped too: the exit
-                    # needs a byte and there is none left.
-                    if p >= input_len or not _sbt_first_byte_test[
-                        exit_bits, exit_byte
-                    ](input.unsafe_get(p)):
-                        p -= 1
-                        continue
-                var result = _sbt_try_match[
-                    pattern=pattern,
-                    state_idx=exit_idx,
-                    num_slots=num_slots,
-                    anchored_end=anchored_end,
-                    memo_on=memo_on,
-                ](
-                    input,
-                    p,
-                    slots,
-                    budget,
-                    memo_addr,
-                    stack_floor,
-                    end_at,
-                )
-                if result >= 0:
-                    return result
-                p -= 1
-            return -1
+        comptime match mode:
+            case .possessive:
+                # Only max_pos can start the exit — and the mode
+                # also proves the exit consumes a byte, so end of
+                # input cannot match either. No first-byte test
+                # here: the exit's own first state runs exactly
+                # that test, specialized, one call deeper.
+                if max_pos < input_len:
+                    return _sbt_try_match[
+                        pattern=pattern,
+                        state_idx=exit_idx,
+                        num_slots=num_slots,
+                        anchored_end=anchored_end,
+                        memo_on=memo_on,
+                    ](
+                        input,
+                        max_pos,
+                        slots,
+                        budget,
+                        memo_addr,
+                        stack_floor,
+                        end_at,
+                    )
+                return -1
+            case .all | .filter:
+                var p = max_pos
+                while p >= lo_pos:
+                    if budget < 0:
+                        return -1
+                    comptime if mode == SbtGiveback.filter:
+                        # p == input_len is skipped too: the exit
+                        # needs a byte and there is none left.
+                        if p >= input_len or not _sbt_first_byte_test[
+                            exit_bits, exit_byte
+                        ](input.unsafe_get(p)):
+                            p -= 1
+                            continue
+                    var result = _sbt_try_match[
+                        pattern=pattern,
+                        state_idx=exit_idx,
+                        num_slots=num_slots,
+                        anchored_end=anchored_end,
+                        memo_on=memo_on,
+                    ](
+                        input,
+                        p,
+                        slots,
+                        budget,
+                        memo_addr,
+                        stack_floor,
+                        end_at,
+                    )
+                    if result >= 0:
+                        return result
+                    p -= 1
+                return -1
 
 
 def _sbt_try_match[
@@ -1703,7 +1707,7 @@ def _sbt_try_match[
                     ](input.unsafe_get(cur)):
                         return -1
                     cur += 1
-                comptime skip = lf.mode != SBT_GIVEBACK_ALL
+                comptime skip = lf.mode != SbtGiveback.all
                 comptime stop_bits = lf.stop_bits
                 while True:
                     comptime if skip:
@@ -1896,7 +1900,7 @@ def _sbt_try_match[
                 # straight to the next byte that either starts the exit or
                 # stops the body instead of calling the exit per byte.
                 comptime lf = _sbt_loop_filter(nfa, out2, out1)
-                comptime skip = lf.mode != SBT_GIVEBACK_ALL
+                comptime skip = lf.mode != SbtGiveback.all
                 comptime stop_bits = lf.stop_bits
                 var input_len = len(input)
                 var cur = pos

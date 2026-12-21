@@ -66,9 +66,7 @@ from .static_dfa import (
     _byte_classes,
     _class_ranges,
     _wb_holds,
-    WB_DROP,
-    WB_PENDING,
-    WB_RESOLVE,
+    WbMode,
 )
 
 # Mirrors MDFA_STATE_CAP: the reverse table is the same shape and the same
@@ -350,7 +348,7 @@ def _rev_flat_closure(
     seeds: List[Int],
     at_end: Bool,
     on_newline: Bool,
-    wb_mode: Int = WB_DROP,
+    wb_mode: WbMode = WbMode.drop,
     left_word: Bool = False,
     right_word: Bool = False,
 ) -> _StateBits:
@@ -364,8 +362,8 @@ def _rev_flat_closure(
 
     Word anchors follow `wb_mode`: walked past by default, like
     `_rev_closure` (the set lanes never determinize one); kept but not
-    walked past (`WB_PENDING`) for the single-pattern reverse DFA; or
-    resolved (`WB_RESOLVE`): one that holds between `left_word` /
+    walked past (`WbMode.pending`) for the single-pattern reverse DFA; or
+    resolved (`WbMode.resolve`): one that holds between `left_word` /
     `right_word` is walked past and one that does not is dropped.
     """
     var n = len(kinds)
@@ -389,14 +387,18 @@ def _rev_flat_closure(
                 sat == AnchorKind.WORD_BOUNDARY
                 or sat == AnchorKind.NOT_WORD_BOUNDARY
             ):
-                if wb_mode == WB_PENDING:
-                    continue  # kept, not walked past
-                if wb_mode == WB_RESOLVE and not _wb_holds(
-                    sat, left_word, right_word
-                ):
-                    # Dropped: clear the membership set above.
-                    bits[s >> 6] = bits[s >> 6] & ~(UInt64(1) << UInt64(s & 63))
-                    continue
+                match wb_mode:
+                    case .pending:
+                        continue  # kept, not walked past
+                    case .resolve:
+                        if not _wb_holds(sat, left_word, right_word):
+                            # Dropped: clear the membership set above.
+                            bits[s >> 6] = bits[s >> 6] & ~(
+                                UInt64(1) << UInt64(s & 63)
+                            )
+                            continue
+                    case .drop:
+                        pass
         var off = pred_off.unsafe_get(s)
         for k in range(pred_len.unsafe_get(s)):
             var p = pred_data.unsafe_get(off + k)
@@ -508,7 +510,7 @@ def build_reverse_dfa(nfa: NFA, enabled: Bool) -> ReverseDFA:
         match_states,
         True,
         True,
-        WB_DROP,
+        WbMode.drop,
     )
     var s_end = _bs_find_or_add(c_end, sets_bits, hashes, index)
     var c_nl = _rev_flat_closure(
@@ -520,7 +522,7 @@ def build_reverse_dfa(nfa: NFA, enabled: Bool) -> ReverseDFA:
         match_states,
         False,
         True,
-        WB_DROP,
+        WbMode.drop,
     )
     var s_nl = _bs_find_or_add(c_nl, sets_bits, hashes, index)
     var c_other = _rev_flat_closure(
@@ -532,7 +534,7 @@ def build_reverse_dfa(nfa: NFA, enabled: Bool) -> ReverseDFA:
         match_states,
         False,
         False,
-        WB_DROP,
+        WbMode.drop,
     )
     var s_other = _bs_find_or_add(c_other, sets_bits, hashes, index)
 
@@ -605,7 +607,7 @@ def build_reverse_dfa(nfa: NFA, enabled: Bool) -> ReverseDFA:
                             one_seed,
                             False,
                             False,
-                            WB_DROP,
+                            WbMode.drop,
                         )
                         var g_n = g_o
                         if has_bol_ml or _bs_any(eol_bits):
@@ -618,7 +620,7 @@ def build_reverse_dfa(nfa: NFA, enabled: Bool) -> ReverseDFA:
                                 one_seed,
                                 False,
                                 True,
-                                WB_DROP,
+                                WbMode.drop,
                             )
                         gval_o.append(g_o)
                         gval_n.append(g_n)

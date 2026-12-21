@@ -21,8 +21,7 @@ from emberregex.nfa import build_nfa, NFA
 from emberregex.parser import parse
 from emberregex.constants import CHAR_NEWLINE, is_word_byte
 from emberregex.simd_kernels import (
-    ACCEL_SHUFTI,
-    ACCEL_TRUFFLE,
+    AccelKind,
     HAS_FAST_BYTE_SHUFFLE,
     NIBBLE_TABLE_SIZE,
 )
@@ -238,9 +237,10 @@ def test_reverse_dfa_bol_resolution_walks_epsilon_predecessors() raises:
 
 def test_reverse_dfa_word_anchor_flags() raises:
     # The single-pattern reverse DFA is the only closure caller that keeps
-    # (WB_PENDING) and resolves (WB_RESOLVE) word anchors. `\bfoo`: after
-    # `f` the pending anchor is the entry, live iff the byte about to be
-    # consumed is non-word (or absent); `\Bfoo` iff it is a word byte.
+    # (`WbMode.pending`) and resolves (`WbMode.resolve`) word anchors.
+    # `\bfoo`: after `f` the pending anchor is the entry, live iff the byte
+    # about to be consumed is non-word (or absent); `\Bfoo` iff it is a
+    # word byte.
     var wb = _rdfa("\\bfoo")
     assert_true(wb.valid)
     assert_true(wb.any_wb)
@@ -370,7 +370,7 @@ def test_reverse_dfa_reuses_states_and_accelerates_runs() raises:
     assert_equal(_find_start(bol, "abx", 3), 0)
     comptime if HAS_FAST_BYTE_SHUFFLE:
         assert_equal(loop.accel.nib_states, [2])
-        assert_equal(loop.accel.nib_kind, [ACCEL_TRUFFLE])
+        assert_equal(loop.accel.nib_kind, [AccelKind.truffle])
         assert_equal(len(loop.accel.nib_t0), NIBBLE_TABLE_SIZE)
         assert_equal(len(loop.accel.nib_t1), NIBBLE_TABLE_SIZE)
         # Three exits in one high nibble: shufti. `[\x01-\x7f]*x` exits
@@ -378,12 +378,12 @@ def test_reverse_dfa_reuses_states_and_accelerates_runs() raises:
         var sh = _rdfa("[^abc]*x")
         assert_equal(len(sh.accel.states), 0)
         assert_equal(sh.accel.nib_states, [1])
-        assert_equal(sh.accel.nib_kind, [ACCEL_SHUFTI])
+        assert_equal(sh.accel.nib_kind, [AccelKind.shufti])
         assert_equal(_find_start(sh, "cxyyx", 5), 1)
         var tr = _rdfa("[\\x01-\\x7f]*x")
         assert_equal(len(tr.accel.states), 0)
         assert_equal(tr.accel.nib_states, [1])
-        assert_equal(tr.accel.nib_kind, [ACCEL_TRUFFLE])
+        assert_equal(tr.accel.nib_kind, [AccelKind.truffle])
         assert_equal(_find_start(tr, "\nxyyx", 5), 0)
     else:
         assert_equal(len(loop.accel.nib_states), 0)

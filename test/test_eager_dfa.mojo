@@ -16,8 +16,7 @@ from emberregex.static_dfa import (
     EDFA_STATE_CAP,
     EagerDFA,
     _FlatNFA,
-    WB_PENDING,
-    WB_RESOLVE,
+    WbMode,
     _MIN_CAP,
     _StateBits,
     _bs_eq,
@@ -625,10 +624,10 @@ def _pool_parity_impl(nfa: NFA) -> Bool:
     var pool_n = _closure_pool(kinds, out1s, out2s, anchors, True)
     for s in range(n):
         var ref_o = _flat_closure(
-            kinds, out1s, out2s, anchors, s, False, False, WB_PENDING
+            kinds, out1s, out2s, anchors, s, False, False, WbMode.pending
         )
         var ref_n = _flat_closure(
-            kinds, out1s, out2s, anchors, s, False, True, WB_PENDING
+            kinds, out1s, out2s, anchors, s, False, True, WbMode.pending
         )
         if not _bs_eq(pool_o.unsafe_get(s), ref_o):
             return False
@@ -688,7 +687,7 @@ def _bs_has(b: _StateBits, i: Int) -> Bool:
 
 
 def _wb_closure(
-    p: String, wb_mode: Int, prev_word: Bool, next_word: Bool
+    p: String, wb_mode: WbMode, prev_word: Bool, next_word: Bool
 ) -> Tuple[Bool, Bool]:
     """Runtime: the closure seeded at `p`'s first word anchor, as (the
     anchor is a member, its continuation is a member)."""
@@ -725,18 +724,18 @@ def test_flat_closure_word_anchor_modes_at_runtime() raises:
     # A word anchor is kept as a pending member, or resolved against the
     # byte classes on both sides and walked past only when it holds
     # (`\b`: classes differ; `\B`: same class).
-    var pending = _wb_closure("\\ba+\\b", WB_PENDING, False, False)
+    var pending = _wb_closure("\\ba+\\b", WbMode.pending, False, False)
     assert_true(pending[0])
     assert_false(pending[1])
-    var holds = _wb_closure("\\ba+\\b", WB_RESOLVE, False, True)
+    var holds = _wb_closure("\\ba+\\b", WbMode.resolve, False, True)
     assert_false(holds[0])
     assert_true(holds[1])
-    var fails = _wb_closure("\\ba+\\b", WB_RESOLVE, True, True)
+    var fails = _wb_closure("\\ba+\\b", WbMode.resolve, True, True)
     assert_false(fails[0])
     assert_false(fails[1])
-    var nb_holds = _wb_closure("a\\Bb", WB_RESOLVE, True, True)
+    var nb_holds = _wb_closure("a\\Bb", WbMode.resolve, True, True)
     assert_true(nb_holds[1])
-    var nb_fails = _wb_closure("a\\Bb", WB_RESOLVE, True, False)
+    var nb_fails = _wb_closure("a\\Bb", WbMode.resolve, True, False)
     assert_false(nb_fails[1])
 
 

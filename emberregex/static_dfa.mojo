@@ -144,10 +144,15 @@ def edfa_table_len(num_states: Int) -> Int:
     return n if n > min_n else min_n
 
 
-# How a closure treats a WORD_BOUNDARY / NOT_WORD_BOUNDARY state.
-comptime WB_DROP = 0  # dropped, as `_epsilon_closure` does (the set lanes)
-comptime WB_PENDING = 1  # kept as a pending member (single-pattern lanes)
-comptime WB_RESOLVE = 2  # resolved against (prev_word, next_word)
+enum WbMode:
+    """How a closure treats a WORD_BOUNDARY / NOT_WORD_BOUNDARY state."""
+
+    case drop
+    """Dropped, as `_epsilon_closure` does (the set lanes)."""
+    case pending
+    """Kept as a pending member (single-pattern lanes)."""
+    case resolve
+    """Resolved against (prev_word, next_word)."""
 
 
 def _is_word_byte(b: Int) -> Bool:
@@ -221,7 +226,7 @@ def _flat_closure(
     seed: Int,
     at_start: Bool,
     after_newline: Bool,
-    wb_mode: Int = WB_DROP,
+    wb_mode: WbMode = WbMode.drop,
     prev_word: Bool = False,
     next_word: Bool = False,
 ) -> _StateBits:
@@ -272,12 +277,14 @@ def _flat_closure(
                     at == AnchorKind.WORD_BOUNDARY
                     or at == AnchorKind.NOT_WORD_BOUNDARY
                 ):
-                    if wb_mode == WB_PENDING:
-                        _bs_set(bits, s)
-                    elif wb_mode == WB_RESOLVE and _wb_holds(
-                        at, prev_word, next_word
-                    ):
-                        stack.append(out1s.unsafe_get(s))
+                    match wb_mode:
+                        case .pending:
+                            _bs_set(bits, s)
+                        case .resolve:
+                            if _wb_holds(at, prev_word, next_word):
+                                stack.append(out1s.unsafe_get(s))
+                        case .drop:
+                            pass
             case _:
                 # CHAR, CHARSET, ANY, MATCH, and non-DFA kinds
                 _bs_set(bits, s)
@@ -292,7 +299,7 @@ def _closure_pool(
     after_newline: Bool,
 ) -> List[_StateBits]:
     """Comptime: `_flat_closure(s, at_start=False, after_newline,
-    WB_PENDING)` for EVERY state s, as one pool.
+    WbMode.pending)` for EVERY state s, as one pool.
 
     The determinizer's main loop needs exactly these closures (its two
     memo variants differ only in `after_newline`), and used to compute
@@ -473,7 +480,7 @@ def _wb_resolve(
                 out1s.unsafe_get(a),
                 False,
                 False,
-                WB_RESOLVE,
+                WbMode.resolve,
                 prev_word,
                 next_word,
             )
@@ -511,7 +518,7 @@ def _wb_anchor_flags(
             out1s.unsafe_get(a),
             False,
             False,
-            WB_RESOLVE,
+            WbMode.resolve,
             prev_word,
             nw,
         )
@@ -1407,7 +1414,7 @@ def build_eager_dfa(nfa: NFA, enabled: Bool, minimize: Bool = True) -> EagerDFA:
             nfa.start,
             ctx == 2,
             ctx >= 1,
-            WB_PENDING,
+            WbMode.pending,
         )
         var prev = k == 3 and _bs_any(closed & wb_bits)
         var h = _bs_hash(closed)
@@ -1494,7 +1501,7 @@ def build_eager_dfa(nfa: NFA, enabled: Bool, minimize: Bool = True) -> EagerDFA:
                                 t,
                                 False,
                                 False,
-                                WB_PENDING,
+                                WbMode.pending,
                             )
                             c_n = c_o
                             if has_bol_ml:
@@ -1506,7 +1513,7 @@ def build_eager_dfa(nfa: NFA, enabled: Bool, minimize: Bool = True) -> EagerDFA:
                                     t,
                                     False,
                                     True,
-                                    WB_PENDING,
+                                    WbMode.pending,
                                 )
                             # Closure size stands in for the DFS's cost:
                             # a long epsilon chain yields a big closure.

@@ -56,7 +56,7 @@ from .static_dfa import (
     _class_ranges,
     _find_exit2,
     _flat_closure,
-    WB_DROP,
+    WbMode,
 )
 
 # Determinization cap. The plan's open call starts this high: getting
@@ -318,10 +318,10 @@ def build_multi_dfa(nfa: NFA, enabled: Bool) -> MultiDFA:
 
     # --- The folded unanchored restart, precomputed per context. ---
     var start_o = _flat_closure(
-        kinds, out1s, out2s, anchors, nfa.start, False, False, WB_DROP
+        kinds, out1s, out2s, anchors, nfa.start, False, False, WbMode.drop
     )
     var start_n = _flat_closure(
-        kinds, out1s, out2s, anchors, nfa.start, False, True, WB_DROP
+        kinds, out1s, out2s, anchors, nfa.start, False, True, WbMode.drop
     )
 
     # --- Continuation closures, memoized by target state. ---
@@ -337,7 +337,7 @@ def build_multi_dfa(nfa: NFA, enabled: Bool) -> MultiDFA:
 
     # Entry state: position 0 (both BOL kinds hold).
     var entry = _flat_closure(
-        kinds, out1s, out2s, anchors, nfa.start, True, True, WB_DROP
+        kinds, out1s, out2s, anchors, nfa.start, True, True, WbMode.drop
     )
     var s0 = _bs_find_or_add(entry, sets_bits, hashes, index)
 
@@ -372,7 +372,7 @@ def build_multi_dfa(nfa: NFA, enabled: Bool) -> MultiDFA:
                             t,
                             False,
                             False,
-                            WB_DROP,
+                            WbMode.drop,
                         )
                         var c_n = c_o
                         if has_bol_ml:
@@ -384,7 +384,7 @@ def build_multi_dfa(nfa: NFA, enabled: Bool) -> MultiDFA:
                                 t,
                                 False,
                                 True,
-                                WB_DROP,
+                                WbMode.drop,
                             )
                         gval_o.append(c_o)
                         gval_n.append(c_n)

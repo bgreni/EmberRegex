@@ -67,7 +67,7 @@ from .nfa import NFA
 from .set_literal import extract_literal_chains
 from .set_pike import SetMatch
 from .simd_kernels import (
-    ACCEL_SHUFTI,
+    AccelKind,
     NIBBLE_TABLE_SIZE,
     build_class_masks,
     find_in_class,
@@ -129,7 +129,7 @@ struct ACView(Copyable, Movable):
     var num_states: Int
     var num_classes: Int
     var accel: Bool
-    var accel_kind: Int
+    var accel_kind: AccelKind
     var accel_t0: SIMD[DType.uint8, NIBBLE_TABLE_SIZE]
     var accel_t1: SIMD[DType.uint8, NIBBLE_TABLE_SIZE]
 
@@ -137,7 +137,7 @@ struct ACView(Copyable, Movable):
         self.num_states = 1
         self.num_classes = 1
         self.accel = False
-        self.accel_kind = ACCEL_SHUFTI
+        self.accel_kind = AccelKind.shufti
         self.accel_t0 = SIMD[DType.uint8, NIBBLE_TABLE_SIZE](0)
         self.accel_t1 = SIMD[DType.uint8, NIBBLE_TABLE_SIZE](0)
 
@@ -156,7 +156,7 @@ struct ACSet(Copyable, Movable):
     var rep_off: List[Int]  # per state
     var rep_len: List[Int]  # per state
     var accel: Bool
-    var accel_kind: Int
+    var accel_kind: AccelKind
     var accel_t0: List[Int]  # NIBBLE_TABLE_SIZE entries
     var accel_t1: List[Int]
 
@@ -172,7 +172,7 @@ struct ACSet(Copyable, Movable):
         self.rep_off = List[Int](fill=0, length=1)
         self.rep_len = List[Int](fill=0, length=1)
         self.accel = False
-        self.accel_kind = ACCEL_SHUFTI
+        self.accel_kind = AccelKind.shufti
         self.accel_t0 = List[Int](fill=0, length=NIBBLE_TABLE_SIZE)
         self.accel_t1 = List[Int](fill=0, length=NIBBLE_TABLE_SIZE)
 

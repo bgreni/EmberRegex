@@ -38,8 +38,16 @@ from .simd_scan import first_lane_index, lane_bits, last_lane_index
 # handles index vectors wider than the 16-entry table.
 comptime NIBBLE_TABLE_SIZE = 16
 
-comptime ACCEL_SHUFTI = 0
-comptime ACCEL_TRUFFLE = 1
+
+enum AccelKind(Writable):
+    """How a byte set is encoded as two nibble tables (`build_nib_masks`)."""
+
+    case shufti
+    """One bucket bit per distinct high nibble; exact for <= 8 of them
+    (`shufti_encodable`)."""
+    case truffle
+    """A 16x16 membership bitmap; encodes any byte set."""
+
 
 # has_sse4 is the x86 proxy for SSSE3 pshufb (SSE4 implies SSSE3).
 comptime HAS_FAST_BYTE_SHUFFLE = (
@@ -215,19 +223,19 @@ def stops_from_bitmap(bitmap: SIMD[DType.uint8, BITMAP_WIDTH]) -> List[Int]:
 
 def build_nib_masks(
     stop_bytes: List[Int], mut t0: List[Int], mut t1: List[Int]
-) -> Int:
+) -> AccelKind:
     """Comptime: encode a byte set as nibble masks — shufti when exact,
-    truffle otherwise — and return the kind (ACCEL_SHUFTI/_TRUFFLE)."""
+    truffle otherwise — and return the kind."""
     if shufti_encodable(stop_bytes):
         build_shufti_masks(stop_bytes, t0, t1)
-        return ACCEL_SHUFTI
+        return AccelKind.shufti
     build_truffle_masks(stop_bytes, t0, t1)
-    return ACCEL_TRUFFLE
+    return AccelKind.truffle
 
 
 def build_class_masks(
     stop_bytes: List[Int],
-) -> Tuple[Int, _NibbleTable, _NibbleTable]:
+) -> Tuple[AccelKind, _NibbleTable, _NibbleTable]:
     """Comptime: encode a byte set as (kind, t0, t1) for find_in_class."""
     var t0 = List[Int]()
     var t1 = List[Int]()
@@ -264,7 +272,7 @@ struct AccelSet(Copyable, Movable):
     var exit1: List[Int]  # first exit byte per state
     var exit2: List[Int]  # second exit byte, or -1 if only one
     var nib_states: List[Int]
-    var nib_kind: List[Int]  # ACCEL_SHUFTI or ACCEL_TRUFFLE
+    var nib_kind: List[AccelKind]
     var nib_t0: List[Int]  # NIBBLE_TABLE_SIZE entries per state
     var nib_t1: List[Int]  # NIBBLE_TABLE_SIZE entries per state
 
@@ -273,7 +281,7 @@ struct AccelSet(Copyable, Movable):
         self.exit1 = List[Int]()
         self.exit2 = List[Int]()
         self.nib_states = List[Int]()
-        self.nib_kind = List[Int]()
+        self.nib_kind = List[AccelKind]()
         self.nib_t0 = List[Int]()
         self.nib_t1 = List[Int]()
 
@@ -314,37 +322,39 @@ struct AccelSet(Copyable, Movable):
 
 @always_inline
 def _class_hit[
-    W: Int, //, kind: Int, t0: _NibbleTable, t1: _NibbleTable
+    W: Int, //, kind: AccelKind, t0: _NibbleTable, t1: _NibbleTable
 ](v: SIMD[DType.uint8, W]) -> SIMD[DType.bool, W]:
     """Per-lane membership test of v in the encoded stop set."""
     var lo = v & 0x0F
     var hi = v >> 4
-    comptime if kind == ACCEL_SHUFTI:
-        return (nibble_lookup(t0, lo) & nibble_lookup(t1, hi)).ne(0)
-    else:
-        var rows_low = nibble_lookup(t0, lo)
-        var rows_high = nibble_lookup(t1, lo)
-        var rows = (hi & 8).eq(0).select(rows_low, rows_high)
-        return (rows & nibble_lookup(_POW2_HI, hi)).ne(0)
+    comptime match kind:
+        case .shufti:
+            return (nibble_lookup(t0, lo) & nibble_lookup(t1, hi)).ne(0)
+        case .truffle:
+            var rows_low = nibble_lookup(t0, lo)
+            var rows_high = nibble_lookup(t1, lo)
+            var rows = (hi & 8).eq(0).select(rows_low, rows_high)
+            return (rows & nibble_lookup(_POW2_HI, hi)).ne(0)
 
 
 @always_inline
 def _class_contains[
-    kind: Int, t0: _NibbleTable, t1: _NibbleTable
+    kind: AccelKind, t0: _NibbleTable, t1: _NibbleTable
 ](b: Byte) -> Bool:
     """Scalar membership test (tail loop companion of _class_hit)."""
     var lo = Int(b & 0x0F)
     var hi = Int(b >> 4)
-    comptime if kind == ACCEL_SHUFTI:
-        return (t0[lo] & t1[hi]) != 0
-    else:
-        var rows = t0[lo] if hi < 8 else t1[lo]
-        return (rows & (UInt8(1) << UInt8(hi & 7))) != 0
+    comptime match kind:
+        case .shufti:
+            return (t0[lo] & t1[hi]) != 0
+        case .truffle:
+            var rows = t0[lo] if hi < 8 else t1[lo]
+            return (rows & (UInt8(1) << UInt8(hi & 7))) != 0
 
 
 @always_inline
 def find_in_class[
-    origin: Origin, //, kind: Int, t0: _NibbleTable, t1: _NibbleTable
+    origin: Origin, //, kind: AccelKind, t0: _NibbleTable, t1: _NibbleTable
 ](input: Span[Byte, origin], start: Int) -> Int:
     """First position >= start whose byte is in the encoded stop set, else
     len(input)."""
@@ -379,10 +389,10 @@ def find_in_class[
 def find_word_start[
     origin: Origin,
     //,
-    kind: Int,
+    kind: AccelKind,
     t0: _NibbleTable,
     t1: _NibbleTable,
-    wkind: Int,
+    wkind: AccelKind,
     w0: _NibbleTable,
     w1: _NibbleTable,
 ](input: Span[Byte, origin], start: Int) -> Int:
@@ -418,7 +428,7 @@ def find_word_start[
 
 
 def rfind_in_class[
-    origin: Origin, //, kind: Int, t0: _NibbleTable, t1: _NibbleTable
+    origin: Origin, //, kind: AccelKind, t0: _NibbleTable, t1: _NibbleTable
 ](input: Span[Byte, origin], pos: Int, floor: Int) -> Int:
     """Backward twin of find_in_class: the smallest p in [floor, pos]
     such that no byte of input[p:pos] is in the encoded stop set — i.e.

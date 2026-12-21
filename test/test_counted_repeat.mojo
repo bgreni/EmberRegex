@@ -325,7 +325,7 @@ def test_counted_against_pike() raises:
         alpha, "overlapping-exit", ["aaa", "aab", "zzzza", "zza", "za"]
     )
     # Exits that can match EMPTY switch the giveback/skip analysis off
-    # entirely (`SBT_GIVEBACK_ALL`), which is the only configuration in
+    # entirely (`SbtGiveback.all`), which is the only configuration in
     # which the loops step one count at a time. Without these the lazy
     # extension and the greedy hand-back are dead code in this file: a
     # possessified exit resolves both in a single iteration.

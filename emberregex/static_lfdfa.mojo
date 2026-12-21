@@ -72,8 +72,7 @@ from .static_dfa import (
     _wb_normalize,
     _word_anchor_bits,
     _word_classes,
-    WB_PENDING,
-    WB_RESOLVE,
+    WbMode,
 )
 
 # Lanes of a state's ordered-list vector. The last three lanes are the
@@ -113,7 +112,7 @@ def _lf_closure(
     at_start: Bool,
     after_newline: Bool,
     mut pool: List[Int],
-    wb_mode: Int = WB_PENDING,
+    wb_mode: WbMode = WbMode.pending,
     prev_word: Bool = False,
     next_word: Bool = False,
 ) -> Int:
@@ -125,7 +124,7 @@ def _lf_closure(
     `_flat_closure`, keeps EOL kinds as pending members, and STOPS at
     MATCH: whatever is still on the stack is lower priority than a
     thread that has already matched. Word anchors are pending members
-    too (`WB_PENDING`), unless `wb_mode` is `WB_RESOLVE` (an anchor's
+    too (`WbMode.pending`), unless `wb_mode` is `WbMode.resolve` (an anchor's
     continuation, expanded once both neighbouring classes are known):
     then they resolve against `prev_word` / `next_word` in place.
     """
@@ -162,13 +161,15 @@ def _lf_closure(
                     at == AnchorKind.WORD_BOUNDARY
                     or at == AnchorKind.NOT_WORD_BOUNDARY
                 ):
-                    if wb_mode == WB_PENDING:
-                        pool.append(s)
-                        count += 1
-                    elif wb_mode == WB_RESOLVE and _wb_holds(
-                        at, prev_word, next_word
-                    ):
-                        stack.append(out1s.unsafe_get(s))
+                    match wb_mode:
+                        case .pending:
+                            pool.append(s)
+                            count += 1
+                        case .resolve:
+                            if _wb_holds(at, prev_word, next_word):
+                                stack.append(out1s.unsafe_get(s))
+                        case .drop:
+                            pass
             case .match:
                 pool.append(s)
                 count += 1
@@ -211,7 +212,15 @@ def _lf_memo_closure(
     the slot index."""
     var off = len(pool)
     var cnt = _lf_closure(
-        kinds, out1s, out2s, anchors, t, False, after_newline, pool, WB_PENDING
+        kinds,
+        out1s,
+        out2s,
+        anchors,
+        t,
+        False,
+        after_newline,
+        pool,
+        WbMode.pending,
     )
     var cv = _LFClo(-1)
     if cnt <= _LF_CLO_ELEMS:
@@ -332,7 +341,7 @@ def build_lf_dfa(nfa: NFA, enabled: Bool) -> EagerDFA:
             False,
             ctx == 1,
             pool,
-            WB_PENDING,
+            WbMode.pending,
         )
         if cnt > _LF_MAX_MEMBERS:
             return result^
@@ -405,7 +414,7 @@ def build_lf_dfa(nfa: NFA, enabled: Bool) -> EagerDFA:
             ctx == 2,
             ctx >= 1,
             pool,
-            WB_PENDING,
+            WbMode.pending,
         )
         if cnt > _LF_MAX_MEMBERS:
             return result^
@@ -560,7 +569,7 @@ def build_lf_dfa(nfa: NFA, enabled: Bool) -> EagerDFA:
                             False,
                             False,
                             pool,
-                            WB_RESOLVE,
+                            WbMode.resolve,
                             lprev,
                             variant_word,
                         )
