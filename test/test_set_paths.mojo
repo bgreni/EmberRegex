@@ -330,7 +330,7 @@ def test_bitnfa_caps_and_refusals() raises:
     assert_true(two.valid)
     assert_equal(two.num_positions, 70)
     assert_equal(two.lanes, 2)
-    assert_equal(two.limited[0], UInt64.MAX)
+    assert_equal(two.limited[0], UInt64.max)
     assert_equal(two.limited[1], 31)
     # Past BITNFA_POS_CAP the lane declines.
     var wide = build_union_nfa(["a{600}"])

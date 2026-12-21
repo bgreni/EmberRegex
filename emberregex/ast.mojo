@@ -1,7 +1,8 @@
 """AST node types for parsed regex patterns.
 
 Uses a flat-pool representation for cache friendliness. Each ASTNode
-stores its kind as an integer tag, with kind-specific data in fields.
+stores its kind as an `ASTNodeKind` enum case, with kind-specific data in
+fields.
 Children are referenced by index into the AST's node pool.
 """
 

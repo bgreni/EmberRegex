@@ -65,8 +65,8 @@ struct LazyDFA(Copyable, Movable):
     state, re-derives the three start states and the state the walk is
     standing in, and carries on (regex-automata's hybrid strategy). Only
     once clearing has stopped paying for itself does it raise
-    `DFA_STATE_CAP` for the caller to re-run on the Pike VM -- see
-    `_cache_full_gives_up`.
+    `EngineGaveUp.dfa_state_cap` for the caller to re-run on the Pike VM
+    -- see `_cache_full_gives_up`.
     """
 
     var states: List[_DFAState]

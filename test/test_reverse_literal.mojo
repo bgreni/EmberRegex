@@ -792,8 +792,8 @@ def test_early_no_match_is_fast() raises:
 
     comptime ROUNDS = 7
     comptime CALLS = 10
-    var t_search = Int.MAX
-    var t_scan = Int.MAX
+    var t_search = Int.max
+    var t_scan = Int.max
     for _ in range(ROUNDS):
         var t0 = perf_counter_ns()
         for _ in range(CALLS):

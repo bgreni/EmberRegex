@@ -107,7 +107,7 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           if ! diff -q pixi.lock "$BASE_TREE/pixi.lock" >/dev/null 2>&1; then
-            echo "note=pixi.lock differs between base and head. Both sides build with the head toolchain, so a compiler change is not isolated by this comparison." >> "$GITHUB_OUTPUT"
+            echo "note=pixi.lock differs between base and head. Each side builds with the toolchain its own lock file pins, so this comparison includes the compiler change." >> "$GITHUB_OUTPUT"
           fi
 
       - name: Run interleaved benchmarks

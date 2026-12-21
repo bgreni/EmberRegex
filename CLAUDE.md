@@ -43,7 +43,7 @@ Recursive descent. Grammar: alternation > concat > quantified > atom. Extracts i
 
 ### 2. NFA construction (`nfa.mojo`)
 
-Thompson's construction. Builds `NFAFragment` values (start state + list of dangling outputs), composing them bottom-up from the AST. Key state types:
+Thompson's construction. Builds `NFAFragment` values (start state + list of dangling outputs), composing them bottom-up from the AST. Key state types (cases of the `NFAStateKind` enum, lowercase in code — `.split`, `.save`, … — and uppercase in prose and comments):
 
 - `SPLIT` — alternation and quantifiers (carries `greedy: Bool`)
 - `SAVE` — entry/exit of each capture group (two per group)
@@ -179,7 +179,7 @@ loops at 35-70 us per element op, spread over every lane. Rules:
   set reverse table (117k cells) ~90 s. `static_bytes[table_bytes[dt](
   list, n)]()` (static_bytes.mojo) packs the cells into a `StringLiteral`
   (linear `c"..."` global) that walkers read through
-  `table.unsafe_ptr().unsafe_bitcast[Scalar[dt]]()` — the same load as
+  `table.ptr().unsafe_bitcast[Scalar[dt]]()` — the same load as
   before, no per-call copy (verified in IR). Arrays under ~2k elements
   (flags, pools, nibble tables) are fine as `Array`.
 - **Scan rows, not cells.** Byte-column questions (`_start_run_skip_idx`,

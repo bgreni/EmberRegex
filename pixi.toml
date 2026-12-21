@@ -29,14 +29,16 @@ mojo-compiler = "==1.3.0"
 # `mojo format` (mblack) caches its parsed blib2to3 grammar under
 # platformdirs' user cache, keyed on mblack's version string -- which is the
 # hardcoded placeholder "0.2.dev2" in EVERY mblack build. So every Mojo
-# toolchain on the machine shares ~/Library/Caches/mblack/0.2.dev2/, and the
-# pickle name embeds only the Python version (Grammar3.14.7.final.0.pickle),
-# not the grammar. load_grammar() reuses that pickle whenever it is
-# mtime-newer than the install's Grammar.txt (which carries the conda package
-# BUILD date), so a newer toolchain's grammar silently wins here and format
-# dies with e.g. "'_python_symbols' object has no attribute
-# 'old_comptime_assert_stmt'". Pin the cache inside this env's prefix so the
-# grammar pickle can never come from another Mojo version.
+# toolchain on the machine shares ~/Library/Caches/mblack/0.2.dev2/. Up to the
+# Mojo 1.1.0 formatter the pickle name embedded only the Python version
+# (Grammar3.14.7.final.0.pickle), not the grammar, and load_grammar() reused
+# that pickle whenever it was mtime-newer than the install's Grammar.txt
+# (which carries the conda package BUILD date), so a newer toolchain's grammar
+# silently won and format died with e.g. "'_python_symbols' object has no
+# attribute 'old_comptime_assert_stmt'". mblack 26.8 (Mojo 1.3.0) adds a
+# content hash of Grammar.txt to the pickle name, which fixes the collision
+# upstream; the pin stays as a guard that keeps the cache inside this env's
+# prefix, where no other Mojo version can touch it.
 [activation.env]
 MBLACK_CACHE_DIR = "$CONDA_PREFIX/.mblack-cache"
 

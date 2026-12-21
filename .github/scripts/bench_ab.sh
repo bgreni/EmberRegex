@@ -24,6 +24,25 @@ SUITES="${SUITES:-bench bench_set}"
 
 mkdir -p "$RUNS"
 
+# Which toolchain builds the base side. Normally the head environment
+# builds both, so the comparison isolates the source change. When the
+# lock files differ (a compiler bump) the base sources may not even
+# compile with the head toolchain -- Mojo 1.3.0 rejects what 1.1.0
+# accepted -- so each side then builds with the environment its own
+# pixi.lock pins, and the comparison includes the compiler change.
+# pixi creates the base environment under $BASE_TREE/.pixi on first use.
+# The base side also gets its own compile cache then: a Mojo older than
+# 1.3.0 clears a cache directory another version wrote, which would make
+# every alternating pass a cold build.
+BASE_PIXI=(pixi run)
+if ! diff -q "$HEAD_TREE/pixi.lock" "$BASE_TREE/pixi.lock" >/dev/null 2>&1; then
+  BASE_PIXI=(pixi run --locked --manifest-path "$BASE_TREE/pixi.toml")
+  if [ -n "${MODULAR_CACHE_DIR:-}" ]; then
+    BASE_PIXI=(env "MODULAR_CACHE_DIR=${MODULAR_CACHE_DIR}-base" "${BASE_PIXI[@]}")
+  fi
+  echo "::notice::pixi.lock differs: the base side builds with its own toolchain"
+fi
+
 run_one() {
   local side="$1" tree="$2" suite="$3" label="$4"
   local raw="$RUNS/$side.$suite.$label.txt"
@@ -32,7 +51,11 @@ run_one() {
   # Absolute paths for both -I and the source file: `pixi run` does not
   # guarantee a working directory, and the base tree must resolve
   # `emberregex` from its own checkout rather than from head's.
-  if ! pixi run mojo -I "$tree" "$tree/bench/$suite.mojo" >"$raw" 2>&1; then
+  local -a runner=(pixi run)
+  if [ "$side" = base ]; then
+    runner=("${BASE_PIXI[@]}")
+  fi
+  if ! "${runner[@]}" mojo -I "$tree" "$tree/bench/$suite.mojo" >"$raw" 2>&1; then
     echo "::endgroup::"
     echo "::error::$side/$suite pass $label failed to build or run"
     cat "$raw"

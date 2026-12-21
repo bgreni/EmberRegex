@@ -1910,7 +1910,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             self._simd_lit = rebind_var[type_of(self._simd_lit)](None)
 
     # --- DFA engine dispatch: comptime table walk or runtime LazyDFA ------
-    # Only the lazy branches can raise (DFA_STATE_CAP -> Pike VM fallback);
+    # Only the lazy branches can raise (EngineGaveUp -> Pike VM fallback);
     # the eager tables are complete by construction. match() dispatches
     # over the classic table; the search verbs over the leftmost-first
     # lane (_lf_next_match) when it built, else Teddy or the LazyDFA
@@ -2796,7 +2796,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                     return Self._span_result(0, input.byte_length())
                 return MatchResult[Self._num_slots].no_match()
             except:
-                # Only the lazy DFA can raise here (DFA_STATE_CAP): for
+                # Only the lazy DFA can raise here (`dfa_state_cap`): for
                 # eager/Sheng/Teddy tables the handler is dead, yet an
                 # unreachable `except` body still ELABORATES, and naming
                 # `_pike_*` drags the runtime parser + NFA builder + Pike
@@ -3352,10 +3352,8 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 if pos < 0:
                     break
                 results.append(
-                    String(
-                        unsafe_from_utf8=input_bytes[
-                            pos : pos + Self._strategy.prefix_len
-                        ]
+                    string_of(
+                        input_bytes[pos : pos + Self._strategy.prefix_len]
                     )
                 )
                 pos += Self._strategy.prefix_len
@@ -3407,9 +3405,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                                 input_bytes, pos, match_end
                             )
                             results.append(
-                                String(
-                                    unsafe_from_utf8=input_bytes[pos:match_end]
-                                )
+                                string_of(input_bytes[pos:match_end])
                             )
                             if match_end > pos:
                                 pos = match_end
@@ -3450,11 +3446,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                                     input_bytes, pos, match_end
                                 )
                                 results.append(
-                                    String(
-                                        unsafe_from_utf8=input_bytes[
-                                            pos:match_end
-                                        ]
-                                    )
+                                    string_of(input_bytes[pos:match_end])
                                 )
                                 if match_end > pos:
                                     pos = match_end
@@ -3970,11 +3962,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                             match_end = self._lf_end_at(
                                 input_bytes, pos, match_end
                             )
-                            parts.append(
-                                String(
-                                    unsafe_from_utf8=input_bytes[prev_end:pos]
-                                )
-                            )
+                            parts.append(string_of(input_bytes[prev_end:pos]))
                             if match_end > pos:
                                 prev_end = match_end
                                 pos = match_end
