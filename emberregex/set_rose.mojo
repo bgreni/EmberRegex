@@ -75,7 +75,7 @@ from std.collections import Array
 
 from .charset import BITMAP_WIDTH
 from .constants import CHAR_NEWLINE
-from .nfa import NFA, NFAStateKind, build_nfa, is_consuming_kind
+from .nfa import NFA, NFAStateKind, build_nfa
 from .optimize import _charset_filter_byte, _probe_rank_table
 from .parser import parse
 from .set_literal import (
@@ -632,52 +632,60 @@ def _best_run(nfa: NFA, head: Int, ranks: List[Int]) -> _Run:
         if steps > num_states or s < 0 or s >= num_states:
             break
         var kind = nfa.states[s].kind
-        if kind == NFAStateKind.char:
-            var cv = nfa.states[s].char_value
-            if cv >= 256:
-                # A non-ASCII codepoint is not a byte: neither the run nor
-                # the offset can be trusted past it.
-                return _Run()
-            if len(cur_bytes) >= ROSE_FACTOR_CAP:
-                _flush_run(
-                    cur_bytes, cur_cl, cur_off, ranks, result, best_score
-                )
-            if len(cur_bytes) == 0:
-                cur_off = offset
-            cur_bytes.append(Int(cv))
-            cur_cl.append(False)
-            chain.append(s)
-            offset += 1
-            s = nfa.states[s].out1
-        elif kind == NFAStateKind.charset:
-            var fb = _charset_filter_byte(nfa, nfa.states[s].charset_index)
-            if fb[0] < 0:
-                _flush_run(
-                    cur_bytes, cur_cl, cur_off, ranks, result, best_score
-                )
-            else:
+        match kind:
+            case .char:
+                var cv = nfa.states[s].char_value
+                if cv >= 256:
+                    # A non-ASCII codepoint is not a byte: neither the run nor
+                    # the offset can be trusted past it.
+                    return _Run()
                 if len(cur_bytes) >= ROSE_FACTOR_CAP:
                     _flush_run(
                         cur_bytes, cur_cl, cur_off, ranks, result, best_score
                     )
                 if len(cur_bytes) == 0:
                     cur_off = offset
-                cur_bytes.append(fb[0])
-                cur_cl.append(fb[1])
-            chain.append(s)
-            offset += 1
-            s = nfa.states[s].out1
-        elif kind == NFAStateKind.any:
-            _flush_run(cur_bytes, cur_cl, cur_off, ranks, result, best_score)
-            chain.append(s)
-            offset += 1
-            s = nfa.states[s].out1
-        elif kind == NFAStateKind.save or kind == NFAStateKind.anchor:
-            s = nfa.states[s].out1
-        elif kind == NFAStateKind.split and nfa.states[s].out2 == -1:
-            s = nfa.states[s].out1
-        else:
-            break
+                cur_bytes.append(Int(cv))
+                cur_cl.append(False)
+                chain.append(s)
+                offset += 1
+                s = nfa.states[s].out1
+            case .charset:
+                var fb = _charset_filter_byte(nfa, nfa.states[s].charset_index)
+                if fb[0] < 0:
+                    _flush_run(
+                        cur_bytes, cur_cl, cur_off, ranks, result, best_score
+                    )
+                else:
+                    if len(cur_bytes) >= ROSE_FACTOR_CAP:
+                        _flush_run(
+                            cur_bytes,
+                            cur_cl,
+                            cur_off,
+                            ranks,
+                            result,
+                            best_score,
+                        )
+                    if len(cur_bytes) == 0:
+                        cur_off = offset
+                    cur_bytes.append(fb[0])
+                    cur_cl.append(fb[1])
+                chain.append(s)
+                offset += 1
+                s = nfa.states[s].out1
+            case .any:
+                _flush_run(
+                    cur_bytes, cur_cl, cur_off, ranks, result, best_score
+                )
+                chain.append(s)
+                offset += 1
+                s = nfa.states[s].out1
+            case .save | .anchor:
+                s = nfa.states[s].out1
+            case .split if nfa.states[s].out2 == -1:
+                s = nfa.states[s].out1
+            case _:
+                break
     _flush_run(cur_bytes, cur_cl, cur_off, ranks, result, best_score)
     if result.ok:
         result.look = _chain_look(nfa, chain, result.offset, len(result.bytes))
@@ -708,36 +716,37 @@ def _var_offset_run(nfa: NFA, head: Int, ranks: List[Int]) -> _Run:
     var loop_state = -1
     var exit_state = -1
     var kind = nfa.states[head].kind
-    if is_consuming_kind(kind):
-        # `X+`: X -> SPLIT(back to X, exit)
-        var sp = nfa.states[head].out1
-        if sp < 0 or sp >= n or nfa.states[sp].kind != NFAStateKind.split:
+    match kind:
+        case .char | .charset | .any:
+            # `X+`: X -> SPLIT(back to X, exit)
+            var sp = nfa.states[head].out1
+            if sp < 0 or sp >= n or nfa.states[sp].kind != NFAStateKind.split:
+                return result^
+            if nfa.states[sp].out1 == head:
+                loop_state = head
+                exit_state = nfa.states[sp].out2
+            elif nfa.states[sp].out2 == head:
+                loop_state = head
+                exit_state = nfa.states[sp].out1
+            else:
+                return result^
+        case .split:
+            # `X*`: SPLIT(X, exit) with X -> back to the SPLIT
+            var a = nfa.states[head].out1
+            var b = nfa.states[head].out2
+            if a >= 0 and a < n and nfa.states[a].kind.is_consuming():
+                if nfa.states[a].out1 == head:
+                    loop_state = a
+                    exit_state = b
+            if loop_state < 0 and b >= 0 and b < n:
+                if nfa.states[b].kind.is_consuming():
+                    if nfa.states[b].out1 == head:
+                        loop_state = b
+                        exit_state = a
+            if loop_state < 0:
+                return result^
+        case _:
             return result^
-        if nfa.states[sp].out1 == head:
-            loop_state = head
-            exit_state = nfa.states[sp].out2
-        elif nfa.states[sp].out2 == head:
-            loop_state = head
-            exit_state = nfa.states[sp].out1
-        else:
-            return result^
-    elif kind == NFAStateKind.split:
-        # `X*`: SPLIT(X, exit) with X -> back to the SPLIT
-        var a = nfa.states[head].out1
-        var b = nfa.states[head].out2
-        if a >= 0 and a < n and is_consuming_kind(nfa.states[a].kind):
-            if nfa.states[a].out1 == head:
-                loop_state = a
-                exit_state = b
-        if loop_state < 0 and b >= 0 and b < n:
-            if is_consuming_kind(nfa.states[b].kind):
-                if nfa.states[b].out1 == head:
-                    loop_state = b
-                    exit_state = a
-        if loop_state < 0:
-            return result^
-    else:
-        return result^
 
     if exit_state < 0 or exit_state >= n:
         return result^

@@ -161,38 +161,42 @@ def _eol_report_ids(
                 continue
             visited[s] = True
             var kind = nfa.states[s].kind
-            if kind == NFAStateKind.match:
-                if nfa.states[s].report_id >= 0:
-                    ids.append(nfa.states[s].report_id)
-            elif kind == NFAStateKind.split:
-                stack.append(nfa.states[s].out1)
-                stack.append(nfa.states[s].out2)
-            elif kind == NFAStateKind.save:
-                stack.append(nfa.states[s].out1)
-            elif kind == NFAStateKind.anchor:
-                var at2 = nfa.states[s].anchor_type
-                var holds: Bool
-                if at_end:
-                    holds = (
-                        at2 == AnchorKind.EOL or at2 == AnchorKind.EOL_MULTILINE
-                    )
-                else:
-                    holds = at2 == AnchorKind.EOL_MULTILINE
-                if holds:
+            match kind:
+                case .match:
+                    if nfa.states[s].report_id >= 0:
+                        ids.append(nfa.states[s].report_id)
+                case .split:
                     stack.append(nfa.states[s].out1)
-                else:
-                    # BOL kinds / EOL-at-end-only in nl context: not
-                    # resolvable at build time.
-                    resolvable = False
-            elif not at_end:
-                # Consuming continuation (e.g. `(?m)a$\nb`): satisfiable
-                # at a mid-input newline, but the transition function
-                # never advances through ANCHOR states, so the DFA
-                # cannot model it — abandon the lane rather than
-                # under-report. At end of input the same shape is
-                # provably dead (nothing can be consumed past the end),
-                # so ignoring it there is exact.
-                resolvable = False
+                    stack.append(nfa.states[s].out2)
+                case .save:
+                    stack.append(nfa.states[s].out1)
+                case .anchor:
+                    var at2 = nfa.states[s].anchor_type
+                    var holds: Bool
+                    if at_end:
+                        holds = (
+                            at2 == AnchorKind.EOL
+                            or at2 == AnchorKind.EOL_MULTILINE
+                        )
+                    else:
+                        holds = at2 == AnchorKind.EOL_MULTILINE
+                    if holds:
+                        stack.append(nfa.states[s].out1)
+                    else:
+                        # BOL kinds / EOL-at-end-only in nl context: not
+                        # resolvable at build time.
+                        resolvable = False
+                case _:
+                    if not at_end:
+                        # Consuming continuation (e.g. `(?m)a$\nb`):
+                        # satisfiable at a mid-input newline, but the
+                        # transition function never advances through
+                        # ANCHOR states, so the DFA cannot model it —
+                        # abandon the lane rather than under-report. At
+                        # end of input the same shape is provably dead
+                        # (nothing can be consumed past the end), so
+                        # ignoring it there is exact.
+                        resolvable = False
     return _sorted_dedup(ids^)
 
 

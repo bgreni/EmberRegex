@@ -180,19 +180,23 @@ def _rev_bol_reaches_start(
         for k in range(pred_len.unsafe_get(s)):
             var p = pred_data.unsafe_get(off + k)
             var pk = kinds.unsafe_get(p)
-            if pk == NFAStateKind.split or pk == NFAStateKind.save:
-                stack.append(p)
-            elif pk == NFAStateKind.anchor:
-                var at2 = anchors.unsafe_get(p)
-                var h2: Bool
-                if at_zero:
-                    h2 = (
-                        at2 == AnchorKind.BOL or at2 == AnchorKind.BOL_MULTILINE
-                    )
-                else:
-                    h2 = at2 == AnchorKind.BOL_MULTILINE
-                if h2:
+            match pk:
+                case .split | .save:
                     stack.append(p)
+                case .anchor:
+                    var at2 = anchors.unsafe_get(p)
+                    var h2: Bool
+                    if at_zero:
+                        h2 = (
+                            at2 == AnchorKind.BOL
+                            or at2 == AnchorKind.BOL_MULTILINE
+                        )
+                    else:
+                        h2 = at2 == AnchorKind.BOL_MULTILINE
+                    if h2:
+                        stack.append(p)
+                case _:
+                    pass
     return False
 
 

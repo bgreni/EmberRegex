@@ -625,19 +625,20 @@ def _anchor_cont_hits[
                 continue
             visited[s] = True
             var kind = nfa.states[s].kind
-            if kind == NFAStateKind.split:
-                stack.append(nfa.states[s].out1)
-                stack.append(nfa.states[s].out2)
-            elif kind == NFAStateKind.save:
-                stack.append(nfa.states[s].out1)
-            elif kind == NFAStateKind.anchor:
-                if (hit_anchor_mask >> nfa.states[s].anchor_type) & 1 != 0:
+            match kind:
+                case .split:
+                    stack.append(nfa.states[s].out1)
+                    stack.append(nfa.states[s].out2)
+                case .save:
+                    stack.append(nfa.states[s].out1)
+                case .anchor:
+                    if (hit_anchor_mask >> nfa.states[s].anchor_type) & 1 != 0:
+                        return True
+                    stack.append(nfa.states[s].out1)
+                case .char | .charset | .any | .backref if hit_consuming:
                     return True
-                stack.append(nfa.states[s].out1)
-            elif hit_consuming and (
-                kind.is_consuming() or kind == NFAStateKind.backref
-            ):
-                return True
+                case _:
+                    pass
     return False
 
 
@@ -757,25 +758,28 @@ def _byte_classes(nfa: NFA, mut class_of: List[Int]) -> List[Int]:
         mark[0x7B] = 1
     for i in range(len(nfa.states)):
         var kind = nfa.states[i].kind
-        if kind == NFAStateKind.char:
-            var c = Int(nfa.states[i].char_value)
-            if c < 256:
-                mark[c] = 1
-                if c + 1 < 256:
-                    mark[c + 1] = 1
-        elif kind == NFAStateKind.charset:
-            var cs = nfa.states[i].charset_index
-            for r in range(len(nfa.charsets[cs].ranges)):
-                var lo = Int(nfa.charsets[cs].ranges[r].lo)
-                var hi = Int(nfa.charsets[cs].ranges[r].hi)
-                if lo > hi or lo > 255:
-                    continue
-                if hi > 255:
-                    hi = 255
-                mark[lo] = 1
-                if hi + 1 < 256:
-                    mark[hi + 1] = 1
-        # ANY accepts all but newline; newline is already marked.
+        match kind:
+            case .char:
+                var c = Int(nfa.states[i].char_value)
+                if c < 256:
+                    mark[c] = 1
+                    if c + 1 < 256:
+                        mark[c + 1] = 1
+            case .charset:
+                var cs = nfa.states[i].charset_index
+                for r in range(len(nfa.charsets[cs].ranges)):
+                    var lo = Int(nfa.charsets[cs].ranges[r].lo)
+                    var hi = Int(nfa.charsets[cs].ranges[r].hi)
+                    if lo > hi or lo > 255:
+                        continue
+                    if hi > 255:
+                        hi = 255
+                    mark[lo] = 1
+                    if hi + 1 < 256:
+                        mark[hi + 1] = 1
+            case _:
+                # ANY accepts all but newline; newline is already marked.
+                pass
     # class_of[b] = (marks in [0, b]) - 1: one vector compare-and-add per
     # class boundary (`shift_right` lowers to an LLVM splice intrinsic the
     # interpreter cannot fold at 256 lanes, so no prefix-sum ladder).

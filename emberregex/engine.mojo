@@ -469,18 +469,19 @@ def _lead_loop_class(
         return none
     var kind = nfa.states[body].kind
     var c = SIMD[DType.uint8, BITMAP_WIDTH](0)
-    if kind == NFAStateKind.char and nfa.states[body].char_value < 256:
-        var v = Int(nfa.states[body].char_value)
-        c[v >> 3] = UInt8(1) << UInt8(v & 7)
-    elif kind == NFAStateKind.charset:
-        c = nfa.charsets[nfa.states[body].charset_index].bitmap
-        if nfa.charsets[nfa.states[body].charset_index].negated:
+    match kind:
+        case .char if nfa.states[body].char_value < 256:
+            var v = Int(nfa.states[body].char_value)
+            c[v >> 3] = UInt8(1) << UInt8(v & 7)
+        case .charset:
+            c = nfa.charsets[nfa.states[body].charset_index].bitmap
+            if nfa.charsets[nfa.states[body].charset_index].negated:
+                c = ~c
+        case .any:
             c = ~c
-    elif kind == NFAStateKind.any:
-        c = ~c
-        c[1] = c[1] & ~UInt8(1 << 2)  # not `\\n` (byte 10)
-    else:
-        return none
+            c[1] = c[1] & ~UInt8(1 << 2)  # not `\\n` (byte 10)
+        case _:
+            return none
     return (True, c)
 
 
@@ -604,11 +605,14 @@ def _reaches_consuming_before_match(nfa: NFA, start: Int) -> Bool:
             # one pass. (A `^`-led pattern is attempted once per line
             # anyway.)
             return True
-        if kind == NFAStateKind.split:
-            stack.append(nfa.states[idx].out1)
-            stack.append(nfa.states[idx].out2)
-        elif kind == NFAStateKind.save or kind == NFAStateKind.anchor:
-            stack.append(nfa.states[idx].out1)
+        match kind:
+            case .split:
+                stack.append(nfa.states[idx].out1)
+                stack.append(nfa.states[idx].out2)
+            case .save | .anchor:
+                stack.append(nfa.states[idx].out1)
+            case _:
+                pass
     return False
 
 
@@ -676,18 +680,15 @@ def _lf_end_single_loop(nfa: NFA, cyclic: List[Bool]) -> Bool:
         if steps > num_states:
             return False
         var kind = nfa.states[idx].kind
-        if kind == NFAStateKind.match:
-            return True
-        if (
-            kind.is_consuming()
-            or kind == NFAStateKind.anchor
-            or kind == NFAStateKind.save
-        ):
-            idx = nfa.states[idx].out1
-        elif kind == NFAStateKind.split and nfa.states[idx].out2 == -1:
-            idx = nfa.states[idx].out1
-        else:
-            return False
+        match kind:
+            case .match:
+                return True
+            case .char | .charset | .any | .anchor | .save:
+                idx = nfa.states[idx].out1
+            case .split if nfa.states[idx].out2 == -1:
+                idx = nfa.states[idx].out1
+            case _:
+                return False
     return False
 
 

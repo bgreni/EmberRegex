@@ -107,27 +107,30 @@ def prefilter_ast(mut ast: AST, mut needs_confirm: Bool) -> Bool:
     var original = len(ast.nodes)
     for i in range(original):
         var kind = ast.nodes[i].kind
-        if kind == ASTNodeKind.lookahead or kind == ASTNodeKind.lookbehind:
-            # Zero-width and purely restrictive: dropping it widens.
-            # An empty CONCAT is what the NFA builder turns into epsilon.
-            ast.nodes[i].kind = ASTNodeKind.concat
-            ast.nodes[i].children = List[Int]()
-            needs_confirm = True
-        elif kind == ASTNodeKind.backreference:
-            var g = _find_group(ast, ast.nodes[i].group_index)
-            if g < 0 or len(ast.nodes[g].children) == 0:
-                return False
-            var body = ast.nodes[g].children[0]
-            var copy = _clone_subtree(ast, body, 0)
-            if copy < 0:
-                return False
-            # Become a non-capturing group wrapping the copy.
-            ast.nodes[i].kind = ASTNodeKind.group
-            ast.nodes[i].group_index = -1
-            var kids = List[Int]()
-            kids.append(copy)
-            ast.nodes[i].children = kids^
-            needs_confirm = True
+        match kind:
+            case .lookahead | .lookbehind:
+                # Zero-width and purely restrictive: dropping it widens.
+                # An empty CONCAT is what the NFA builder turns into epsilon.
+                ast.nodes[i].kind = ASTNodeKind.concat
+                ast.nodes[i].children = List[Int]()
+                needs_confirm = True
+            case .backreference:
+                var g = _find_group(ast, ast.nodes[i].group_index)
+                if g < 0 or len(ast.nodes[g].children) == 0:
+                    return False
+                var body = ast.nodes[g].children[0]
+                var copy = _clone_subtree(ast, body, 0)
+                if copy < 0:
+                    return False
+                # Become a non-capturing group wrapping the copy.
+                ast.nodes[i].kind = ASTNodeKind.group
+                ast.nodes[i].group_index = -1
+                var kids = List[Int]()
+                kids.append(copy)
+                ast.nodes[i].children = kids^
+                needs_confirm = True
+            case _:
+                pass
     return True
 
 

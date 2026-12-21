@@ -91,11 +91,6 @@ enum NFAStateKind(Writable):
                 return False
 
 
-def is_consuming_kind(kind: NFAStateKind) -> Bool:
-    """Does a state of this kind consume an input byte?"""
-    return kind.is_consuming()
-
-
 struct NFAState(Copyable, Movable):
     """A single state in the NFA."""
 

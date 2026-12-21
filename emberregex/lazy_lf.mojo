@@ -275,25 +275,28 @@ struct LazyLF(Copyable, Movable):
                 case _:
                     if st.out1 >= 0 and st.out1 < n:
                         self.con_pred[st.out1].append(s)
-                    if st.kind == NFAStateKind.char:
-                        var c = Int(st.char_value)
-                        if c < 256:
-                            boundary[c] = True
-                            boundary[c + 1] = True
-                    elif st.kind == NFAStateKind.any:
-                        boundary[10] = True
-                        boundary[11] = True
-                    elif st.kind == NFAStateKind.charset:
-                        var ci = st.charset_index
-                        if not seen_cs[ci]:
-                            seen_cs[ci] = True
-                            ref cs = nfa.charsets.unsafe_get(ci)
-                            var prev = cs.contains(0)
-                            for b in range(1, 256):
-                                var cur = cs.contains(UInt32(b))
-                                if cur != prev:
-                                    boundary[b] = True
-                                prev = cur
+                    match st.kind:
+                        case .char:
+                            var c = Int(st.char_value)
+                            if c < 256:
+                                boundary[c] = True
+                                boundary[c + 1] = True
+                        case .any:
+                            boundary[10] = True
+                            boundary[11] = True
+                        case .charset:
+                            var ci = st.charset_index
+                            if not seen_cs[ci]:
+                                seen_cs[ci] = True
+                                ref cs = nfa.charsets.unsafe_get(ci)
+                                var prev = cs.contains(0)
+                                for b in range(1, 256):
+                                    var cur = cs.contains(UInt32(b))
+                                    if cur != prev:
+                                        boundary[b] = True
+                                    prev = cur
+                        case _:
+                            pass
         var c = 0
         for b in range(256):
             if b > 0 and boundary[b]:

@@ -139,23 +139,23 @@ def extract_literal_chains(
             continue
         seen[s] = True
         var kind = nfa.states[s].kind
-        if kind == NFAStateKind.split:
-            if nfa.states[s].out2 == -1:
+        match kind:
+            case .split:
+                if nfa.states[s].out2 == -1:
+                    stack.append(nfa.states[s].out1)
+                else:
+                    stack.append(nfa.states[s].out2)
+                    stack.append(nfa.states[s].out1)
+            case .save:
                 stack.append(nfa.states[s].out1)
-            else:
-                stack.append(nfa.states[s].out2)
-                stack.append(nfa.states[s].out1)
-        elif kind == NFAStateKind.save:
-            stack.append(nfa.states[s].out1)
-        elif kind == NFAStateKind.char:
-            heads.append(s)
-        elif (
-            kind == NFAStateKind.charset
-            and _charset_filter_byte(nfa, nfa.states[s].charset_index)[0] >= 0
-        ):
-            heads.append(s)
-        else:
-            return result^
+            case .char:
+                heads.append(s)
+            case .charset if (
+                _charset_filter_byte(nfa, nfa.states[s].charset_index)[0] >= 0
+            ):
+                heads.append(s)
+            case _:
+                return result^
     if len(heads) < 1 or len(heads) > entry_cap:
         return result^
 
@@ -173,29 +173,32 @@ def extract_literal_chains(
             if steps > num_states or s < 0 or s >= num_states:
                 return result^
             var kind = nfa.states[s].kind
-            if kind == NFAStateKind.char:
-                var cv = nfa.states[s].char_value
-                if cv >= 256:
+            match kind:
+                case .char:
+                    var cv = nfa.states[s].char_value
+                    if cv >= 256:
+                        return result^
+                    bytes.append(Int(cv))
+                    cl.append(False)
+                    s = nfa.states[s].out1
+                case .charset:
+                    var fb = _charset_filter_byte(
+                        nfa, nfa.states[s].charset_index
+                    )
+                    if fb[0] < 0:
+                        return result^
+                    bytes.append(fb[0])
+                    cl.append(fb[1])
+                    s = nfa.states[s].out1
+                case .save:
+                    s = nfa.states[s].out1
+                case .split if nfa.states[s].out2 == -1:
+                    s = nfa.states[s].out1
+                case .match:
+                    id = nfa.states[s].report_id
+                    break
+                case _:
                     return result^
-                bytes.append(Int(cv))
-                cl.append(False)
-                s = nfa.states[s].out1
-            elif kind == NFAStateKind.charset:
-                var fb = _charset_filter_byte(nfa, nfa.states[s].charset_index)
-                if fb[0] < 0:
-                    return result^
-                bytes.append(fb[0])
-                cl.append(fb[1])
-                s = nfa.states[s].out1
-            elif kind == NFAStateKind.save:
-                s = nfa.states[s].out1
-            elif kind == NFAStateKind.split and nfa.states[s].out2 == -1:
-                s = nfa.states[s].out1
-            elif kind == NFAStateKind.match:
-                id = nfa.states[s].report_id
-                break
-            else:
-                return result^
         if len(bytes) == 0 or id < 0 or id >= num_patterns:
             return result^
         if len(bytes) < min_len:

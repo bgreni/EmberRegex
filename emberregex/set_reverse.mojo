@@ -174,20 +174,23 @@ def _rev_closure(
         # backwards, but only through states that consume nothing.
         for p in preds[s]:
             var pk = nfa.states[p].kind
-            if pk == NFAStateKind.split or pk == NFAStateKind.save:
-                stack.append(p)
-            elif pk == NFAStateKind.anchor:
-                var at = nfa.states[p].anchor_type
-                if at == AnchorKind.EOL:
-                    if at_end:
-                        stack.append(p)
-                elif at == AnchorKind.EOL_MULTILINE:
-                    if at_end or on_newline:
-                        stack.append(p)
-                else:
-                    # BOL kinds: keep them so the slices can find them,
-                    # but the pop above stops the walk there.
+            match pk:
+                case .split | .save:
                     stack.append(p)
+                case .anchor:
+                    var at = nfa.states[p].anchor_type
+                    if at == AnchorKind.EOL:
+                        if at_end:
+                            stack.append(p)
+                    elif at == AnchorKind.EOL_MULTILINE:
+                        if at_end or on_newline:
+                            stack.append(p)
+                    else:
+                        # BOL kinds: keep them so the slices can find them,
+                        # but the pop above stops the walk there.
+                        stack.append(p)
+                case _:
+                    pass
     sort(out)
 
 
@@ -261,19 +264,23 @@ def _bol_start_ids(
                 ids.append(i)
         for p in preds[s]:
             var pk = nfa.states[p].kind
-            if pk == NFAStateKind.split or pk == NFAStateKind.save:
-                stack.append(p)
-            elif pk == NFAStateKind.anchor:
-                var at2 = nfa.states[p].anchor_type
-                var h2: Bool
-                if at_zero:
-                    h2 = (
-                        at2 == AnchorKind.BOL or at2 == AnchorKind.BOL_MULTILINE
-                    )
-                else:
-                    h2 = at2 == AnchorKind.BOL_MULTILINE
-                if h2:
+            match pk:
+                case .split | .save:
                     stack.append(p)
+                case .anchor:
+                    var at2 = nfa.states[p].anchor_type
+                    var h2: Bool
+                    if at_zero:
+                        h2 = (
+                            at2 == AnchorKind.BOL
+                            or at2 == AnchorKind.BOL_MULTILINE
+                        )
+                    else:
+                        h2 = at2 == AnchorKind.BOL_MULTILINE
+                    if h2:
+                        stack.append(p)
+                case _:
+                    pass
     return _sorted_dedup(ids^)
 
 
@@ -394,18 +401,21 @@ def _rev_flat_closure(
         for k in range(pred_len.unsafe_get(s)):
             var p = pred_data.unsafe_get(off + k)
             var pk = kinds.unsafe_get(p)
-            if pk == NFAStateKind.split or pk == NFAStateKind.save:
-                stack.append(p)
-            elif pk == NFAStateKind.anchor:
-                var at = anchors.unsafe_get(p)
-                if at == AnchorKind.EOL:
-                    if at_end:
-                        stack.append(p)
-                elif at == AnchorKind.EOL_MULTILINE:
-                    if at_end or on_newline:
-                        stack.append(p)
-                else:
+            match pk:
+                case .split | .save:
                     stack.append(p)
+                case .anchor:
+                    var at = anchors.unsafe_get(p)
+                    if at == AnchorKind.EOL:
+                        if at_end:
+                            stack.append(p)
+                    elif at == AnchorKind.EOL_MULTILINE:
+                        if at_end or on_newline:
+                            stack.append(p)
+                    else:
+                        stack.append(p)
+                case _:
+                    pass
     return bits
 
 

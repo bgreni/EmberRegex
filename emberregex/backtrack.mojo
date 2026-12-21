@@ -141,11 +141,7 @@ def _sbt_is_simple_body(nfa: NFA, split_idx: Int, body_idx: Int) -> Bool:
         body_idx >= 0
         and body_idx < len(nfa.states)
         and nfa.states[body_idx].out1 == split_idx
-        and (
-            nfa.states[body_idx].kind == NFAStateKind.any
-            or nfa.states[body_idx].kind == NFAStateKind.char
-            or nfa.states[body_idx].kind == NFAStateKind.charset
-        )
+        and nfa.states[body_idx].kind.is_consuming()
     )
 
 
@@ -962,12 +958,7 @@ def _sbt_depth_plan_list(nfa: NFA, cyclic: List[Bool]) -> SbtDepthPlan:
             var b = s.out1 if s.greedy else s.out2
             var simple = False
             if b >= 0 and b < n and nfa.states[b].out1 == i:
-                var bk = nfa.states[b].kind
-                simple = (
-                    bk == NFAStateKind.any
-                    or bk == NFAStateKind.char
-                    or bk == NFAStateKind.charset
-                )
+                simple = nfa.states[b].kind.is_consuming()
             if simple:
                 # Iterative: the body is never called, only the exit.
                 c0[i] = s.out2 if s.greedy else s.out1
@@ -1068,11 +1059,14 @@ def _sbt_depth_plan_simd[W: Int](nfa: NFA, cyclic: List[Bool]) -> SbtDepthPlan:
         kind[i] = Int32(k.code())
         out1[i] = Int32(s.out1)
         out2[i] = Int32(s.out2)
-        if k == NFAStateKind.split:
-            if s.greedy:
-                greedy[i] = 1
-        elif k == NFAStateKind.lookahead or k == NFAStateKind.lookbehind:
-            sub[i] = Int32(s.sub_start)
+        match k:
+            case .split:
+                if s.greedy:
+                    greedy[i] = 1
+            case .lookahead | .lookbehind:
+                sub[i] = Int32(s.sub_start)
+            case _:
+                pass
     var c0 = SIMD[DType.int32, W](-1)
     var c1 = SIMD[DType.int32, W](-1)
     var gsplit = SIMD[DType.int32, W](0)

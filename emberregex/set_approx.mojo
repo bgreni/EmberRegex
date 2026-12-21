@@ -37,7 +37,7 @@ and a hard cap (`APPROX_MAX_STATES`) because the state count grows like
 """
 
 from .charset import CharSet
-from .nfa import NFA, NFAState, NFAStateKind, is_consuming_kind
+from .nfa import NFA, NFAState, NFAStateKind
 
 # The layered construction multiplies states by roughly 4*(k+1). Past this
 # the automaton stops being worth building — Hyperscan documents the same
@@ -135,7 +135,7 @@ def approx_nfa(base: NFA, k: Int, hamming: Bool) -> NFA:
     for layer in range(k - 1, -1, -1):
         for s in range(n):
             ref st = base.states[s]
-            var consuming = is_consuming_kind(st.kind)
+            var consuming = st.kind.is_consuming()
             # MATCH gets an insertion edge too, or a spare byte AFTER the
             # pattern has nowhere to go and `hello`@1 would miss `hellol`.
             # Epsilon states need none: their position is the position of
