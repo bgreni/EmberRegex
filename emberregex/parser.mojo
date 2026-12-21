@@ -891,11 +891,8 @@ struct Parser[origin: Origin](Movable):
                 return self.ast.add_node(ASTNode.backreference(n))
             var name = self._parse_group_name()
             self._expect(CHAR_GREATER_THAN)
-            var maybe_idx = self.ast.group_names.get(name)
-            if maybe_idx:
-                return self.ast.add_node(
-                    ASTNode.backreference(maybe_idx.value())
-                )
+            if case .some(idx) = self.ast.group_names.get(name):
+                return self.ast.add_node(ASTNode.backreference(idx))
             raise _regex_error(
                 "Unknown group name '" + name + "' in \\g<>",
                 self.pos - name.byte_length() - 2,

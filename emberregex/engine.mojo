@@ -2461,7 +2461,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             var start = llf.rev_find_start(nfa, input, end, p)
             assert start >= 0, "lazy reverse DFA lost the match start"
             return (start, end)
-        except:
+        except EngineGaveUp:
             var nfa = materialize[Self.nfa]()
             var num_states = len(nfa.states)
             var vm = PikeVM[Self._num_slots](nfa^)
@@ -2672,7 +2672,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                     assert (
                         got < 0
                     ), "anchored_end backtracker returned another end"
-                except:
+                except EngineGaveUp:
                     pass
                 pike[].sbt_ok = False
             # Slots may hold a partial walk's writes: the Pike result
@@ -2796,13 +2796,18 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 if self._dfa_full_match(input):
                     return Self._span_result(0, input.byte_length())
                 return MatchResult[Self._num_slots].no_match()
-            except:
+            except EngineGaveUp:
                 # Only the lazy DFA can raise here (`dfa_state_cap`): for
                 # eager/Sheng/Teddy tables the handler is dead, yet an
                 # unreachable `except` body still ELABORATES, and naming
                 # `_pike_*` drags the runtime parser + NFA builder + Pike
                 # VM into every binary. Gate the body on the lane that can
                 # actually raise.
+                #
+                # The fallback handlers name `EngineGaveUp` so that a
+                # walker which starts raising anything else is a compile
+                # error here ("unhandled error types in try body") and
+                # not a silent re-run on the slower engine.
                 comptime if Self._use_lazy_dfa:
                     return self._pike_match(input)
                 else:
@@ -2879,7 +2884,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                         slots=slots^,
                     )
                 return MatchResult[Self._num_slots].no_match()
-            except:
+            except EngineGaveUp:
                 # Unreachable for a backreference pattern: its `_sbt_run`
                 # never raises (unbudgeted; a stack-guard trip continues
                 # on the heap-stack backtracker) and nothing else in the
@@ -2993,7 +2998,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                                 )
                             return MatchResult[Self._num_slots].no_match()
                     return MatchResult[Self._num_slots].no_match()
-            except:
+            except EngineGaveUp:
                 # See match(): only the lazy DFA can raise here.
                 comptime if Self._use_lazy_dfa:
                     return self._pike_search(input, start_pos)
@@ -3006,7 +3011,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             # arm returned above (see match()).
             try:
                 return self._search_impl(input, start_pos)
-            except:
+            except EngineGaveUp:
                 # See match(): dead for a backreference pattern, gated so
                 # the Pike VM is not elaborated into its binary.
                 comptime if Self._has_backref:
@@ -3276,7 +3281,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                                     input_bytes, start
                                 )
                     return results^
-            except:
+            except EngineGaveUp:
                 # See match(): only the lazy DFA can raise here.
                 comptime if Self._use_lazy_dfa:
                     return self._pike_finditer(input)
@@ -3287,7 +3292,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             # `else`, not a trailing fallthrough (see match()).
             try:
                 return self._finditer_impl(input)
-            except:
+            except EngineGaveUp:
                 # See match(): dead for a backreference pattern, gated so
                 # the Pike VM is not elaborated into its binary.
                 comptime if Self._has_backref:
@@ -3475,7 +3480,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                                     input_bytes, start
                                 )
                     return results^
-            except:
+            except EngineGaveUp:
                 # See match(): only the lazy DFA can raise here.
                 comptime if Self._use_lazy_dfa:
                     return self._pike_findall(input)
@@ -3486,7 +3491,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             # `else`, not a trailing fallthrough (see match()).
             try:
                 return self._findall_impl(input)
-            except:
+            except EngineGaveUp:
                 # See match(): dead for a backreference pattern, gated so
                 # the Pike VM is not elaborated into its binary.
                 comptime if Self._has_backref:
@@ -3725,7 +3730,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         elif Self._strategy.use_teddy or Self._use_lazy_dfa:
             try:
                 return self._replace_dfa(input, replacement)
-            except:
+            except EngineGaveUp:
                 # See match(): only the lazy DFA can raise here.
                 comptime if Self._use_lazy_dfa:
                     return self._pike_replace(input, replacement)
@@ -3735,7 +3740,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         else:
             try:
                 return self._replace_impl(input, replacement)
-            except:
+            except EngineGaveUp:
                 # See match(): dead for a backreference pattern, gated so
                 # the Pike VM is not elaborated into its binary.
                 comptime if Self._has_backref:
@@ -3993,7 +3998,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                             pos = _scan_bump[Self._is_unicode](
                                 input_bytes, start
                             )
-            except:
+            except EngineGaveUp:
                 # See match(): only the lazy DFA can raise here.
                 comptime if Self._use_lazy_dfa:
                     return self._pike_split(input)
@@ -4007,7 +4012,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             # `else`, not a trailing fallthrough (see match()).
             try:
                 return self._split_impl(input)
-            except:
+            except EngineGaveUp:
                 # See match(): dead for a backreference pattern, gated so
                 # the Pike VM is not elaborated into its binary.
                 comptime if Self._has_backref:
@@ -4380,7 +4385,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 var end = self._bt(input, start, slots, sbt_memo)
                 if end >= 0:
                     return end
-            except:
+            except EngineGaveUp:
                 var nfa = materialize[Self.nfa]()
                 var num_states = len(nfa.states)
                 var vm = PikeVM[Self._num_slots](nfa^)

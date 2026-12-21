@@ -146,9 +146,8 @@ struct LazyDFA(Copyable, Movable):
         eol_nl: Bool,
     ) -> Int:
         """Look up a state set by key, appending it when it isn't cached."""
-        var maybe = self.state_map.get(key)
-        if maybe:
-            return maybe.value()
+        if case .some(hit) = self.state_map.get(key):
+            return hit
         var idx = len(self.states)
         var dfa_state = _DFAState(nfa_states^, is_match, eol_end, eol_nl)
         self.states.append(dfa_state^)
@@ -419,9 +418,7 @@ struct LazyDFA(Copyable, Movable):
         )
         var key = _state_key(closed)
 
-        var maybe = self.state_map.get(key)
-        if maybe:
-            var hit = maybe.value()
+        if case .some(hit) = self.state_map.get(key):
             self.states.unsafe_get(current).transitions.unsafe_get(
                 byte_idx
             ) = hit
