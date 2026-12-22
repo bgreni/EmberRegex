@@ -5,7 +5,13 @@ checked on every engine that has to honour it. Expected values are
 CPython's (`re` 3.13) unless a line says otherwise.
 """
 
-from std.testing import assert_equal, assert_false, assert_true, TestSuite
+from std.testing import (
+    assert_equal,
+    assert_false,
+    assert_raises,
+    assert_true,
+    TestSuite,
+)
 from emberregex import Regex
 from emberregex.result import string_of
 from emberregex.simd_kernels import HAS_FAST_BYTE_SHUFFLE
@@ -114,6 +120,11 @@ def _window[p: String](text: String, i: Int, j: Int, want: String) raises:
     assert_equal(first.span(), spans[0] if len(spans) > 0 else (-1, -1))
     assert_equal(re.is_match(text, i, j), len(spans) > 0)
     assert_equal(re.count(text, i, j), len(spans))
+    var stepped = 0
+    for m in re.iter(text, i, j):
+        assert_equal(m.span(), spans[stepped])
+        stepped += 1
+    assert_equal(stepped, len(spans))
     var all = re.finditer(text, i, j)
     var texts = re.findall(text, i, j)
     assert_equal(len(all), len(spans))
@@ -297,6 +308,36 @@ def test_findall_groups() raises:
     rows = lit.findall_groups("xab", 1)
     assert_equal(len(rows), 1)
     assert_equal(rows[0], ["ab"])
+
+
+def test_iter() raises:
+    # The sequence is finditer()'s (`_window` compares them lane by lane).
+    var re = Regex[SPAN]()
+    var text = String("a@b c@d e@f")
+    var it = re.iter(text)
+    var first = next(it)
+    assert_equal(first.span(), (0, 3))
+    assert_equal(first.group_str(text, 2), "b")
+    # Another walk of the same Regex between two steps.
+    assert_equal(re.count("x@y x@y"), 2)
+    # The iterator moves (into a List here) and goes on where it was.
+    var box = List[type_of(it)]()
+    box.append(it^)
+    assert_equal(next(box[0]).span(), (4, 7))
+    assert_equal(next(box[0]).group_span(1), (8, 9))
+    # The end is the end, however often it is asked for.
+    for _ in range(2):
+        with assert_raises():
+            _ = next(box[0])
+    # A temporary String and a byte span as the input; leaving early.
+    var seen = List[Int]()
+    for m in re.iter("p@q " * 3):
+        seen.append(m.start)
+        if m.start == 4:
+            break
+    assert_equal(seen, [0, 4])
+    for m in re.iter(text.as_bytes(), 5):
+        assert_equal(m.span(), (8, 11))
 
 
 def test_window_clamping() raises:

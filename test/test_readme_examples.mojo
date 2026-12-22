@@ -86,6 +86,17 @@ def test_checked_template_example() raises:
         R.check_template("\\g<lats>")
 
 
+def test_iter_example() raises:
+    # README "Find Iter": `iter`.
+    var re = Regex["(\\w+)@(\\w+)"]()
+    var text = String("alice@home bob@work")
+    var starts = List[Int]()
+    for m in re.iter(text):
+        starts.append(m.start)
+        break
+    assert_equal(starts, [0])
+
+
 def test_window_example() raises:
     # README "Searching part of the input: `pos` and `endpos`".
     var re = Regex["\\d+"]()

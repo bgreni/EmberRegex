@@ -328,6 +328,13 @@ def test_giving_up_half_way_keeps_the_matches_so_far() raises:
         assert_equal(got[i].span(), want[i].span())
         assert_equal(got[i].group_span(1), want[i].group_span(1))
     assert_equal(got[1].span(), (605, 607))
+    # iter() keeps the VM it handed over to for the steps that follow.
+    var i = 0
+    for m in re.iter(text):
+        assert_equal(m.span(), want[i].span())
+        assert_equal(m.group_span(1), want[i].group_span(1))
+        i += 1
+    assert_equal(i, 3)
     assert_equal(re.replace(text, "<\\1>"), re._pike_replace(text, "<\\1>"))
 
 

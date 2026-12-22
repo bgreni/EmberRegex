@@ -1631,6 +1631,171 @@ struct _LFWalk[num_slots: Int, span: Bool, origin: MutOrigin](
         self.accel = True
 
 
+struct MatchIter[
+    pattern: String, flags: RegexFlags, re_origin: MutOrigin, io: ImmOrigin
+](Iterator, Movable):
+    """The matches of `Regex.iter()`, found one at a time as they are asked
+    for: the sequence `finditer` returns, without the List and without the
+    work behind the match the caller stops at.
+
+    It borrows the `Regex` and the input. Both have to stay where they are
+    while it lives, which the compiler checks; other verbs of the same
+    `Regex` may run between two steps, because all a step leaves behind is
+    the next start position.
+    """
+
+    comptime _R = Regex[Self.pattern, Self.flags]
+    comptime Element = MatchResult[Self._R._num_slots]
+
+    var _re: Pointer[Self._R, Self.re_origin]
+    var _input: Span[Byte, Self.io]
+    # Where the next match may start; past the input when there is none.
+    var _pos: Int
+    # The per-walk state the list verbs keep in their frames. An `_LFWalk`
+    # points at its `_SpanPike`, so it is put together for each step and
+    # never kept: the pointer would dangle once the iterator moved.
+    var _speculate: Bool
+    var _accel: Bool
+    var _pike: _SpanPike[Self._R._num_slots, Self._R._span_lane]
+    var _memo: List[UInt64]
+    # The Pike VM the rest of the input is left to once an engine has
+    # given up (see `_each_match`); empty until then.
+    var _vm: List[PikeVM[Self._R._num_slots]]
+    var _bufs: List[_VMBuffers]
+
+    def __init__(
+        out self,
+        re: Pointer[Self._R, Self.re_origin],
+        input: Span[Byte, Self.io],
+        pos: Int,
+    ):
+        self._re = re
+        self._input = input
+        self._pos = pos
+        self._speculate = True
+        self._accel = True
+        self._pike = _SpanPike[Self._R._num_slots, Self._R._span_lane]()
+        self._memo = List[UInt64]()
+        self._vm = List[PikeVM[Self._R._num_slots]]()
+        self._bufs = List[_VMBuffers]()
+
+    def __iter__(var self) -> Self:
+        return self^
+
+    def __next__(mut self) raises StopIteration -> Self.Element:
+        var m = self._advance()
+        if not m.matched:
+            raise StopIteration()
+        return m^
+
+    def _advance(mut self) -> Self.Element:
+        """The next match, or `no_match()` when there is none left, on this
+        call and every later one."""
+        if self._pos > len(self._input):
+            return Self.Element.no_match()
+        var m: Self.Element
+        if len(self._vm) > 0:
+            m = self._pike_step()
+        else:
+            m = self._step()
+        if not m.matched:
+            self._pos = len(self._input) + 1
+        elif m.end > m.start:
+            self._pos = m.end
+        else:
+            self._pos = _scan_bump[Self._R._is_unicode](self._input, m.start)
+        return m^
+
+    @always_inline
+    def _step(mut self) -> Self.Element:
+        """One turn of `_each_match`'s loop on the pattern's lane."""
+        ref re = self._re[]
+        var input = self._input
+        comptime if Self._R._strategy.use_simd_literal:
+            var at = re._lit_find(input, re._simd_lit, self._pos)
+            if at < 0:
+                return Self.Element.no_match()
+            return Self._R._span_result(at, at + Self._R._strategy.prefix_len)
+        elif Self._R._use_lf_lane:
+            var walk = _LFWalk(Pointer(to=self._pike))
+            walk.speculate = self._speculate
+            walk.accel = self._accel
+            var slots = materialize[ALL_NEG_ONES[Self._R._num_slots]]()
+            var rng = re._lf_next_match(
+                input, self._pos, walk, slots, fill=True
+            )
+            self._speculate = walk.speculate
+            self._accel = walk.accel
+            return Self.Element(
+                matched=rng[0] >= 0, start=rng[0], end=rng[1], slots=slots^
+            )
+        elif Self._R._strategy.use_teddy or Self._R._use_lazy_dfa:
+            try:
+                var rng = re._dfa_next(input, self._pos)
+                if rng[0] < 0:
+                    return Self.Element.no_match()
+                return Self._R._span_result(rng[0], rng[1])
+            except EngineGaveUp:
+                # See match(): only the lazy DFA can raise here.
+                comptime if Self._R._use_lazy_dfa:
+                    return self._hand_over()
+                else:
+                    assert False, "eager DFA walker raised"
+                    return Self.Element.no_match()
+        else:
+            try:
+                var slots = materialize[ALL_NEG_ONES[Self._R._num_slots]]()
+                comptime if Self._R._strategy.start_anchor.is_bol_kind():
+                    var rng = re._bt_next_bol[filtered=False](
+                        input, self._pos, slots, self._memo
+                    )
+                    return Self.Element(
+                        matched=rng[0] >= 0,
+                        start=rng[0],
+                        end=rng[1],
+                        slots=slots^,
+                    )
+                else:
+                    var pos = self._pos
+                    while pos <= len(input):
+                        pos = re._bt_candidate(input, len(input), pos)
+                        if pos < 0:
+                            break
+                        var end = re._bt(input, pos, slots, self._memo)
+                        if end >= 0:
+                            return Self.Element(
+                                matched=True, start=pos, end=end, slots=slots^
+                            )
+                        pos = re._bt_fail_next(input, pos)
+                    return Self.Element.no_match()
+            except EngineGaveUp:
+                # See match(): dead for a backreference pattern, gated so
+                # the Pike VM is not elaborated into its binary.
+                comptime if Self._R._has_backref:
+                    assert False, "backref lane raised"
+                    return Self.Element.no_match()
+                else:
+                    return self._hand_over()
+
+    def _hand_over(mut self) -> Self.Element:
+        """Leaves the rest of the input to the Pike VM."""
+        var nfa = materialize[Self._R.nfa]()
+        var bufs = _VMBuffers(len(nfa.states), Self._R._num_slots)
+        # One input for the whole walk: lookahead tables last it.
+        bufs.look.keep = True
+        self._vm.append(PikeVM[Self._R._num_slots](nfa^))
+        self._bufs.append(bufs^)
+        return self._pike_step()
+
+    def _pike_step(mut self) -> Self.Element:
+        comptime if Self._R._has_backref:
+            return Self.Element.no_match()
+        else:
+            return self._vm[0]._execute_with_bufs(
+                self._input, self._pos, self._bufs[0], unanchored=True
+            )
+
+
 struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     Copyable, Movable
 ):
@@ -4332,6 +4497,46 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
 
         self._each_in[windowed](input, pos, endpos, True, add)
         return results^
+
+    def iter(
+        mut self, input: String, pos: Int = 0, endpos: Int = Int.max
+    ) -> MatchIter[
+        Self.pattern,
+        Self.flags,
+        origin_of(self),
+        ImmOrigin(type_of(input.as_bytes()).origin),
+    ]:
+        """The matches of `finditer`, one at a time as they are found:
+        `for m in re.iter(text)`. Leaving the loop leaves the rest of the
+        input unread. See `MatchIter`."""
+        return self._iter_in(input.as_bytes(), pos, endpos)
+
+    def iter[
+        origin: Origin, //
+    ](
+        mut self,
+        input: Span[Byte, origin],
+        pos: Int = 0,
+        endpos: Int = Int.max,
+    ) -> MatchIter[
+        Self.pattern, Self.flags, origin_of(self), ImmOrigin(origin)
+    ]:
+        """`iter` over a byte span."""
+        return self._iter_in(Span[Byte, ImmOrigin(origin)](input), pos, endpos)
+
+    def _iter_in[
+        origin: ImmOrigin, //
+    ](mut self, input: Span[Byte, origin], pos: Int, endpos: Int) -> MatchIter[
+        Self.pattern, Self.flags, origin_of(self), origin
+    ]:
+        var w = _window(len(input), pos, endpos)
+        var cut = input[: w[1]]
+        var start = w[0]
+        if start <= w[1] and self._required_byte_absent(cut, start):
+            start = w[1] + 1
+        return MatchIter[Self.pattern, Self.flags, origin_of(self), origin](
+            Pointer(to=self), cut, start
+        )
 
     def spans(mut self, input: String) -> List[Tuple[Int, Int]]:
         """All non-overlapping match spans `(start, end)`, leftmost-first

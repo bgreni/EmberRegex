@@ -201,6 +201,7 @@ def expected(rx, data, i, j):
         res.append(data[prev : max(hi, prev)] if lo <= hi else b"")
         return ro.fold(["[" + ro.fnv(x) + "]" for x in res])
 
+    out["L"] = out["I"]
     out["R"] = ro.fnv(sub(its, lambda m: b"<#>"))
     out["T"] = ro.fnv(sub(its, lambda m: b"<" + m.text(data, 0) + b"|" + m.text(data, ng) + b"|\\" + (m.text(data, ng) if ng else b"\\1") + b">"))
     out["X"] = ro.fnv(sub(its[:1], lambda m: b"\\<" + m.text(data) + b">"))
@@ -247,7 +248,7 @@ def run[p: StaticString](pid: Int, inputs: List[Inp], lo: Int):
     if pid < lo:
         return
     var re = Regex[p]()
-    comptime ng = Regex[p]._group_count
+    comptime ng = Regex[p].group_count
     for k in range(len(inputs)):
         if inputs[k].pat != pid:
             continue
@@ -269,6 +270,10 @@ def run[p: StaticString](pid: Int, inputs: List[Inp], lo: Int):
             line += " N" + _fold(items)
             line += " C" + String(re.count(inp, i, j)) + " E" + String(re.is_match(inp, i, j))
             line += " A" + _pieces(re.findall(inp, i, j))
+            var steps = List[MatchResult[Regex[p]._num_slots]]()
+            for m in re.iter(inp, i, j):
+                steps.append(m.copy())
+            line += " L" + _all(steps)
             line += " R" + _ck(re.replace(inp, "<#>", pos=i, endpos=j))
             line += " T" + _ck(re.replace(inp, String("<\\g<0>|\\g<") + String(ng) + ">|\\\\\\" + String(max(ng, 1)) + ">", pos=i, endpos=j))
             line += " X" + _ck(re.replace["\\\\<\\g<0>>"](inp, 1, pos=i, endpos=j))

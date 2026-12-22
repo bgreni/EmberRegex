@@ -186,6 +186,19 @@ for i in range(len(matches)):
 # 5 13 bob host
 ```
 
+`iter()` yields the same matches one at a time, as they are found, so
+leaving the loop early leaves the rest of the input unread and nothing is
+collected:
+
+```mojo
+for m in re.iter(input):
+    print(m.start)
+    break
+```
+
+The iterator borrows the `Regex` and the input; the compiler rejects a
+program that moves or changes either while it is in use.
+
 ### Spans
 
 `spans()` returns the `(start, end)` of every match `finditer()` would
