@@ -94,7 +94,14 @@ only ASCII letters fold.
 
 Property tables are **generated** from the UCD (`tools/gen_unicode_tables.py`
 → `unicode_tables.mojo`, Unicode 17.0) and checked in, so a build needs no
-Python. They cover every general category and 43 scripts. Everything comes
+Python. They cover every General_Category, Script, Script_Extensions and
+Block value and the binary properties, under every alias (1405 names for
+730 distinct tables), as two string literals: a sorted name index and the
+varint-encoded range tables. `unicode_property` binary-searches the index
+and decodes the one table a pattern names through raw pointers, so a
+pattern that names no property pays nothing for them (as 84 `comptime
+List[Int]` tables they were all evaluated by every build that reached the
+parser). Everything comes
 from ONE source (the `regex` module): deriving categories from CPython's
 `unicodedata` and scripts from `regex` was tried first and is a trap — they
 are independent UCD copies on independent release cadences, and were 15.1.0

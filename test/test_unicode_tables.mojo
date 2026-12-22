@@ -14,7 +14,12 @@ in-range) plus the "is it big enough" checks are what would have caught
 it.
 """
 
-from emberregex.utf8 import negate_ranges, unicode_property, utf8_ranges
+from emberregex.utf8 import (
+    negate_ranges,
+    unicode_property,
+    unicode_property_names,
+    utf8_ranges,
+)
 from std.testing import assert_equal, assert_false, assert_true, TestSuite
 
 
@@ -39,126 +44,45 @@ def _count(name: String) raises -> Int:
 
 
 def _check_well_formed(name: String) raises:
-    """Sorted, non-overlapping, non-empty, inside the codepoint space.
+    """Sorted, non-overlapping, inside the codepoint space.
 
     Range lists that violate these silently produce wrong automata rather
-    than errors, so every table is checked rather than spot-checked.
+    than errors, so every table is checked rather than spot-checked. The
+    loop only compares integers — a message per range made this the
+    slowest test in the file — and reports the first bad range after it.
     """
     var ok = True
     var r = unicode_property(name, ok)
     assert_true(ok, "unknown property " + name)
     assert_true(len(r) % 2 == 0, name + ": odd number of bounds")
-    assert_true(len(r) > 0, name + ": empty table")
     var prev_hi = -1
+    var bad = -1
     for i in range(len(r) // 2):
         var lo = r[2 * i]
         var hi = r[2 * i + 1]
-        assert_true(lo <= hi, name + ": inverted range at " + String(i))
-        assert_true(lo >= 0, name + ": negative lo at " + String(i))
-        assert_true(hi <= 0x10FFFF, name + ": hi past U+10FFFF")
-        assert_true(
-            lo > prev_hi,
-            name + ": unsorted or overlapping at " + String(i),
-        )
+        if (lo > hi or hi > 0x10FFFF or lo <= prev_hi) and bad < 0:
+            bad = i
         prev_hi = hi
+    assert_equal(bad, -1, name + ": inverted, unsorted or out-of-range entry")
 
 
-def test_all_categories_well_formed() raises:
-    for n in [
-        "L",
-        "M",
-        "N",
-        "P",
-        "S",
-        "Z",
-        "C",
-        "Lu",
-        "Ll",
-        "Lt",
-        "Lm",
-        "Lo",
-        "Mn",
-        "Mc",
-        "Me",
-        "Nd",
-        "Nl",
-        "No",
-        "Pc",
-        "Pd",
-        "Ps",
-        "Pe",
-        "Pi",
-        "Pf",
-        "Po",
-        "Sm",
-        "Sc",
-        "Sk",
-        "So",
-        "Zs",
-        "Zl",
-        "Zp",
-        "Cc",
-        "Cf",
-        "Cs",
-        "Co",
-        "Cn",
-        "Alpha",
-        "Digit",
-        "Alnum",
-        "Word",
-        "Space",
-        "Any",
-    ]:
+def test_every_table_well_formed() raises:
+    """Every name the generated tables carry — each general category,
+    script, script extension, block and binary property, under each of
+    its aliases — resolves through `unicode_property` and decodes to a
+    well-formed range list."""
+    var names = unicode_property_names()
+    # 82 General_Category names, 346 each for Script and
+    # Script_Extensions, 495 block names, 136 property names.
+    assert_equal(len(names), 1405)
+    var empty = 0
+    for n in names:
         _check_well_formed(n)
-
-
-def test_all_scripts_well_formed() raises:
-    for n in [
-        "Adlam",
-        "Arabic",
-        "Armenian",
-        "Balinese",
-        "Bengali",
-        "Bopomofo",
-        "Braille",
-        "Buginese",
-        "Cham",
-        "Cherokee",
-        "Coptic",
-        "Cyrillic",
-        "Devanagari",
-        "Ethiopic",
-        "Georgian",
-        "Greek",
-        "Gujarati",
-        "Gurmukhi",
-        "Han",
-        "Hangul",
-        "Hebrew",
-        "Hiragana",
-        "Javanese",
-        "Kannada",
-        "Katakana",
-        "Khmer",
-        "Lao",
-        "Latin",
-        "Malayalam",
-        "Mongolian",
-        "Myanmar",
-        "Oriya",
-        "Osage",
-        "Sinhala",
-        "Syriac",
-        "Tagalog",
-        "Tamil",
-        "Telugu",
-        "Thaana",
-        "Thai",
-        "Tibetan",
-        "Vai",
-        "Yi",
-    ]:
-        _check_well_formed(n)
+        if _count(n) == 0:
+            empty += 1
+    # Katakana_Or_Hiragana (Hrkt) is a script value no codepoint has —
+    # under both of its names, as Script and as Script_Extensions.
+    assert_equal(empty, 4)
 
 
 def test_tables_are_actually_complete() raises:
@@ -332,8 +256,11 @@ def _same(a: String, b: String) raises:
     assert_true(ok_a, "unknown property " + a)
     assert_true(ok_b, "unknown property " + b)
     assert_equal(len(ra), len(rb), a + " vs " + b)
+    var differing = 0
     for i in range(len(ra)):
-        assert_equal(ra[i], rb[i], a + " vs " + b)
+        if ra[i] != rb[i]:
+            differing += 1
+    assert_equal(differing, 0, a + " vs " + b)
 
 
 def _unknown(name: String) raises:
@@ -381,6 +308,90 @@ def test_property_name_forms() raises:
     assert_true(ok)
     assert_equal(len(not_nd), len(neg))
     assert_equal(not_nd[1], 0x2F)
+
+
+def test_scripts_blocks_and_extensions() raises:
+    """All of Unicode 17.0's scripts, Script_Extensions and blocks — three
+    different questions about one codepoint."""
+    # U+3001 IDEOGRAPHIC COMMA: Script is Common, but its
+    # Script_Extensions list the scripts that write with it.
+    assert_true(_has("Common", 0x3001))
+    assert_false(_has("sc=Hiragana", 0x3001))
+    assert_true(_has("scx=Hiragana", 0x3001))
+    assert_true(_has("Script_Extensions=Han", 0x3001))
+    assert_false(_has("scx=Latin", 0x3001))
+    # A combining mark inherits its script.
+    assert_true(_has("Inherited", 0x0301))
+    # A block is a contiguous range, unassigned codepoints included;
+    # U+0378 is in the Greek and Coptic block and in no script.
+    assert_true(_has("InGreek", 0x0378))
+    assert_true(_has("Block=Greek_And_Coptic", 0x0378))
+    assert_false(_has("Greek", 0x0378))
+    assert_true(_has("sc=Unknown", 0x0378))
+    assert_equal(_count("InBasic_Latin"), 1)
+    assert_true(_has("InBasic_Latin", 0x7F))
+    assert_false(_has("blk=Basic_Latin", 0x80))
+    # Scripts the 43-script table did not have, by name and ISO code.
+    assert_true(_has("Tifinagh", 0x2D30))
+    assert_true(_has("Egyptian_Hieroglyphs", 0x13000))
+    assert_true(_has("sc=Runr", 0x16A0))
+    # Unqualified, a name is a category first, then a script, then a
+    # block: `Greek` is the script, `InGreek` the block.
+    _same("Greek", "sc=Greek")
+    _same("Grek", "sc=Greek")
+    _same("InGreek", "blk=Greek")
+    _same("Zyyy", "Common")
+    _same("Qaai", "Inherited")
+    _same("ASCII", "blk=Basic_Latin")
+    _same("Private_Use", "gc=Co")
+    _unknown("IsBasicLatin")
+    _unknown("InKlingon")
+    _unknown("scx=Lu")
+
+
+def test_binary_properties() raises:
+    """Binary properties are not general categories: each of these
+    differs from the category a user might have reached for."""
+    # U+0345 COMBINING GREEK YPOGEGRAMMENI is a mark (Mn) and Alphabetic.
+    assert_true(_has("Alphabetic", 0x0345))
+    assert_false(_has("L", 0x0345))
+    assert_false(_has("Alpha", 0x0345))  # the shorthand stays L
+    # U+2160 ROMAN NUMERAL ONE is a number (Nl) and Uppercase.
+    assert_true(_has("Uppercase", 0x2160))
+    assert_false(_has("Lu", 0x2160))
+    assert_true(_has("Lowercase", 0x00AA))  # FEMININE ORDINAL, Lo
+    # '#' is an Emoji (keycap base) without Emoji_Presentation.
+    assert_true(_has("Emoji", 0x23))
+    assert_false(_has("Emoji_Presentation", 0x23))
+    assert_true(_has("Emoji_Presentation", 0x1F600))
+    assert_true(_has("Extended_Pictographic", 0x1F600))
+    assert_true(_has("XID_Start", 0x61))
+    assert_false(_has("XID_Start", 0x31))
+    assert_true(_has("XID_Continue", 0x31))
+    assert_true(_has("ID_Continue", 0x5F))
+    assert_false(_has("ID_Start", 0x5F))
+    assert_true(_has("White_Space", 0x85))
+    assert_true(_has("Hex_Digit", 0xFF21))  # FULLWIDTH A
+    assert_false(_has("ASCII_Hex_Digit", 0xFF21))
+    assert_true(_has("Dash", 0x2014))
+    assert_true(_has("Math", 0x2211))
+    assert_true(_has("Assigned", 0x41))
+    assert_false(_has("Assigned", 0x0378))
+    # Aliases, the Is prefix, and the value forms of a binary property.
+    _same("Upper", "Uppercase")
+    _same("Lower", "Lowercase")
+    _same("Space", "White_Space")
+    _same("WSpace", "White_Space")
+    _same("ExtPict", "Extended_Pictographic")
+    _same("XIDS", "XID_Start")
+    _same("IsAlphabetic", "Alphabetic")
+    _same("Alphabetic=Yes", "Alphabetic")
+    _same("Alphabetic:T", "Alphabetic")
+    _same("Alphabetic=No", "^Alphabetic")
+    _same("Punct", "P")
+    _unknown("Alphabetic=Maybe")
+    _unknown("Greek=Yes")
+    _unknown("Alphanumeric")
 
 
 def test_cased_letter_is_lu_ll_lt() raises:

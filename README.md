@@ -473,16 +473,25 @@ without `(?u)` does not compile.
 | --- | --- |
 | General category | `\p{L}` `\p{N}` `\p{P}` `\p{S}` `\p{Z}` `\p{M}` `\p{C}`, or by long name: `\p{Letter}` `\p{Punctuation}` |
 | Subcategory | `\p{Lu}` `\p{Ll}` `\p{Nd}` `\p{Sc}` `\p{Pd}` `\p{Mn}` …, `\p{Lowercase_Letter}` `\p{Decimal_Number}` …, and `\p{LC}` / `\p{L&}` / `\p{Cased_Letter}` (`Lu`, `Ll` or `Lt`) |
-| Shorthand | `\p{Alpha}` `\p{Digit}` `\p{Alnum}` `\p{Word}` `\p{Space}` `\p{Any}` |
-| Script | `\p{Latin}` `\p{Greek}` `\p{Han}` `\p{Devanagari}` … (43 scripts) |
-| Keyed | `\p{gc=Lu}` `\p{General_Category=Letter}` `\p{sc=Greek}` `\p{Script=Greek}` (`:` works as `=`); the key restricts the lookup |
-| `Is` prefix | `\p{IsGreek}` `\p{IsL}` `\p{IsLu}` |
+| Script | `\p{Latin}` `\p{Greek}` `\p{Han}` `\p{Devanagari}` …: every script of Unicode 17.0, by name or ISO 15924 code (`\p{Grek}`), plus `Common`, `Inherited` and `Unknown` |
+| Script extensions | `\p{scx=Hiragana}` `\p{Script_Extensions=Han}`: also the shared characters a script is written with (`、` is `Common` by script and Han, Hiragana, … by extension) |
+| Block | `\p{InGreek}` `\p{InBasic_Latin}` `\p{Block=Cyrillic}` `\p{blk=Arrows}`: a contiguous range, unassigned codepoints included |
+| Binary property | `\p{Alphabetic}` `\p{White_Space}` `\p{Uppercase}` `\p{Lowercase}` `\p{Emoji}` `\p{Emoji_Presentation}` `\p{Extended_Pictographic}` `\p{XID_Start}` `\p{XID_Continue}` `\p{ID_Start}` `\p{ID_Continue}` `\p{Hex_Digit}` `\p{Dash}` `\p{Math}` `\p{Cased}` `\p{Ideographic}` … (the 63 UCD binary properties the `regex` module carries, with their aliases: `\p{Upper}`, `\p{XIDS}`, `\p{ExtPict}`); `\p{Alphabetic=No}` is the complement |
+| Shorthand | `\p{Any}` `\p{Assigned}` `\p{ASCII}` `\p{Digit}` (`Nd`) `\p{Punct}` (`P`) `\p{Space}` (`White_Space`) `\p{XDigit}` `\p{Blank}` `\p{Graph}` `\p{Print}`, and this library's own `\p{Alpha}` (`L`), `\p{Alnum}` (`L` or `N`), `\p{Word}` (`L`, `N`, `Mn` or `_`) |
+| Keyed | `\p{gc=Lu}` `\p{General_Category=Letter}` `\p{sc=Greek}` `\p{Script=Greek}` `\p{scx=Greek}` `\p{blk=Greek}` (`:` works as `=`); the key restricts the lookup |
+| `Is` / `In` prefix | `\p{IsGreek}` `\p{IsL}` `\p{IsLu}` `\p{IsAlphabetic}`; `\p{InGreek}` is the block |
 | Negation | `\P{L}`, `\p{^L}` (and `\P{^L}` is `\p{L}` again) |
 | One letter | `\pL` `\PN`: the seven major categories `C L M N P S Z` only, so `\pLu` is `\p{L}` then `u` |
 
 Names match loosely, as UTS #18 asks: case, spaces, hyphens and
 underscores are ignored, so `\p{greek}`, `\p{ Lowercase Letter }` and
 `\p{lowercase-letter}` all work. An unknown name is a compile error.
+A name without a key is looked up as a general category, then a script,
+then a block, then a binary property (the `regex` module's order), so
+`\p{Greek}` is the script and `\p{InGreek}` or `\p{blk=Greek}` the
+block. `\p{Alpha}`, `\p{Alnum}` and `\p{Word}` keep the meaning they
+had before the binary properties existed here; the Unicode properties of
+similar name are `\p{Alphabetic}` and (for digits) `\p{Nd}`.
 
 `\p` and `\P` are also members of a bracket class, mixed freely with
 ranges and the other shorthands: `[\p{L}\d_]`, `[^\p{Greek}\s]`,
@@ -491,7 +500,8 @@ is an error) and a `-` after one is a literal.
 
 Tables are generated from the Unicode Character Database (17.0) by
 `tools/gen_unicode_tables.py` and checked in, so building needs no
-Python.
+Python. They are two string literals, and a pattern pays only for
+decoding the tables it names.
 
 `(?iu)` is Python's `str`-pattern IGNORECASE: a character matches its whole
 case orbit, not just its upper/lower pair — `s` also matches `ſ`, `k` the

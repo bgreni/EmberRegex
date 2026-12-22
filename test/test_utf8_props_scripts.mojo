@@ -61,6 +61,20 @@ def test_property_in_class() raises:
     assert_equal(keyed[1], 9)
 
 
+def test_property_binary_and_block() raises:
+    """A binary property and a block from the wider tables, end to end."""
+    var emoji = Regex["(?u)\\p{Emoji_Presentation}+"]()
+    var m = emoji.search("ab 😀😁 #1")
+    assert_equal(m.start, 3)
+    assert_equal(m.end, 11)
+    var pk = emoji._pike_search("ab 😀😁 #1")
+    assert_equal(pk.start, 3)
+    assert_equal(pk.end, 11)
+    # The block has the unassigned U+0378 that the script does not.
+    assert_true(_m["(?u)\\p{InGreek}"]("\u0378"))
+    assert_true(not _m["(?u)\\p{Greek}+"]("\u0378"))
+
+
 def test_property_set_operations() raises:
     """(?V1) set operators over properties: lowercase Greek only."""
     var lower = Regex["(?V1u)[\\p{Greek}--\\p{Lu}]+"]()

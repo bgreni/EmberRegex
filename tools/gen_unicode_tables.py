@@ -17,18 +17,45 @@ Mixing them puts scripts from one release and categories from another
 into the same file, which surfaces much later as a single codepoint
 behaving oddly. Using one source makes the skew unrepresentable.
 
+WHAT IS EMITTED
+---------------
+Every value of General_Category, Script, Script_Extensions and Block and
+every binary property the `regex` module knows, under every name and
+alias it knows them by, plus this library's own POSIX-ish shorthands
+(`Alpha` `Alnum` `Word`, which predate the wider data and keep their
+meaning). Two string literals:
+
+  UNICODE_NAMES   one line per name, sorted: `<ns><loose name>=<off>,<n>`
+                  with `ns` one of g (General_Category), s (Script),
+                  x (Script_Extensions), b (Block), p (binary property or
+                  shorthand), and `off`/`n` in hex: the table is the `n`
+                  ranges encoded from byte `off` of UNICODE_DATA.
+  UNICODE_DATA    every distinct table, each range as two base-32
+                  varints (gap from the previous range's end, then
+                  length - 1), 5 bits per character, bit 5 = "more".
+
+A string literal costs a build nothing until `unicode_property` decodes
+the one table a pattern names; the `comptime List[Int]` tables this file
+used to hold were all evaluated by every build that reached the parser
+(~0.2 s), whether or not the pattern named a property.
+
 Usage:
     python3 -m venv .venv && .venv/bin/pip install regex
     .venv/bin/python tools/gen_unicode_tables.py > emberregex/unicode_tables.mojo
+    mojo format emberregex/unicode_tables.mojo
 
 Regenerate when bumping the supported Unicode version; the output is
 checked in so building emberregex needs neither Python nor `regex`.
+The checked-in file is Unicode 17.0 from `regex` 2026.7.19: later
+releases of the module carry a later UCD, so pin that version to
+reproduce the file byte for byte.
 """
 
 import sys
 
 try:
     import regex
+    import regex._regex_core as regex_core
 except ImportError:
     sys.exit(
         "this generator needs the `regex` module:\n"
@@ -44,17 +71,8 @@ MAX_CP = 0x10FFFF
 # and match offsets ARE codepoint values.
 ALL_CODEPOINTS = "".join(chr(cp) for cp in range(MAX_CP + 1))
 
-# General categories. The one-letter forms are unions of their subcategories.
-CATEGORIES = [
-    "Lu", "Ll", "Lt", "Lm", "Lo",
-    "Mn", "Mc", "Me",
-    "Nd", "Nl", "No",
-    "Pc", "Pd", "Ps", "Pe", "Pi", "Pf", "Po",
-    "Sm", "Sc", "Sk", "So",
-    "Zs", "Zl", "Zp",
-    "Cc", "Cf", "Cs", "Co", "Cn",
-]
-
+# The one-letter categories are unions of their subcategories; LC is
+# Lu | Ll | Lt. Checked against the module's own answer below.
 MAJOR = [
     ("L", ["Lu", "Ll", "Lt", "Lm", "Lo"]),
     ("M", ["Mn", "Mc", "Me"]),
@@ -63,20 +81,33 @@ MAJOR = [
     ("S", ["Sm", "Sc", "Sk", "So"]),
     ("Z", ["Zs", "Zl", "Zp"]),
     ("C", ["Cc", "Cf", "Cs", "Co", "Cn"]),
+    ("LC", ["Lu", "Ll", "Lt"]),
 ]
 
-# Scripts worth carrying. All ~160 would roughly triple the file for
-# scripts nobody writes patterns against; these are the ones that show up
-# in real patterns, plus every script with a large writing population.
-SCRIPTS = [
-    "Latin", "Greek", "Cyrillic", "Armenian", "Hebrew", "Arabic", "Syriac",
-    "Thaana", "Devanagari", "Bengali", "Gurmukhi", "Gujarati", "Oriya",
-    "Tamil", "Telugu", "Kannada", "Malayalam", "Sinhala", "Thai", "Lao",
-    "Tibetan", "Myanmar", "Georgian", "Hangul", "Ethiopic", "Cherokee",
-    "Khmer", "Mongolian", "Hiragana", "Katakana", "Bopomofo", "Han",
-    "Yi", "Coptic", "Braille", "Tagalog", "Buginese", "Balinese",
-    "Javanese", "Cham", "Vai", "Osage", "Adlam",
+# (namespace, the module's property name). A value's names are every key
+# of the module's value dictionary that maps to it.
+ENUMERATED = [
+    ("g", "GENERALCATEGORY"),
+    ("s", "SCRIPT"),
+    ("x", "SCRIPTEXTENSIONS"),
+    ("b", "BLOCK"),
 ]
+
+# General_Category spellings that are the `regex` module's own: it reads
+# `L&` as L (and has C& M& N& P& S& Z& to match), where Perl, PCRE2 and
+# the UCD's notation use `L&` for LC. `L&` is emitted as LC; the others
+# are not emitted.
+GC_SKIP = {"L&", "C&", "M&", "N&", "P&", "S&", "Z&"}
+GC_EXTRA = {"LC": ["L&"]}
+
+# Binary properties of the module that are NOT taken, because this
+# library already gives the name another meaning (see SHORTHANDS): the
+# module's Alpha is an alias of Alphabetic, its Alnum / Alphanumeric is
+# Alphabetic | Nd and its Word is Alphabetic | M | Nd | Pc | Join_Control.
+BINARY_SKIP = {"ALPHANUMERIC", "WORD"}
+BINARY_NAME_SKIP = {"ALPHA", "ALNUM", "ALPHANUMERIC", "WORD"}
+
+_BINARY_VALUES = set("YES Y NO N TRUE T FALSE F".split())
 
 # One codepoint first assigned in each release, newest last. Used only to
 # label the generated file — `regex` does not expose its UCD version.
@@ -129,15 +160,30 @@ def union(*range_lists):
     return normalize(merged)
 
 
-def check_majors_agree(cats):
+def loose(name):
+    """The name as `unicode_property` looks it up (UAX #44 LM3)."""
+    return "".join(ch for ch in name if ch not in "_- ").lower()
+
+
+def values_of(prop):
+    """{value id: [names]} of an enumerated property, names as the module
+    spells them (upper case, already loose)."""
+    _, value_dict = regex_core.PROPERTIES[prop]
+    by_id = {}
+    for name, vid in value_dict.items():
+        by_id.setdefault(vid, []).append(name)
+    return by_id
+
+
+def check_majors_agree(tables):
     """A major category must equal the union of its subcategories.
 
-    Cheap end-to-end check that the sweep above did what it claims: if a
+    Cheap end-to-end check that the sweep did what it claims: if a
     subcategory sweep silently returned nothing, this catches it.
     """
     for major, subs in MAJOR:
-        direct = normalize(ranges_for(r"\p{%s}" % major))
-        built = union(*[cats[s] for s in subs])
+        direct = tables[("g", major.lower())]
+        built = union(*[tables[("g", s.lower())] for s in subs])
         if direct != built:
             sys.exit(
                 f"\\p{{{major}}} ({len(direct)} ranges) does not equal the "
@@ -146,34 +192,101 @@ def check_majors_agree(cats):
             )
 
 
-def emit_list(name, ranges):
-    """A comptime flat [lo, hi, lo, hi, ...] list."""
-    flat = []
+def collect():
+    """{(namespace, loose name): ranges} for everything emitted."""
+    tables = {}
+
+    for ns, prop in ENUMERATED:
+        for vid, names in sorted(values_of(prop).items()):
+            if ns == "g":
+                names = [n for n in names if n not in GC_SKIP]
+                for extra in GC_EXTRA.get(next(
+                        (n for n in names if len(n) <= 2), ""), []):
+                    names.append(extra)
+            longest = max(names, key=len)
+            ranges = normalize(ranges_for(r"\p{%s=%s}" % (prop, longest)))
+            for name in names:
+                tables[(ns, loose(name))] = ranges
+    check_majors_agree(tables)
+
+    by_id = {}
+    for name, (pid, value_dict) in regex_core.PROPERTIES.items():
+        if set(value_dict) == _BINARY_VALUES:
+            by_id.setdefault(pid, []).append(name)
+    for pid, names in sorted(by_id.items()):
+        if any(n in BINARY_SKIP for n in names):
+            continue
+        ranges = normalize(ranges_for(r"\p{%s=Yes}" % max(names, key=len)))
+        for name in names:
+            if name not in BINARY_NAME_SKIP:
+                tables[("p", loose(name))] = ranges
+
+    # This library's shorthands (they predate the binary properties and
+    # keep their meaning): Alpha is L, not Alphabetic.
+    g = lambda code: tables[("g", code)]
+    tables[("p", "alpha")] = g("l")
+    tables[("p", "alnum")] = union(g("l"), g("n"))
+    tables[("p", "word")] = union(g("l"), g("n"), g("mn"), [(0x5F, 0x5F)])
+    return tables
+
+
+B32 = "".join(chr(0x3F + v) for v in range(64))
+
+
+def varint(x):
+    out = ""
+    while True:
+        v = x & 31
+        x >>= 5
+        if x:
+            out += B32[v | 32]
+        else:
+            return out + B32[v]
+
+
+def encode(ranges):
+    out = []
+    prev_end = -1
     for lo, hi in ranges:
-        flat.append(lo)
-        flat.append(hi)
-    print(f"comptime {name}: List[Int] = [")
-    for i in range(0, len(flat), 8):
-        chunk = ", ".join(f"0x{v:X}" for v in flat[i : i + 8])
-        print(f"    {chunk},")
-    print("]")
-    print()
+        out.append(varint(lo - prev_end - 1))
+        out.append(varint(hi - lo))
+        prev_end = hi
+    return "".join(out)
+
+
+def literal(text):
+    return '"' + text.replace("\\", "\\\\").replace("\n", "\\n") + '"'
+
+
+def emit_literal(name, pieces, doc):
+    print(f"comptime {name} = (")
+    for piece in pieces:
+        print("    " + literal(piece))
+    print(")")
+    print('"""' + doc + '"""')
 
 
 def main():
     version = detect_unicode_version()
+    tables = collect()
 
-    cats = {c: normalize(ranges_for(r"\p{%s}" % c)) for c in CATEGORIES}
-    check_majors_agree(cats)
-    for major, subs in MAJOR:
-        cats[major] = union(*[cats[s] for s in subs])
-
-    scripts = {}
-    for name in SCRIPTS:
-        try:
-            scripts[name] = normalize(ranges_for(r"\p{Script=%s}" % name))
-        except Exception as e:  # unknown script for this regex version
-            print(f"# skipped script {name}: {e}", file=sys.stderr)
+    # Distinct tables once each, in first-use order of the sorted names
+    # (so aliases share bytes), each starting on its own source line.
+    keys = sorted(ns + name for ns, name in tables)
+    offsets = {}
+    data_pieces = []
+    at = 0
+    name_lines = []
+    for key in keys:
+        ranges = tables[(key[0], key[1:])]
+        ident = tuple(ranges)
+        if ident not in offsets:
+            enc = encode(ranges)
+            offsets[ident] = at
+            for i in range(0, len(enc), 64):
+                data_pieces.append(enc[i : i + 64])
+            at += len(enc)
+        name_lines.append("%s=%x,%x\n" % (key, offsets[ident], len(ranges)))
 
     print('"""Unicode codepoint ranges for `\\\\p{...}` classes.')
     print()
@@ -181,31 +294,29 @@ def main():
     print(f"Unicode {version}, from the `regex` module (version"
           f" {regex.__version__}).")
     print()
-    print("Each table is a flat list of inclusive [lo, hi] pairs, sorted and")
-    print("coalesced. Categories and scripts come from the SAME source on")
-    print("purpose — see the generator for why mixing `unicodedata` and")
-    print("`regex` is a trap. `Cn` (unassigned) IS included, because")
-    print("Unicode's `C` is defined to contain it and omitting it would")
-    print("make `\\\\P{C}` match every unassigned codepoint.")
+    print(f"{len(keys)} names for {len(offsets)} distinct tables. The")
+    print("generator describes the two literals; `unicode_property`")
+    print("(utf8.mojo) is their only reader. General categories, scripts")
+    print("and the rest come from the SAME source on purpose — see the")
+    print("generator for why mixing `unicodedata` and `regex` is a trap.")
+    print("`Cn` (unassigned) IS included, because Unicode's `C` is defined")
+    print("to contain it and omitting it would make `\\\\P{C}` match every")
+    print("unassigned codepoint.")
     print('"""')
     print()
-
-    print("# --- general categories ---")
+    print(f'comptime UNICODE_VERSION = "{version}"')
     print()
-    for name in [m for m, _ in MAJOR] + CATEGORIES:
-        emit_list(f"UC_{name}", cats[name])
-
-    print("# --- scripts ---")
+    emit_literal(
+        "UNICODE_NAMES",
+        name_lines,
+        "Sorted `<ns><loose name>=<offset>,<ranges>` lines (hex).",
+    )
     print()
-    for name in sorted(scripts):
-        emit_list(f"US_{name}", scripts[name])
-
-    print("# --- shorthands ---")
-    print()
-    emit_list("UC_Alnum", union(cats["L"], cats["N"]))
-    emit_list("UC_Word", union(cats["L"], cats["N"], cats["Mn"], [(0x5F, 0x5F)]))
-    # \s in Unicode mode: Z plus the ASCII controls that are whitespace.
-    emit_list("UC_Space", union(cats["Z"], [(0x9, 0xD), (0x85, 0x85)]))
+    emit_literal(
+        "UNICODE_DATA",
+        data_pieces,
+        "Range tables: per range two base-32 varints, gap then length - 1.",
+    )
 
 
 if __name__ == "__main__":

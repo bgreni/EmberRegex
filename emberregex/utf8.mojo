@@ -293,123 +293,21 @@ def utf8_ranges(lo: Int, hi: Int) -> List[List[Int]]:
     return out^
 
 
-# --- Unicode general categories and scripts ---------------------------------
+# --- Unicode properties ------------------------------------------------------
 #
 # The range data lives in the generated `unicode_tables` module (see
 # tools/gen_unicode_tables.py). It used to be a hand-written table, which
 # was wrong in the worst way: `\\p{Lu}` listed 12 of Unicode's 655 ranges,
 # so it silently failed to match most uppercase letters instead of
 # reporting that it could not.
+#
+# The module is two string literals — a sorted name index and the encoded
+# tables — read here through raw pointers and decoded one table at a time.
+# As `comptime List[Int]` tables (their previous form) all 84 were
+# evaluated by every build that reached the parser, ~0.2 s whether or not
+# the pattern named a property; a literal costs nothing until it is read.
 
-from .unicode_tables import (
-    UC_L,
-    UC_M,
-    UC_N,
-    UC_P,
-    UC_S,
-    UC_Z,
-    UC_C,
-    UC_Lu,
-    UC_Ll,
-    UC_Lt,
-    UC_Lm,
-    UC_Lo,
-    UC_Mn,
-    UC_Mc,
-    UC_Me,
-    UC_Nd,
-    UC_Nl,
-    UC_No,
-    UC_Pc,
-    UC_Pd,
-    UC_Ps,
-    UC_Pe,
-    UC_Pi,
-    UC_Pf,
-    UC_Po,
-    UC_Sm,
-    UC_Sc,
-    UC_Sk,
-    UC_So,
-    UC_Zs,
-    UC_Zl,
-    UC_Zp,
-    UC_Cc,
-    UC_Cf,
-    UC_Cs,
-    UC_Co,
-    UC_Cn,
-    UC_Alnum,
-    UC_Word,
-    UC_Space,
-)
-from .unicode_tables import (
-    US_Adlam,
-    US_Arabic,
-    US_Armenian,
-    US_Balinese,
-    US_Bengali,
-    US_Bopomofo,
-    US_Braille,
-    US_Buginese,
-    US_Cham,
-    US_Cherokee,
-    US_Coptic,
-    US_Cyrillic,
-    US_Devanagari,
-    US_Ethiopic,
-    US_Georgian,
-    US_Greek,
-    US_Gujarati,
-    US_Gurmukhi,
-    US_Han,
-    US_Hangul,
-    US_Hebrew,
-    US_Hiragana,
-    US_Javanese,
-    US_Kannada,
-    US_Katakana,
-    US_Khmer,
-    US_Lao,
-    US_Latin,
-    US_Malayalam,
-    US_Mongolian,
-    US_Myanmar,
-    US_Oriya,
-    US_Osage,
-    US_Sinhala,
-    US_Syriac,
-    US_Tagalog,
-    US_Tamil,
-    US_Telugu,
-    US_Thaana,
-    US_Thai,
-    US_Tibetan,
-    US_Vai,
-    US_Yi,
-)
-
-
-comptime _GC_NAMES = (
-    " l=l letter=l lc=lc casedletter=lc l&=lc lu=lu uppercaseletter=lu"
-    " ll=ll lowercaseletter=ll lt=lt titlecaseletter=lt lm=lm"
-    " modifierletter=lm lo=lo otherletter=lo m=m mark=m combiningmark=m"
-    " mn=mn nonspacingmark=mn mc=mc spacingmark=mc me=me enclosingmark=me"
-    " n=n number=n nd=nd decimalnumber=nd digit=nd nl=nl letternumber=nl"
-    " no=no othernumber=no p=p punctuation=p punct=p pc=pc"
-    " connectorpunctuation=pc pd=pd dashpunctuation=pd ps=ps"
-    " openpunctuation=ps pe=pe closepunctuation=pe pi=pi"
-    " initialpunctuation=pi pf=pf finalpunctuation=pf po=po"
-    " otherpunctuation=po s=s symbol=s sm=sm mathsymbol=sm sc=sc"
-    " currencysymbol=sc sk=sk modifiersymbol=sk so=so othersymbol=so"
-    " z=z separator=z zs=zs spaceseparator=zs zl=zl lineseparator=zl"
-    " zp=zp paragraphseparator=zp c=c other=c cc=cc control=cc cntrl=cc"
-    " cf=cf format=cf cs=cs surrogate=cs co=co privateuse=co cn=cn"
-    " unassigned=cn "
-)
-"""Every General_Category value name in loose form — short code, long
-name, alias (UCD PropertyValueAliases.txt) — each followed by its short
-code. `L&` is Perl's and PCRE2's spelling of `LC`."""
+from .unicode_tables import UNICODE_DATA, UNICODE_NAMES
 
 
 def _loose_name(b: Span[Byte, _], lo: Int, hi: Int) -> String:
@@ -428,52 +326,157 @@ def _loose_name(b: Span[Byte, _], lo: Int, hi: Int) -> String:
     return out^
 
 
-def _gc_short(name: String) -> String:
-    """Short code of the General_Category value `name` (loose form) names,
-    or "" when it names none."""
-    if name.byte_length() == 0:
-        return ""
-    var names = String(_GC_NAMES)
-    if case .some(at) = names.find(" " + name + "="):
-        var b = names.as_bytes()
-        var s = at + name.byte_length() + 2
-        var e = s
-        while b[e] != 0x20:
-            e += 1
-        return String(unsafe_from_utf8=b[s:e])
-    return ""
+def _unicode_hex(p: Pointer[Byte, _], mut at: Int) -> Int:
+    """The hex number at `p[at]`; `at` ends on the byte after it."""
+    var v = 0
+    while True:
+        var c = Int(p[unsafe_offset=at])
+        if c >= 0x30 and c <= 0x39:
+            v = v * 16 + c - 0x30
+        elif c >= 0x61 and c <= 0x66:
+            v = v * 16 + c - 0x61 + 10
+        else:
+            return v
+        at += 1
 
 
-def _is_property_shorthand(name: String) -> Bool:
-    return (
-        name == "any"
-        or name == "alpha"
-        or name == "digit"
-        or name == "alnum"
-        or name == "word"
-        or name == "space"
-    )
+def _unicode_table(ns: String, name: String, mut ok: Bool) -> List[Int]:
+    """Ranges of the table named `ns + name` in `UNICODE_NAMES`: `ns` is
+    the namespace letter (g General_Category, s Script, x
+    Script_Extensions, b Block, p binary property or shorthand), `name` a
+    loose name. `ok` says whether there is one.
+
+    A binary search over the sorted `<key>=<offset>,<ranges>` lines by
+    byte position (a probe backs up to its line start), then one pass
+    over the table's base-32 varints: two per range, the gap from the
+    previous range's end and the range's length - 1."""
+    var names = UNICODE_NAMES
+    var np = names.unsafe_ptr()
+    var key = ns + name
+    var kp = key.unsafe_ptr()
+    var klen = key.byte_length()
+    var lo = 0
+    var hi = names.byte_length()
+    ok = False
+    while lo < hi:
+        var s = (lo + hi) // 2
+        while s > lo and Int(np[unsafe_offset=s - 1]) != 0x0A:
+            s -= 1
+        # Compare `key` with the line's key, which ends at its '='.
+        var i = 0
+        var order = -1  # a proper prefix of the line's key sorts first
+        while True:
+            var c = Int(np[unsafe_offset=s + i])
+            if c == 0x3D:
+                order = 0 if i == klen else 1
+                break
+            if i == klen:
+                break
+            var k = Int(kp[unsafe_offset=i])
+            if k != c:
+                order = -1 if k < c else 1
+                break
+            i += 1
+        if order < 0:
+            hi = s
+        elif order > 0:
+            var e = s + i
+            while Int(np[unsafe_offset=e]) != 0x0A:
+                e += 1
+            lo = e + 1
+        else:
+            var at = s + i + 1
+            var off = _unicode_hex(np, at)
+            at += 1  # ','
+            var count = _unicode_hex(np, at)
+            ok = True
+            var out = List[Int](unsafe_uninit_length=2 * count)
+            var po = out.unsafe_ptr()
+            var data = UNICODE_DATA
+            var dp = data.unsafe_ptr()
+            var end = -1
+            for j in range(2 * count):
+                var v = 0
+                var shift = 0
+                while True:
+                    var d = Int(dp[unsafe_offset=off]) - 0x3F
+                    off += 1
+                    v |= (d & 31) << shift
+                    if d < 32:
+                        break
+                    shift += 5
+                # Even: gap to this range's start. Odd: its length - 1.
+                end += v + 1 - (j & 1)
+                po[unsafe_offset=j] = end
+            return out^
+    return List[Int]()
+
+
+def unicode_property_names() -> List[String]:
+    """Every name in the tables as a `\\p{...}` body that resolves to it
+    alone: `gc=lu`, `sc=greek`, `scx=greek`, `blk=basiclatin`,
+    `alphabetic=y`. Names are loose (lower case, no separators); aliases
+    are listed beside the names they alias."""
+    var out = List[String]()
+    var names = String(UNICODE_NAMES)
+    for line in names.split("\n"):
+        var b = line.as_bytes()
+        if len(b) == 0:
+            continue
+        var eq = 1
+        while b[eq] != 0x3D:
+            eq += 1
+        var name = String(unsafe_from_utf8=b[1:eq])
+        var ns = Int(b[0])
+        if ns == 0x67:
+            out.append("gc=" + name)
+        elif ns == 0x73:
+            out.append("sc=" + name)
+        elif ns == 0x78:
+            out.append("scx=" + name)
+        elif ns == 0x62:
+            out.append("blk=" + name)
+        else:
+            out.append(name + "=y")
+    return out^
+
+
+def _property_unqualified(
+    value: String, blocks: Bool, mut ok: Bool
+) -> List[Int]:
+    """A name with no key: a general category, else a script, else (when
+    `blocks`) a block, else a binary property or shorthand — the `regex`
+    module's order, so `Greek` is the script and `InGreek` the block."""
+    var out = _unicode_table("g", value, ok)
+    if not ok:
+        out = _unicode_table("s", value, ok)
+    if not ok and blocks:
+        out = _unicode_table("b", value, ok)
+    if not ok:
+        out = _unicode_table("p", value, ok)
+    return out^
 
 
 def _property_value(key: String, value: String, mut ok: Bool) -> List[Int]:
-    """Ranges for loose `value` of the property loose `key` names ("" =
-    unqualified: general category, then script, then shorthand)."""
-    var gc = _gc_short(value)
+    """Ranges for loose `value` of the property loose `key` names."""
     if key == "gc" or key == "generalcategory":
-        if gc == "":
-            ok = False
-            return List[Int]()
-        return _property_table(gc, ok)
+        return _unicode_table("g", value, ok)
     if key == "sc" or key == "script":
-        if gc != "" or _is_property_shorthand(value):
-            # `_property_table` holds the three kinds in one namespace.
-            ok = False
-            return List[Int]()
-        return _property_table(value, ok)
-    if key != "":
+        return _unicode_table("s", value, ok)
+    if key == "scx" or key == "scriptextensions":
+        return _unicode_table("x", value, ok)
+    if key == "blk" or key == "block":
+        return _unicode_table("b", value, ok)
+    # A binary property, with the value saying which side is meant.
+    var yes = value == "yes" or value == "y" or value == "true" or value == "t"
+    var no = value == "no" or value == "n" or value == "false" or value == "f"
+    if not yes and not no:
         ok = False
         return List[Int]()
-    return _property_table(gc if gc != "" else value, ok)
+    var out = _unicode_table("p", key, ok)
+    if ok and no:
+        out = negate_ranges(out)
+    return out^
 
 
 def unicode_property(name: String, mut ok: Bool) -> List[Int]:
@@ -481,14 +484,19 @@ def unicode_property(name: String, mut ok: Bool) -> List[Int]:
 
         name := ['^'] [key ('=' | ':')] value
 
-    Names match loosely (`_loose_name`). Recognised values: every general
-    category by short code, long name or alias (`L`, `Letter`,
-    `Lowercase_Letter`, `LC` / `L&`, ...), the POSIX-ish shorthands
-    `Alpha Digit Alnum Space Word Any`, and the scripts listed in
-    `unicode_tables`. `key` restricts the lookup: `gc` /
-    `General_Category`, `sc` / `Script`. A leading `Is` is dropped when
-    the name is unknown with it (`IsGreek`, `IsL`), and a leading `^`
-    complements the result. `ok` is False for an unknown name.
+    Names match loosely (`_loose_name`). Without a key, `value` is tried
+    as a General_Category value (short code, long name or alias: `L`,
+    `Letter`, `Lowercase_Letter`, `LC` / `L&`, `Assigned`), then a script
+    (`Greek`, `Grek`, `Common`), then a block (`Basic_Latin`, `ASCII`),
+    then a binary property (`Alphabetic`, `Emoji`, `XID_Start`, ...) or
+    one of this library's shorthands (`Alpha Alnum Word`, with `Digit`,
+    `Space` and `Any`). A name unknown that way is retried without a
+    leading `Is` (category, script, binary property) and then without a
+    leading `In` (block). With a key the lookup is that property's alone:
+    `gc` / `General_Category`, `sc` / `Script`, `scx` /
+    `Script_Extensions`, `blk` / `Block`, or a binary property with the
+    value `Yes` / `No` (`Y N True T False F`). A leading `^` complements
+    the result. `ok` is False for an unknown name.
 
     `Cn` (unassigned) is available and IS part of `C`, which is how
     Unicode defines it — leaving it out would make `\\P{C}` match every
@@ -507,218 +515,27 @@ def unicode_property(name: String, mut ok: Bool) -> List[Int]:
         if b[i] == 0x3D or b[i] == 0x3A:  # '=' ':'
             sep = i
             break
-    var key = String("")
-    var vstart = start
+    var out = List[Int]()
     if sep >= 0:
-        key = _loose_name(b, start, sep)
-        vstart = sep + 1
-        if key == "":
-            ok = False
-            return List[Int]()
-    var value = _loose_name(b, vstart, n)
-    var out = _property_value(key, value, ok)
-    if not ok and key == "" and value.startswith("is"):
-        out = _property_value(
-            key, String(unsafe_from_utf8=value.as_bytes()[2:]), ok
-        )
+        var key = _loose_name(b, start, sep)
+        var value = _loose_name(b, sep + 1, n)
+        ok = False
+        if key != "" and value != "":
+            out = _property_value(key, value, ok)
+    else:
+        var value = _loose_name(b, start, n)
+        out = _property_unqualified(value, True, ok)
+        if not ok and value.startswith("is"):
+            out = _property_unqualified(
+                String(unsafe_from_utf8=value.as_bytes()[2:]), False, ok
+            )
+        if not ok and value.startswith("in"):
+            out = _unicode_table(
+                "b", String(unsafe_from_utf8=value.as_bytes()[2:]), ok
+            )
     if ok and negate:
         out = negate_ranges(out)
     return out^
-
-
-def _property_table(name: String, mut ok: Bool) -> List[Int]:
-    """Ranges of the property value whose LOOSE name (`_loose_name`) is
-    `name`: a general category, a POSIX-ish shorthand, or a script."""
-    ok = True
-    if name == "any":
-        return [0, 0x10FFFF]
-
-    # Shorthands, spelled as aliases of the category tables.
-    if name == "alpha":
-        return materialize[UC_L]()
-    if name == "digit":
-        return materialize[UC_Nd]()
-    if name == "alnum":
-        return materialize[UC_Alnum]()
-    if name == "word":
-        return materialize[UC_Word]()
-    if name == "space":
-        return materialize[UC_Space]()
-
-    # General categories.
-    if name == "lc":
-        return ranges_combine(
-            ranges_combine(
-                materialize[UC_Lu](), materialize[UC_Ll](), RANGES_UNION
-            ),
-            materialize[UC_Lt](),
-            RANGES_UNION,
-        )
-    if name == "l":
-        return materialize[UC_L]()
-    if name == "m":
-        return materialize[UC_M]()
-    if name == "n":
-        return materialize[UC_N]()
-    if name == "p":
-        return materialize[UC_P]()
-    if name == "s":
-        return materialize[UC_S]()
-    if name == "z":
-        return materialize[UC_Z]()
-    if name == "c":
-        return materialize[UC_C]()
-    if name == "lu":
-        return materialize[UC_Lu]()
-    if name == "ll":
-        return materialize[UC_Ll]()
-    if name == "lt":
-        return materialize[UC_Lt]()
-    if name == "lm":
-        return materialize[UC_Lm]()
-    if name == "lo":
-        return materialize[UC_Lo]()
-    if name == "mn":
-        return materialize[UC_Mn]()
-    if name == "mc":
-        return materialize[UC_Mc]()
-    if name == "me":
-        return materialize[UC_Me]()
-    if name == "nd":
-        return materialize[UC_Nd]()
-    if name == "nl":
-        return materialize[UC_Nl]()
-    if name == "no":
-        return materialize[UC_No]()
-    if name == "pc":
-        return materialize[UC_Pc]()
-    if name == "pd":
-        return materialize[UC_Pd]()
-    if name == "ps":
-        return materialize[UC_Ps]()
-    if name == "pe":
-        return materialize[UC_Pe]()
-    if name == "pi":
-        return materialize[UC_Pi]()
-    if name == "pf":
-        return materialize[UC_Pf]()
-    if name == "po":
-        return materialize[UC_Po]()
-    if name == "sm":
-        return materialize[UC_Sm]()
-    if name == "sc":
-        return materialize[UC_Sc]()
-    if name == "sk":
-        return materialize[UC_Sk]()
-    if name == "so":
-        return materialize[UC_So]()
-    if name == "zs":
-        return materialize[UC_Zs]()
-    if name == "zl":
-        return materialize[UC_Zl]()
-    if name == "zp":
-        return materialize[UC_Zp]()
-    if name == "cc":
-        return materialize[UC_Cc]()
-    if name == "cf":
-        return materialize[UC_Cf]()
-    if name == "cs":
-        return materialize[UC_Cs]()
-    if name == "co":
-        return materialize[UC_Co]()
-    if name == "cn":
-        return materialize[UC_Cn]()
-
-    # Scripts.
-    if name == "adlam":
-        return materialize[US_Adlam]()
-    if name == "arabic":
-        return materialize[US_Arabic]()
-    if name == "armenian":
-        return materialize[US_Armenian]()
-    if name == "balinese":
-        return materialize[US_Balinese]()
-    if name == "bengali":
-        return materialize[US_Bengali]()
-    if name == "bopomofo":
-        return materialize[US_Bopomofo]()
-    if name == "braille":
-        return materialize[US_Braille]()
-    if name == "buginese":
-        return materialize[US_Buginese]()
-    if name == "cham":
-        return materialize[US_Cham]()
-    if name == "cherokee":
-        return materialize[US_Cherokee]()
-    if name == "coptic":
-        return materialize[US_Coptic]()
-    if name == "cyrillic":
-        return materialize[US_Cyrillic]()
-    if name == "devanagari":
-        return materialize[US_Devanagari]()
-    if name == "ethiopic":
-        return materialize[US_Ethiopic]()
-    if name == "georgian":
-        return materialize[US_Georgian]()
-    if name == "greek":
-        return materialize[US_Greek]()
-    if name == "gujarati":
-        return materialize[US_Gujarati]()
-    if name == "gurmukhi":
-        return materialize[US_Gurmukhi]()
-    if name == "han":
-        return materialize[US_Han]()
-    if name == "hangul":
-        return materialize[US_Hangul]()
-    if name == "hebrew":
-        return materialize[US_Hebrew]()
-    if name == "hiragana":
-        return materialize[US_Hiragana]()
-    if name == "javanese":
-        return materialize[US_Javanese]()
-    if name == "kannada":
-        return materialize[US_Kannada]()
-    if name == "katakana":
-        return materialize[US_Katakana]()
-    if name == "khmer":
-        return materialize[US_Khmer]()
-    if name == "lao":
-        return materialize[US_Lao]()
-    if name == "latin":
-        return materialize[US_Latin]()
-    if name == "malayalam":
-        return materialize[US_Malayalam]()
-    if name == "mongolian":
-        return materialize[US_Mongolian]()
-    if name == "myanmar":
-        return materialize[US_Myanmar]()
-    if name == "oriya":
-        return materialize[US_Oriya]()
-    if name == "osage":
-        return materialize[US_Osage]()
-    if name == "sinhala":
-        return materialize[US_Sinhala]()
-    if name == "syriac":
-        return materialize[US_Syriac]()
-    if name == "tagalog":
-        return materialize[US_Tagalog]()
-    if name == "tamil":
-        return materialize[US_Tamil]()
-    if name == "telugu":
-        return materialize[US_Telugu]()
-    if name == "thaana":
-        return materialize[US_Thaana]()
-    if name == "thai":
-        return materialize[US_Thai]()
-    if name == "tibetan":
-        return materialize[US_Tibetan]()
-    if name == "vai":
-        return materialize[US_Vai]()
-    if name == "yi":
-        return materialize[US_Yi]()
-
-    ok = False
-    return List[Int]()
 
 
 def negate_ranges(ranges: List[Int]) -> List[Int]:
