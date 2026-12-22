@@ -723,7 +723,9 @@ across LCG-generated inputs at chunk-boundary-adjacent lengths, including
 bytes ≥ 0x80. Set semantics are ground-truthed against CPython via
 `tools/set_oracle.py` — `sweep_ctx`, a context-preserving sweep that is
 sound for anchors and lookaround where a naive region-bounded sweep is
-not. Streaming is checked by exhaustive block/stream equivalence
+not. `tools/set_fuzz.py` applies the same sweep to random sets, with
+backreference, lookaround, approximate and UTF-8 members steered onto every
+lane, whole inputs and windows. Streaming is checked by exhaustive block/stream equivalence
 over every 2- and 3-way chunk split.
 
 Benches live in `bench/bench.mojo` (single pattern) and

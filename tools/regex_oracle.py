@@ -54,7 +54,7 @@ SIMD-boundary offsets; the string-returning verbs run on the ASCII ones
 A failed call must also hand back the pristine no-match value (every
 slot -1), which the probe flags as `-dirtyslots`.
 
-Not covered: (?u) / UTF-8 mode, RegexSet (see tools/set_oracle.py), the
+Not covered: (?u) / UTF-8 mode, RegexSet (see tools/set_fuzz.py), the
 RegexFlags parameter form.
 """
 import argparse
