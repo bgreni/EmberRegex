@@ -177,6 +177,10 @@ def test_empty_loop_captures() raises:
     assert_equal(r.start, 1)
     assert_equal(r.end, 5)
     _assert_groups(r, re._pike_search("xaaab"), "(a*)*b")
+    # Python's group: the last iteration is the empty one before `b`
+    # (`_wrap_nullable_loop`; the one-SPLIT loop reported (1, 4)).
+    assert_equal(r.slots[0], 4)
+    assert_equal(r.slots[1], 4)
     comptime S_two = Regex["(a*)(a*)"]
     assert_true(S_two._use_dfa_span)
     var two = S_two()
@@ -326,12 +330,16 @@ def test_pike_on_span_fallback() raises:
 
 
 def test_confirm_giveup_latches_per_walk() raises:
-    # `(a*)*b`: the backtracker exhausts SBT_BUDGET on every span confirm
-    # (the empty outer iteration). After the first give-up in a walk the
-    # lane must send the remaining spans straight to a Pike VM built once
+    # `(a*)*b` used to exhaust SBT_BUDGET on every span confirm, through
+    # the empty outer iteration: after the first give-up in a walk the
+    # lane sends the remaining spans straight to a Pike VM built once
     # for the walk — paying the budget per span measured 64x the
-    # whole-input Pike on this input; with the latch the lane is within a
-    # small factor of it (measured ~1.3x).
+    # whole-input Pike on this input; with the latch the lane was within
+    # a small factor of it (measured ~1.3x). Nullable loops now lower
+    # without an empty cycle (`_wrap_nullable_loop`), so the backtracker
+    # confirms these spans itself and the bound below guards both: the
+    # cycle coming back with a broken latch is the 64x again. The latch
+    # itself is still walked by test_pike_on_span_fallback's second span.
     var re = Regex["(a*)*b"]()
     assert_true(Regex["(a*)*b"]._use_dfa_span)
     var input = String("xaab ab aaab x ") * 60

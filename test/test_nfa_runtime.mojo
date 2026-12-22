@@ -309,6 +309,106 @@ def test_counted_repetition_lowering() raises:
     assert_equal(opt.states[4].kind, NFAStateKind.match)
 
 
+def _has_epsilon_cycle(nfa: NFA) -> Bool:
+    """A cycle through non-consuming states only, reachable or not."""
+    var n = len(nfa.states)
+    var color = List[Int](fill=0, length=n)
+    for root in range(n):
+        if color[root] != 0:
+            continue
+        var stack = List[Int]()
+        var edge = List[Int]()
+        stack.append(root)
+        edge.append(0)
+        color[root] = 1
+        while len(stack) > 0:
+            var v = stack[len(stack) - 1]
+            var k = edge[len(edge) - 1]
+            if k > 1 or nfa.states[v].kind.is_consuming():
+                color[v] = 2
+                _ = stack.pop()
+                _ = edge.pop()
+                continue
+            edge[len(edge) - 1] = k + 1
+            var t = nfa.states[v].out1 if k == 0 else nfa.states[v].out2
+            if t < 0 or nfa.states[v].kind == NFAStateKind.match:
+                continue
+            if color[t] == 1:
+                return True
+            if color[t] == 0:
+                color[t] = 1
+                stack.append(t)
+                edge.append(0)
+    return False
+
+
+def test_nullable_loop_bodies_are_split_by_consumed() raises:
+    # `(?:a?)*`: the body twice — [0, 2) is the has-consumed half, its
+    # clone [2, 4) the nothing-consumed half and the entry. The clone's
+    # `a` hands over to where the first copy's leads (back to the loop
+    # SPLIT 4); the clone's skip edge is the loop's EXIT, not a way back.
+    var star = _nfa("(?:a?)*")
+    assert_equal(len(star.states), 6)
+    assert_equal(star.start, 4)
+    _assert_state(star, 4, NFAStateKind.split, 3, 5)
+    _assert_state(star, 3, NFAStateKind.split, 2, 5)
+    _assert_state(star, 2, NFAStateKind.char, 4, -1)
+    _assert_state(star, 0, NFAStateKind.char, 4, -1)
+    assert_equal(star.states[5].kind, NFAStateKind.match)
+    assert_false(_has_epsilon_cycle(star))
+
+    # Lazy: the loop SPLIT prefers the exit, the body is the same.
+    var lazy = _nfa("(?:a?)*?")
+    _assert_state(lazy, 4, NFAStateKind.split, 5, 3)
+    assert_false(lazy.states[4].greedy)
+
+    # `+`: a plain required copy [0, 2) in front of that star, whose
+    # halves are [2, 4) and [4, 6).
+    var plus = _nfa("(?:a?)+")
+    assert_equal(len(plus.states), 8)
+    assert_equal(plus.start, 1)
+    _assert_state(plus, 1, NFAStateKind.split, 0, 6)
+    _assert_state(plus, 0, NFAStateKind.char, 6, -1)
+    _assert_state(plus, 6, NFAStateKind.split, 5, 7)
+    _assert_state(plus, 5, NFAStateKind.split, 4, 7)
+    _assert_state(plus, 4, NFAStateKind.char, 6, -1)
+    assert_false(_has_epsilon_cycle(plus))
+
+    # `{2,}`: the same star behind two plain copies.
+    var open_ = _nfa("(?:a?){2,}")
+    assert_equal(len(open_.states), 10)
+    _assert_state(open_, 8, NFAStateKind.split, 7, 9)
+    assert_false(_has_epsilon_cycle(open_))
+
+    # `{0,2}`: the first optional copy is split (its empty way out, SPLIT
+    # 3's skip, is the EXIT; only its `a` leads on to SPLIT 7); the last
+    # copy [5, 7) has one way on anyway and stays single.
+    var opt = _nfa("(?:a?){0,2}")
+    assert_equal(len(opt.states), 9)
+    assert_equal(opt.start, 4)
+    _assert_state(opt, 4, NFAStateKind.split, 3, 8)
+    _assert_state(opt, 3, NFAStateKind.split, 2, 8)
+    _assert_state(opt, 2, NFAStateKind.char, 7, -1)
+    _assert_state(opt, 7, NFAStateKind.split, 6, 8)
+    _assert_state(opt, 6, NFAStateKind.split, 5, 8)
+    _assert_state(opt, 5, NFAStateKind.char, 8, -1)
+
+    # A body that cannot match empty is untouched (`a{0,2}` and `(?:ab)+`
+    # above), and so is the lowering of a nullable `?`.
+    assert_equal(len(_nfa("(?:a?)?").states), 4)
+
+    # A lookaround (or a backreference) in the body: one copy, the star
+    # as `(body+)?` — SPLIT 6 enters, SPLIT 5 loops — and the empty cycle
+    # through the lookahead stays for the engines' own guards.
+    var opaque = _nfa("(?:(?=a)|b)*")
+    assert_equal(len(opaque.states), 8)
+    assert_equal(opaque.start, 6)
+    _assert_state(opaque, 6, NFAStateKind.split, 4, 7)
+    _assert_state(opaque, 5, NFAStateKind.split, 4, 7)
+    _assert_state(opaque, 2, NFAStateKind.lookahead, 5, -1)
+    assert_true(_has_epsilon_cycle(opaque))
+
+
 # --- IGNORECASE --------------------------------------------------------------
 
 

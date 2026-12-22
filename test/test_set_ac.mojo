@@ -224,6 +224,12 @@ def test_epsilon_cycles_decline_cheaply() raises:
     thousands of comptime pops — tens of seconds — before declining. It
     is bounded by a visited set now, so the pop count is a function of
     the NFA alone.
+
+    These are the shapes that used to lower to such a cycle. A nullable
+    loop body is built without one now (`_wrap_nullable_loop`, nfa.mojo;
+    a set widens lookaround and backreferences away before the NFA is
+    built, so its opaque-body fallback never applies here), which leaves
+    this as the regression guard for the bound on the same patterns.
     """
     comptime PATS: List[String] = ["(?:a?)*x", "zz"]
     comptime S = RegexSet[PATS]

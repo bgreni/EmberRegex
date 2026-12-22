@@ -1299,8 +1299,162 @@ def _build_loop(
     + (one or more). Same states either way: the body loops back through
     one SPLIT whose other edge is the dangling exit; `+` enters at the
     body, `*` at the split."""
+    var t0 = len(nfa.states)
     var body = _build_fragment(nfa, ast, child_idx, flags)
+    if _ast_nullable(ast, child_idx):
+        return _wrap_nullable_loop(nfa, body^, t0, greedy, at_least_one)
     return _wrap_loop(nfa, body^, greedy, at_least_one)
+
+
+def _ast_nullable(ast: AST, node_idx: Int) -> Bool:
+    """Can the node match without consuming anything? Conservative on a
+    backreference (its group may have captured the empty string): a False
+    here must be a proof, a True only sends the loop through
+    `_wrap_nullable_loop`, which accepts the same strings."""
+    ref node = ast.nodes[node_idx]
+    match node.kind:
+        case .literal | .dot | .char_class:
+            return False
+        case .concat:
+            for i in range(len(node.children)):
+                if not _ast_nullable(ast, node.children[i]):
+                    return False
+            return True
+        case .alternation:
+            for i in range(len(node.children)):
+                if _ast_nullable(ast, node.children[i]):
+                    return True
+            return False
+        case .quantifier:
+            if node.quantifier_min == 0:
+                return True
+            return _ast_nullable(ast, node.children[0])
+        case .group | .scoped_flags:
+            return _ast_nullable(ast, node.children[0])
+        case .anchor | .lookahead | .lookbehind | .backreference:
+            return True
+
+
+def _block_is_opaque(nfa: NFA, t0: Int, t1: Int) -> Bool:
+    """Does the state block `[t0, t1)` hold a backreference or a
+    lookaround? `_split_by_consumed` cannot take such a body: a
+    backreference's width is not known when the NFA is built, and a
+    lookaround's sub-automaton is entered from its own state."""
+    for i in range(t0, t1):
+        match nfa.states[i].kind:
+            case .backref | .lookahead | .lookbehind:
+                return True
+            case _:
+                pass
+    return False
+
+
+def _split_by_consumed(
+    mut nfa: NFA, body: NFAFragment, t0: Int, t1: Int, mut empty: NFAFragment
+) -> NFAFragment:
+    """One iteration of a nullable loop body, with its ways out told
+    apart by whether the iteration consumed a byte.
+
+    `body` is a built copy of the body, its states the block `[t0, t1)`
+    and its outs still dangling. It is left as it is and becomes the
+    HAS-CONSUMED half; a clone appended after it is the NOTHING-CONSUMED
+    half and the entry, whose consuming states hand over to the first.
+    Returned: the fragment whose outs are reached after at least one
+    byte. `empty` receives the entry and the outs reached without
+    consuming anything. (The block is not rewritten in place because it
+    may be `_rep_copy`'s template, which later copies clone.)"""
+    var c0 = len(nfa.states)
+    var first = _clone_copy(nfa, body, t0, t1)
+    var c1 = len(nfa.states)
+    var delta = c0 - t0
+    var consumed = NFAFragment(first.start)
+    for k in range(len(body.outs)):
+        consumed.add_out(body.outs[k], body.out_slots[k])
+    empty.start = first.start
+    for i in range(c0, c1):
+        if nfa.states[i].kind.is_consuming():
+            var o = nfa.states[i].out1
+            if o >= c0 and o < c1:
+                nfa.states[i].out1 = o - delta
+    for k in range(len(first.outs)):
+        var o = first.outs[k]
+        if nfa.states[o].kind.is_consuming():
+            # Consumed its byte and reached the end of the body.
+            consumed.add_out(o, first.out_slots[k])
+        else:
+            empty.add_out(o, first.out_slots[k])
+    return consumed^
+
+
+def _wrap_nullable_loop(
+    mut nfa: NFA,
+    var body: NFAFragment,
+    t0: Int,
+    greedy: Bool,
+    at_least_one: Bool,
+) -> NFAFragment:
+    """`body*` / `body+` for a body that can match empty; the body's
+    states are the block `[t0, len(nfa.states))`.
+
+    A backtracking engine (Python, PCRE, Perl) lets an optional iteration
+    match empty and then LEAVES the loop: `(a|)*` on "aa" runs a third,
+    empty iteration and reports group 1 as (2, 2); `(?:.{0,2}?)*b` on
+    "C\tb-b" stops at the first `b`, because after each lazy iteration
+    the empty next one exits before a longer one is tried. The one-SPLIT
+    loop cannot say that: an empty pass returns to the SPLIT its own
+    closure has already visited, the thread dies, and the body's NEXT
+    choice (consume something) is left ahead of the exit — `(a*?)*`
+    matched "a" in "aa", `(|a)*` matched "a" in "a" — and the backtracker
+    recursed on the empty cycle until the stack guard handed the walk to
+    the Pike VM.
+
+    So an iteration is built as the product of the body with one bit,
+    "has this iteration consumed a byte" (`_split_by_consumed`): its
+    nothing-consumed ways out are the loop's EXIT and its has-consumed
+    ones lead back to the SPLIT. Every cycle then consumes a byte, an
+    empty iteration is an ordinary path that runs its SAVEs and exits at
+    the priority the body gave it, and no engine needs an empty-loop
+    rule. `body+` is one plain copy (the required iteration, which may be
+    empty and still goes on) in front of that star. The language is
+    unchanged either way.
+
+    An opaque body (`_block_is_opaque`) keeps one copy: the star becomes
+    `(body+)?`, RE2's lowering, which gets the first iteration's order
+    right; the plus is the plain loop."""
+    var t1 = len(nfa.states)
+    if _block_is_opaque(nfa, t0, t1):
+        var plus = _wrap_loop(nfa, body^, greedy, at_least_one=True)
+        if at_least_one:
+            return plus^
+        return _wrap_question(nfa, plus^, greedy)
+
+    var empty = NFAFragment(-1)
+    var consumed: NFAFragment
+    if at_least_one:
+        var again = _clone_copy(nfa, body, t0, t1)
+        consumed = _split_by_consumed(nfa, again, t1, len(nfa.states), empty)
+    else:
+        consumed = _split_by_consumed(nfa, body, t0, t1, empty)
+
+    var split_idx = nfa.add_state(NFAState(NFAStateKind.split))
+    ref state = nfa.states.unsafe_get(split_idx)
+    if greedy:
+        state.out1 = empty.start
+        state.out2 = -1
+    else:
+        state.out1 = -1
+        state.out2 = empty.start
+    state.greedy = greedy
+
+    nfa.patch(consumed, split_idx)
+    var frag = NFAFragment(split_idx)
+    if at_least_one:
+        nfa.patch(body, split_idx)
+        frag.start = body.start
+    for k in range(len(empty.outs)):
+        frag.add_out(empty.outs[k], empty.out_slots[k])
+    frag.add_out(split_idx, 2 if greedy else 1)
+    return frag^
 
 
 def _wrap_loop(
@@ -1487,11 +1641,12 @@ def _build_repetition(
         # arm of _build_fragment sends `{0,}` and `{1,}` to _build_loop,
         # so a required copy always exists to patch.
         assert has_result, "{n,} reached _build_repetition with n == 0"
-        var star = _wrap_loop(
-            nfa,
-            _rep_copy(nfa, ast, child_idx, flags, tmpl, t0, t1),
-            greedy,
-            at_least_one=False,
+        var tail_t0 = len(nfa.states)
+        var tail = _rep_copy(nfa, ast, child_idx, flags, tmpl, t0, t1)
+        var star = _wrap_nullable_loop(
+            nfa, tail^, tail_t0, greedy, False
+        ) if _ast_nullable(ast, child_idx) else _wrap_loop(
+            nfa, tail^, greedy, at_least_one=False
         )
         var patch_frag = NFAFragment(res_start)
         patch_frag.outs = res_outs.copy()
@@ -1512,22 +1667,46 @@ def _build_repetition(
         # chain drags the whole remaining tail along: DFA states carried
         # O(m) members and each closure cost O(m), where here both are
         # O(1).
+        #
+        # A nullable body: an OPTIONAL copy that matches empty ends the
+        # repetition in a backtracking engine (see `_wrap_nullable_loop`;
+        # `(b{0,2}?){0,3}b` on "bbb" reports group 1 as (2, 2), the third
+        # copy's empty pass, not (0, 2)). So each optional copy but the
+        # last is split by `_split_by_consumed`: its nothing-consumed outs
+        # join the skips, only its has-consumed outs lead on. The required
+        # copies and the last optional one have a single way on anyway.
         var skips = List[Int]()
         var skip_slots = List[Int]()
         var optional_count = max_rep - min_rep
-        for _ in range(optional_count):
+        var by_consumed = optional_count > 1 and _ast_nullable(ast, child_idx)
+        for k in range(optional_count):
+            var b0 = len(nfa.states)
             var body = _rep_copy(nfa, ast, child_idx, flags, tmpl, t0, t1)
+            var entry = body.start
+            if by_consumed and k == 0:
+                by_consumed = not _block_is_opaque(nfa, b0, len(nfa.states))
+            if by_consumed and k < optional_count - 1:
+                var empty = NFAFragment(-1)
+                var consumed = _split_by_consumed(
+                    nfa, body, b0, len(nfa.states), empty
+                )
+                entry = empty.start
+                for e in range(len(empty.outs)):
+                    skips.append(empty.outs[e])
+                    skip_slots.append(empty.out_slots[e])
+                body.outs = consumed.outs.copy()
+                body.out_slots = consumed.out_slots.copy()
             var sp = nfa.add_state(NFAState(NFAStateKind.split))
             ref sps = nfa.states.unsafe_get(sp)
             sps.greedy = greedy
             if greedy:
-                sps.out1 = body.start  # prefer another copy
+                sps.out1 = entry  # prefer another copy
                 sps.out2 = -1  # exit (dangling)
                 skips.append(sp)
                 skip_slots.append(2)
             else:
                 sps.out1 = -1  # prefer the exit (dangling)
-                sps.out2 = body.start
+                sps.out2 = entry
                 skips.append(sp)
                 skip_slots.append(1)
             if has_result:

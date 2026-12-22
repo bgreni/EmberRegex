@@ -363,6 +363,14 @@ Three caveats worth knowing:
 | `{n,}` | At least n |
 | `*?`, `+?`, `??`, `{n,m}?` | Lazy (non-greedy) variants |
 
+A repeated group that can match the empty string follows Python (and
+PCRE / Perl): an optional iteration that matches empty ends the
+repetition. `(a*)*` on `aa` reports group 1 as that final empty
+iteration, `(2, 2)`, and `(|a)*` searched in `a` matches the empty string
+at 0. The one exception is a repeated body that contains a backreference
+or a lookaround, where an empty iteration is dropped instead (RE2's
+behaviour) and a group inside it may keep an earlier iteration's span.
+
 ### Anchors and Assertions
 
 | Syntax | Description |

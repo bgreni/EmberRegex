@@ -51,13 +51,18 @@ def _hbt[
 
 def test_heapbt_consuming_kinds() raises:
     # ANY refuses a newline, CHARSET tests membership, and an empty loop
-    # iteration (`(?:a*)*` re-entering its SPLIT at the same position)
-    # fails that path instead of looping.
+    # iteration re-entering its SPLIT at the same position fails that
+    # path instead of looping. Only a loop body with a backreference or
+    # a lookaround still has such a cycle (`_wrap_nullable_loop` keeps
+    # one copy of it); `\1` here is the empty group.
     var s0 = Array[Int, 0](fill=-1)
     assert_equal(_hbt[0]("a.c", "abc", s0), 3)
     assert_equal(_hbt[0]("a.c", "a\nc", s0), -1)
     assert_equal(_hbt[0]("a[b-d]x", "acx", s0), 3)
     assert_equal(_hbt[0]("a[b-d]x", "aex", s0), -1)
+    var s2 = Array[Int, 2](fill=-1)
+    assert_equal(_hbt[2]("()(?:\\1|a)*b", "aab", s2), 3)
+    assert_equal(_hbt[2]("()(?:\\1|a)*b", "aac", s2), -1)
     assert_equal(_hbt[0]("(?:a*)*b", "aab", s0), 3)
     assert_equal(_hbt[0]("(?:a*)*b", "aac", s0), -1)
 
@@ -151,6 +156,52 @@ def test_pike_lookaround_arms() raises:
     assert_equal(na.start, 3)
     assert_equal(na.end, 4)
     assert_false(_pike_search[0]("(?<=x)a", "a").matched)
+
+
+def test_pike_nullable_loop_iterations() raises:
+    # A loop iteration that matches empty ends the loop, at the priority
+    # its body gave the empty way through, and its SAVEs run: Python's
+    # spans and groups (`_wrap_nullable_loop`). The one-SPLIT loop killed
+    # the empty pass instead (the SPLIT was already in the closure), which
+    # left the body's next choice ahead of the exit.
+    var a = _pike_search[2]("(a*)*", "aa")
+    assert_equal(a.end, 2)
+    assert_equal(a.slots[0], 2)  # the last, empty iteration (was 0, 2)
+    assert_equal(a.slots[1], 2)
+    var b = _pike_search[2]("(a*?)*", "aa")
+    assert_equal(b.end, 0)  # was 1: the lazy body took an `a` first
+    assert_equal(b.slots[0], 0)
+    assert_equal(b.slots[1], 0)
+    var c = _pike_search[2]("(|a)+", "a")
+    assert_equal(c.end, 0)
+    assert_equal(c.slots[0], 0)
+    # Past the first iteration too: after each lazy pass the empty next
+    # one exits to `b` before a longer pass is tried (was 0, 5).
+    var d = _pike_search[0]("(?:.{0,2}?)*b", "C\tb-b")
+    assert_equal(d.start, 0)
+    assert_equal(d.end, 3)
+    # `{n,}`: required copies, then the same star.
+    var e = _pike_search[2]("(a?){2,}b", "ab")
+    assert_equal(e.end, 2)
+    assert_equal(e.slots[0], 1)
+    assert_equal(e.slots[1], 1)
+    # `{n,m}`: an OPTIONAL copy that matches empty ends the repetition.
+    var f = _pike_search[2]("(b{0,2}?){0,3}b$", "bbb")
+    assert_equal(f.start, 0)
+    assert_equal(f.end, 3)
+    assert_equal(f.slots[0], 2)  # was (0, 2): the third copy took "bb"
+    assert_equal(f.slots[1], 2)
+    # A group inside the body keeps the span of its last participation.
+    var g = _pike_search[4]("((a)|b?)+", "ab")
+    assert_equal(g.end, 2)
+    assert_equal(g.slots[0], 2)
+    assert_equal(g.slots[1], 2)
+    assert_equal(g.slots[2], 0)
+    assert_equal(g.slots[3], 1)
+    # An opaque body keeps one copy; the star is `(body+)?`.
+    var h = _pike_search[0]("(?:(?=a)|a)*b", "aab")
+    assert_equal(h.start, 0)
+    assert_equal(h.end, 3)
 
 
 def test_pike_ignores_saves_beyond_its_slots() raises:
