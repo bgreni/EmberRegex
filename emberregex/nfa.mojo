@@ -30,6 +30,7 @@ from .utf8 import (
 )
 from .flags import RegexFlags
 from .parser import parse
+from .static_bytes import filled_string
 from std.os import abort
 
 
@@ -1857,6 +1858,43 @@ def single_class_repeat(pattern: String, flags: Int = 0) -> Bool:
         )
     except:
         return False
+
+
+def group_name_table(pattern: String, flags: Int = 0) -> String:
+    """Comptime: the pattern's `(?P<name>...)` groups as one packed byte
+    table, for `replace()`'s `\\g<name>` template references.
+
+    One record per named group: name length and group index, each two
+    little-endian bytes, then the name. Empty for a pattern without a
+    named group — decided on the pattern text, so only patterns that have
+    one are parsed a second time (the NFA does not carry names: it is
+    copied into every runtime fallback and packed per backtracker state).
+    """
+    if "(?P<" not in pattern:
+        return String()
+    try:
+        var ast = parse(pattern if flags == 0 else apply_flags(pattern, flags))
+        var total = 0
+        for e in ast.group_names.items():
+            total += 4 + e.key.byte_length()
+        var out = filled_string(total, 0)
+        var p = out.unsafe_ptr_mut()
+        var w = 0
+        for e in ast.group_names.items():
+            var name = e.key.as_bytes()
+            var n = len(name)
+            Pointer(to=p[unsafe_offset=w]).unsafe_store(UInt8(n & 0xFF))
+            Pointer(to=p[unsafe_offset=w + 1]).unsafe_store(UInt8(n >> 8))
+            Pointer(to=p[unsafe_offset=w + 2]).unsafe_store(
+                UInt8(e.value & 0xFF)
+            )
+            Pointer(to=p[unsafe_offset=w + 3]).unsafe_store(UInt8(e.value >> 8))
+            for k in range(n):
+                Pointer(to=p[unsafe_offset=w + 4 + k]).unsafe_store(name[k])
+            w += 4 + n
+        return out^
+    except e:
+        abort(String("Regex: invalid pattern: ", e))
 
 
 def _build_static_nfa(pattern: String, flags: Int = 0) -> NFA:

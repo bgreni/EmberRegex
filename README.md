@@ -158,7 +158,7 @@ var sp = re.spans("mail bob@host now x@y")
 
 ### Replace
 
-`replace()` substitutes all matches with a replacement string. Backreferences `\1`-`\9` and named backreferences `\g<name>` are supported:
+`replace()` substitutes all matches with a replacement string. The template may reference groups as `\1`-`\9`, `\g<N>` (any group number; `\g<0>` is the whole match) or `\g<name>`; `\\` is one backslash. A group that did not participate expands to nothing, and anything else — including a reference to a group the pattern does not have — is copied as written (`replace()` never raises):
 
 ```mojo
 var re = Regex["(\\w+)@(\\w+)"]()

@@ -98,6 +98,34 @@ def test_replace_named_group_numeric_backref() raises:
     assert_equal(re.replace("John Doe", "\\2, \\1"), "Doe, John")
 
 
+def test_replace_g_references() raises:
+    # README "Replace": `\g<name>` and `\g<N>` template references.
+    # Before this they were copied through as literal text.
+    var re = Regex["(?P<first>\\w+) (?P<last>\\w+)"]()
+    assert_equal(re.replace("Jane Doe", "\\g<last>, \\g<first>"), "Doe, Jane")
+    # By number, 0 being the whole match (Python's `\g<0>`).
+    assert_equal(
+        re.replace("Jane Doe", "\\g<2>/\\g<1>/\\g<0>"), "Doe/Jane/Jane Doe"
+    )
+    # A reference that names no group of the pattern (unknown name, number
+    # past the last group, unterminated, empty) is not an error here: it
+    # stays as written.
+    assert_equal(
+        re.replace("Jane Doe", "\\g<nope>\\g<3>\\g<last\\g<>"),
+        "\\g<nope>\\g<3>\\g<last\\g<>",
+    )
+    # Whole-match reference on a pattern without groups.
+    var digits = Regex["\\d+"]()
+    assert_equal(digits.replace("a1b22", "<\\g<0>>"), "a<1>b<22>")
+    # Groups past 9 are reachable only through `\g<N>` (`\10` is group 1
+    # then "0"); a group that did not participate expands to nothing.
+    var wide = Regex["(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)(?P<k>k)(l)?"]()
+    assert_equal(
+        wide.replace("abcdefghijk", "\\g<10>\\g<11>\\g<k>[\\g<12>]\\10"),
+        "jkk[]a0",
+    )
+
+
 def test_replace_escaped_backslash() raises:
     var re = Regex["a"]()
     assert_equal(re.replace("a", "\\\\"), "\\")

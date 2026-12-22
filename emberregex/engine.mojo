@@ -15,6 +15,9 @@ backtrack.mojo for what that does and does not flatten.
 
 from .constants import (
     CHAR_BACKSLASH,
+    CHAR_GREATER_THAN,
+    CHAR_G_LOWER,
+    CHAR_LESS_THAN,
     CHAR_NEWLINE,
     CHAR_NINE,
     CHAR_ONE,
@@ -25,6 +28,7 @@ from .nfa import (
     single_class_repeat,
     apply_flags,
     _build_static_nfa,
+    group_name_table,
     _nfa_has_backref,
     split_cycle_flags,
     NFA,
@@ -3734,7 +3738,8 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     def replace(mut self, input: String, replacement: String) -> String:
         """Replace all non-overlapping matches with replacement string.
 
-        Supports \\1-\\9 backreferences in replacement.
+        The template references groups as `\\1`-`\\9`, `\\g<N>` or
+        `\\g<name>` (see `_expand_replacement`).
         """
 
         comptime if Self._strategy.use_simd_literal:
@@ -4356,6 +4361,42 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 p += 1
             return input_len
 
+    @staticmethod
+    def _template_group[origin: Origin, //](name: Span[Byte, origin]) -> Int:
+        """The group a `\\g<...>` template reference names: a decimal
+        number (0 is the whole match) or a `(?P<name>...)` name. -1 when
+        this pattern has no such group."""
+        var n = len(name)
+        if n == 0:
+            return -1
+        if name[0] >= CHAR_ZERO and name[0] <= CHAR_NINE:
+            var value = 0
+            for k in range(n):
+                var c = name[k]
+                if c < CHAR_ZERO or c > CHAR_NINE:
+                    return -1
+                value = value * 10 + Int(c - CHAR_ZERO)
+                if value > Self._group_count:
+                    return -1
+            return value
+        comptime NAMES = static_bytes[
+            group_name_table(Self.pattern, Self.flags.value)
+        ]()
+        var table = NAMES.as_bytes()
+        var p = 0
+        while p + 4 <= len(table):
+            var name_len = Int(table[p]) | (Int(table[p + 1]) << 8)
+            if name_len == n:
+                var same = True
+                for k in range(n):
+                    if table[p + 4 + k] != name[k]:
+                        same = False
+                        break
+                if same:
+                    return Int(table[p + 2]) | (Int(table[p + 3]) << 8)
+            p += 4 + name_len
+        return -1
+
     def _expand_replacement[
         origin: Origin, //
     ](
@@ -4364,7 +4405,12 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         result: MatchResult[Self._num_slots],
         replacement: String,
     ) -> String:
-        """Expand backreferences in replacement string."""
+        """Expand the group references of a replacement template:
+        `\\1`-`\\9`, `\\g<N>` (any group number; 0 is the whole match),
+        `\\g<name>`, and `\\\\` for one backslash. A group that did not
+        participate expands to nothing. Anything else — including a
+        `\\g<...>` that names no group of this pattern — is copied as
+        written: replace() does not raise."""
         var output = String()
         var rep_bytes = replacement.as_bytes()
         var rep_len = replacement.byte_length()
@@ -4383,6 +4429,35 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                     i += 2
                     chunk_start = i
                     continue
+                elif (
+                    next_ch == CHAR_G_LOWER
+                    and i + 2 < rep_len
+                    and rep_bytes[i + 2] == CHAR_LESS_THAN
+                ):
+                    var close = i + 3
+                    while close < rep_len and rep_bytes[close] != (
+                        CHAR_GREATER_THAN
+                    ):
+                        close += 1
+                    var group = -1
+                    if close < rep_len:
+                        group = Self._template_group(rep_bytes[i + 3 : close])
+                    if group >= 0:
+                        if i > chunk_start:
+                            output += StringSpan(
+                                unsafe_from_utf8=rep_bytes[chunk_start:i]
+                            )
+                        if group == 0:
+                            output += StringSpan(
+                                unsafe_from_utf8=input[
+                                    result.start : result.end
+                                ]
+                            )
+                        else:
+                            output += result.group_str(input, group)
+                        i = close + 1
+                        chunk_start = i
+                        continue
                 elif next_ch == CHAR_BACKSLASH:
                     if i > chunk_start:
                         output += StringSpan(
