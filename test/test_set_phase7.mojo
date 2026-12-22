@@ -357,6 +357,15 @@ def test_lookbehind() raises:
     )
 
 
+def test_reference_inside_its_own_group() raises:
+    # Each capture may contain the one before it (a, ba, bba), so no copy
+    # of the body covers the reference: this report was lost.
+    var db = RegexSet[["x(?:(a|b\\1)c)+d"]]()
+    assert_reports(
+        db.scan("xacbacbbacd xacbad"), [SetMatch(0, 11)], "open reference"
+    )
+
+
 def test_atomic_group() raises:
     # Widened to the plain group and confirmed at every end: `a++` ends
     # where the run does, not at each `a`.
