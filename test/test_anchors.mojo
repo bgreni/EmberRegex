@@ -1,6 +1,7 @@
 """Tests for anchor assertions: BOL and EOL."""
 
 from emberregex import Regex
+from emberregex.ast import AnchorKind
 from std.testing import assert_true, assert_false, assert_equal, TestSuite
 
 
@@ -102,6 +103,31 @@ def test_half_anchored_alternation_multiline() raises:
     assert_true(r.matched)
     assert_equal(r.start, 3)
     assert_equal(r.end, 5)
+
+
+def test_group_opened_before_multiline_bol_keeps_its_start() raises:
+    # The group opens BEFORE the leading `(?m)^`. `search` checks the line
+    # start itself and may enter the walk past the anchor, but not past a
+    # SAVE in front of it: group 1 came back as (-1, 3), and where the
+    # backreference has to read that slot there was no match at all.
+    comptime R = Regex["(?m)(^a)\\1?b"]
+    assert_equal(R._strategy.start_anchor, AnchorKind.bol_multiline)
+    assert_false(R._use_lf_lane)
+    var re = R()
+    var r = re.search("x\nab")
+    assert_true(r.matched)
+    assert_equal(r.start, 2)
+    assert_equal(r.end, 4)
+    assert_equal(r.group_span(1)[0], 2)
+    assert_equal(r.group_span(1)[1], 3)
+    var rr = re.search("x\naab")
+    assert_true(rr.matched)
+    assert_equal(rr.start, 2)
+    assert_equal(rr.end, 5)
+    assert_equal(rr.group_span(1)[0], 2)
+    assert_equal(rr.group_span(1)[1], 3)
+    # The cause: no post-anchor entry state when a SAVE precedes the anchor.
+    assert_equal(R._strategy.post_leading_anchor_start, -1)
 
 
 def test_half_anchored_alternation_dfa_search() raises:

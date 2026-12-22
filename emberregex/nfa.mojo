@@ -572,15 +572,19 @@ def split_cycle_flags[fast: Bool = True](nfa: NFA) -> List[Bool]:
 def _detect_start_anchor(mut nfa: NFA):
     """Walk epsilon transitions from nfa.start to find a leading anchor.
 
-    Also records `start_after_leading_anchor` when the path is only SAVE or
-    no-op SPLIT (out2 == -1) states. Callers that have already verified the
+    Also records `start_after_leading_anchor` when the path is only no-op
+    SPLIT (out2 == -1) states. Callers that have already verified the
     anchor condition can enter the engine at that state and skip the
     redundant in-engine check. A real alternation SPLIT (both arms valid)
     forfeits this optimization because skipping past a SPLIT would drop one
-    of the arms.
+    of the arms, and so does a SAVE: entering past it leaves the group's
+    start unset (`(?m)(^a)b` reported group 1 as (-1, 1), and
+    `(?m)(^a)\\1` — whose BACKREF reads that slot — did not match at
+    all). The anchor itself is still recorded for such a pattern.
     """
     var idx = nfa.start
     var ambiguous_split = False
+    var passed_save = False
     var visited = 0  # simple depth limit
     while idx >= 0 and idx < len(nfa.states) and visited < 20:
         visited += 1
@@ -594,9 +598,11 @@ def _detect_start_anchor(mut nfa: NFA):
                 if ambiguous_split:
                     return
                 nfa.start_anchor = nfa.states[idx].anchor_type
-                nfa.start_after_leading_anchor = nfa.states[idx].out1
+                if not passed_save:
+                    nfa.start_after_leading_anchor = nfa.states[idx].out1
                 return
             case .save:
+                passed_save = True
                 idx = nfa.states[idx].out1
             case .split:
                 # Only no-op SPLITs (out2 == -1, e.g. from empty inline-flag groups
