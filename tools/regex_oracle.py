@@ -7,7 +7,8 @@ at pos 1 / n/2 / n, `finditer` (all group spans), `spans`, `findall`,
 `replace` (literal and group template) and `split` return, and `cmp`
 checks each field against what Python's `re` gives for the same bytes.
 With `--pike` the same verbs also run through `Regex._pike_*` and the
-lanes are compared with the Pike VM (patterns without backreferences;
+lanes are compared with the Pike VM (patterns it can run: no
+backreferences, no atomic groups;
 `--pikelook` includes lookaround patterns).
 
     # one batch, end to end (build with -D ASSERT=all, run, compare)
@@ -1975,7 +1976,9 @@ def main() raises:
 PIKE_FN = r'''
 
 def runpike[p: StaticString](pid: Int, inputs: List[Inp], lo: Int):
-    if pid < lo:
+    # A backreference or a kept atomic group: the Pike VM has no arm for it.
+    comptime skip = Regex[p]._has_backref
+    if pid < lo or skip:
         return
     var re = Regex[p]()
     for k in range(len(inputs)):
