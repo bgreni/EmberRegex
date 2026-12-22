@@ -595,8 +595,11 @@ def _sbt_arm_admits[
             return True
     if end <= pos:
         return False
+    # A static byte table, not a dynamic SIMD lane read (see
+    # `_sbt_bitmap_check`).
+    comptime table = static_bytes[_sbt_bitmap_bytes(ne)]()
     var b = Int(input.unsafe_get(end - 1))
-    return ((ne[b >> 3] >> UInt8(b & 7)) & 1) != 0
+    return ((table.ptr()[unsafe_offset=b >> 3] >> UInt8(b & 7)) & 1) != 0
 
 
 def sbt_counted_shapes(nfa: NFA) -> List[Int]:
