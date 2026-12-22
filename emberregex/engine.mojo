@@ -799,7 +799,9 @@ def _lf_end_deterministic_simd[W: Int](nfa: NFA) -> Bool:
     """`_lf_end_deterministic` over SIMD lanes: the per-state first-byte
     bitmaps are four `UInt64` columns and the may-match flags one more, so
     the fixpoint sweeps read for free and write a lane only when a state's
-    entry changes — see `_split_cycle_flags_simd` for the cost model.
+    entry changes (a lane read costs the comptime interpreter ~2.5 us at
+    any width, a lane write ~12 us at 256 lanes and ~150 at 4096, a List
+    element access through the List API 26-50 us).
     """
     var n = len(nfa.states)
     comptime KSPLIT = Int32(NFAStateKind.split.code())

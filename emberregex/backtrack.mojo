@@ -1008,7 +1008,7 @@ struct SbtDepthPlan(Copyable, Movable):
 
 def _sbt_depth_plan_list(nfa: NFA, cyclic: List[Bool]) -> SbtDepthPlan:
     """`sbt_depth_plan` over Lists — the reference semantics, and the
-    version NFAs past 4096 states take. `cyclic` is the caller's
+    version runtime callers get (`fast=False`). `cyclic` is the caller's
     `split_cycle_flags` result (see `sbt_depth_plan`)."""
     var n = len(nfa.states)
     # c0/c1: the (at most two) states `_sbt_try_match[i]` can call.
@@ -1101,119 +1101,121 @@ def _sbt_depth_plan_list(nfa: NFA, cyclic: List[Bool]) -> SbtDepthPlan:
     return SbtDepthPlan(True, not found[1])
 
 
-def _sbt_depth_plan_simd[W: Int](nfa: NFA, cyclic: List[Bool]) -> SbtDepthPlan:
-    """`sbt_depth_plan` over SIMD lanes: same algorithm as
-    `_sbt_depth_plan_list`, with the state columns, the specialized call
-    graph (`c0`/`c1`/`gsplit`), the DFS colors and both stack arrays as
-    lanes — see `_split_cycle_flags_simd` for the interpreter cost model.
-    """
+def _sbt_depth_plan_ptr(nfa: NFA, cyclic: List[Bool]) -> SbtDepthPlan:
+    """`_sbt_depth_plan_list` with every array reached through a raw
+    pointer and the DFS stack kept as a buffer with its own top — the form
+    the comptime interpreter runs (see `_split_cycle_flags_ptr` for what
+    it charges). A state enters the DFS stack once per pass, so `n` slots
+    hold it."""
     var n = len(nfa.states)
-    comptime KSPLIT = Int32(NFAStateKind.split.code())
-    comptime KMATCH = Int32(NFAStateKind.match.code())
-    comptime KANY = Int32(NFAStateKind.any.code())
-    comptime KCHAR = Int32(NFAStateKind.char.code())
-    comptime KCHARSET = Int32(NFAStateKind.charset.code())
-    comptime KLOOKAHEAD = Int32(NFAStateKind.lookahead.code())
-    comptime KLOOKBEHIND = Int32(NFAStateKind.lookbehind.code())
-    var kind = SIMD[DType.int32, W](0)
-    var out1 = SIMD[DType.int32, W](-1)
-    var out2 = SIMD[DType.int32, W](-1)
-    var greedy = SIMD[DType.int32, W](0)
-    var sub = SIMD[DType.int32, W](-1)
+    var sp = nfa.states.unsafe_ptr()
+    var cyc = cyclic.unsafe_ptr()
+    # c0/c1: the (at most two) states `_sbt_try_match[i]` can call.
+    var c0_l = List[Int](unsafe_uninit_length=n + 1)
+    var c1_l = List[Int](unsafe_uninit_length=n + 1)
+    var gs_l = List[Bool](unsafe_uninit_length=n + 1)
+    var color_l = List[Int](unsafe_uninit_length=n + 1)
+    var fs_l = List[Int](unsafe_uninit_length=n + 1)
+    var fc_l = List[Int](unsafe_uninit_length=n + 1)
+    var c0 = c0_l.unsafe_ptr()
+    var c1 = c1_l.unsafe_ptr()
+    var gsplit = gs_l.unsafe_ptr()
+    var color = color_l.unsafe_ptr()  # 0 white, 1 grey, 2 black
+    var fs = fs_l.unsafe_ptr()  # DFS frame: state
+    var fc = fc_l.unsafe_ptr()  # DFS frame: next child cursor
     for i in range(n):
-        ref s = nfa.states[i]
-        var k = s.kind
-        kind[i] = Int32(k.code())
-        out1[i] = Int32(s.out1)
-        out2[i] = Int32(s.out2)
-        match k:
-            case .split:
-                if s.greedy:
-                    greedy[i] = 1
-            case .lookahead | .lookbehind:
-                sub[i] = Int32(s.sub_start)
-            case _:
-                pass
-    var c0 = SIMD[DType.int32, W](-1)
-    var c1 = SIMD[DType.int32, W](-1)
-    var gsplit = SIMD[DType.int32, W](0)
-    for i in range(n):
-        var k = kind[i]
-        if k == KMATCH:
+        ref s = sp[unsafe_offset=i]
+        var kind = s.kind
+        c0[unsafe_offset=i] = -1
+        c1[unsafe_offset=i] = -1
+        gsplit[unsafe_offset=i] = False
+        if kind == NFAStateKind.match:
             continue
-        if k == KSPLIT:
-            var g = greedy[i] != 0
-            var b = Int(out1[i]) if g else Int(out2[i])
+        if kind == NFAStateKind.split:
+            # Greedy loops carry the body in out1, lazy ones in out2.
+            var b = s.out1 if s.greedy else s.out2
             var simple = False
-            if b >= 0 and b < n and Int(out1[b]) == i:
-                var bk = kind[b]
-                simple = bk == KANY or bk == KCHAR or bk == KCHARSET
+            if b >= 0 and b < n and sp[unsafe_offset=b].out1 == i:
+                simple = sp[unsafe_offset=b].kind.is_consuming()
             if simple:
-                c0[i] = out2[i] if g else out1[i]
+                # Iterative: the body is never called, only the exit.
+                c0[unsafe_offset=i] = s.out2 if s.greedy else s.out1
             else:
-                gsplit[i] = 1
-                c0[i] = out1[i]
-                c1[i] = out2[i]
+                gsplit[unsafe_offset=i] = True
+                c0[unsafe_offset=i] = s.out1
+                c1[unsafe_offset=i] = s.out2
             continue
-        if k == KLOOKAHEAD or k == KLOOKBEHIND:
-            c0[i] = sub[i]
-            c1[i] = out1[i]
+        if kind == NFAStateKind.lookahead or kind == NFAStateKind.lookbehind:
+            c0[unsafe_offset=i] = s.sub_start
+            c1[unsafe_offset=i] = s.out1
             continue
-        c0[i] = out1[i]
+        c0[unsafe_offset=i] = s.out1
+
+    # The older predicate: a cyclic SPLIT the walker runs recursively.
     var old = False
     for i in range(n):
-        if gsplit[i] != 0 and cyclic[i] and Int(out2[i]) != -1:
+        if (
+            gsplit[unsafe_offset=i]
+            and cyc[unsafe_offset=i]
+            and sp[unsafe_offset=i].out2 != -1
+        ):
             old = True
             break
+
+    # Two iterative three-colour DFS passes over the call graph, rooted
+    # at every state (see `_sbt_depth_plan_list`). Pass 1 deletes the
+    # general-SPLIT states first.
     var found0 = False
     var found1 = False
     for p in range(2):
         var cut = p == 1
         if cut and not old and not found0:
             break
-        var color = SIMD[DType.int32, W](0)  # 0 white, 1 grey, 2 black
-        var fs = SIMD[DType.int32, W](0)  # DFS frame: state
-        var fc = SIMD[DType.int32, W](0)  # DFS frame: next child cursor
-        var fp = 0
+        for i in range(n):
+            color[unsafe_offset=i] = 0
+        var nf = 0
         var hit = False
         for root in range(n):
             if hit:
                 break
-            if color[root] != 0:
+            if color[unsafe_offset=root] != 0:
                 continue
-            if cut and gsplit[root] != 0:
-                color[root] = 2
+            if cut and gsplit[unsafe_offset=root]:
+                color[unsafe_offset=root] = 2
                 continue
-            color[root] = 1
-            fs[fp] = Int32(root)
-            fc[fp] = 0
-            fp += 1
-            while fp > 0:
-                var top = fp - 1
-                var v = Int(fs[top])
-                var k = Int(fc[top])
+            color[unsafe_offset=root] = 1
+            fs[unsafe_offset=nf] = root
+            fc[unsafe_offset=nf] = 0
+            nf += 1
+            while nf > 0:
+                var top = nf - 1
+                var v = fs[unsafe_offset=top]
+                var k = fc[unsafe_offset=top]
                 if k > 1:
-                    color[v] = 2
-                    fp -= 1
+                    color[unsafe_offset=v] = 2
+                    nf -= 1
                     continue
-                fc[top] = Int32(k + 1)
-                var child = Int(c0[v]) if k == 0 else Int(c1[v])
+                fc[unsafe_offset=top] = k + 1
+                var child = (
+                    c0[unsafe_offset=v] if k == 0 else c1[unsafe_offset=v]
+                )
                 if child < 0 or child >= n:
                     continue
-                if cut and gsplit[child] != 0:
+                if cut and gsplit[unsafe_offset=child]:
                     continue
-                if color[child] == 1:
+                if color[unsafe_offset=child] == 1:
                     hit = True
                     break
-                if color[child] == 0:
-                    color[child] = 1
-                    fs[fp] = Int32(child)
-                    fc[fp] = 0
-                    fp += 1
+                if color[unsafe_offset=child] == 0:
+                    color[unsafe_offset=child] = 1
+                    fs[unsafe_offset=nf] = child
+                    fc[unsafe_offset=nf] = 0
+                    nf += 1
         if p == 0:
             found0 = hit
         else:
             found1 = hit
+
     if not old and not found0:
         return SbtDepthPlan(False, True)
     return SbtDepthPlan(True, not found1)
@@ -1260,11 +1262,10 @@ def sbt_depth_plan[
     the compiler outright. The body test is therefore written out here,
     once per state, and must stay in step with `_sbt_is_simple_body`.
 
-    `fast` selects the SIMD-lane implementation, which exists for the
-    comptime interpreter ONLY: compiled for the CPU, its 4096-lane locals
-    with dynamic lane writes cost LLVM ~45 s. A caller that runs the
-    analysis at runtime (tests that build NFAs natively) passes
-    `fast=False` and gets the List version.
+    `fast` (the default, what the comptime interpreter runs) selects
+    `_sbt_depth_plan_ptr`, the same pass over raw pointers. A caller that
+    runs the analysis at runtime (tests that build NFAs natively) passes
+    `fast=False` and gets the List version, the reference.
 
     `cyclic` is `split_cycle_flags(nfa)`, THREADED IN rather than
     recomputed: calls made inside a comptime body are never memoized
@@ -1275,19 +1276,10 @@ def sbt_depth_plan[
     `_sbt_try_match`, `confirm_span`) obtain both through decl-level
     applies on the memoized NFA, which hit the same cache entries.
     """
-    var n = len(nfa.states)
     comptime if not fast:
         return _sbt_depth_plan_list(nfa, cyclic)
-    if n <= 256:
-        return _sbt_depth_plan_simd[256](nfa, cyclic)
-    elif n <= 1024:
-        return _sbt_depth_plan_simd[1024](nfa, cyclic)
-    elif n <= 2048:
-        return _sbt_depth_plan_simd[2048](nfa, cyclic)
-    elif n <= 4096:
-        return _sbt_depth_plan_simd[4096](nfa, cyclic)
     else:
-        return _sbt_depth_plan_list(nfa, cyclic)
+        return _sbt_depth_plan_ptr(nfa, cyclic)
 
 
 def sbt_depth_plan_of[fast: Bool = True](nfa: NFA) -> SbtDepthPlan:

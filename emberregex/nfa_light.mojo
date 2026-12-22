@@ -103,55 +103,79 @@ def nfa_pack(nfa: NFA) -> String:
     """
     var ns = len(nfa.states)
     var nc = len(nfa.charsets)
-    var c = List[Int](capacity=_HEADER_CELLS + ns * _STATE_CELLS)
-    c.append(ns)
-    c.append(nc)
-    c.append(nfa.start)
-    c.append(nfa.group_count)
-    c.append(Int(nfa.has_lazy))
-    c.append(Int(nfa.can_use_dfa))
-    c.append(Int(nfa.has_word_boundary))
-    c.append(Int(nfa.is_unicode))
-    c.append(nfa.start_anchor.code())
-    c.append(nfa.start_after_leading_anchor)
-    c.append(len(nfa.confirm_ids))
-    c.append(len(nfa.pattern_starts))
-    c.append(len(nfa.pattern_unicode))
-    for i in range(ns):
-        ref st = nfa.states[i]
-        c.append(st.kind.code())
-        c.append(Int(st.char_value))
-        c.append(st.charset_index)
-        c.append(st.out1)
-        c.append(st.out2)
-        c.append(Int(st.greedy))
-        c.append(st.save_slot)
-        c.append(st.anchor_type.code())
-        c.append(st.sub_start)
-        c.append(Int(st.negated))
-        c.append(st.lookbehind_len)
-        c.append(st.backref_group)
-        c.append(Int(st.icase))
-        c.append(Int(st.icase_unicode))
-        c.append(st.report_id)
+    # Sized up front and written through a raw pointer: an append costs
+    # the comptime interpreter ~16 us and a `list[i]` read ~50, against
+    # ~0.5 us for a pointer access — a property class's NFA has ~450
+    # states and charsets with hundreds of ranges.
+    var sp = nfa.states.unsafe_ptr()
+    var cp = nfa.charsets.unsafe_ptr()
+    var total = _HEADER_CELLS + ns * _STATE_CELLS
     for i in range(nc):
-        ref cs = nfa.charsets[i]
+        total += _CHARSET_FIXED_CELLS + 2 * len(cp[unsafe_offset=i].ranges)
+    total += (
+        len(nfa.confirm_ids)
+        + len(nfa.pattern_starts)
+        + len(nfa.pattern_unicode)
+    )
+    var c = List[Int](unsafe_uninit_length=total)
+    var p = c.unsafe_ptr()
+    p[unsafe_offset=0] = ns
+    p[unsafe_offset=1] = nc
+    p[unsafe_offset=2] = nfa.start
+    p[unsafe_offset=3] = nfa.group_count
+    p[unsafe_offset=4] = Int(nfa.has_lazy)
+    p[unsafe_offset=5] = Int(nfa.can_use_dfa)
+    p[unsafe_offset=6] = Int(nfa.has_word_boundary)
+    p[unsafe_offset=7] = Int(nfa.is_unicode)
+    p[unsafe_offset=8] = nfa.start_anchor.code()
+    p[unsafe_offset=9] = nfa.start_after_leading_anchor
+    p[unsafe_offset=10] = len(nfa.confirm_ids)
+    p[unsafe_offset=11] = len(nfa.pattern_starts)
+    p[unsafe_offset=12] = len(nfa.pattern_unicode)
+    var at = _HEADER_CELLS
+    for i in range(ns):
+        ref st = sp[unsafe_offset=i]
+        p[unsafe_offset=at] = st.kind.code()
+        p[unsafe_offset=at + 1] = Int(st.char_value)
+        p[unsafe_offset=at + 2] = st.charset_index
+        p[unsafe_offset=at + 3] = st.out1
+        p[unsafe_offset=at + 4] = st.out2
+        p[unsafe_offset=at + 5] = Int(st.greedy)
+        p[unsafe_offset=at + 6] = st.save_slot
+        p[unsafe_offset=at + 7] = st.anchor_type.code()
+        p[unsafe_offset=at + 8] = st.sub_start
+        p[unsafe_offset=at + 9] = Int(st.negated)
+        p[unsafe_offset=at + 10] = st.lookbehind_len
+        p[unsafe_offset=at + 11] = st.backref_group
+        p[unsafe_offset=at + 12] = Int(st.icase)
+        p[unsafe_offset=at + 13] = Int(st.icase_unicode)
+        p[unsafe_offset=at + 14] = st.report_id
+        at += _STATE_CELLS
+    for i in range(nc):
+        ref cs = cp[unsafe_offset=i]
         var nr = len(cs.ranges)
-        c.append(Int(cs.negated))
-        c.append(Int(cs.bitmap_valid))
-        c.append(nr)
-        var bm = cs.bitmap
-        for b in range(BITMAP_WIDTH):
-            c.append(Int(bm[b]))
+        var rp = cs.ranges.unsafe_ptr()
+        p[unsafe_offset=at] = Int(cs.negated)
+        p[unsafe_offset=at + 1] = Int(cs.bitmap_valid)
+        p[unsafe_offset=at + 2] = nr
+        # The 32 bitmap bytes as 32 cells: one cast, one vector store.
+        p.unsafe_bitcast[Int64]().unsafe_offset(at + 3).unsafe_store(
+            cs.bitmap.cast[DType.int64]()
+        )
+        at += _CHARSET_FIXED_CELLS
         for r in range(nr):
-            c.append(Int(cs.ranges[r].lo))
-            c.append(Int(cs.ranges[r].hi))
+            p[unsafe_offset=at] = Int(rp[unsafe_offset=r].lo)
+            p[unsafe_offset=at + 1] = Int(rp[unsafe_offset=r].hi)
+            at += 2
     for i in range(len(nfa.confirm_ids)):
-        c.append(nfa.confirm_ids[i])
+        p[unsafe_offset=at] = nfa.confirm_ids[i]
+        at += 1
     for i in range(len(nfa.pattern_starts)):
-        c.append(nfa.pattern_starts[i])
+        p[unsafe_offset=at] = nfa.pattern_starts[i]
+        at += 1
     for i in range(len(nfa.pattern_unicode)):
-        c.append(Int(nfa.pattern_unicode[i]))
+        p[unsafe_offset=at] = Int(nfa.pattern_unicode[i])
+        at += 1
     return table_bytes[DType.int64](c, len(c))
 
 

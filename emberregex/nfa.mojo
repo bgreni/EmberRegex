@@ -424,110 +424,113 @@ def _split_cycle_flags_list(nfa: NFA) -> List[Bool]:
     return oncycle^
 
 
-def _split_cycle_flags_simd[W: Int](nfa: NFA) -> List[Bool]:
-    """`split_cycle_flags` over SIMD arrays (see the dispatcher below).
+def _split_cycle_flags_ptr(nfa: NFA) -> List[Bool]:
+    """`_split_cycle_flags_list` with every array reached through a raw
+    pointer and the three stacks kept as buffers with their own tops —
+    the form the comptime interpreter runs.
 
-    The comptime interpreter reads a SIMD lane for ~free and writes one
-    for 25-50 us (a whole-vector copy), while every `List` element read
-    or write costs 35-70 us: the per-edge Tarjan step does ~11 List ops,
-    of which most are reads. State fields are read into three columns
-    once (`kind`, `out1`, `out2`), the Tarjan arrays and both stacks are
-    lanes, and only the cyclic flags go back out as a List.
+    There a pointer read or write is ~0.5 us at any size, where a List
+    element access is 26-50 us and a lane write into the SIMD form's
+    columns costs in proportion to the lane count (~12 us at 256 lanes,
+    ~150 at 4096): the ~4000 states of `(x)a{1,2000}b` took 6.7 s as
+    lanes. Each state is pushed once on the Tarjan stack and once on the
+    DFS stack, so `n` slots hold either.
     """
     var n = len(nfa.states)
-    var kind = SIMD[DType.int32, W](0)
-    var out1 = SIMD[DType.int32, W](-1)
-    var out2 = SIMD[DType.int32, W](-1)
+    var sp = nfa.states.unsafe_ptr()
+    var oncycle = List[Bool](fill=False, length=n)
+    var idx_l = List[Int](unsafe_uninit_length=n + 1)
+    var low_l = List[Int](unsafe_uninit_length=n + 1)
+    var on_l = List[Bool](unsafe_uninit_length=n + 1)
+    var ss_l = List[Int](unsafe_uninit_length=n + 1)
+    var fs_l = List[Int](unsafe_uninit_length=n + 1)
+    var fc_l = List[Int](unsafe_uninit_length=n + 1)
+    var oc = oncycle.unsafe_ptr()
+    var idx = idx_l.unsafe_ptr()  # discovery order, -1 = unvisited
+    var low = low_l.unsafe_ptr()
+    var on = on_l.unsafe_ptr()  # on the Tarjan stack
+    var sstack = ss_l.unsafe_ptr()
+    var fs = fs_l.unsafe_ptr()  # DFS frame: state
+    var fc = fc_l.unsafe_ptr()  # DFS frame: next child cursor
     for i in range(n):
-        ref st = nfa.states[i]
-        kind[i] = Int32(st.kind.code())
-        out1[i] = Int32(st.out1)
-        out2[i] = Int32(st.out2)
-    comptime KSPLIT = Int32(NFAStateKind.split.code())
-    comptime KMATCH = Int32(NFAStateKind.match.code())
-    var idx = SIMD[DType.int32, W](-1)  # discovery order, -1 = unvisited
-    var low = SIMD[DType.int32, W](0)
-    var on = SIMD[DType.int32, W](0)  # on the Tarjan stack
-    var oncycle = SIMD[DType.int32, W](0)
-    var sstack = SIMD[DType.int32, W](0)
-    var sp = 0
-    var fs = SIMD[DType.int32, W](0)  # DFS frame: state
-    var fc = SIMD[DType.int32, W](0)  # DFS frame: next child cursor
-    var fp = 0
+        idx[unsafe_offset=i] = -1
+        low[unsafe_offset=i] = 0
+        on[unsafe_offset=i] = False
+    var ns = 0  # Tarjan stack height
+    var nf = 0  # DFS stack height
     var counter = 0
     for root in range(n):
-        if idx[root] >= 0:
+        if idx[unsafe_offset=root] >= 0:
             continue
-        idx[root] = Int32(counter)
-        low[root] = Int32(counter)
+        idx[unsafe_offset=root] = counter
+        low[unsafe_offset=root] = counter
         counter += 1
-        sstack[sp] = Int32(root)
-        sp += 1
-        on[root] = 1
-        fs[fp] = Int32(root)
-        fc[fp] = 0
-        fp += 1
-        while fp > 0:
-            var v = Int(fs[fp - 1])
-            var c = Int(fc[fp - 1])
-            var k = kind[v]
+        sstack[unsafe_offset=ns] = root
+        ns += 1
+        on[unsafe_offset=root] = True
+        fs[unsafe_offset=nf] = root
+        fc[unsafe_offset=nf] = 0
+        nf += 1
+        while nf > 0:
+            var v = fs[unsafe_offset=nf - 1]
+            var c = fc[unsafe_offset=nf - 1]
+            ref st = sp[unsafe_offset=v]
+            var kind = st.kind
+            # Next child of v, or -2 when exhausted.
             var child = -2
-            if k == KSPLIT:
+            if kind == NFAStateKind.split:
                 if c == 0:
-                    child = Int(out1[v])
+                    child = st.out1
                 elif c == 1:
-                    child = Int(out2[v])
-            elif k != KMATCH:
+                    child = st.out2
+            elif kind != NFAStateKind.match:
                 if c == 0:
-                    child = Int(out1[v])
+                    child = st.out1
             if child == -2:
-                fp -= 1
-                if fp > 0:
-                    var p = Int(fs[fp - 1])
-                    if low[v] < low[p]:
-                        low[p] = low[v]
-                if low[v] == idx[v]:
-                    # Pop the SCC: it is sstack[base, top).
-                    var top = sp
+                # Children done: pop v, fold lowlink into parent, close SCC.
+                nf -= 1
+                if nf > 0:
+                    var p = fs[unsafe_offset=nf - 1]
+                    if low[unsafe_offset=v] < low[unsafe_offset=p]:
+                        low[unsafe_offset=p] = low[unsafe_offset=v]
+                if low[unsafe_offset=v] == idx[unsafe_offset=v]:
+                    # The SCC is the stack's top segment down to v.
+                    var base = ns
                     while True:
-                        sp -= 1
-                        var w = Int(sstack[sp])
-                        on[w] = 0
+                        base -= 1
+                        var w = sstack[unsafe_offset=base]
+                        on[unsafe_offset=w] = False
                         if w == v:
                             break
-                    if top - sp > 1:
-                        for j in range(sp, top):
-                            oncycle[Int(sstack[j])] = 1
+                    if ns - base > 1:
+                        for k in range(base, ns):
+                            oc[unsafe_offset=sstack[unsafe_offset=k]] = True
                     else:
-                        var w = Int(sstack[sp])
-                        var k2 = kind[w]
-                        if k2 != KMATCH:
-                            if Int(out1[w]) == w:
-                                oncycle[w] = 1
-                            elif k2 == KSPLIT and Int(out2[w]) == w:
-                                oncycle[w] = 1
+                        # Singleton: on a cycle only via a self-edge.
+                        if kind != NFAStateKind.match:
+                            if st.out1 == v:
+                                oc[unsafe_offset=v] = True
+                            elif kind == NFAStateKind.split and st.out2 == v:
+                                oc[unsafe_offset=v] = True
+                    ns = base
                 continue
-            fc[fp - 1] = Int32(c + 1)
+            fc[unsafe_offset=nf - 1] = c + 1
             if child < 0 or child >= n:
                 continue
-            if idx[child] < 0:
-                idx[child] = Int32(counter)
-                low[child] = Int32(counter)
+            if idx[unsafe_offset=child] < 0:
+                idx[unsafe_offset=child] = counter
+                low[unsafe_offset=child] = counter
                 counter += 1
-                sstack[sp] = Int32(child)
-                sp += 1
-                on[child] = 1
-                fs[fp] = Int32(child)
-                fc[fp] = 0
-                fp += 1
-            elif on[child] != 0:
-                if idx[child] < low[v]:
-                    low[v] = idx[child]
-    var out = List[Bool](fill=False, length=n)
-    for i in range(n):
-        if oncycle[i] != 0:
-            out[i] = True
-    return out^
+                sstack[unsafe_offset=ns] = child
+                ns += 1
+                on[unsafe_offset=child] = True
+                fs[unsafe_offset=nf] = child
+                fc[unsafe_offset=nf] = 0
+                nf += 1
+            elif on[unsafe_offset=child]:
+                if idx[unsafe_offset=child] < low[unsafe_offset=v]:
+                    low[unsafe_offset=v] = idx[unsafe_offset=child]
+    return oncycle^
 
 
 def _nfa_has_backref(nfa: NFA) -> Bool:
@@ -548,31 +551,17 @@ def split_cycle_flags[fast: Bool = True](nfa: NFA) -> List[Bool]:
     """Comptime: per-state flag, True when the state lies on a directed
     cycle of the graph (SPLIT -> out1+out2, MATCH ->
     nothing, everything else -> out1). One Tarjan SCC pass; see
-    `_split_cycle_flags_list` for the semantics and `_split_cycle_flags_simd`
-    for why the arrays are SIMD lanes (a 2082-state property NFA: ~4 s
-    -> ~1.5 s per call). The narrowest width that holds the NFA is used —
-    lane writes cost in proportion to the vector — and NFAs past 4096
-    states take the List version.
+    `_split_cycle_flags_list` for the semantics.
 
-    `fast` selects the SIMD-lane implementation, which exists for the
-    comptime interpreter ONLY: compiled for the CPU, its 4096-lane locals
-    with dynamic lane writes cost LLVM ~45 s. A caller that runs the
-    analysis at runtime (tests that build NFAs natively) passes
-    `fast=False` and gets the List version.
+    `fast` (the default, what the comptime interpreter runs) selects
+    `_split_cycle_flags_ptr`, the same pass over raw pointers. A caller
+    that runs the analysis at runtime (tests that build NFAs natively)
+    passes `fast=False` and gets the List version, the reference.
     """
-    var n = len(nfa.states)
     comptime if not fast:
         return _split_cycle_flags_list(nfa)
-    if n <= 256:
-        return _split_cycle_flags_simd[256](nfa)
-    elif n <= 1024:
-        return _split_cycle_flags_simd[1024](nfa)
-    elif n <= 2048:
-        return _split_cycle_flags_simd[2048](nfa)
-    elif n <= 4096:
-        return _split_cycle_flags_simd[4096](nfa)
     else:
-        return _split_cycle_flags_list(nfa)
+        return _split_cycle_flags_ptr(nfa)
 
 
 def _detect_start_anchor(mut nfa: NFA):
@@ -685,6 +674,11 @@ def _utf8_trie_fragment(
     Charset states whose target is the accept node dangle: they are the
     fragment's outs.
     """
+    # Every pass below reads and writes its flat lists through raw
+    # pointers (re-taken where a list grows): in the comptime interpreter a
+    # pointer access is ~0.5 us where `list[i]` is ~50, an append ~16 and a
+    # `fill=` ~5 per element, and a property class brings thousands of
+    # edges through each pass.
     # --- 1. prefix trie: edges (parent, packed range lo|hi<<8, child) ---
     # child -1 is the accept node.
     var e_parent = List[Int]()
@@ -693,17 +687,20 @@ def _utf8_trie_fragment(
     var nnodes = 1  # node 0 is the root
     var path = List[Int](fill=0, length=5)
     var prev_keys = List[Int](fill=-1, length=4)
+    var path_p = path.unsafe_ptr()
+    var prev_p = prev_keys.unsafe_ptr()
+    var words_p = seq_words.unsafe_ptr()
     var prev_n = 0
     for i in range(count):
-        var w0 = seq_words[UTF8_SEQ_WORDS * i]
-        var w1 = seq_words[UTF8_SEQ_WORDS * i + 1]
+        var w0 = words_p[unsafe_offset=UTF8_SEQ_WORDS * i]
+        var w1 = words_p[unsafe_offset=UTF8_SEQ_WORDS * i + 1]
         var n = (w0 >> UTF8_SEQ_LEN_SHIFT) & 7
         var d = 0
         while d < n and d < prev_n:
             var wd = w0 if d < 2 else w1
             var kd = (wd >> (16 * (d & 1))) & 0xFFFF
-            if kd != prev_keys[d]:
-                if (kd & 0xFF) <= (prev_keys[d] >> 8):
+            if kd != prev_p[unsafe_offset=d]:
+                if (kd & 0xFF) <= (prev_p[unsafe_offset=d] >> 8):
                     raise Error(
                         "utf8 trie: ranges not sorted and disjoint at position "
                         + String(d)
@@ -721,60 +718,81 @@ def _utf8_trie_fragment(
             if j < n - 1:
                 child = nnodes
                 nnodes += 1
-                path[j + 1] = child
-            e_parent.append(path[j])
+                path_p[unsafe_offset=j + 1] = child
+            e_parent.append(path_p[unsafe_offset=j])
             e_key.append(kj)
             e_child.append(child)
-            prev_keys[j] = kj
+            prev_p[unsafe_offset=j] = kj
         prev_n = n
 
     # Edges grouped by parent (counting sort; a parent's edges keep their
     # ascending range order).
     var ne = len(e_key)
+    var ep_p = e_parent.unsafe_ptr()
+    var ek_p = e_key.unsafe_ptr()
+    var ec_p = e_child.unsafe_ptr()
     var first = List[Int](fill=0, length=nnodes + 1)
+    var first_p = first.unsafe_ptr()
     for e in range(ne):
-        first[e_parent[e] + 1] += 1
+        var v1 = ep_p[unsafe_offset=e] + 1
+        first_p[unsafe_offset=v1] = first_p[unsafe_offset=v1] + 1
     for v in range(nnodes):
-        first[v + 1] += first[v]
+        first_p[unsafe_offset=v + 1] = (
+            first_p[unsafe_offset=v + 1] + first_p[unsafe_offset=v]
+        )
     var cursor = first.copy()
-    var order = List[Int](fill=0, length=ne)
+    var cursor_p = cursor.unsafe_ptr()
+    var order = List[Int](unsafe_uninit_length=ne + 1)
+    var order_p = order.unsafe_ptr()
     for e in range(ne):
-        var v = e_parent[e]
-        order[cursor[v]] = e
-        cursor[v] += 1
+        var v = ep_p[unsafe_offset=e]
+        order_p[unsafe_offset=cursor_p[unsafe_offset=v]] = e
+        cursor_p[unsafe_offset=v] = cursor_p[unsafe_offset=v] + 1
 
     # --- 2. suffix merge: canonical id per node, children first ---------
     # Canonical 0 is the accept node; real nodes are 1..ncanon. A
     # canonical node's signature is `sig[sig_off[c] : sig_off[c + 1]]`,
     # entries `key | target << 16`.
     var canon = List[Int](fill=0, length=nnodes)
+    var canon_p = canon.unsafe_ptr()
     var sig = List[Int]()
     var sig_off = List[Int](fill=0, length=2)  # [accept, node 1 start]
-    var tsize = 16
+    var nsig_off = 2
+    var tsize = 256
     while tsize < 4 * nnodes:
         tsize *= 2
-    var table = List[Int](fill=0, length=tsize)  # canonical id, 0 = empty
-    var buf = List[Int]()
+    # The hash table (canonical id, 0 = empty), zeroed by vector stores.
+    var table = List[Int](unsafe_uninit_length=tsize)
+    var table_p = table.unsafe_ptr()
+    var zeros = SIMD[DType.int64, 256](0)
+    for t0 in range(0, tsize, 256):
+        table_p.unsafe_bitcast[Int64]().unsafe_offset(t0).unsafe_store(zeros)
+    # One node's signature under construction: at most its edge count.
+    var buf = List[Int](unsafe_uninit_length=ne + 1)
+    var buf_p = buf.unsafe_ptr()
     for v in range(nnodes - 1, -1, -1):
-        buf.clear()
+        var nbuf = 0
         var h = 0x2545F4914F6CDD1D
-        for k in range(first[v], first[v + 1]):
-            var e = order[k]
-            var ch = e_child[e]
-            var t = 0 if ch < 0 else canon[ch]
-            var entry = e_key[e] | (t << 16)
-            buf.append(entry)
+        for k in range(first_p[unsafe_offset=v], first_p[unsafe_offset=v + 1]):
+            var e = order_p[unsafe_offset=k]
+            var ch = ec_p[unsafe_offset=e]
+            var t = 0 if ch < 0 else canon_p[unsafe_offset=ch]
+            var entry = ek_p[unsafe_offset=e] | (t << 16)
+            buf_p[unsafe_offset=nbuf] = entry
+            nbuf += 1
             h = (h ^ entry) * 0x100000001B3
         var slot = (h ^ (h >> 29)) & (tsize - 1)
         var found = 0
-        while table[slot] != 0:
-            var c = table[slot]
-            var lo = sig_off[c]
-            var m = sig_off[c + 1] - lo
-            if m == len(buf):
+        var sig_p = sig.unsafe_ptr()
+        var soff_p = sig_off.unsafe_ptr()
+        while table_p[unsafe_offset=slot] != 0:
+            var c = table_p[unsafe_offset=slot]
+            var lo = soff_p[unsafe_offset=c]
+            var m = soff_p[unsafe_offset=c + 1] - lo
+            if m == nbuf:
                 var same = True
                 for q in range(m):
-                    if sig[lo + q] != buf[q]:
+                    if sig_p[unsafe_offset=lo + q] != buf_p[unsafe_offset=q]:
                         same = False
                         break
                 if same:
@@ -782,28 +800,38 @@ def _utf8_trie_fragment(
                     break
             slot = (slot + 1) & (tsize - 1)
         if found == 0:
-            found = len(sig_off) - 1
-            for q in range(len(buf)):
-                sig.append(buf[q])
+            found = nsig_off - 1
+            for q in range(nbuf):
+                sig.append(buf_p[unsafe_offset=q])
             sig_off.append(len(sig))
-            table[slot] = found
-        canon[v] = found
-    var ncanon = len(sig_off) - 2
+            nsig_off += 1
+            table_p[unsafe_offset=slot] = found
+        canon_p[unsafe_offset=v] = found
+    var ncanon = nsig_off - 2
 
     # --- 3. emission, targets before sources (canonical id order) -------
     # Single-range charsets are pooled by (lo << 8) | hi; pool entries are
-    # never mutated after creation (case folding copies first).
-    var cs_memo = List[Int](fill=-1, length=65536)
+    # never mutated after creation (case folding copies first). The memo
+    # is filled with -1 by vector stores: `fill=` over its 65536 entries
+    # cost the comptime interpreter a third of a second per class.
+    var cs_memo = List[Int](unsafe_uninit_length=65536)
+    var memo_p = cs_memo.unsafe_ptr()
+    var minus1 = SIMD[DType.int64, 256](-1)
+    for t0 in range(0, 65536, 256):
+        memo_p.unsafe_bitcast[Int64]().unsafe_offset(t0).unsafe_store(minus1)
     var entry = List[Int](fill=-1, length=ncanon + 1)
+    var entry_p = entry.unsafe_ptr()
+    var sig_p = sig.unsafe_ptr()
+    var soff_p = sig_off.unsafe_ptr()
     var out_states = List[Int]()
     var targets = List[Int]()
     var heads = List[Int]()
     for c in range(1, ncanon + 1):
-        var lo_e = sig_off[c]
-        var hi_e = sig_off[c + 1]
+        var lo_e = soff_p[unsafe_offset=c]
+        var hi_e = soff_p[unsafe_offset=c + 1]
         targets.clear()
         for q in range(lo_e, hi_e):
-            var t = sig[q] >> 16
+            var t = sig_p[unsafe_offset=q] >> 16
             var seen = False
             for x in targets:
                 if x == t:
@@ -818,9 +846,10 @@ def _utf8_trie_fragment(
             var nr = 0
             var one_key = 0
             for q in range(lo_e, hi_e):
-                if (sig[q] >> 16) != t:
+                var sq = sig_p[unsafe_offset=q]
+                if (sq >> 16) != t:
                     continue
-                var key = sig[q] & 0xFFFF
+                var key = sq & 0xFFFF
                 var lo = key & 0xFF
                 var hi = key >> 8
                 cs.ranges.append(CharRange(UInt32(lo), UInt32(hi)))
@@ -837,17 +866,17 @@ def _utf8_trie_fragment(
                     for bb in range(start_byte + 1, end_byte):
                         bm[bb] = 0xFF
                     bm[end_byte] = bm[end_byte] | end_mask
-            var cidx = cs_memo[one_key] if nr == 1 else -1
+            var cidx = memo_p[unsafe_offset=one_key] if nr == 1 else -1
             if cidx < 0:
                 cs.bitmap = bm
                 cs.bitmap_valid = True
                 cidx = len(nfa.charsets)
                 nfa.charsets.append(cs^)
                 if nr == 1:
-                    cs_memo[one_key] = cidx
+                    memo_p[unsafe_offset=one_key] = cidx
             var st = NFAState.charset_state(cidx)
             if t != 0:
-                st.out1 = entry[t]
+                st.out1 = entry_p[unsafe_offset=t]
             var sidx = len(nfa.states)
             nfa.states.append(st^)
             if t == 0:
@@ -858,7 +887,7 @@ def _utf8_trie_fragment(
             var sp = len(nfa.states)
             nfa.states.append(NFAState.split_state(heads[i2], start))
             start = sp
-        entry[c] = start
+        entry_p[unsafe_offset=c] = start
 
     var frag = NFAFragment(entry[canon[0]])
     for j in range(len(out_states)):
