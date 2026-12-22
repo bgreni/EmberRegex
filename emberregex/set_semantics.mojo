@@ -27,6 +27,7 @@ from std.builtin.globals import global_constant
 from std.collections import Array
 from std.math import max
 
+from .ast import AnchorKind
 from .nfa import NFA, NFAStateKind
 from .set_pike import SetMatch, SetSpan
 
@@ -200,25 +201,35 @@ def expression_info(nfa: NFA, id: Int) -> ExprInfo:
         if it == n:
             unbounded = True  # still relaxing: a cycle feeds the longest path
 
-    # This pattern's MATCH state is the one tagged with its id.
-    var m = -1
+    # This pattern's MATCH states are the ones tagged with its id: one, or
+    # one per layer of an approximate pattern (set_approx.mojo), each with
+    # its own widths — `abc` within one edit is 2 to 4 bytes long.
+    var found = False
+    var longest = 0
+    var eod = True
     for s in range(n):
-        if nfa.states[s].kind == NFAStateKind.match:
-            if nfa.states[s].report_id == id:
-                m = s
-                break
-    if m < 0 or dmin[m] >= INF:
+        if (
+            nfa.states[s].kind != NFAStateKind.match
+            or nfa.states[s].report_id != id
+            or dmin[s] >= INF
+        ):
+            continue
+        if not found or dmin[s] < info.min_width:
+            info.min_width = dmin[s]
+        longest = max(longest, dmax[s])
+        # EOD-sensitivity: every path into MATCH crosses a strict EOL.
+        eod = eod and _only_at_eod(nfa, s)
+        found = True
+    if not found:
         return info^
-    info.min_width = dmin[m]
-    info.max_width = -1 if unbounded else dmax[m]
-
-    # EOD-sensitivity: every path into MATCH crosses a strict EOL.
-    info.matches_at_eod = _only_at_eod(nfa, m)
+    info.max_width = -1 if unbounded else longest
+    info.matches_at_eod = eod
     return info^
 
 
 def _only_at_eod(nfa: NFA, match_state: Int) -> Bool:
-    """Comptime: is every epsilon path into MATCH gated by a strict `$`?
+    """Comptime: is every epsilon path into MATCH gated by a strict `$`
+    (or `\\z`)? A `(?m)$` does not count: it also holds before any newline.
 
     Conservative: answers True only when MATCH has predecessors and all
     of the immediate epsilon ones are EOL anchors.
@@ -235,7 +246,7 @@ def _only_at_eod(nfa: NFA, match_state: Int) -> Bool:
         found = True
         if kind != NFAStateKind.anchor:
             return False
-        if not nfa.states[s].anchor_type.is_eol_kind():
+        if nfa.states[s].anchor_type != AnchorKind.eol:
             return False
     return found
 

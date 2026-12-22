@@ -10,6 +10,7 @@ change or reorder the survivors).
 from emberregex import SetFlags, SetMatch, SetSpan, RegexSet
 from emberregex.set_nfa import build_union_nfa
 from emberregex.set_pike import set_pike_scan
+from emberregex.set_semantics import expression_info
 from std.testing import assert_equal, assert_false, assert_true, TestSuite
 
 
@@ -556,6 +557,20 @@ def test_expression_info_eod() raises:
     assert_true(A.matches_at_eod)
     comptime B = RegexSet[["xy"]].info[0]()
     assert_false(B.matches_at_eod)
+    # `(?m)$` also holds before a newline, so the pattern matches
+    # mid-input; `\\z` never does, whatever the flags.
+    var nfa = build_union_nfa(["(?m)xy$", "(?m)xy\\z", "(?m:xy$)|a$"])
+    assert_false(expression_info(nfa, 0).matches_at_eod)
+    assert_true(expression_info(nfa, 1).matches_at_eod)
+    assert_false(expression_info(nfa, 2).matches_at_eod)
+
+
+def test_expression_info_of_an_approximate_pattern() raises:
+    # One MATCH state per layer: the widths used to be layer 0's, 3 to 3.
+    var nfa = build_union_nfa(["abc"], False, [-1, -1, -1, 1, -1])
+    var info = expression_info(nfa, 0)
+    assert_equal(info.min_width, 2)
+    assert_equal(info.max_width, 4)
 
 
 def test_expression_info_is_comptime() raises:
