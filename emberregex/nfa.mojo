@@ -542,9 +542,13 @@ def _nfa_has_backref(nfa: NFA) -> Bool:
     the set lane's `confirm_span`: both run such a pattern unbudgeted
     and continue on the heap-stack backtracker when the stack guard
     trips, because the Pike VM cannot execute a backreference."""
+    var sp = nfa.states.unsafe_ptr()
     for i in range(len(nfa.states)):
-        if nfa.states[i].kind == NFAStateKind.backref:
-            return True
+        match sp[unsafe_offset=i].kind:
+            case .backref:
+                return True
+            case _:
+                pass
     return False
 
 

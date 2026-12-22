@@ -548,14 +548,18 @@ def _has_alternation_splits(nfa: NFA, cyclic: List[Bool]) -> Bool:
     No-op SPLITs (out2 == -1, e.g. from empty inline-flag groups like `(?m)`)
     have only one live arm and don't create real branching, so they're skipped.
     """
+    var sp = nfa.states.unsafe_ptr()
+    var cyc = cyclic.unsafe_ptr()
     for i in range(len(nfa.states)):
-        if nfa.states[i].kind != NFAStateKind.split:
-            continue
-        if nfa.states[i].out2 == -1:
-            continue
-        # If this SPLIT doesn't form a cycle, it's an alternation — DFA helps
-        if not cyclic[i]:
-            return True
+        ref st = sp[unsafe_offset=i]
+        match st.kind:
+            case .split:
+                # If this SPLIT doesn't form a cycle, it's an alternation
+                # — DFA helps
+                if st.out2 != -1 and not cyc[unsafe_offset=i]:
+                    return True
+            case _:
+                pass
     return False
 
 
@@ -568,55 +572,79 @@ def _quantifier_has_suffix(nfa: NFA, cyclic: List[Bool]) -> Bool:
     pattern lets us prefer DFA for these cases.
     """
     var num_states = len(nfa.states)
+    var sp = nfa.states.unsafe_ptr()
+    var cyc = cyclic.unsafe_ptr()
+    # One scratch for every loop's walk: the visited mark of a walk is the
+    # loop's own index.
+    var stamp = List[Int](unsafe_uninit_length=num_states + 1)
+    var stack = List[Int](unsafe_uninit_length=2 * num_states + 2)
+    var mp = stamp.unsafe_ptr()
     for i in range(num_states):
-        if nfa.states[i].kind != NFAStateKind.split:
-            continue
-        if not cyclic[i]:
+        mp[unsafe_offset=i] = -1
+    for i in range(num_states):
+        ref st = sp[unsafe_offset=i]
+        match st.kind:
+            case .split:
+                pass
+            case _:
+                continue
+        if not cyc[unsafe_offset=i]:
             continue
         # This is a quantifier loop. Check if the exit branch (out2 for
         # greedy, out1 for lazy) leads to consuming states before MATCH.
-        var exit_idx = (
-            nfa.states[i].out2 if nfa.states[i].greedy else nfa.states[i].out1
-        )
-        if _reaches_consuming_before_match(nfa, exit_idx):
+        var exit_idx = st.out2 if st.greedy else st.out1
+        if _reaches_consuming_before_match(nfa, exit_idx, stamp, i, stack):
             return True
     return False
 
 
-def _reaches_consuming_before_match(nfa: NFA, start: Int) -> Bool:
+def _reaches_consuming_before_match(
+    nfa: NFA, start: Int, mut stamp: List[Int], mark: Int, mut stack: List[Int]
+) -> Bool:
     """Return True if following epsilon transitions from start reaches a
-    consuming state (CHAR/CHARSET/ANY) before hitting MATCH."""
+    consuming state (CHAR/CHARSET/ANY) before hitting MATCH. The caller
+    owns the scratch: `stamp[s] == mark` is this walk's visited flag (one
+    entry per state, `mark` unused before), `stack` holds two entries per
+    state plus one."""
     var num_states = len(nfa.states)
-    var visited = List[Bool](length=num_states, fill=False)
-    var stack = List[Int]()
-    stack.append(start)
-    while len(stack) > 0:
-        var idx = stack.pop()
-        if idx < 0 or idx >= num_states or visited[idx]:
+    var sp = nfa.states.unsafe_ptr()
+    var seen = stamp.unsafe_ptr()
+    var st = stack.unsafe_ptr()
+    st[unsafe_offset=0] = start
+    var top = 1
+    while top > 0:
+        top -= 1
+        var idx = st[unsafe_offset=top]
+        if idx < 0 or idx >= num_states or seen[unsafe_offset=idx] == mark:
             continue
-        visited[idx] = True
-        var kind = nfa.states[idx].kind
-        if kind.is_consuming():
-            return True
-        if kind == NFAStateKind.match:
-            continue  # reached MATCH without consuming — this path is fine
-        if (
-            kind == NFAStateKind.anchor
-            and nfa.start_anchor == AnchorKind.none
-            and nfa.states[idx].anchor_type.is_eol_kind()
-        ):
-            # A line-end check after the loop fails for every run that
-            # does not end a line: unanchored `(?m)\\w+$` attempts each
-            # word and keeps one per line, where the table walk decides in
-            # one pass. (A `^`-led pattern is attempted once per line
-            # anyway.)
-            return True
-        match kind:
+        seen[unsafe_offset=idx] = mark
+        ref x = sp[unsafe_offset=idx]
+        match x.kind:
+            case .char | .charset | .any:
+                return True
+            case .match:
+                # reached MATCH without consuming — this path is fine
+                pass
             case .split:
-                stack.append(nfa.states[idx].out1)
-                stack.append(nfa.states[idx].out2)
-            case .save | .anchor:
-                stack.append(nfa.states[idx].out1)
+                st[unsafe_offset=top] = x.out1
+                st[unsafe_offset=top + 1] = x.out2
+                top += 2
+            case .save:
+                st[unsafe_offset=top] = x.out1
+                top += 1
+            case .anchor:
+                if (
+                    nfa.start_anchor == AnchorKind.none
+                    and x.anchor_type.is_eol_kind()
+                ):
+                    # A line-end check after the loop fails for every run
+                    # that does not end a line: unanchored `(?m)\\w+$`
+                    # attempts each word and keeps one per line, where the
+                    # table walk decides in one pass. (A `^`-led pattern
+                    # is attempted once per line anyway.)
+                    return True
+                st[unsafe_offset=top] = x.out1
+                top += 1
             case _:
                 pass
     return False
@@ -1058,26 +1086,30 @@ def _min_match_len(nfa: NFA, cap: Int) -> Int:
     at least `cap`. Breadth-first by bytes consumed; zero-width states
     (anchors, lookaround, backreferences, SAVEs) cost nothing."""
     var n = len(nfa.states)
-    var seen = List[Bool](length=n, fill=False)
+    var sp = nfa.states.unsafe_ptr()
+    var seen_l = List[Bool](unsafe_uninit_length=n + 1)
+    var seen = seen_l.unsafe_ptr()
+    for i in range(n):
+        seen[unsafe_offset=i] = False
     var layer: List[Int] = [nfa.start]
     for d in range(cap):
         var nxt = List[Int]()
         while len(layer) > 0:
             var s = layer.pop()
-            if s < 0 or s >= n or seen[s]:
+            if s < 0 or s >= n or seen[unsafe_offset=s]:
                 continue
-            seen[s] = True
-            var kind = nfa.states[s].kind
-            if kind == NFAStateKind.match:
-                return d
-            match kind:
+            seen[unsafe_offset=s] = True
+            ref st = sp[unsafe_offset=s]
+            match st.kind:
+                case .match:
+                    return d
                 case .split:
-                    layer.append(nfa.states[s].out1)
-                    layer.append(nfa.states[s].out2)
+                    layer.append(st.out1)
+                    layer.append(st.out2)
                 case .char | .charset | .any:
-                    nxt.append(nfa.states[s].out1)
+                    nxt.append(st.out1)
                 case _:
-                    layer.append(nfa.states[s].out1)
+                    layer.append(st.out1)
         if len(nxt) == 0:
             return cap
         layer = nxt^

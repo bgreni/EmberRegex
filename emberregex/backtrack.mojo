@@ -1583,8 +1583,9 @@ def sbt_saves_eagerly(nfa: NFA) -> Bool:
     lookaround (its sub-walk runs on a copy of the slots, and a positive
     one hands its writes back). Without either, `_sbt_walk` writes slots
     on the unwind of a successful walk instead."""
+    var sp = nfa.states.unsafe_ptr()
     for i in range(len(nfa.states)):
-        match nfa.states[i].kind:
+        match sp[unsafe_offset=i].kind:
             case .backref | .lookahead | .lookbehind:
                 return True
             case _:

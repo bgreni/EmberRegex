@@ -21,22 +21,27 @@ def extract_literal_prefix(nfa: NFA) -> List[UInt8]:
     flag groups like `(?s)`) are treated as epsilon transitions.
     """
     var prefix = List[UInt8]()
+    var n = len(nfa.states)
+    # States through a raw pointer (see CLAUDE.md, comptime cost rules):
+    # every walk in this file runs in the comptime interpreter once per
+    # pattern, where `nfa.states[i]` costs ~50 us and a pointer read 0.5.
+    var sp = nfa.states.unsafe_ptr()
     var state_idx = nfa.start
-    while state_idx >= 0 and state_idx < len(nfa.states):
-        var kind = nfa.states[state_idx].kind
-        match kind:
+    while state_idx >= 0 and state_idx < n:
+        ref st = sp[unsafe_offset=state_idx]
+        match st.kind:
             case .char:
-                prefix.append(UInt8(nfa.states[state_idx].char_value))
-                state_idx = nfa.states[state_idx].out1
+                prefix.append(UInt8(st.char_value))
+                state_idx = st.out1
             case .save:
                 # Skip capture markers, follow through
-                state_idx = nfa.states[state_idx].out1
+                state_idx = st.out1
             case .anchor:
                 # Skip anchors, follow through
-                state_idx = nfa.states[state_idx].out1
-            case .split if nfa.states[state_idx].out2 == -1:
+                state_idx = st.out1
+            case .split if st.out2 == -1:
                 # No-op SPLIT — single live arm, follow it
-                state_idx = nfa.states[state_idx].out1
+                state_idx = st.out1
             case _:
                 # SPLIT, ANY, CHARSET, MATCH, LOOKAHEAD, etc. — stop
                 break
@@ -115,38 +120,34 @@ comptime _FILTER_SPLIT_DEPTH = 3
 
 def _filter_prefix_from(nfa: NFA, start: Int, depth: Int, mut fp: FilterPrefix):
     """`extract_filter_prefix` from `start`, appending to `fp`."""
+    var n = len(nfa.states)
+    var sp = nfa.states.unsafe_ptr()
     var state_idx = start
-    while state_idx >= 0 and state_idx < len(nfa.states):
-        var kind = nfa.states[state_idx].kind
-        match kind:
+    while state_idx >= 0 and state_idx < n:
+        ref st = sp[unsafe_offset=state_idx]
+        match st.kind:
             case .char:
-                if nfa.states[state_idx].char_value >= 256:
+                if st.char_value >= 256:
                     break
-                fp.bytes.append(UInt8(nfa.states[state_idx].char_value))
+                fp.bytes.append(UInt8(st.char_value))
                 fp.caseless.append(False)
-                state_idx = nfa.states[state_idx].out1
+                state_idx = st.out1
             case .charset:
-                var fb = _charset_filter_byte(
-                    nfa, nfa.states[state_idx].charset_index
-                )
+                var fb = _charset_filter_byte(nfa, st.charset_index)
                 if fb[0] < 0:
                     break
                 fp.bytes.append(UInt8(fb[0]))
                 fp.caseless.append(fb[1])
-                state_idx = nfa.states[state_idx].out1
+                state_idx = st.out1
             case .save | .anchor:
-                state_idx = nfa.states[state_idx].out1
-            case .split if nfa.states[state_idx].out2 == -1:
-                state_idx = nfa.states[state_idx].out1
+                state_idx = st.out1
+            case .split if st.out2 == -1:
+                state_idx = st.out1
             case .split if depth > 0:
                 var a = FilterPrefix()
                 var b = FilterPrefix()
-                _filter_prefix_from(
-                    nfa, nfa.states[state_idx].out1, depth - 1, a
-                )
-                _filter_prefix_from(
-                    nfa, nfa.states[state_idx].out2, depth - 1, b
-                )
+                _filter_prefix_from(nfa, st.out1, depth - 1, a)
+                _filter_prefix_from(nfa, st.out2, depth - 1, b)
                 var k = 0
                 while (
                     k < len(a.bytes)
@@ -165,16 +166,18 @@ def _filter_prefix_from(nfa: NFA, start: Int, depth: Int, mut fp: FilterPrefix):
 def is_pure_literal(nfa: NFA) -> Bool:
     """Return True if the entire pattern is a fixed literal string with no
     alternation, quantifiers, anchors, or other constructs."""
+    var n = len(nfa.states)
+    var sp = nfa.states.unsafe_ptr()
     var state_idx = nfa.start
-    while state_idx >= 0 and state_idx < len(nfa.states):
-        var kind = nfa.states[state_idx].kind
-        match kind:
-            case .char:
-                state_idx = nfa.states[state_idx].out1
-            case .save:
-                state_idx = nfa.states[state_idx].out1
+    while state_idx >= 0 and state_idx < n:
+        ref st = sp[unsafe_offset=state_idx]
+        match st.kind:
+            case .char | .save:
+                state_idx = st.out1
+            case .match:
+                return True
             case _:
-                return kind == NFAStateKind.match
+                return False
     return False
 
 
@@ -442,34 +445,52 @@ def extract_alt_prefix(nfa: NFA) -> LiteralAlt:
     return result^
 
 
-def _match_unreachable_without_byte(nfa: NFA, byte: Int) -> Bool:
-    """BFS from start, treating CHAR(byte) states as blocked.
+def _match_unreachable_without_byte(
+    nfa: NFA, byte: Int, mut stamp: List[Int], mut stack: List[Int]
+) -> Bool:
+    """DFS from start, treating CHAR(byte) states as blocked.
 
     Returns True if no MATCH state is reachable from start when every
-    CHAR state matching `byte` is removed from the NFA.
+    CHAR state matching `byte` is removed from the NFA. The caller owns
+    the scratch: `stamp` (one entry per state, none equal to `byte`
+    on entry — it is the visited mark of this call) and `stack` (two
+    entries per state plus one: a state is expanded once and pushes at
+    most two).
     """
     var num_states = len(nfa.states)
-    var visited = List[Bool](length=num_states, fill=False)
-    var stack = List[Int]()
-    stack.append(nfa.start)
-    while len(stack) > 0:
-        var s = stack.pop()
-        if s < 0 or s >= num_states or visited[s]:
+    var sp = nfa.states.unsafe_ptr()
+    var seen = stamp.unsafe_ptr()
+    var st = stack.unsafe_ptr()
+    st[unsafe_offset=0] = nfa.start
+    var top = 1
+    while top > 0:
+        top -= 1
+        var s = st[unsafe_offset=top]
+        if s < 0 or s >= num_states or seen[unsafe_offset=s] == byte:
             continue
-        var kind = nfa.states[s].kind
-        # Block CHAR states matching the candidate byte
-        if kind == NFAStateKind.char and Int(nfa.states[s].char_value) == byte:
-            continue
-        visited[s] = True
-        if kind == NFAStateKind.match:
-            return False
-        if kind == NFAStateKind.split:
-            stack.append(nfa.states[s].out1)
-            stack.append(nfa.states[s].out2)
-        else:
-            # CHAR/ANY/CHARSET/SAVE/ANCHOR/LOOKAHEAD/LOOKBEHIND/BACKREF
-            # all have a single out1 successor in the control-flow graph.
-            stack.append(nfa.states[s].out1)
+        ref x = sp[unsafe_offset=s]
+        match x.kind:
+            case .char:
+                # Block CHAR states matching the candidate byte
+                if Int(x.char_value) == byte:
+                    continue
+                seen[unsafe_offset=s] = byte
+                st[unsafe_offset=top] = x.out1
+                top += 1
+            case .match:
+                return False
+            case .split:
+                seen[unsafe_offset=s] = byte
+                st[unsafe_offset=top] = x.out1
+                st[unsafe_offset=top + 1] = x.out2
+                top += 2
+            case _:
+                # ANY/CHARSET/SAVE/ANCHOR/LOOKAHEAD/LOOKBEHIND/BACKREF
+                # all have a single out1 successor in the control-flow
+                # graph.
+                seen[unsafe_offset=s] = byte
+                st[unsafe_offset=top] = x.out1
+                top += 1
     return True
 
 
@@ -487,18 +508,30 @@ def extract_required_byte(
     already fails fast on them).
     """
     var num_states = len(nfa.states)
+    var sp = nfa.states.unsafe_ptr()
     # Collect candidate bytes from CHAR states (skip non-ASCII codepoints)
     var seen = SIMD[DType.uint8, BITMAP_WIDTH](0)
     for i in range(num_states):
-        ref st = nfa.states[i]
-        if st.kind == NFAStateKind.char and st.char_value < 256:
-            var ch = Int(st.char_value)
-            seen[ch >> 3] = seen[ch >> 3] | (UInt8(1) << UInt8(ch & 7))
+        ref st = sp[unsafe_offset=i]
+        match st.kind:
+            case .char:
+                if st.char_value < 256:
+                    var ch = Int(st.char_value)
+                    seen[ch >> 3] = seen[ch >> 3] | (UInt8(1) << UInt8(ch & 7))
+            case _:
+                pass
+    # Scratch for the per-candidate walks, shared: the visited mark of a
+    # walk is its byte, so nothing is cleared in between.
+    var stamp = List[Int](unsafe_uninit_length=num_states + 1)
+    var stack = List[Int](unsafe_uninit_length=2 * num_states + 2)
+    var mp = stamp.unsafe_ptr()
+    for i in range(num_states):
+        mp[unsafe_offset=i] = -1
     # Test each candidate byte
     for b in range(256):
         if (seen[b >> 3] & ~skip[b >> 3] & (UInt8(1) << UInt8(b & 7))) == 0:
             continue
-        if _match_unreachable_without_byte(nfa, b):
+        if _match_unreachable_without_byte(nfa, b, stamp, stack):
             return b
     return -1
 
@@ -517,48 +550,74 @@ def extract_required_literals(nfa: NFA, byte: Int) -> LiteralAlt:
     var n = len(nfa.states)
     if byte < 0 or n == 0:
         return res^
-    # One predecessor per state, or -1 for none / several.
-    var pred = List[Int](length=n, fill=-2)
+    var sp = nfa.states.unsafe_ptr()
+    # One predecessor per state (-2 none yet), or -1 for several.
+    var pred_l = List[Int](unsafe_uninit_length=n + 1)
+    var pred = pred_l.unsafe_ptr()
     for i in range(n):
-        var kind = nfa.states[i].kind
-        var outs: List[Int] = [nfa.states[i].out1]
-        match kind:
+        pred[unsafe_offset=i] = -2
+    for i in range(n):
+        ref st = sp[unsafe_offset=i]
+        var o1 = st.out1
+        var o2 = -1
+        match st.kind:
             case .split:
-                outs.append(nfa.states[i].out2)
+                o2 = st.out2
             case .match:
-                outs = []
+                o1 = -1
             case _:
                 pass
-        for o in outs:
-            if o >= 0 and o < n:
-                pred[o] = i if pred[o] == -2 else -1
+        if o1 >= 0 and o1 < n:
+            pred[unsafe_offset=o1] = i if pred[unsafe_offset=o1] == -2 else -1
+        if o2 >= 0 and o2 < n:
+            pred[unsafe_offset=o2] = i if pred[unsafe_offset=o2] == -2 else -1
     comptime CAP = 8
     for s in range(n):
-        if (
-            nfa.states[s].kind != NFAStateKind.char
-            or Int(nfa.states[s].char_value) != byte
-        ):
-            continue
+        ref ss = sp[unsafe_offset=s]
+        match ss.kind:
+            case .char:
+                if Int(ss.char_value) != byte:
+                    continue
+            case _:
+                continue
         # Back to the chain's first CHAR, through SAVEs.
         var first = s
         var p = s
-        while p != nfa.start and pred[p] >= 0:
-            var q = pred[p]
-            var qk = nfa.states[q].kind
-            if qk == NFAStateKind.char and nfa.states[q].char_value < 256:
-                first = q
-            elif qk != NFAStateKind.save:
+        while p != nfa.start and pred[unsafe_offset=p] >= 0:
+            var q = pred[unsafe_offset=p]
+            ref sq = sp[unsafe_offset=q]
+            var stop = False
+            match sq.kind:
+                case .char:
+                    if sq.char_value < 256:
+                        first = q
+                    else:
+                        stop = True
+                case .save:
+                    pass
+                case _:
+                    stop = True
+            if stop:
                 break
             p = q
         var lit = List[Int]()
         var cur = first
         while len(lit) < CAP and cur >= 0 and cur < n:
-            var kind = nfa.states[cur].kind
-            if kind == NFAStateKind.char and nfa.states[cur].char_value < 256:
-                lit.append(Int(nfa.states[cur].char_value))
-            elif kind != NFAStateKind.save:
+            ref sc = sp[unsafe_offset=cur]
+            var stop = False
+            match sc.kind:
+                case .char:
+                    if sc.char_value < 256:
+                        lit.append(Int(sc.char_value))
+                    else:
+                        stop = True
+                case .save:
+                    pass
+                case _:
+                    stop = True
+            if stop:
                 break
-            cur = nfa.states[cur].out1
+            cur = sc.out1
         if len(lit) < 2:
             return LiteralAlt()
         var dup = False
@@ -715,74 +774,101 @@ def extract_literal_suffix(nfa: NFA) -> List[UInt8]:
     """
     var suffix = List[UInt8]()
     var num_states = len(nfa.states)
+    var sp = nfa.states.unsafe_ptr()
+    # Scratch behind raw pointers: `reach` doubles as the backward walk's
+    # visited flag (2), the DFS stack holds at most two entries per
+    # expanded state plus the root.
+    var reach_l = List[Int](unsafe_uninit_length=num_states + 1)
+    var pred_l = List[Int](unsafe_uninit_length=num_states + 1)
+    var pcount_l = List[Int](unsafe_uninit_length=num_states + 1)
+    var stack_l = List[Int](unsafe_uninit_length=2 * num_states + 2)
+    var reach = reach_l.unsafe_ptr()
+    var pred = pred_l.unsafe_ptr()
+    var pred_count = pcount_l.unsafe_ptr()
+    var stack = stack_l.unsafe_ptr()
+    for i in range(num_states):
+        reach[unsafe_offset=i] = 0
+        pred[unsafe_offset=i] = -1
+        pred_count[unsafe_offset=i] = 0
 
     # Forward reachability over the main control flow (out1/out2 only —
     # never sub_start, so lookaround sub-graphs stay excluded).
-    var reachable = List[Bool](length=num_states, fill=False)
-    var stack = List[Int]()
-    stack.append(nfa.start)
+    stack[unsafe_offset=0] = nfa.start
+    var top = 1
     var match_idx = -1
     var match_count = 0
-    while len(stack) > 0:
-        var s = stack.pop()
-        if s < 0 or s >= num_states or reachable[s]:
+    while top > 0:
+        top -= 1
+        var s = stack[unsafe_offset=top]
+        if s < 0 or s >= num_states or reach[unsafe_offset=s] != 0:
             continue
-        reachable[s] = True
-        var kind = nfa.states[s].kind
-        match kind:
+        reach[unsafe_offset=s] = 1
+        ref st = sp[unsafe_offset=s]
+        match st.kind:
             case .match:
                 match_idx = s
                 match_count += 1
             case .split:
-                stack.append(nfa.states[s].out1)
-                stack.append(nfa.states[s].out2)
+                stack[unsafe_offset=top] = st.out1
+                stack[unsafe_offset=top + 1] = st.out2
+                top += 2
             case _:
-                stack.append(nfa.states[s].out1)
+                stack[unsafe_offset=top] = st.out1
+                top += 1
     if match_count != 1:
         return suffix^
 
     # Predecessor map restricted to reachable states: pred[t] is t's sole
     # predecessor, or -1 when t has zero or several.
-    var pred = List[Int](length=num_states, fill=-1)
-    var pred_count = List[Int](length=num_states, fill=0)
     for s in range(num_states):
-        if not reachable[s]:
+        if reach[unsafe_offset=s] == 0:
             continue
-        var kind = nfa.states[s].kind
-        if kind == NFAStateKind.match:
-            continue
-        var t1 = nfa.states[s].out1
+        ref st = sp[unsafe_offset=s]
+        var t2 = -1
+        match st.kind:
+            case .match:
+                continue
+            case .split:
+                t2 = st.out2
+            case _:
+                pass
+        var t1 = st.out1
         if t1 >= 0 and t1 < num_states:
-            pred_count[t1] += 1
-            pred[t1] = s
-        if kind == NFAStateKind.split:
-            var t2 = nfa.states[s].out2
-            if t2 >= 0 and t2 < num_states:
-                pred_count[t2] += 1
-                pred[t2] = s
+            pred_count[unsafe_offset=t1] += 1
+            pred[unsafe_offset=t1] = s
+        if t2 >= 0 and t2 < num_states:
+            pred_count[unsafe_offset=t2] += 1
+            pred[unsafe_offset=t2] = s
 
-    # Backward walk from MATCH. `visited` guards quantifier cycles
+    # Backward walk from MATCH. The visited flag guards quantifier cycles
     # (e.g. `a+`, whose SPLIT and CHAR are mutual predecessors). The walk
     # stops at the start state: execution enters there without traversing
     # any edge, so predecessors say nothing about paths beginning at it
     # (e.g. `a*?`, whose start SPLIT reaches MATCH consuming nothing).
-    var visited = List[Bool](length=num_states, fill=False)
     var rev = List[UInt8]()
     var cur = match_idx
-    while cur != nfa.start and pred_count[cur] == 1 and not visited[cur]:
-        visited[cur] = True
-        var p = pred[cur]
-        var kind = nfa.states[p].kind
-        match kind:
+    while (
+        cur != nfa.start
+        and pred_count[unsafe_offset=cur] == 1
+        and reach[unsafe_offset=cur] != 2
+    ):
+        reach[unsafe_offset=cur] = 2
+        var p = pred[unsafe_offset=cur]
+        ref sq = sp[unsafe_offset=p]
+        var stop = False
+        match sq.kind:
             case .char:
-                if nfa.states[p].char_value >= 256:
-                    break
-                rev.append(UInt8(nfa.states[p].char_value))
-                cur = p
+                if sq.char_value >= 256:
+                    stop = True
+                else:
+                    rev.append(UInt8(sq.char_value))
+                    cur = p
             case .save | .anchor | .split:
                 cur = p
             case _:
-                break
+                stop = True
+        if stop:
+            break
     for i in range(len(rev) - 1, -1, -1):
         suffix.append(rev[i])
     return suffix^
