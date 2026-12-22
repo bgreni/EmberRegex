@@ -448,8 +448,10 @@ Also `scan_vectored(chunks)`, `reset()`, and copying to fork a stream.
 For sets containing `$` (or `(?m)$`) a match ending exactly at a chunk
 boundary is held until the next `scan()` or `close()` — a stream's total
 output only equals block mode's after `close()`. Sets with word
-boundaries, backreferences, or lookaround are refused at compile time
-(streaming cannot run the exact-confirm pass that block mode applies).
+boundaries, backreferences, lookaround, or a pattern that can match the
+empty string are refused at compile time (streaming cannot run the
+exact-confirm pass that block mode applies, and its automaton has no
+state for a match that consumes nothing).
 
 ### Per-pattern flags and combinations
 

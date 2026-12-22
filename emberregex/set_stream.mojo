@@ -26,6 +26,9 @@ be worse than one that refuses):
 - sets containing backreferences or lookaround: block mode confirms the
   widened superset's candidates on the exact engine, and a stream has no
   confirm pass, so it would report unconfirmed superset matches;
+- sets with a pattern that can match the empty string (`allow_empty`
+  admits them to block mode only: the bit-parallel NFA has no position
+  for a match that consumes nothing);
 - sets whose union exceeds `BITNFA_POS_CAP` positions.
 
 **Hyperscan's zero-width caveat, reproduced exactly — but only where it
@@ -48,7 +51,7 @@ from .set_bitnfa import (
     bitnfa_stream_open,
 )
 from .set_engine import RegexSet
-from .set_nfa import build_union_subset_nfa
+from .set_nfa import build_union_subset_nfa, matches_empty_buffer
 from .set_pike import SetMatch
 
 
@@ -110,6 +113,30 @@ def _check_streamable(
             " off the automaton lanes). Use scan() in block mode."
         )
     if not can_stream:
+        # A pattern that can match the empty string keeps the set off the
+        # bit-parallel NFA whatever its size; say so instead of blaming
+        # the position cap. Failure path only, like the rebuilds above.
+        for i in range(len(patterns)):
+            try:
+                var one = build_union_subset_nfa(
+                    patterns, [i], True, List[Int]()
+                )
+                if matches_empty_buffer(one, one.start):
+                    abort(
+                        String(
+                            "SetStream: pattern ",
+                            i,
+                            " ('",
+                            patterns[i],
+                            (
+                                "') can match the empty string, which keeps"
+                                " the set off the streaming automaton; it"
+                                " cannot stream. Use scan() in block mode."
+                            ),
+                        )
+                    )
+            except e:
+                pass
         abort(
             "SetStream: this set cannot stream — its union exceeds"
             " BITNFA_POS_CAP positions. Split the set or use scan() in"
