@@ -19,7 +19,6 @@ matches, adjacent matches, matches at 0 and EOF, newlines and bytes >=
 """
 
 from emberregex import Regex
-from emberregex.engine import LF_MISS_PROBE_MAX
 from emberregex.static_bytes import list_arr
 from emberregex.optimize import select_probe_offsets
 from emberregex.simd_scan import LIT_VERIFY_VEC_MIN, simd_find_literal_rare
@@ -434,14 +433,13 @@ def test_memmem_long_literal_vector_verify() raises:
         assert_equal(find(lead + "sherlock\x00holmes!!" + pad), -1)
 
 
-def test_search_short_input_literal_probe() raises:
-    # `search` asks the required-literal question itself on inputs up to
-    # LF_MISS_PROBE_MAX bytes, from `pos + min_offset`: every start
-    # position of every short input must still agree with the Pike VM,
-    # the literal present, absent, and present only before `pos`.
+def test_search_literal_probe_and_hint() raises:
+    # `search` asks the required-literal question itself, from
+    # `pos + min_offset`, and hands a hit to the walk as its first
+    # literal position: every start position must still agree with the
+    # Pike VM, the literal present, absent, and present only before `pos`.
     comptime T = Regex["\\w+\\.txt"]
     assert_true(T._use_rev_literal)
-    assert_true(LF_MISS_PROBE_MAX >= 64)
     var re = T()
     for text in [
         String(""),
@@ -451,8 +449,8 @@ def test_search_short_input_literal_probe() raises:
         String("x.txt y.txt"),
         String("no literal in this line at all"),
         String("-") * 60 + "log.txt",
-        String("a.txt") + String(" ") * (LF_MISS_PROBE_MAX - 5),
-        String("b.txt") + String(" ") * (LF_MISS_PROBE_MAX - 4),
+        String("a.txt") + String(" ") * 251,
+        String("b.txt") + String(" ") * 252,
     ]:
         for pos in range(min(text.byte_length(), 70) + 2):
             var got = re.search(text, pos)

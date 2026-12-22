@@ -43,6 +43,7 @@ dfa.mojo; clearing that stops paying (fewer than
 `LLF_MIN_CLEARS` clears) raises, and the caller re-runs on the Pike VM.
 """
 
+from .charset import BITMAP_WIDTH, CharSet
 from .nfa import NFA, NFAStateKind
 from .fallback import EngineGaveUp
 
@@ -111,6 +112,30 @@ def _consumes(nfa: NFA, s: Int, b: UInt8) -> Bool:
         case _:
             pass
     return False
+
+
+def _only_continuation_bytes(cs: CharSet) -> Bool:
+    """The set takes at least one UTF-8 continuation byte (0x80-0xBF) and
+    no other byte value."""
+    var cont = False
+    if cs.bitmap_valid:
+        # Bit `b` of the 256-bit bitmap is byte `b >> 3`, so the
+        # continuation range is bytes 16..23.
+        for i in range(BITMAP_WIDTH):
+            var v = cs.bitmap[i]
+            if cs.negated:
+                v = ~v
+            if v != 0:
+                if i < 16 or i >= 24:
+                    return False
+                cont = True
+        return cont
+    for b in range(256):
+        if cs.contains(UInt32(b)):
+            if (b & 0xC0) != 0x80:
+                return False
+            cont = True
+    return cont
 
 
 struct _Cache(Copyable, Movable):
@@ -320,19 +345,28 @@ struct LazyLF(Copyable, Movable):
             self.cls[b] = UInt8(c)
         self.ncls = c + 1
         if self.track_fresh:
+            # Once per distinct charset, from its bitmap: the per-state
+            # 256-byte `_consumes` loop this replaces was most of a fresh
+            # Regex's first search (a UTF-8 property class is a trie of
+            # ~1000 consuming states).
             self.mid_char = List[Bool](fill=False, length=n)
+            var cs_mid = List[Int8](fill=-1, length=len(nfa.charsets))
             for s in range(n):
-                if not nfa.states.unsafe_get(s).kind.is_consuming():
-                    continue
-                var takes_cont = False
-                var takes_other = False
-                for b in range(256):
-                    if _consumes(nfa, s, UInt8(b)):
-                        if (b & 0xC0) == 0x80:
-                            takes_cont = True
-                        else:
-                            takes_other = True
-                self.mid_char[s] = takes_cont and not takes_other
+                ref st = nfa.states.unsafe_get(s)
+                match st.kind:
+                    case .char:
+                        var c = Int(st.char_value)
+                        self.mid_char[s] = c < 256 and (c & 0xC0) == 0x80
+                    case .charset:
+                        var ci = st.charset_index
+                        if cs_mid[ci] < 0:
+                            cs_mid[ci] = Int8(1) if _only_continuation_bytes(
+                                nfa.charsets.unsafe_get(ci)
+                            ) else Int8(0)
+                        self.mid_char[s] = cs_mid[ci] == 1
+                    case _:
+                        # ANY takes ASCII; the rest consume nothing.
+                        pass
         self._f_build_start(nfa)
         self._r_build_seed(nfa)
 

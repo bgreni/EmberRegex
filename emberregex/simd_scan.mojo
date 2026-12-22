@@ -467,15 +467,16 @@ def _lit_verify_rest[
                     v = v | fold
                 ok = not v.ne(lv).reduce_or()
         return ok
-    comptime for k in range(n):
-        comptime if k != off_a and k != off_b:
-            comptime pb = lit[k]
-            comptime pc = cl[k]
-            if ok:
-                ok = probe_eq1[caseless=pc, target=pb](
-                    ptr[unsafe_offset=pos + k]
-                )
-    return ok
+    else:
+        comptime for k in range(n):
+            comptime if k != off_a and k != off_b:
+                comptime pb = lit[k]
+                comptime pc = cl[k]
+                if ok:
+                    ok = probe_eq1[caseless=pc, target=pb](
+                        ptr[unsafe_offset=pos + k]
+                    )
+        return ok
 
 
 @always_inline

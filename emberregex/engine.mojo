@@ -994,10 +994,6 @@ comptime LF_SBT_ATTEMPT_BUDGET = 2048
 # Regex._lf_candidate).
 comptime LF_SHORT_INPUT = 16
 
-# `search` on an input up to this long probes the required inner literal
-# itself before it sets up the leftmost-first walk (see Regex.search).
-comptime LF_MISS_PROBE_MAX = 256
-
 # Shortest input match() asks the classic table about first when the
 # backtracker would recurse per byte (`Regex._match_dfa_precheck`); below
 # it the table walk is overhead on a walk that is short either way.
@@ -2219,9 +2215,14 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         mut walk: _LFWalk[Self._num_slots, Self._span_lane, wo],
         mut slots: Array[Int, Self._num_slots],
         fill: Bool,
+        lit_hint: Int = -1,
     ) -> Tuple[Int, Int]:
         """The leftmost-first match starting at or after `pos` as
-        (start, end), or (-1, -1). `walk` is the call's per-walk state:
+        (start, end), or (-1, -1). `lit_hint`, when >= 0, is the caller's
+        own answer to this call's first required-literal lookup (the
+        literal's first occurrence at or after `pos + min_offset`), so
+        `search`'s probe is not repeated here. `walk` is the call's
+        per-walk state:
         its `speculate` (True at the start of a walk) enables the
         anchored-first attempt below, and the lane clears it for the
         rest of the walk once an attempt runs out of budget.
@@ -2323,15 +2324,17 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 # its start by walking leftward is the quadratic trap
                 # REV_INNER_MAX_BACKSCAN guards against in Rust; this
                 # design has no leftward walk at all.
-                var lit_pos = simd_find_literal_rare[
-                    lit=Self._IL_LIT,
-                    cl=Self._IL_CL,
-                    off_a=Self._IL_PROBES[0],
-                    off_b=Self._IL_PROBES[1],
-                    alt=Self._IL_PROBES[2],
-                ](input, p + Self._inner_lit.min_offset)
+                var lit_pos = lit_hint
                 if lit_pos < 0:
-                    return (-1, -1)
+                    lit_pos = simd_find_literal_rare[
+                        lit=Self._IL_LIT,
+                        cl=Self._IL_CL,
+                        off_a=Self._IL_PROBES[0],
+                        off_b=Self._IL_PROBES[1],
+                        alt=Self._IL_PROBES[2],
+                    ](input, p + Self._inner_lit.min_offset)
+                    if lit_pos < 0:
+                        return (-1, -1)
                 comptime if Self._inner_lit.max_offset >= 0 and not (
                     Self._use_rev_inner
                 ):
@@ -2954,33 +2957,31 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 return MatchResult[Self._num_slots].no_match()
             return Self._span_result(at, at + Self._strategy.prefix_len)
         elif Self._use_lf_lane:
+            var lit_hint = -1
             comptime if (
                 Self._use_rev_literal
                 and not Self._use_lazy_lf
                 and Self._strategy.start_anchor != AnchorKind.bol
             ):
-                # Short input (a line): ask the required-literal question
-                # here, before the walk exists. `_lf_next_match` opens
-                # with the same memmem, but it is out of line and its
-                # `mut` arguments travel by value — a miss through it cost
-                # ~380 instructions on a 10-byte line, the memmem 60 of
-                # them. Short inputs only: on a hit the memmem runs twice,
-                # which a long input would pay for.
-                if input.byte_length() <= LF_MISS_PROBE_MAX:
-                    if (
-                        simd_find_literal_rare[
-                            lit=Self._IL_LIT,
-                            cl=Self._IL_CL,
-                            off_a=Self._IL_PROBES[0],
-                            off_b=Self._IL_PROBES[1],
-                            alt=Self._IL_PROBES[2],
-                        ](
-                            input.as_bytes(),
-                            start_pos + Self._inner_lit.min_offset,
-                        )
-                        < 0
-                    ):
-                        return MatchResult[Self._num_slots].no_match()
+                # Ask the required-literal question here, before the walk
+                # exists. `_lf_next_match` opens with the same memmem, but
+                # it is out of line and its `mut` arguments travel by
+                # value — a miss through it cost ~380 instructions on a
+                # 10-byte line, the memmem 60 of them. On a hit the
+                # position goes down as `lit_hint`, so the lookup is not
+                # repeated (repeating it cost 4-6 ns per short-input hit).
+                lit_hint = simd_find_literal_rare[
+                    lit=Self._IL_LIT,
+                    cl=Self._IL_CL,
+                    off_a=Self._IL_PROBES[0],
+                    off_b=Self._IL_PROBES[1],
+                    alt=Self._IL_PROBES[2],
+                ](
+                    input.as_bytes(),
+                    start_pos + Self._inner_lit.min_offset,
+                )
+                if lit_hint < 0:
+                    return MatchResult[Self._num_slots].no_match()
             # The same two-line prologue opens every leftmost-first lane
             # verb: the walk's state lives in the verb's frame and the
             # walk carries a pointer to it — see `_LFWalk`'s docstring
@@ -2989,7 +2990,12 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             var walk = _LFWalk(Pointer(to=pike))
             var slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
             var rng = self._lf_next_match(
-                input.as_bytes(), start_pos, walk, slots, fill=True
+                input.as_bytes(),
+                start_pos,
+                walk,
+                slots,
+                fill=True,
+                lit_hint=lit_hint,
             )
             if rng[0] < 0:
                 return MatchResult[Self._num_slots].no_match()
