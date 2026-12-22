@@ -511,5 +511,27 @@ def test_long_word_match_rides_the_lf_lane() raises:
     assert_equal(ms[3].end, 55)
 
 
+def test_utf8_non_boundary_never_matches_inside_a_character() raises:
+    # `\\B` holds between the bytes of a multi-byte character (none is an
+    # ASCII word byte) and the table scan restarts at every byte, so the
+    # lane reported empty matches INSIDE characters: this search found
+    # (2, 2) in "BéB" — between the two bytes of é — where there is no
+    # match at all, and replace() cut the é in two. Python spans below.
+    comptime R = Regex["(?u)(?:\u00e9|)\\B"]
+    assert_true(R._use_lf_dfa)
+    assert_true(R.nfa.has_word_boundary)
+    var re = R()
+    assert_false(re.search("B\u00e9B").matched)
+    # "a日日": the only non-boundaries are between the two 日 and at the end.
+    var sp = re.spans("a\u65e5\u65e5")
+    assert_equal(len(sp), 2)
+    assert_equal(sp[0][0], 4)
+    assert_equal(sp[1][0], 7)
+    assert_equal(re.replace("a\u65e5\u65e5", "-"), "a\u65e5-\u65e5-")
+    # A start position the caller puts inside a character is still tried
+    # as given, like every other lane does.
+    assert_equal(re.search("B\u00e9B", 2).start, 2)
+
+
 def main() raises:
     TestSuite.discover_tests[__functions_in_module()]().run()

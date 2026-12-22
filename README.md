@@ -301,7 +301,9 @@ The `MatchResult` type is returned by `match()` and `search()`:
 
 `(?u)` — or the `(*UTF8)` verb — makes `.` and character
 classes match one **codepoint** rather than one byte. Offsets stay byte
-offsets, which is the library's contract everywhere.
+offsets, which is the library's contract everywhere, but a match starts
+and ends on a character boundary: no verb reports an empty match between
+the bytes of a character (`(?u)\B` finds nothing inside `é`).
 
 ```mojo
 var re = Regex["(?u)\\p{Greek}+"]()

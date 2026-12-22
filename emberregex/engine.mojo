@@ -2416,7 +2416,12 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                     return (s0, aend)
                 if s0 >= input_len:
                     return (-1, -1)
-                s0 = self._lf_candidate(input, input_len, s0 + 1)
+                # The next CHARACTER in UTF-8 mode: a scan that began
+                # inside one would take an empty `\B` match there as its
+                # own first position (see `_lf_scan_match`).
+                s0 = self._lf_candidate(
+                    input, input_len, _scan_bump[Self._is_unicode](input, s0)
+                )
                 if s0 < 0:
                     return (-1, -1)
             elif Self._lf_anchored_sbt:
@@ -2454,7 +2459,11 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                             break
                         if s0 >= input_len:
                             return (-1, -1)
-                        s0 = self._lf_candidate(input, input_len, s0 + 1)
+                        s0 = self._lf_candidate(
+                            input,
+                            input_len,
+                            _scan_bump[Self._is_unicode](input, s0),
+                        )
                         if s0 < 0:
                             return (-1, -1)
                         comptime if Self._use_dfa_span:
@@ -2633,6 +2642,35 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             flags=Self._RDFA_FLAGS,
         ](input, end, s0)
         assert start >= 0, "reverse DFA lost the match start"
+        comptime if Self._is_unicode and Self.nfa.has_word_boundary:
+            # UTF-8 mode: the scan restarts at every BYTE, and `\B` holds
+            # between the bytes of a multi-byte character (none of them
+            # is an ASCII word byte), so an empty match can be reported
+            # INSIDE one — `(?u)(?:é|)\B` "found" (2, 2) in "BéB", which
+            # has no match at all, and replace() wrote into the middle of
+            # the é. Every other verb loop steps by character
+            # (`_scan_bump`), so such a start is refused here and the
+            # scan resumes at the next character: nothing starts before
+            # it (the scan is leftmost) and nothing but an empty match
+            # can start on a continuation byte. The scan's own first
+            # position is the caller's and is taken as given.
+            var from_ = s0
+            while (
+                start == end
+                and start > from_
+                and start < len(input)
+                and (input.unsafe_get(start) & 0xC0) == 0x80
+            ):
+                from_ = _scan_bump[True](input, start)
+                end = self._lf_find_end(input, from_, accel)
+                if end < 0:
+                    return (-1, -1)
+                start = rdfa_find_start[
+                    d=Self._rdfa,
+                    table=Self._RDFA_TABLE,
+                    flags=Self._RDFA_FLAGS,
+                ](input, end, from_)
+                assert start >= 0, "reverse DFA lost the match start"
         comptime if Self._use_dfa_span:
             if fill:
                 self._span_fill_slots(input, start, end, slots, pike)
