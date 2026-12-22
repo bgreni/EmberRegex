@@ -12,13 +12,18 @@ exercise anchors, EOL slices, negation, and unicode tries.
 """
 
 from emberregex.set_nfa import build_union_subset_nfa
-from emberregex.set_dfa import build_multi_dfa, _build_multi_dfa_list
+from emberregex.nfa import NFA
+from emberregex.set_dfa import (
+    build_multi_dfa,
+    _build_multi_dfa_list,
+    _needs_more_sets,
+)
 from emberregex.set_reverse import (
     build_reverse_dfa,
     _build_reverse_dfa_list,
     ReverseDFA,
 )
-from std.testing import assert_equal, assert_true, TestSuite
+from std.testing import assert_equal, assert_false, assert_true, TestSuite
 
 
 def check_lists(a: List[Int], b: List[Int], what: String) raises:
@@ -77,6 +82,21 @@ def check(pats: List[String]) raises:
     check_lists(ra.bolnl_off, rb.bolnl_off, "rdfa bolnl_off")
     check_lists(ra.bolnl_len, rb.bolnl_len, "rdfa bolnl_len")
 
+    # The early exit for unions past the state cap must be a proof: it may
+    # never claim more sets than a determinization that ran found.
+    if a.valid:
+        assert_true(a.num_states >= surely_needed(nfa, False), "mdfa bound")
+    if ra.valid:
+        assert_true(ra.num_states >= surely_needed(nfa, True), "rdfa bound")
+
+
+def surely_needed(nfa: NFA, reverse: Bool) raises -> Int:
+    """The number of state sets `_needs_more_sets` is certain of."""
+    var sure = 0
+    while _needs_more_sets(nfa, reverse, sure):
+        sure += 1
+    return sure
+
 
 def test_parity_teddy_literals() raises:
     check(["cat", "dog", "bird", "fish", "snake", "mouse"])
@@ -114,6 +134,30 @@ def test_parity_mdfa_mixed() raises:
 
 def test_parity_capped_blowup() raises:
     check(["a[ab]{10}", "timeout", "\\d+ms"])
+
+
+def test_counted_ladders_are_known_to_blow_the_cap() raises:
+    # The sets a ladder needs, counted without building one: determinizing
+    # a{1,2000}b up to the 512-state cap took the comptime interpreter 7 s
+    # forwards and 67 s in reverse, for a table that is then thrown away.
+    var ladders: List[Tuple[String, Int, Int]] = [
+        # pattern, sets needed forwards and in reverse
+        ("a{1,40}b", 40, 42),
+        ("^a{40}$", 40, 41),
+        ("x*a{40}.*b", 41, 43),
+        # Not a proof through an anchor that need not hold.
+        ("(?m)a{5}$\\na{40}", 5, 42),
+        # Every rung in one byte from either end.
+        ("(?:a?){40}", 1, 41),
+    ]
+    for l in ladders:
+        var nfa = build_union_subset_nfa([l[0]], [0], True)
+        assert_equal(surely_needed(nfa, False), l[1], l[0])
+        assert_equal(surely_needed(nfa, True), l[2], l[0] + " reversed")
+    check(["a{1,40}b", "x*a{40}.*b"])
+    var long = build_union_subset_nfa(["a{1,2000}b"], [0])
+    assert_false(build_multi_dfa(long, True).valid)
+    assert_false(build_reverse_dfa(long, True).valid)
 
 
 def test_parity_anchors() raises:
@@ -155,9 +199,9 @@ def test_parity_anchor_chains() raises:
 
 def test_parity_over_capacity_fallbacks() raises:
     # Past EDFA_NFA_CAP states both public builders dispatch to the List
-    # form (and the 4201-state chain blows both state caps there); a
+    # form (and this 4600-state union blows both state caps there); a
     # reverse-only blowup declines identically on both forms.
-    check(["x{4200}"])
+    check(["(?:x{20}|y){210}"])
     check(["[ab]{10}a[ab]*"])
 
 

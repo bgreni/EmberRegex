@@ -42,7 +42,7 @@ length, which is why SOM is a separate entry point rather than something
 `scan` pays for.
 """
 
-from std.bit import count_trailing_zeros
+from std.bit import count_trailing_zeros, pop_count
 from std.builtin.globals import global_constant
 from std.collections import Array
 
@@ -50,8 +50,10 @@ from .ast import AnchorKind
 from .constants import CHAR_NEWLINE
 from .nfa import NFA, NFAStateKind
 from .set_dfa import (
+    SET_DFA_WORK_BUDGET,
     _bs_find_or_add,
     _find_or_add_set,
+    _needs_more_sets,
     _pool_slice,
     _sorted_dedup,
     new_set_index,
@@ -571,6 +573,8 @@ def build_reverse_dfa(nfa: NFA, enabled: Bool) -> ReverseDFA:
     var result = ReverseDFA()
     if not enabled or not nfa.can_use_dfa or len(nfa.pattern_starts) == 0:
         return result^
+    if _needs_more_sets(nfa, reverse=True, cap=RDFA_STATE_CAP):
+        return result^
     if len(nfa.states) > EDFA_NFA_CAP:
         return _build_reverse_dfa_list(nfa)
 
@@ -728,8 +732,11 @@ def build_reverse_dfa(nfa: NFA, enabled: Bool) -> ReverseDFA:
     var bounds = _class_bounds(flat.reps)
     var bounds_p = bounds.unsafe_ptr()
     var cur = 0
+    # Members stepped over plus members of the closures built: see
+    # SET_DFA_WORK_BUDGET.
+    var work = 0
     while cur < len(sets_bits):
-        if len(sets_bits) > RDFA_STATE_CAP:
+        if len(sets_bits) > RDFA_STATE_CAP or work > SET_DFA_WORK_BUDGET:
             return result^
         # Union of predecessors of every member that may be stepped past.
         var cur_bits = sets_bits.unsafe_ptr()[unsafe_offset=cur]
@@ -740,6 +747,7 @@ def build_reverse_dfa(nfa: NFA, enabled: Bool) -> ReverseDFA:
             while w != 0:
                 var t = 64 * l + Int(count_trailing_zeros(w))
                 w &= w - 1
+                work += 1
                 pu = pu | pbits_p[unsafe_offset=t]
         var pu_nl = pu
         if has_bol_ml:
@@ -778,6 +786,7 @@ def build_reverse_dfa(nfa: NFA, enabled: Bool) -> ReverseDFA:
                 while w != 0:
                     var p = 64 * l + Int(count_trailing_zeros(w))
                     w &= w - 1
+                    work += 1
                     var slot = gslot_p[unsafe_offset=p]
                     if slot < 0:
                         one_seed[0] = p
@@ -805,6 +814,8 @@ def build_reverse_dfa(nfa: NFA, enabled: Bool) -> ReverseDFA:
                                 True,
                                 WbMode.drop,
                             )
+                        for l2 in range(nw):
+                            work += Int(pop_count(g_o[l2]))
                         gval_o.append(g_o)
                         gval_n.append(g_n)
                         gvo_p = gval_o.unsafe_ptr()

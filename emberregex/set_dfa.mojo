@@ -33,6 +33,7 @@ from std.builtin.globals import global_constant
 from std.collections import Array
 from std.sys import simd_width_of
 
+from .ast import AnchorKind
 from .constants import CHAR_NEWLINE
 from .dfa import _epsilon_closure
 from .nfa import NFA, NFAStateKind
@@ -69,6 +70,277 @@ from .static_dfa import (
 # compile-time dashboard (tools/compile_dashboard.py) is the check that
 # brings it down only if a measured number turns unreasonable.
 comptime MDFA_STATE_CAP = 512
+
+# Bound on the determinization work, in member-class visits (the inner
+# loop of both set determinizers; ~50 us each in the comptime
+# interpreter), for the unions `_needs_more_sets` cannot rule out up
+# front. Far above every table that fits the state cap — a 128-pattern
+# union takes 268k — because a set that loses its table loses throughput.
+comptime SET_DFA_WORK_BUDGET = 1 << 19
+
+
+def _min_steps(
+    kinds: List[NFAStateKind],
+    anchors: List[AnchorKind],
+    takes: List[Bool],
+    edges: List[Int],
+    edge_off: List[Int],
+    seeds: List[Int],
+    reverse: Bool,
+    real: Bool,
+) -> List[Int]:
+    """Fewest bytes consumed between `seeds` and each state over `edges`
+    (`edge_off[s] .. edge_off[s + 1]` are the ones of state `s`), -1 when
+    unreachable. A byte is charged to the NFA state that consumes it,
+    which is the source of the edge going forward and its target in
+    `reverse`.
+
+    `real` counts only steps the determinizer is sure to take: no anchor,
+    except the ones that hold where the walk starts (`^` going forward,
+    `$` in reverse), and no class without a member. Otherwise every edge
+    counts, so the result is a lower bound whatever the anchors do."""
+    var n = len(kinds)
+    var dist = List[Int](fill=-1, length=n)
+    var dp = dist.unsafe_ptr()
+    var kp = kinds.unsafe_ptr()
+    var ap = anchors.unsafe_ptr()
+    var takes_p = takes.unsafe_ptr()
+    var ep = edges.unsafe_ptr()
+    var op = edge_off.unsafe_ptr()
+    # `queue` holds the states one byte further, a segment per level;
+    # `stack` the current level's. A state's edges are followed once, so
+    # neither gets more than one entry per edge. Raw buffers: a List
+    # append is ~16 us in the comptime interpreter and a pop ~46.
+    var room = len(edges) + len(seeds) + 1
+    var stack = List[Int](unsafe_uninit_length=room)
+    var queue = List[Int](unsafe_uninit_length=room)
+    var sp = stack.unsafe_ptr()
+    var qp = queue.unsafe_ptr()
+    var top = len(seeds)
+    for i in range(top):
+        sp[unsafe_offset=i] = seeds[i]
+    var head = 0
+    var tail = 0
+    var d = 0
+    while top > 0:
+        while top > 0:
+            top -= 1
+            var s = sp[unsafe_offset=top]
+            if dp[unsafe_offset=s] >= 0:
+                continue
+            dp[unsafe_offset=s] = d
+            for e in range(op[unsafe_offset=s], op[unsafe_offset=s + 1]):
+                var t = ep[unsafe_offset=e]
+                if dp[unsafe_offset=t] >= 0:
+                    continue
+                var by = t if reverse else s
+                var kind = kp[unsafe_offset=by]
+                if kind.is_consuming():
+                    if real and not takes_p[unsafe_offset=by]:
+                        continue
+                    qp[unsafe_offset=tail] = t
+                    tail += 1
+                    continue
+                if real and kind == NFAStateKind.anchor:
+                    var at = ap[unsafe_offset=by]
+                    var holds = (
+                        at.is_eol_kind() if reverse else at.is_bol_kind()
+                    )
+                    if d > 0 or not holds:
+                        continue
+                sp[unsafe_offset=top] = t
+                top += 1
+        while head < tail:
+            sp[unsafe_offset=top] = qp[unsafe_offset=head]
+            top += 1
+            head += 1
+        d += 1
+    return dist^
+
+
+def _step_count_exceeds(
+    kinds: List[NFAStateKind],
+    anchors: List[AnchorKind],
+    takes: List[Bool],
+    edges: List[Int],
+    edge_off: List[Int],
+    seeds: List[Int],
+    reverse: Bool,
+    all_real: Bool,
+    cap: Int,
+) -> Bool:
+    """Is some consuming state surely reached, and by `cap` bytes at
+    least? Consuming, because a closed set does not list every epsilon
+    state on the way."""
+    var real = _min_steps(
+        kinds,
+        anchors,
+        takes,
+        edges,
+        edge_off,
+        seeds,
+        reverse,
+        not all_real,
+    )
+    var far = List[Int]()
+    var rp = real.unsafe_ptr()
+    var kp = kinds.unsafe_ptr()
+    for s in range(len(real)):
+        if rp[unsafe_offset=s] >= cap and kp[unsafe_offset=s].is_consuming():
+            if all_real:
+                return True
+            far.append(s)
+    if len(far) == 0:
+        return False
+    var lower = _min_steps(
+        kinds,
+        anchors,
+        takes,
+        edges,
+        edge_off,
+        seeds,
+        reverse,
+        False,
+    )
+    for s in far:
+        if lower[s] == real[s]:
+            return True
+    return False
+
+
+def _needs_more_sets(nfa: NFA, reverse: Bool, cap: Int) -> Bool:
+    """Comptime: is the determinization of this union — of its reverse,
+    from the MATCH states — certain to discover more than `cap` state
+    sets? Decided without building one; False means "not certain".
+
+    If the consuming state at the end of a path of `d` bytes from the start
+    cannot be reached in fewer, the `d + 1` sets along that path all differ:
+    the one after `i` bytes holds the path's `i`-th state, which no set
+    after fewer bytes can hold. (The folded restart only adds shorter
+    paths.) `a{1,2000}b` therefore has over 2000 sets, and exploring them
+    up to the cap took 7 s before the lane was dropped anyway.
+
+    Reversed, nothing is folded in, and the longest path counts as well: a
+    set after `i` bytes holds only states with some path of `i` bytes to a
+    MATCH, so none whose LONGEST one is shorter. Read backwards the ladder
+    above reaches every rung in one byte and then loses one rung per byte
+    — 67 s to the cap.
+    """
+    var n = len(nfa.states)
+    if n <= cap:
+        return False
+    # What the searches read of each state; `takes` is False for a class
+    # no byte is in.
+    var kinds = List[NFAStateKind](fill=NFAStateKind.split, length=n)
+    var anchors = List[AnchorKind](fill=AnchorKind.none, length=n)
+    var takes = List[Bool](fill=True, length=n)
+    # The edges, forwards and backwards, as flat lists.
+    var fwd = List[Int](capacity=2 * n)
+    var fwd_off = List[Int](fill=0, length=n + 1)
+    var back_off = List[Int](fill=0, length=n + 2)
+    var kp = kinds.unsafe_ptr()
+    var ap = anchors.unsafe_ptr()
+    var tp = takes.unsafe_ptr()
+    var bp = back_off.unsafe_ptr()
+    var fo = fwd_off.unsafe_ptr()
+    var sp = nfa.states.unsafe_ptr()
+    var cp = nfa.charsets.unsafe_ptr()
+    # Without an anchor or an empty class every step is a real one, and
+    # one search answers for both.
+    var all_real = True
+    for s in range(n):
+        ref st = sp[unsafe_offset=s]
+        var kind = st.kind
+        kp[unsafe_offset=s] = kind
+        match kind:
+            case .anchor:
+                ap[unsafe_offset=s] = st.anchor_type
+                all_real = False
+            case .char:
+                if st.char_value > 255:
+                    tp[unsafe_offset=s] = False
+                    all_real = False
+            case .charset:
+                ref cs = cp[unsafe_offset=st.charset_index]
+                var bits = ~cs.bitmap if cs.negated else cs.bitmap
+                if not cs.bitmap_valid or bits.reduce_or() == 0:
+                    tp[unsafe_offset=s] = False
+                    all_real = False
+            case _:
+                pass
+        if kind != NFAStateKind.match:
+            var t1 = st.out1
+            if t1 >= 0 and t1 < n:
+                fwd.append(t1)
+                bp[unsafe_offset=t1 + 2] = bp[unsafe_offset=t1 + 2] + 1
+            if kind == NFAStateKind.split:
+                var t2 = st.out2
+                if t2 >= 0 and t2 < n:
+                    fwd.append(t2)
+                    bp[unsafe_offset=t2 + 2] = bp[unsafe_offset=t2 + 2] + 1
+        fo[unsafe_offset=s + 1] = len(fwd)
+    var starts = List[Int]()
+    if not reverse:
+        starts.append(nfa.start)
+        return _step_count_exceeds(
+            kinds, anchors, takes, fwd, fwd_off, starts, False, all_real, cap
+        )
+
+    for t in range(n + 1):
+        bp[unsafe_offset=t + 1] = bp[unsafe_offset=t + 1] + bp[unsafe_offset=t]
+    var back = List[Int](fill=0, length=len(fwd))
+    var fp = fwd.unsafe_ptr()
+    for s in range(n):
+        for e in range(fo[unsafe_offset=s], fo[unsafe_offset=s + 1]):
+            var t = fp[unsafe_offset=e]
+            var at = bp[unsafe_offset=t + 1]
+            back.unsafe_ptr()[unsafe_offset=at] = s
+            bp[unsafe_offset=t + 1] = at + 1
+        if kp[unsafe_offset=s] == NFAStateKind.match:
+            starts.append(s)
+    # `back[back_off[t] .. back_off[t + 1]]` are now the predecessors of t.
+    if _step_count_exceeds(
+        kinds, anchors, takes, back, back_off, starts, True, all_real, cap
+    ):
+        return True
+
+    # Longest paths to a MATCH, for the states where it is finite: a state
+    # is decided once all its successors are, which a state on or before a
+    # cycle never sees. `upper` takes every edge, `sure` only the ones the
+    # determinizer takes (-1 = none does).
+    var open = List[Int](fill=0, length=n)
+    var opp = open.unsafe_ptr()
+    for s in range(n):
+        opp[unsafe_offset=s] = fo[unsafe_offset=s + 1] - fo[unsafe_offset=s]
+    var upper = List[Int](fill=0, length=n)
+    var sure = List[Int](fill=-1, length=n)
+    var up = upper.unsafe_ptr()
+    var su = sure.unsafe_ptr()
+    for s in starts:
+        su[unsafe_offset=s] = 0
+    while len(starts) > 0:
+        var t = starts.pop()
+        var u = up[unsafe_offset=t]
+        var v = su[unsafe_offset=t]
+        if v >= cap and u == v and kp[unsafe_offset=t].is_consuming():
+            return True
+        for e in range(bp[unsafe_offset=t], bp[unsafe_offset=t + 1]):
+            var s = back.unsafe_ptr()[unsafe_offset=e]
+            var kind = kp[unsafe_offset=s]
+            var step = 1 if kind.is_consuming() else 0
+            if u + step > up[unsafe_offset=s]:
+                up[unsafe_offset=s] = u + step
+            var taken = v >= 0
+            if step == 1:
+                taken = taken and tp[unsafe_offset=s]
+            elif kind == NFAStateKind.anchor:
+                taken = taken and v == 0 and ap[unsafe_offset=s].is_eol_kind()
+            if taken and v + step > su[unsafe_offset=s]:
+                su[unsafe_offset=s] = v + step
+            opp[unsafe_offset=s] = opp[unsafe_offset=s] - 1
+            if opp[unsafe_offset=s] == 0:
+                starts.append(s)
+    return False
 
 
 struct MultiDFA(Copyable, Movable):
@@ -318,6 +590,8 @@ def build_multi_dfa(nfa: NFA, enabled: Bool) -> MultiDFA:
     var result = MultiDFA()
     if not enabled:
         return result^
+    if _needs_more_sets(nfa, reverse=False, cap=MDFA_STATE_CAP):
+        return result^
     if len(nfa.states) > EDFA_NFA_CAP:
         return _build_multi_dfa_list(nfa)
 
@@ -382,8 +656,9 @@ def build_multi_dfa(nfa: NFA, enabled: Bool) -> MultiDFA:
     var bounds_p = bounds.unsafe_ptr()
     var gen = 0
     var cur = 0
+    var work = 0
     while cur < len(sets_bits):
-        if len(sets_bits) > MDFA_STATE_CAP:
+        if len(sets_bits) > MDFA_STATE_CAP or work > SET_DFA_WORK_BUDGET:
             return result^  # state blowup: fall down the ladder
 
         var cur_bits = (
@@ -439,6 +714,7 @@ def build_multi_dfa(nfa: NFA, enabled: Bool) -> MultiDFA:
                     while cwbits != 0:
                         var ci = 64 * cw + Int(count_trailing_zeros(cwbits))
                         cwbits &= cwbits - 1
+                        work += 1
                         var gv = g_o
                         if ci == nl_class and has_bol_ml:
                             gv = gvn_p[unsafe_offset=slot]
