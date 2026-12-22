@@ -307,6 +307,50 @@ member, usable on the type (`Regex[p].group_count`) or on a value:
 
 A program that uses none of these carries no name table.
 
+## Which engine did my pattern get?
+
+Engine selection is a compile-time function of the pattern, and
+`Regex[p].explain()` prints its outcome — one `key: value` line per fact:
+
+```mojo
+print(Regex["(\\d+)-(\\d+)"].explain())
+# pattern: (\d+)-(\d+)
+# flags: none
+# mode: bytes
+# groups: 2
+# group names: none
+# nfa states: 10
+# match engine: backtracker
+# match fallback: Pike VM
+# search engine: leftmost-first DFA + backtracker captures (Sheng, 16 lanes)
+# search fallback: Pike VM
+# prefilter: pivot byte
+# required byte: "-"
+# start anchor: none
+# dfa states: classic=4 leftmost-first=4 reverse=4
+```
+
+| Line | Values |
+| --- | --- |
+| `flags` | letters of the `RegexFlags` parameter, or `none` (inline flags are part of `pattern`) |
+| `mode` | `bytes`, or `UTF-8` under `(?u)` / `(*UTF8)` |
+| `group names` | `1=year 2=month`, or `none` |
+| `match engine` | what `match()` runs: `literal sandwich`, `SIMD literal`, `Teddy`, `Sheng DFA (N lanes)`, `eager DFA`, `lazy DFA`, `one-pass DFA`, `backtracker` |
+| `search engine` | what `search` / `finditer` / `findall` / `spans` / `replace` / `split` run: `SIMD literal`, `leftmost-first DFA`, `leftmost-first DFA + one-pass captures`, `leftmost-first DFA + backtracker captures`, `lazy leftmost-first DFA` (each of these four may end ` (Sheng, N lanes)`), `Teddy`, `lazy DFA`, `backtracker` |
+| `match fallback`, `search fallback` | the engine a verb continues on when the first gives up: `Pike VM`, `heap-stack backtracker` (backreference patterns), or `none` |
+| `prefilter` | how the search verbs find candidate starts, comma-separated: `literal prefix ".."`, `Teddy prefix`, `inner literal ".."`, `reverse-inner literal ".."`, `pivot byte`, `line starts`, `literal window ".."`, `word starts`, `first-byte set`, or `none` |
+| `required byte` | a byte every match contains (an input without it fails at once), or `none` |
+| `start anchor` | `^`, `(?m)^` or `none` |
+| `dfa states` | sizes of the classic, leftmost-first and reverse tables; `-` for one the pattern does not build |
+
+The keys, their order and the value names are stable, so a test can pin a
+lane with one line — `"match engine: one-pass DFA\n" in R.explain()`.
+The values are whatever this build makes of the pattern: Sheng and Teddy
+exist only on targets with a native byte shuffle, and the numbers move
+when the builders do. The text is assembled at compile time and stored as
+a string constant; a program that never calls `explain()` does not
+contain it, and one that does builds every table the text mentions.
+
 ## MatchResult
 
 The `MatchResult` type is returned by `match()` and `search()`:
@@ -484,6 +528,22 @@ its position. `\g<...>` is always a backreference, as in Python's
 replacement templates and the `regex` module; PCRE reads `\g<N>` /
 `\g<name>` as a subroutine call, which this library does not have.
 
+### Not supported
+
+These parse in other engines and are refused here, each with a compile
+error that names the construct and its position (`(?>...) (atomic group)
+is not supported`), rather than a generic syntax error:
+
+| Syntax | What it is |
+| --- | --- |
+| `a++`, `a*+`, `a?+`, `a{n,m}+` | Possessive quantifiers (Python 3.11+, PCRE, Java) |
+| `(?>...)` | Atomic group |
+| `(?(1)yes\|no)`, `(?(name)yes\|no)` | Conditional |
+| `(?R)`, `(?1)`, `(?-1)`, `(?&name)`, `(?P>name)` | Recursion and subroutine calls (PCRE) |
+| `(?\|...)` | Branch reset group (PCRE) |
+| `\K`, `\G`, `\X` | Match-start reset, previous-match anchor, grapheme cluster (PCRE) |
+| `(*SKIP)`, `(*FAIL)`, `(*COMMIT)`, … | Backtracking verbs, and every leading verb except `(*UTF8)` / `(*UTF)` (PCRE) |
+
 ### Differences from Python `re`
 
 Matching follows CPython's `re` on `bytes` patterns: leftmost-first
@@ -501,6 +561,7 @@ places where it deliberately does not:
 | `replace()` templates know `\1`-`\9`, `\g<N>`, `\g<name>` and `\\`; anything else — a reference to a group the pattern does not have included — is copied as written (`\n` stays a backslash and an `n`, `\10` is group 1 then `0`) and no template raises | processes string escapes, reads `\10` as group 10, and raises on a bad reference |
 | A repeated group whose body holds a backreference and can match empty keeps RE2's captures (see Quantifiers) | an empty iteration ends the repetition |
 | `^*a` and a backreference to a still-open group (`(a\1?)`) compile; a brace with nothing to repeat is text (`{2}`, `x\|{2}`, as in PCRE) | all are errors |
+| Possessive quantifiers, atomic groups and conditionals are compile errors (see Not supported) | supported |
 | `\p{...}` is an atom only, not a member of a `[...]` class | `re` has no `\p` at all |
 
 `RegexSet.scan_spans` differs further (leftmost-longest per pattern); see

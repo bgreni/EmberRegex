@@ -4564,6 +4564,325 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         name, see `group_str`)."""
         return m.group_matched(Self.group_index[name]())
 
+    # --- Introspection -------------------------------------------------------
+
+    @staticmethod
+    def _explain_bytes(
+        bytes: List[UInt8], caseless: List[Bool] = List[Bool]()
+    ) -> String:
+        """`bytes` between double quotes: printable ASCII as itself, a
+        quote or backslash escaped, anything else as `\\xHH`; followed by
+        " (caseless)" when a position matches both ASCII cases."""
+        var digits = "0123456789abcdef".as_bytes()
+        var out = String('"')
+        for b in bytes:
+            if b == 34 or b == 92:
+                out += "\\"
+                out += chr(Int(b))
+            elif b >= 32 and b < 127:
+                out += chr(Int(b))
+            else:
+                out += "\\x"
+                out += chr(Int(digits[Int(b) >> 4]))
+                out += chr(Int(digits[Int(b) & 15]))
+        out += '"'
+        for c in caseless:
+            if c:
+                out += " (caseless)"
+                break
+        return out^
+
+    @staticmethod
+    def _explain_text() -> String:
+        """Comptime: the text of `explain()`. Mirrors the `comptime if`
+        chains of `match()` and `search()` and the candidate scanners —
+        when a lane is added or reordered there, change it here (the
+        `explain()` pins in test_engine_paths fail otherwise)."""
+        var out = String("pattern: ")
+        # One line whatever the pattern holds: the newlines and tabs of a
+        # (?x) pattern are written as escapes.
+        var pat = materialize[Self.pattern]()
+        var pat_bytes = pat.as_bytes()
+        var chunk = 0
+        for i in range(len(pat_bytes)):
+            var b = pat_bytes[i]
+            if b == 10 or b == 13 or b == 9:
+                out += StringSpan(unsafe_from_utf8=pat_bytes[chunk:i])
+                out += "\\n" if b == 10 else ("\\r" if b == 13 else "\\t")
+                chunk = i + 1
+        out += StringSpan(unsafe_from_utf8=pat_bytes[chunk:])
+        out += "\n"
+
+        var letters = String()
+        comptime if Self.flags.ignorecase():
+            letters += "i"
+        comptime if Self.flags.multiline():
+            letters += "m"
+        comptime if Self.flags.dotall():
+            letters += "s"
+        comptime if Self.flags.verbose():
+            letters += "x"
+        comptime if Self.flags.unicode():
+            letters += "u"
+        out += "flags: " + (letters if letters.byte_length() > 0 else "none")
+        out += "\n"
+        comptime if Self._is_unicode:
+            out += "mode: UTF-8\n"
+        else:
+            out += "mode: bytes\n"
+
+        out += String("groups: ", Self._group_count, "\n")
+        var names = Self.group_names()
+        var named = String()
+        for i in range(len(names)):
+            if names[i].byte_length() > 0:
+                if named.byte_length() > 0:
+                    named += " "
+                named += String(i, "=", names[i])
+        out += "group names: " + (named if named.byte_length() > 0 else "none")
+        out += "\n"
+        comptime nfa_states = len(Self.nfa.states)
+        out += String("nfa states: ", nfa_states, "\n")
+
+        # match(): the chain of `match()` and `_dfa_full_match`.
+        var match_engine = String("backtracker")
+        var match_fallback = String("none")
+        comptime if Self._strategy.use_sandwich_match:
+            match_engine = "literal sandwich"
+        elif Self._strategy.use_simd_literal:
+            match_engine = "SIMD literal"
+        elif Self._strategy.use_dfa:
+            comptime if Self._strategy.use_teddy:
+                match_engine = "Teddy"
+            elif Self._strategy.use_sheng:
+                match_engine = String("Sheng DFA (", Self._SHENG_CAP, " lanes)")
+            elif Self._strategy.use_eager_dfa:
+                match_engine = "eager DFA"
+            else:
+                match_engine = "lazy DFA"
+                match_fallback = "Pike VM"
+        elif Self._use_onepass:
+            match_engine = "one-pass DFA"
+        elif Self._has_backref:
+            match_fallback = "heap-stack backtracker"
+        else:
+            match_fallback = "Pike VM"
+        out += "match engine: " + match_engine + "\n"
+        out += "match fallback: " + match_fallback + "\n"
+
+        # The search-family verbs: the chain of `search()`.
+        var search_engine = String("backtracker")
+        var search_fallback = String("none")
+        comptime if Self._strategy.use_simd_literal:
+            search_engine = "SIMD literal"
+        elif Self._use_lf_lane:
+            comptime if Self._use_lazy_lf:
+                search_engine = "lazy leftmost-first DFA"
+                search_fallback = "Pike VM"
+            elif Self._use_dfa_span:
+                comptime if Self._use_onepass:
+                    search_engine = "leftmost-first DFA + one-pass captures"
+                else:
+                    search_engine = "leftmost-first DFA + backtracker captures"
+                    search_fallback = "Pike VM"
+            else:
+                search_engine = "leftmost-first DFA"
+            comptime if Self._use_lf_sheng:
+                search_engine += String(
+                    " (Sheng, ", Self._LF_SHENG_CAP, " lanes)"
+                )
+        elif Self._strategy.use_teddy:
+            search_engine = "Teddy"
+        elif Self._use_lazy_dfa:
+            search_engine = "lazy DFA"
+            search_fallback = "Pike VM"
+        elif Self._has_backref:
+            search_fallback = "heap-stack backtracker"
+        else:
+            search_fallback = "Pike VM"
+
+        # How those verbs find the positions worth an attempt: the
+        # candidate scanners of `_lf_next_match` / `_lf_candidate`,
+        # `_llf_find_end`, `_search_impl` / `_bt_candidate` and the
+        # Teddy / lazy-DFA loops, in the order each lane consults them.
+        var prefilter = List[String]()
+        var prefix_scan = String("Teddy prefix")
+        comptime if Self._strategy.fprefix_len > 0:
+            prefix_scan = "literal prefix " + Self._explain_bytes(
+                materialize[Self._fpre.bytes](),
+                materialize[Self._fpre.caseless](),
+            )
+        comptime if (
+            Self._strategy.use_simd_literal
+            or Self._strategy.start_anchor == AnchorKind.bol
+        ):
+            # The literal scan is the engine; a `^` pattern is tried at
+            # offset 0 only.
+            pass
+        elif Self._use_lazy_lf:
+            comptime if Self._use_scan_filter:
+                prefilter.append(prefix_scan)
+            elif Self._strategy.first_byte_useful:
+                prefilter.append("first-byte set")
+        elif Self._use_lf_lane:
+            comptime if Self._use_scan_filter:
+                prefilter.append(prefix_scan)
+            else:
+                comptime if Self._use_rev_inner:
+                    prefilter.append(
+                        "reverse-inner literal "
+                        + Self._explain_bytes(
+                            materialize[Self._inner_lit.bytes](),
+                            materialize[Self._inner_lit.caseless](),
+                        )
+                    )
+                elif Self._use_rev_literal:
+                    prefilter.append(
+                        "inner literal "
+                        + Self._explain_bytes(
+                            materialize[Self._inner_lit.bytes](),
+                            materialize[Self._inner_lit.caseless](),
+                        )
+                    )
+                comptime if Self._lf_pivot[0] >= 0:
+                    prefilter.append("pivot byte")
+                elif (
+                    Self._use_dfa_span and Self._strategy.first_byte_useful
+                ) or Self._lf_restart_stops[0] >= 0:
+                    prefilter.append("first-byte set")
+        elif Self._strategy.use_teddy:
+            pass
+        elif Self._use_lazy_dfa:
+            comptime if (
+                Self._strategy.start_anchor == AnchorKind.bol_multiline
+            ):
+                prefilter.append("line starts")
+            elif Self._use_scan_filter:
+                prefilter.append(prefix_scan)
+            elif Self._strategy.first_byte_useful:
+                prefilter.append("first-byte set")
+        else:
+            comptime if (
+                Self._strategy.start_anchor == AnchorKind.bol_multiline
+            ):
+                prefilter.append("line starts")
+                comptime if Self._use_scan_filter:
+                    prefilter.append(prefix_scan)
+            elif Self._use_scan_filter:
+                prefilter.append(prefix_scan)
+            elif Self._use_bt_window:
+                prefilter.append(
+                    "literal window "
+                    + Self._explain_bytes(
+                        materialize[Self._bt_lit.bytes](),
+                        materialize[Self._bt_lit.caseless](),
+                    )
+                )
+            elif Self._use_word_start:
+                prefilter.append("word starts")
+            elif Self._strategy.first_byte_useful:
+                prefilter.append("first-byte set")
+        out += "search engine: " + search_engine + "\n"
+        out += "search fallback: " + search_fallback + "\n"
+        out += "prefilter: "
+        if len(prefilter) == 0:
+            out += "none"
+        for i in range(len(prefilter)):
+            if i > 0:
+                out += ", "
+            out += prefilter[i]
+        out += "\n"
+
+        comptime if Self._strategy.required_byte >= 0:
+            comptime required = Self._strategy.required_byte
+            var one = List[UInt8]()
+            one.append(UInt8(required))
+            out += "required byte: " + Self._explain_bytes(one) + "\n"
+        else:
+            out += "required byte: none\n"
+
+        comptime if Self._strategy.start_anchor == AnchorKind.bol:
+            out += "start anchor: ^\n"
+        elif Self._strategy.start_anchor == AnchorKind.bol_multiline:
+            out += "start anchor: (?m)^\n"
+        else:
+            out += "start anchor: none\n"
+
+        # Table sizes; "-" for a table this pattern does not build (the
+        # shape is not a DFA's, or the determinization passed its cap).
+        out += "dfa states: classic="
+        comptime if Self._edfa.valid:
+            comptime classic_states = Self._edfa.num_states
+            out += String(classic_states)
+        else:
+            out += "-"
+        out += " leftmost-first="
+        comptime if Self._lfdfa.valid:
+            comptime lf_states = Self._lfdfa.num_states
+            out += String(lf_states)
+        else:
+            out += "-"
+        out += " reverse="
+        comptime if Self._rdfa.valid:
+            comptime reverse_states = Self._rdfa.num_states
+            out += String(reverse_states)
+        else:
+            out += "-"
+        out += "\n"
+        return out^
+
+    @staticmethod
+    def explain() -> String:
+        """Which engines this pattern resolved to, as text: one
+        `key: value` line per fact, built at compile time from the
+        selection flags and stored as a string constant. A program that
+        does not call it pays nothing for it; one that does elaborates
+        every table the lines mention.
+
+            pattern: (\\d+)-(\\d+)
+            flags: none                    the RegexFlags parameter
+            mode: bytes                    or UTF-8, for (?u) / (*UTF8)
+            groups: 2
+            group names: none              or 1=year 2=month
+            nfa states: 10
+            match engine: backtracker
+            match fallback: Pike VM
+            search engine: leftmost-first DFA + backtracker captures
+            search fallback: Pike VM
+            prefilter: pivot byte
+            required byte: "-"             a byte every match contains
+            start anchor: none             or ^, (?m)^
+            dfa states: classic=4 leftmost-first=4 reverse=4
+
+        (the comments are not part of the text; on a target with a byte
+        shuffle the search engine line ends " (Sheng, 16 lanes)"). Every
+        line ends with a newline, the last one included.
+
+        `match engine` (what `match()` runs) is one of: literal sandwich,
+        SIMD literal, Teddy, Sheng DFA (N lanes), eager DFA, lazy DFA,
+        one-pass DFA, backtracker. `search engine` (search, finditer,
+        findall, spans, replace, split) is one of: SIMD literal,
+        leftmost-first DFA, leftmost-first DFA + one-pass captures,
+        leftmost-first DFA + backtracker captures, lazy leftmost-first
+        DFA — each optionally followed by "(Sheng, N lanes)" — Teddy,
+        lazy DFA, backtracker. A fallback is the engine a verb continues
+        on when its first one gives up (budget, state cap, stack guard).
+        `prefilter` lists how the search verbs find candidate starts:
+        literal prefix "..", Teddy prefix, inner literal "..",
+        reverse-inner literal "..", pivot byte, line starts, literal
+        window "..", word starts, first-byte set, or none; a literal is
+        followed by " (caseless)" when it matches both ASCII cases.
+
+        The keys, their order and these value names are stable; the
+        numbers and the choice of engine are whatever this build of the
+        library makes of the pattern (the Sheng and Teddy lanes exist
+        only on targets with a native byte shuffle). New lines are added
+        at the end. To pin a lane in a test, look for a whole line:
+        `"search engine: leftmost-first DFA\\n" in R.explain()`.
+        """
+        comptime TEXT = static_bytes[Self._explain_text()]()
+        return String(TEXT)
+
     def _expand_replacement[
         origin: Origin, //
     ](

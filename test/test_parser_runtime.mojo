@@ -865,6 +865,66 @@ def test_escape_round_trips_every_byte() raises:
     assert_equal(escaped, 24)
 
 
+def test_parse_unsupported_constructs_are_named() raises:
+    # Syntax other engines have and this one does not: each is reported
+    # as "<construct> (<what it is>) is not supported" at the position of
+    # the construct — not as whatever the grammar tripped over ("Unknown
+    # group modifier", "Quantifier without preceding element", "Invalid
+    # escape sequence").
+    def at(pos: Int, what: String) -> String:
+        return String(
+            "RegexError at position ", pos, ": ", what, " is not supported"
+        )
+
+    # PCRE / Perl escapes.
+    assert_equal(_err("foo\\Kbar"), at(3, "\\K (resetting the match start)"))
+    assert_equal(
+        _err("\\Gabc"), at(0, "\\G (anchor at the end of the previous match)")
+    )
+    assert_equal(_err("a\\X"), at(1, "\\X (extended grapheme cluster)"))
+    # Recursion and subroutine calls, quoted as written.
+    assert_equal(_err("\\((?:[^()]|(?R))*\\)"), at(11, "(?R) (recursion)"))
+    assert_equal(_err("(a|b)(?1)"), at(5, "(?1) (subroutine call)"))
+    assert_equal(_err("(a)(?-1)"), at(3, "(?-1) (subroutine call)"))
+    assert_equal(_err("(?+1)(a)"), at(0, "(?+1) (subroutine call)"))
+    assert_equal(_err("(?P<n>a)(?&n)"), at(8, "(?&n) (subroutine call)"))
+    assert_equal(_err("(?P<n>a)(?P>n)"), at(8, "(?P>n) (subroutine call)"))
+    assert_equal(_err("(?|(a)|(b))"), at(0, "(?|...) (branch reset group)"))
+    # Backtracking verbs anywhere, and every leading verb but (*UTF8).
+    assert_equal(
+        _err("a(*SKIP)(*FAIL)|b"), at(1, "(*SKIP) (a PCRE backtracking verb)")
+    )
+    assert_equal(
+        _err("a(*PRUNE:x)b"), at(1, "(*PRUNE:x) (a PCRE backtracking verb)")
+    )
+    assert_equal(
+        _err("(*ANYCRLF)a$"),
+        at(
+            0,
+            (
+                "(*ANYCRLF) (a PCRE verb; only a leading (*UTF8) or (*UTF) is"
+                " read)"
+            ),
+        ),
+    )
+    # Not here yet: conditionals, atomic groups, possessive quantifiers.
+    assert_equal(_err("(a)?(?(1)b|c)"), at(4, "(?(...)yes|no) (conditional)"))
+    assert_equal(_err("(?>a+)b"), at(0, "(?>...) (atomic group)"))
+    assert_equal(_err("a++b"), at(1, "++ (possessive quantifier)"))
+    assert_equal(_err("a*+b"), at(1, "*+ (possessive quantifier)"))
+    assert_equal(_err("a?+b"), at(1, "?+ (possessive quantifier)"))
+    assert_equal(_err("a{1,3}+b"), at(1, "{1,3}+ (possessive quantifier)"))
+    assert_equal(_err("(ab)++c"), at(4, "++ (possessive quantifier)"))
+    # A `+` after a LAZY quantifier is not possessive anywhere: it keeps
+    # the generic message, as does a flag group that only looks like a
+    # relative call.
+    assert_equal(
+        _err("a+?+b"),
+        "RegexError at position 3: Quantifier without preceding element",
+    )
+    assert_equal(parse("(?-i:a)").group_count, 0)
+
+
 def test_parse_anchors() raises:
     def anchor(pattern: String) raises -> AstAnchor:
         var a = parse(pattern)
@@ -1170,7 +1230,11 @@ def test_parse_verbs() raises:
         ),
     )
     assert_equal(
-        _err("(*FOO)a"), "RegexError at position 0: Unknown verb '(*FOO)'"
+        _err("(*FOO)a"),
+        (
+            "RegexError at position 0: (*FOO) (a PCRE verb; only a leading"
+            " (*UTF8) or (*UTF) is read) is not supported"
+        ),
     )
     # An unclosed verb is left to the grammar: a group starting with '*'.
     assert_equal(

@@ -91,6 +91,11 @@ comptime CHAR_R_UPPER = Byte(82)
 comptime CHAR_E_LOWER = Byte(101)
 comptime CHAR_O_LOWER = Byte(111)
 comptime CHAR_ESC = Byte(27)
+# Constructs that are only diagnosed: \K \G \X, (?&name).
+comptime CHAR_K_UPPER = Byte(75)
+comptime CHAR_G_UPPER = Byte(71)
+comptime CHAR_X_UPPER = Byte(88)
+comptime CHAR_AMPERSAND = Byte(38)
 comptime CC_NONE = UInt32(0xFFFFFFFF)
 """`_parse_cc_codepoint`'s "no member here": only `\\Q` / `\\E` marks stood
 before the end of the class."""
@@ -98,6 +103,15 @@ before the end of the class."""
 
 def _regex_error(message: String, position: Int) -> Error:
     return Error(String("RegexError at position ", position, ": ", message))
+
+
+def _unsupported(construct: String, what: String, position: Int) -> Error:
+    """The error for syntax another engine has and this one does not:
+    "<construct> (<what it is>) is not supported", so the message names
+    the feature instead of whatever the grammar tripped over."""
+    return _regex_error(
+        construct + " (" + what + ") is not supported", position
+    )
 
 
 struct Parser[origin: Origin](Movable):
@@ -267,6 +281,7 @@ struct Parser[origin: Origin](Movable):
                     "Quantifier without preceding element", self.pos
                 )
             return atom_idx
+        var quantifier_at = self.pos
         var min_rep = 0
         var max_rep = 0
         var has_quantifier = False
@@ -301,6 +316,16 @@ struct Parser[origin: Origin](Movable):
         if not self._at_end() and self._peek() == CHAR_QUESTION:
             self.pos += 1
             greedy = False
+        elif not self._at_end() and self._peek() == CHAR_PLUS:
+            # `a++`, `a*+`, `a?+`, `a{1,3}+`: a possessive quantifier
+            # (Python 3.11+, PCRE, Java). Where it will be parsed.
+            raise _unsupported(
+                String(
+                    unsafe_from_utf8=self.pattern[quantifier_at : self.pos + 1]
+                ),
+                "possessive quantifier",
+                quantifier_at,
+            )
         if self.ungreedy:
             # (?U) swaps the two readings (PCRE, Rust).
             greedy = not greedy
@@ -689,12 +714,36 @@ struct Parser[origin: Origin](Movable):
                     self.pos,
                 )
             else:
-                raise _regex_error("Unknown verb '(*" + name + ")'", self.pos)
+                raise _unsupported(
+                    "(*" + name + ")",
+                    "a PCRE verb; only a leading (*UTF8) or (*UTF) is read",
+                    self.pos,
+                )
 
     def _parse_group(mut self) raises -> Int:
         """Parse a group: (regex), (?:regex), (?=), (?!), (?<=), (?<!), (?P<name>).
         """
         self.pos += 1  # consume '('
+
+        if not self._at_end() and self._peek() == CHAR_STAR:
+            # `(*VERB)` past the start of the pattern: PCRE's backtracking
+            # control ((*SKIP), (*FAIL), (*COMMIT), ...). Without a
+            # closing parenthesis it is no verb, and the grammar reports
+            # the `*`.
+            var close = self.pos + 1
+            while (
+                close < len(self.pattern)
+                and self.pattern.unsafe_get(close) != CHAR_RPAREN
+            ):
+                close += 1
+            if close < len(self.pattern):
+                raise _unsupported(
+                    String(
+                        unsafe_from_utf8=self.pattern[self.pos - 1 : close + 1]
+                    ),
+                    "a PCRE backtracking verb",
+                    self.pos - 1,
+                )
 
         var was_content_seen = self.content_seen
         self.content_seen = True
@@ -708,6 +757,29 @@ struct Parser[origin: Origin](Movable):
                     "Unexpected end of pattern after '(?'", self.pos
                 )
             var modifier = self._peek()
+            # Constructs of other engines that this one does not have,
+            # each named where it would be parsed.
+            if modifier == CHAR_GREATER_THAN:
+                raise _unsupported("(?>...)", "atomic group", self.pos - 2)
+            if modifier == CHAR_LPAREN:
+                raise _unsupported(
+                    "(?(...)yes|no)", "conditional", self.pos - 2
+                )
+            if modifier == CHAR_PIPE:
+                raise _unsupported(
+                    "(?|...)", "branch reset group", self.pos - 2
+                )
+            if (
+                modifier == CHAR_R_UPPER
+                or modifier == CHAR_AMPERSAND
+                or Self._is_digit(modifier)
+                or (
+                    (modifier == CHAR_PLUS or modifier == CHAR_MINUS)
+                    and self.pos + 1 < len(self.pattern)
+                    and Self._is_digit(self.pattern.unsafe_get(self.pos + 1))
+                )
+            ):
+                raise self._call_error()
             if modifier == CHAR_HASH:
                 # (?# comment) — consumed and contributes nothing. An
                 # empty CONCAT is what the NFA builder turns into
@@ -764,6 +836,10 @@ struct Parser[origin: Origin](Movable):
                     # (?P=name): Python's named backreference.
                     self.pos += 1  # consume '='
                     return self._parse_named_backref(CHAR_RPAREN, "(?P=...)")
+                if not self._at_end() and self._peek() == CHAR_GREATER_THAN:
+                    # (?P>name): Python-style spelling of a PCRE call.
+                    self.pos -= 1
+                    raise self._call_error()
                 self._expect(CHAR_LESS_THAN)
                 group_index = self._open_named_group(CHAR_GREATER_THAN)
             elif Self._is_flag_char(modifier) or modifier == CHAR_MINUS:
@@ -831,6 +907,29 @@ struct Parser[origin: Origin](Movable):
             return inner
 
         return self.ast.add_node(ASTNode.group(inner, group_index))
+
+    def _call_error(self) -> Error:
+        """`(?R)`, `(?1)`, `(?-1)`, `(?&name)`, `(?P>name)`: recursion
+        into the whole pattern or a call of one group (PCRE, Perl, the
+        `regex` module). The position is just past the `(?`; the error
+        quotes the construct through its closing parenthesis."""
+        var close = self.pos
+        while (
+            close < len(self.pattern)
+            and self.pattern.unsafe_get(close) != CHAR_RPAREN
+        ):
+            close += 1
+        var text = String(unsafe_from_utf8=self.pattern[self.pos - 2 : close])
+        if close < len(self.pattern):
+            text += ")"
+        return _unsupported(
+            text,
+            (
+                "recursion" if self.pattern.unsafe_get(self.pos)
+                == CHAR_R_UPPER else "subroutine call"
+            ),
+            self.pos - 2,
+        )
 
     def _parse_one_flag(mut self) -> Int:
         """Consume one flag character and return its bitmask, or 0 if not a flag.
@@ -1143,6 +1242,20 @@ struct Parser[origin: Origin](Movable):
             arms.append(crlf)
             arms.append(self.ast.add_node(ASTNode.char_class(ridx)))
             return self.ast.add_node(ASTNode.alternation(arms^))
+
+        # PCRE / Perl escapes this engine has no counterpart for. \K
+        # would move the reported match start, which the reverse-DFA
+        # start walk and the span lanes cannot honour; \G needs a
+        # previous-match position no verb threads through; \X needs
+        # grapheme-break tables.
+        if ch == CHAR_K_UPPER:
+            raise _unsupported("\\K", "resetting the match start", self.pos - 2)
+        if ch == CHAR_G_UPPER:
+            raise _unsupported(
+                "\\G", "anchor at the end of the previous match", self.pos - 2
+            )
+        if ch == CHAR_X_UPPER:
+            raise _unsupported("\\X", "extended grapheme cluster", self.pos - 2)
 
         # \e: the escape character, 0x1B (PCRE, Perl).
         if ch == CHAR_E_LOWER:
