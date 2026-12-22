@@ -12,6 +12,7 @@ from emberregex.ast import AnchorKind
 from emberregex.nfa import NFA, NFAStateKind
 from emberregex.nfa import NFA
 from emberregex.static_dfa import (
+    ACCEL_MIN_LEFT,
     EDFA_DEAD,
     EDFA_STATE_CAP,
     EagerDFA,
@@ -21,6 +22,7 @@ from emberregex.static_dfa import (
     _StateBits,
     _bs_eq,
     _closure_pool,
+    _edfa_accel_skip,
     _edfa_has_accel,
     _flat_closure,
     _minimize,
@@ -286,6 +288,39 @@ def test_accel_dotstar_with_newline_retry() raises:
     assert_true(r.matched)
     assert_equal(r.start, 4)
     assert_equal(r.end, 7)
+
+
+def test_exit_skip_runs_inside_the_last_chunk() raises:
+    # An exit-byte skip (`.*`: every byte but `x` and newline loops)
+    # needs an input that holds one vector chunk and ACCEL_MIN_LEFT bytes
+    # still to walk — not a whole chunk ahead, which left the last 63
+    # bytes of every input to the table on 64-byte vectors.
+    comptime S = Regex[".*x"]
+    comptime W = simd_width_of[DType.uint8]()
+    comptime n_exit = len(S._edfa.accel.states)
+    assert_true(n_exit > 0)
+    comptime st = S._edfa.accel.states[0]
+    var s = String("a") * (W + 10) + "xb"
+    var n = s.byte_length()
+    var lm = -1
+    # ACCEL_MIN_LEFT + 4 bytes left, inside the last chunk: skips to `x`.
+    assert_equal(
+        _edfa_accel_skip[d=S._edfa](
+            s.as_bytes(), st, n - ACCEL_MIN_LEFT - 4, lm
+        ),
+        W + 10,
+    )
+    # Fewer than ACCEL_MIN_LEFT left: the table walks them.
+    assert_equal(
+        _edfa_accel_skip[d=S._edfa](s.as_bytes(), st, n - 8, lm), n - 8
+    )
+    # An input shorter than a chunk has no chunk to finish on.
+    comptime if W > ACCEL_MIN_LEFT + 4:
+        var short = String("a") * (ACCEL_MIN_LEFT + 2) + "xb"
+        assert_true(short.byte_length() < W)
+        assert_equal(
+            _edfa_accel_skip[d=S._edfa](short.as_bytes(), st, 0, lm), 0
+        )
 
 
 def test_accel_fullmatch_dotstar() raises:

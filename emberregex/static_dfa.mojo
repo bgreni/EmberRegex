@@ -2133,9 +2133,16 @@ def _edfa_accel_skip[
     then a bitmask test rejecting non-accelerated states before the
     per-state dispatch chain.
     """
-    comptime W = simd_width_of[DType.uint8]()
-    if pos + W > len(input):
-        return pos
+    # One length test for the table's skip kinds: with no exit-byte skip
+    # the class rule alone, so a table of class skips leaves the last
+    # chunk as fast as it always did.
+    comptime has_exit = len(d.accel.states) > 0
+    comptime if has_exit:
+        if not accel_worth_trying(len(input), len(input) - pos):
+            return pos
+    else:
+        if not accel_class_worth_trying(len(input) - pos):
+            return pos
     comptime m0 = d.accel.mask_word(0)
     comptime m1 = d.accel.mask_word(1)
     comptime if d.num_states <= 64:
@@ -2157,6 +2164,9 @@ def _edfa_accel_skip[
             p = _find_exit2[e1=a_e1, e2=a_e2](input, p)
             comptime if a_state < d.num_match_states:
                 last_match = p
+    comptime if has_exit and len(d.accel.nib_states) > 0:
+        if not accel_class_worth_trying(len(input) - p):
+            return p
     comptime for ai in range(len(d.accel.nib_states)):
         comptime a_state = d.accel.nib_states[ai]
         comptime a_kind = d.accel.nib_kind[ai]
@@ -2202,6 +2212,49 @@ def _edfa_skip_state[d: EagerDFA](cur: Int) -> Bool:
 # one class) the first skip alone clears the bar.
 comptime ACCEL_PROBATION = 8
 comptime ACCEL_MIN_AVG = 16
+# Bytes that must be left in the input for an EXIT-BYTE skip to be tried
+# (a state that loops on all but one or two bytes: `.*`, `[^,]*`,
+# `[^"]*`). Every skip used to ask for a whole vector chunk ahead (`pos +
+# W <= len`), which on 64-byte vectors switched acceleration off for the
+# last 63 bytes of every input: `[^,]*,[^,]*` over two 50-byte fields
+# walked the second one byte by byte (58 ns against 5). The scans finish
+# on a chunk that ends at the input's end, so all they need is an input
+# that holds one chunk; 16 bytes is where a scan beats the table steps it
+# replaces. CLASS skips (a `\\w+` state) keep the old rule: their runs
+# are short far more often — the tokens of an email at the end of a line
+# — and with the accelerated loop on for those the search of one went
+# 53 -> 73 ns.
+comptime ACCEL_MIN_LEFT = 16
+
+
+@always_inline
+def accel_worth_trying(input_len: Int, left: Int) -> Bool:
+    """Can an exit-byte skip be tried with `left` bytes still to walk in
+    an input of `input_len`: the input holds a vector chunk (the scans'
+    overlapping tail needs one) and at least ACCEL_MIN_LEFT bytes
+    remain."""
+    comptime W = simd_width_of[DType.uint8]()
+    return input_len >= W and left >= ACCEL_MIN_LEFT
+
+
+@always_inline
+def accel_class_worth_trying(left: Int) -> Bool:
+    """Can a class skip be tried with `left` bytes still to walk: a whole
+    vector chunk of them (see ACCEL_MIN_LEFT)."""
+    comptime W = simd_width_of[DType.uint8]()
+    return left >= W
+
+
+def _edfa_exit_skips_beyond(d: EagerDFA, stops: SIMD[DType.int32, 4]) -> Bool:
+    """Comptime: does the table carry an exit-byte skip a walk with these
+    `stops` can dwell in — the ones tried inside the input's last chunk
+    (ACCEL_MIN_LEFT)?"""
+    if len(d.region_states) >= 2 and len(d.region_exits.states) > 0:
+        return True
+    for s in d.accel.states:
+        if not stops.eq(Int32(s)).reduce_or():
+            return True
+    return False
 
 
 @always_inline
@@ -2214,10 +2267,13 @@ def _edfa_region_skip[
     nothing was skipped). Only instantiated for tables with a region —
     the walkers guard the call with `_edfa_has_region`.
     """
-    comptime W = simd_width_of[DType.uint8]()
     var p = pos
-    if p + W > len(input):
-        return p
+    comptime if len(d.region_exits.states) > 0:
+        if not accel_worth_trying(len(input), len(input) - p):
+            return p
+    else:
+        if not accel_class_worth_trying(len(input) - p):
+            return p
     comptime nreg = len(d.region_states)
     comptime if nreg >= 2:
         var in_region = False
@@ -3236,8 +3292,10 @@ def edfa_match_at_adaptive[
     returns to one of them before any match stops and answers `-2 - pos`,
     so the caller can resume from its prefilter's next candidate."""
     comptime if _edfa_accel_beyond(d, stops):
-        comptime W = simd_width_of[DType.uint8]()
-        if accel_ok and len(input) - start >= W:
+        var worth = accel_class_worth_trying(len(input) - start)
+        comptime if _edfa_exit_skips_beyond(d, stops):
+            worth = accel_worth_trying(len(input), len(input) - start)
+        if accel_ok and worth:
             return _edfa_walk_impl[
                 d=d,
                 table=table,

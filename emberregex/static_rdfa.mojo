@@ -60,6 +60,8 @@ from .simd_kernels import (
 )
 from .simd_scan import lane_bits, last_lane_index
 from .static_dfa import (
+    accel_class_worth_trying,
+    accel_worth_trying,
     edfa_id_dtype,
     EDFA_NFA_CAP,
     _HT_CAP,
@@ -808,9 +810,15 @@ def _rdfa_accel_skip[
     """If `cur` is an accelerated reverse state, SIMD-scan backward to
     just after its previous exit byte (never below `floor`). Returns the
     new position (== pos when nothing was skipped)."""
-    comptime W = simd_width_of[DType.uint8]()
-    if pos - floor < W:
-        return pos
+    # See `_edfa_accel_skip`: exit-byte skips run inside the last chunk,
+    # class skips ask for a whole one.
+    comptime has_exit = len(d.accel.states) > 0
+    comptime if has_exit:
+        if not accel_worth_trying(len(input), pos - floor):
+            return pos
+    else:
+        if not accel_class_worth_trying(pos - floor):
+            return pos
     comptime m0 = d.accel.mask_word(0)
     comptime m1 = d.accel.mask_word(1)
     comptime if d.num_states <= 64:
@@ -829,6 +837,9 @@ def _rdfa_accel_skip[
         )
         if cur == a_state:
             p = _rfind_exit2[e1=a_e1, e2=a_e2](input, p, floor)
+    comptime if has_exit and len(d.accel.nib_states) > 0:
+        if not accel_class_worth_trying(pos - floor):
+            return p
     comptime for ai in range(len(d.accel.nib_states)):
         comptime a_state = d.accel.nib_states[ai]
         comptime a_kind = d.accel.nib_kind[ai]
