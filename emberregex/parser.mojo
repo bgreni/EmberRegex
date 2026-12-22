@@ -98,6 +98,10 @@ struct Parser[origin: Origin](Movable):
     the old anywhere-goes reading applied them retroactively, which
     matches no other engine. Comments (?#...) and other bare flag groups
     do not count as content."""
+    var bare_group: Bool
+    """True when the atom just parsed was a comment or a bare global
+    flag group: nothing a quantifier could repeat (see
+    `_parse_quantified`)."""
 
     def __init__(out self, pattern: Span[Byte, Self.origin]):
         self.pattern = pattern
@@ -105,6 +109,7 @@ struct Parser[origin: Origin](Movable):
         self.ast = AST()
         self.inline_flags = RegexFlags()
         self.content_seen = False
+        self.bare_group = False
 
     def parse(mut self) raises -> AST:
         """Parse the pattern and return the AST."""
@@ -166,6 +171,10 @@ struct Parser[origin: Origin](Movable):
         alternatives.append(first)
         while not self._at_end() and self._peek() == CHAR_PIPE:
             self.pos += 1  # consume '|'
+            # A branch separator is content for the global-flag position
+            # rule: `|(?i)a` used to switch the whole pattern (the empty
+            # first branch included) to IGNORECASE.
+            self.content_seen = True
             alternatives.append(self._parse_concat())
 
         var node = ASTNode.alternation(alternatives^)
@@ -196,7 +205,9 @@ struct Parser[origin: Origin](Movable):
 
     def _parse_quantified(mut self) raises -> Int:
         """quantified = atom ('*' | '+' | '?' | '{n,m}')?  '?'?"""
+        self.bare_group = False
         var atom_idx = self._parse_atom()
+        var bare = self.bare_group
 
         self._skip_ws_and_comments()
 
@@ -204,6 +215,18 @@ struct Parser[origin: Origin](Movable):
             return atom_idx
 
         var ch = self._peek()
+        if bare:
+            # A comment or a bare flag group at the head of a branch is
+            # not an operand: `(?i)*a` and `(?#c)+` repeated an empty
+            # node, and `(?i){2}` matched empty where `{2}` alone is the
+            # text "{2}". The quantifier characters are the same error
+            # as at the start of a pattern; a brace is left to the next
+            # atom, which reads it as that literal.
+            if ch == CHAR_STAR or ch == CHAR_PLUS or ch == CHAR_QUESTION:
+                raise _regex_error(
+                    "Quantifier without preceding element", self.pos
+                )
+            return atom_idx
         var min_rep = 0
         var max_rep = 0
         var has_quantifier = False
@@ -244,7 +267,11 @@ struct Parser[origin: Origin](Movable):
         # `a{2}{3}` used to compile as `a{2}` followed by the literal text
         # "{3}" — a reading no engine has (Python: "multiple repeat";
         # PCRE repeats the repeat). Braces that are not a repetition
-        # (`a+{x}`) stay literal, as everywhere else.
+        # (`a+{x}`) stay literal, as everywhere else. Verbose-mode
+        # whitespace and comments are transparent here as they are
+        # before the first quantifier: `(?x)a+ {3}` is the same error,
+        # not `a+` and the text "{3}".
+        self._skip_ws_and_comments()
         if not self._at_end() and self._peek() == CHAR_LBRACE:
             var at = self.pos
             var again = self._try_parse_repetition()
@@ -586,6 +613,7 @@ struct Parser[origin: Origin](Movable):
                 while not self._at_end() and self._peek() != CHAR_RPAREN:
                     self.pos += 1
                 self._expect(CHAR_RPAREN)
+                self.bare_group = True
                 var empty = ASTNode(ASTNodeKind.concat)
                 return self.ast.add_node(empty^)
             if modifier == CHAR_COLON:
@@ -662,6 +690,7 @@ struct Parser[origin: Origin](Movable):
                         (self.inline_flags.value | add_flags.value)
                         & ~remove_flags.value
                     )
+                    self.bare_group = True
                     var node = ASTNode.concat(List[Int]())
                     return self.ast.add_node(node^)
                 elif not self._at_end() and self._peek() == CHAR_COLON:

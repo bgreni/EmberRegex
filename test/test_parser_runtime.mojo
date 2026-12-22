@@ -169,6 +169,12 @@ def test_parse_repetition_literal_fallbacks() raises:
     assert_equal(lits("a{5x}"), "a{5x}")
     assert_equal(lits("a{2,5x"), "a{2,5x")
     assert_equal(lits("a{x}"), "a{x}")
+    # With nothing to repeat a well-formed brace is text too, and a bare
+    # flag group in front does not change that (`(?i){2}` used to repeat
+    # the flag group's empty node and match the empty string).
+    assert_equal(lits("{2}"), "{2}")
+    var fl = parse("(?i){2}")
+    assert_equal(_literals(fl, fl.root, 1), "{2}")
 
 
 def test_parse_quantifier_without_operand() raises:
@@ -196,6 +202,28 @@ def test_parse_quantifier_without_operand() raises:
     )
     # Braces that are not a repetition stay literal after a quantifier too.
     assert_equal(_err("a+{x}"), "")
+    # Verbose whitespace and a comment are transparent between the two,
+    # as they are between an atom and its quantifier: `(?x)a+ {3}` used
+    # to compile as `a+` followed by the text "{3}".
+    assert_equal(
+        _err("(?x)a+ {3}"),
+        "RegexError at position 7: Quantifier without preceding element",
+    )
+    assert_equal(
+        _err("a+?(?#c){3}"),
+        "RegexError at position 8: Quantifier without preceding element",
+    )
+    assert_equal(_err("(?x)a+ {x}"), "")
+    # A comment or a bare flag group at the head of a branch is not an
+    # operand either: both used to be repeated as an empty node.
+    assert_equal(
+        _err("(?i)*a"),
+        "RegexError at position 4: Quantifier without preceding element",
+    )
+    assert_equal(
+        _err("a|(?#c)+"),
+        "RegexError at position 7: Quantifier without preceding element",
+    )
 
 
 def test_parse_alternation_dot_and_simple_quantifiers() raises:
@@ -621,6 +649,15 @@ def test_parse_global_flags() raises:
     assert_equal(parse("(?im)(?-m)a").flags.value, RegexFlags.IGNORECASE)
     assert_equal(
         _err("a(?i)b"),
+        (
+            "RegexError at position 4: global flags not at the start of the"
+            " pattern — use (?flags:...) to scope flags to part of it"
+        ),
+    )
+    # A branch separator is content too: `|(?i)a` used to compile, with
+    # the flag applied to the whole pattern.
+    assert_equal(
+        _err("|(?i)a"),
         (
             "RegexError at position 4: global flags not at the start of the"
             " pattern — use (?flags:...) to scope flags to part of it"
