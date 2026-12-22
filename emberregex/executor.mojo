@@ -35,6 +35,10 @@ struct _VMBuffers(Copyable):
     var temp_slots: List[Int]
     var best_slots: List[Int]
     var init_slots: List[Int]
+    var work: List[Int]
+    """`PikeVM._add_state`'s explicit stack (empty between calls)."""
+    var snaps: List[Int]
+    """Slot rows `_add_state` saved across a kept lookaround."""
     var num_states: Int
     var num_slots: Int
     var stride: Int
@@ -53,6 +57,8 @@ struct _VMBuffers(Copyable):
         self.temp_slots = List[Int](length=stride, fill=-1)
         self.best_slots = List[Int](length=stride, fill=-1)
         self.init_slots = List[Int](length=stride, fill=-1)
+        self.work = List[Int]()
+        self.snaps = List[Int]()
         self.num_states = num_states
         self.num_slots = num_slots
         self.stride = stride
@@ -174,6 +180,8 @@ struct PikeVM[num_slots: Int](Copyable):
             input,
             input_len,
             start_pos,
+            bufs.work,
+            bufs.snaps,
         )
 
         var best_match_end = -1
@@ -255,6 +263,8 @@ struct PikeVM[num_slots: Int](Copyable):
                         input,
                         input_len,
                         pos + 1,
+                        bufs.work,
+                        bufs.snaps,
                     )
 
             # Unanchored: seed a fresh lowest-priority thread at the next
@@ -272,6 +282,8 @@ struct PikeVM[num_slots: Int](Copyable):
                     input,
                     input_len,
                     pos + 1,
+                    bufs.work,
+                    bufs.snaps,
                 )
 
             # Swap current <-> next
@@ -317,6 +329,7 @@ struct PikeVM[num_slots: Int](Copyable):
             )
         return MatchResult[Self.num_slots].no_match()
 
+    @always_inline
     def _add_state[
         origin: Origin, //
     ](
@@ -330,138 +343,147 @@ struct PikeVM[num_slots: Int](Copyable):
         input: Span[Byte, origin],
         input_len: Int,
         pos: Int,
+        mut work: List[Int],
+        mut snaps: List[Int],
     ):
-        """Add a state, following epsilon transitions (SPLIT, SAVE, ANCHOR).
+        """Add a state, following epsilon transitions (SPLIT, SAVE, ANCHOR,
+        lookaround) in priority order: `out1` and everything under it
+        before `out2`.
 
         Uses generation counter for O(1) dedup without reset.
         SAVE states use in-place modify + restore to avoid slot copies.
         Consuming states append slots to the flat slot_data array.
-        Uses tail-call optimization: loops on the first branch of SPLIT
-        and direct follow-through of SAVE, only recursing for SPLIT's
-        second branch.
+
+        The walk keeps its own stack in `work` (`_VMBuffers.work`), not
+        the thread's. It used to recurse on every SPLIT's first arm and
+        on every SAVE, so its depth was the pattern's longest epsilon
+        chain — and this is the engine the backtracker concedes to when
+        the native stack is what ran out (SBT_STACK_RESERVE budgets a
+        handful of frames for it). Under `-D ASSERT=all` on a 128 KiB
+        stack, `(?:x|xy)*(?:a??){150}c` (150 lazy SPLITs in a row)
+        overflowed it from here.
+
+        `work` holds three frame kinds, told apart by the top Int:
+
+        - `< 0`: explore state `-1 - top` (a SPLIT's second arm);
+        - `_ADD_SNAP`: put back the whole slot row saved in `snaps` from
+          the base index under it (the undo of a kept lookaround);
+        - anything else: a slot index, with its old value under it (the
+          undo of a SAVE).
+
+        Popping in LIFO order is the recursion's order: every frame
+        pushed inside a subtree sits above the frame that resumes after
+        it, so `slots` are back as the caller left them on return.
+
+        The entry state is walked without touching `work`: most calls
+        land on a consuming state at once, and a push and a pop around
+        that measured +19% on `(?:ab)+c` (the per-byte call of a
+        capture-free loop).
         """
-        var state_idx = start_idx
         var num_st = len(self.nfa.states)
-
+        var base = len(work)
+        var state_idx = start_idx
         while True:
-            if state_idx < 0 or state_idx >= num_st:
-                return
-            if gen.unsafe_get(state_idx) == gen_val:
-                return
+            # Follow the chain; `break` ends this path and pops the next
+            # frame.
+            while state_idx >= 0 and state_idx < num_st:
+                if gen.unsafe_get(state_idx) == gen_val:
+                    break
+                gen.unsafe_set(state_idx, gen_val)
 
-            ref state = self.nfa.states.unsafe_get(state_idx)
-            var kind = state.kind
+                ref state = self.nfa.states.unsafe_get(state_idx)
+                var kind = state.kind
 
-            match kind:
-                case .split:
-                    gen.unsafe_set(state_idx, gen_val)
-                    # Recurse on out1 (higher priority), loop on out2 (lower priority)
-                    self._add_state(
-                        state_list,
-                        slot_data,
-                        gen,
-                        gen_val,
-                        state.out1,
-                        slots,
-                        input,
-                        input_len,
-                        pos,
-                    )
-                    state_idx = state.out2
-                    continue
-
-                case .save:
-                    gen.unsafe_set(state_idx, gen_val)
-                    var slot = state.save_slot
-                    var out1 = state.out1
-                    if slot >= 0 and slot < Self.num_slots:
-                        var old_val = slots.unsafe_get(slot)
-                        slots.unsafe_set(slot, pos)
-                        # Cannot tail-call — must restore slot after subtree.
-                        self._add_state(
-                            state_list,
-                            slot_data,
-                            gen,
-                            gen_val,
-                            out1,
-                            slots,
-                            input,
-                            input_len,
-                            pos,
-                        )
-                        slots.unsafe_set(slot, old_val)
-                    else:
-                        state_idx = out1
-                        continue
-                    return
-
-                case .anchor:
-                    gen.unsafe_set(state_idx, gen_val)
-                    if _bt_check_anchor(
-                        state.anchor_type, input, input_len, pos
-                    ):
+                match kind:
+                    case .split:
+                        # out1 (higher priority) now, out2 after it.
+                        if state.out2 >= 0:
+                            work.append(-1 - state.out2)
                         state_idx = state.out1
-                        continue
-                    return
 
-                case .lookahead | .lookbehind:
-                    gen.unsafe_set(state_idx, gen_val)
-                    var matched = False
-                    var sub_slots = slots.copy()
-                    var is_ahead = kind == NFAStateKind.lookahead
-                    var sub_pos = (
-                        pos if is_ahead else pos - state.lookbehind_len
-                    )
-                    if sub_pos >= 0:
-                        var sub_end = _bt_try_match(
-                            self.nfa, input, state.sub_start, sub_pos, sub_slots
+                    case .save:
+                        var slot = state.save_slot
+                        if slot >= 0 and slot < Self.num_slots:
+                            work.append(slots.unsafe_get(slot))
+                            work.append(slot)
+                            slots.unsafe_set(slot, pos)
+                        state_idx = state.out1
+
+                    case .anchor:
+                        if not _bt_check_anchor(
+                            state.anchor_type, input, input_len, pos
+                        ):
+                            break
+                        state_idx = state.out1
+
+                    case .lookahead | .lookbehind:
+                        var matched = False
+                        var sub_slots = slots.copy()
+                        var is_ahead = kind == NFAStateKind.lookahead
+                        var sub_pos = (
+                            pos if is_ahead else pos - state.lookbehind_len
                         )
-                        if sub_end == HBT_GAVE_UP:
-                            # The body is re-exploring (state, position)
-                            # pairs: decide it in polynomial time instead.
-                            # The abandoned walk left its SAVE writes in
-                            # `sub_slots`, so start from the thread's again.
-                            sub_slots = slots.copy()
-                            sub_end = self._look_pike(
+                        if sub_pos >= 0:
+                            var sub_end = _bt_try_match(
+                                self.nfa,
                                 input,
                                 state.sub_start,
                                 sub_pos,
-                                -1 if is_ahead else pos,
                                 sub_slots,
                             )
-                        matched = sub_end >= 0 if is_ahead else sub_end == pos
-                    if matched != state.negated:
+                            if sub_end == HBT_GAVE_UP:
+                                # The body is re-exploring (state, position)
+                                # pairs: decide it in polynomial time instead.
+                                # The abandoned walk left its SAVE writes in
+                                # `sub_slots`, so start from the thread's again.
+                                sub_slots = slots.copy()
+                                sub_end = self._look_pike(
+                                    input,
+                                    state.sub_start,
+                                    sub_pos,
+                                    -1 if is_ahead else pos,
+                                    sub_slots,
+                                )
+                            matched = (
+                                sub_end >= 0 if is_ahead else sub_end == pos
+                            )
+                        if matched == state.negated:
+                            break
                         if matched:
                             # Successful POSITIVE assertion: the continuation
-                            # sees its capture writes; restore after the
-                            # subtree so sibling threads are unaffected
-                            # (mirrors the SAVE branch above).
-                            var saved_slots = slots.copy()
-                            slots = sub_slots^
-                            self._add_state(
-                                state_list,
-                                slot_data,
-                                gen,
-                                gen_val,
-                                state.out1,
-                                slots,
-                                input,
-                                input_len,
-                                pos,
-                            )
-                            slots = saved_slots^
-                            return
+                            # sees its capture writes; the snapshot puts the
+                            # row back after the subtree so sibling threads
+                            # are unaffected (mirrors the SAVE branch above).
+                            work.append(len(snaps))
+                            work.append(_ADD_SNAP)
+                            for s in range(Self._stride):
+                                snaps.append(slots.unsafe_get(s))
+                                slots.unsafe_set(s, sub_slots.unsafe_get(s))
                         state_idx = state.out1
-                        continue
-                    return
 
-                case _:
-                    # Consuming state (CHAR, CHARSET, ANY, MATCH) — commit to flat array
-                    gen.unsafe_set(state_idx, gen_val)
-                    state_list.append(state_idx)
+                    case _:
+                        # Consuming state (CHAR, CHARSET, ANY, MATCH) — commit to flat array
+                        state_list.append(state_idx)
+                        for s in range(Self._stride):
+                            slot_data.append(slots.unsafe_get(s))
+                        break
+
+            # This path is done: undo down to the next state to explore.
+            state_idx = -1
+            while len(work) > base:
+                var top = work.pop()
+                if top < 0:
+                    state_idx = -1 - top
+                    break
+                if top == _ADD_SNAP:
+                    var at = work.pop()
                     for s in range(Self._stride):
-                        slot_data.append(slots.unsafe_get(s))
-                    return
+                        slots.unsafe_set(s, snaps.unsafe_get(at + s))
+                    snaps.resize(at, 0)
+                else:
+                    slots.unsafe_set(top, work.pop())
+            if state_idx < 0:
+                return
 
     @no_inline
     def _look_pike[
@@ -503,6 +525,12 @@ struct PikeVM[num_slots: Int](Copyable):
         for i in range(Self.num_slots):
             sub_slots.unsafe_set(i, r.slots[i])
         return r.end
+
+
+# `PikeVM._add_state`'s work-stack tag for a slot-row snapshot. Never a
+# slot index (those are < num_slots) and never negative (those are
+# states to explore).
+comptime _ADD_SNAP = Int.max
 
 
 # `_heapbt_core`'s answer when it ran out of its step allowance: neither

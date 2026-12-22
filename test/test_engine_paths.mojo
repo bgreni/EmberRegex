@@ -213,6 +213,31 @@ def test_pike_ignores_saves_beyond_its_slots() raises:
     assert_equal(m.end, 3)
 
 
+def test_pike_epsilon_chain_stays_off_the_native_stack() raises:
+    # `_add_state` used to recurse on every SPLIT's first arm and on every
+    # SAVE, so the fallback engine's native depth was the pattern's
+    # longest epsilon chain — and it is the engine the backtracker
+    # concedes to when the stack is what ran out. Reproduced under
+    # `-D ASSERT=all` on a 128 KiB stack with `(?:x|xy)*(?:a??){150}c`
+    # (150 lazy SPLITs in a row, > 800 B a frame). The walk keeps its own
+    # stack now. 12000 lazy SPLITs here (~10 MB of frames at that size)
+    # and 3000 nested SAVE pairs would not fit the 8 MiB default either
+    # way. Runtime-built NFAs: no comptime instantiation, no lane pin.
+    var lazy = _pike_search[0]("(?:a??){12000}c", "xaac")
+    assert_true(lazy.matched)
+    assert_equal(lazy.start, 1)
+    assert_equal(lazy.end, 4)
+    # Each `(a?)` copy is SAVE, SPLIT, SAVE: skipping all of them is one
+    # chain of 6000 SAVE undos, and the slots must come back as they were
+    # for the thread that does consume the `a`.
+    var saves = _pike_search[2]("(a?){3000}b", "ab")
+    assert_true(saves.matched)
+    assert_equal(saves.start, 0)
+    assert_equal(saves.end, 2)
+    assert_equal(saves.group_span(1)[0], 1)
+    assert_equal(saves.group_span(1)[1], 1)
+
+
 # --- Leftmost-first end analyses, reference (List) forms at runtime ---------
 
 
