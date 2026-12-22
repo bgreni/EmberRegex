@@ -319,6 +319,35 @@ def test_scan_spans_resumes_inside_an_overlapping_match() raises:
     )
 
 
+def test_scan_spans_one_end_overlapping_several_spans() raises:
+    # The match ending at the "z" has a start at every "b", so its end
+    # stays a candidate while the "ab" spans are taken one after another,
+    # each claiming the start it was queued at. Its starts are walked once
+    # and read again per floor (a walk per taken span was quadratic: 240 ms
+    # for 24 KB of "ab "). Here the last "b" is free and the long match is
+    # taken from it...
+    comptime S = RegexSet[["ab|b[^z]*z"]]
+    comptime use_rdfa = S._use_rdfa
+    assert_true(use_rdfa)
+    var db = RegexSet[["ab|b[^z]*z"]]()
+    assert_spans(
+        db.scan_som("ab ab bz"),
+        [SetSpan(0, 0, 2), SetSpan(0, 3, 5), SetSpan(0, 1, 8)],
+        "stream: the long match starts at the first b",
+    )
+    assert_spans(
+        db.scan_spans("ab ab bz"),
+        [SetSpan(0, 0, 2), SetSpan(0, 3, 5), SetSpan(0, 6, 8)],
+        "ab, ab, bz",
+    )
+    # ... and here every "b" is claimed, so the end runs out of starts.
+    assert_spans(
+        db.scan_spans("ab ab abz"),
+        [SetSpan(0, 0, 2), SetSpan(0, 3, 5), SetSpan(0, 6, 8)],
+        "ab, ab, ab",
+    )
+
+
 def test_scan_spans_empty_input() raises:
     var db = RegexSet[["a+"]]()
     assert_spans(db.scan_spans(""), List[SetSpan](), "spans empty")

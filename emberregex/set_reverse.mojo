@@ -931,23 +931,16 @@ def reverse_som[
     table: StringLiteral,
     pool: Array[Int32, pn],
     slices: Array[Int32, sn],
-    bounded: Bool = False,
 ](
     input: Span[Byte, origin],
     end: Int,
     num_patterns: Int,
     mut starts: List[Int],
-    floor: Int = 0,
 ):
     """Fill `starts[id]` with the leftmost start of a match of `id` ending
     at `end`, or leave it -1 when no match of `id` ends there.
 
     `starts` must be `num_patterns` long; the caller resets it per end.
-
-    `bounded` (comptime) stops the walk at `floor`: the start is then the
-    leftmost one that is `>= floor`, which is what `scan_spans` needs once
-    an earlier span has claimed the bytes before `floor`. The unbounded
-    walk compiles without the extra compare.
     """
     # Comptime arrays bound to the binary's constant data (no copy).
     var tbl = table.ptr().unsafe_bitcast[Int32]()
@@ -985,9 +978,86 @@ def reverse_som[
                 pos,
                 starts,
             )
-        comptime if bounded:
-            if pos <= floor:
-                return
+        var nxt = Int(
+            tbl[unsafe_offset=cur * 256 + Int(input.unsafe_get(pos - 1))]
+        )
+        if nxt < 0:
+            return
+        cur = nxt
+        pos -= 1
+
+
+@always_inline
+def _slice_has[
+    pn: Int, //, pool: Array[Int32, pn]
+](off: Int, n: Int, id: Int) -> Bool:
+    """Is `id` in this pool slice (ids ascending)?"""
+    ref pl = global_constant[pool]()
+    for i in range(n):
+        var v = Int(pl.unsafe_get(off + i))
+        if v >= id:
+            return v == id
+    return False
+
+
+def reverse_starts[
+    origin: Origin,
+    pn: Int,
+    sn: Int,
+    //,
+    d: ReverseView,
+    table: StringLiteral,
+    pool: Array[Int32, pn],
+    slices: Array[Int32, sn],
+](
+    input: Span[Byte, origin],
+    id: Int,
+    end: Int,
+    floor: Int,
+    mut bits: List[UInt64],
+    off: Int,
+):
+    """EVERY start `>= floor` of a match of `id` ending at `end`, as a
+    bitmap: bit `p - floor` of the words at `bits[off...]` is set for each
+    such start `p`. The caller has zeroed `((end - floor) >> 6) + 1` words
+    there.
+
+    The same walk as `reverse_som`, stopped at `floor` and keeping every
+    position instead of the last one. `scan_spans` asks this once per
+    (id, end) whose leftmost start an earlier span has claimed, and then
+    reads the next start from the bitmap each time its floor moves — a
+    walk per floor made it quadratic.
+    """
+    var tbl = table.ptr().unsafe_bitcast[Int32]()
+    ref sl = global_constant[slices]()
+    var input_len = len(input)
+    var cur: Int
+    if end >= input_len:
+        cur = d.seed_at_end
+    elif input.unsafe_get(end) == CHAR_NEWLINE:
+        cur = d.seed_at_nl
+    else:
+        cur = d.seed_other
+
+    var pos = end
+    while True:
+        var base = 6 * cur
+        var hit = _slice_has[pool=pool](
+            Int(sl.unsafe_get(base)), Int(sl.unsafe_get(base + 1)), id
+        )
+        if pos == 0:
+            hit = hit or _slice_has[pool=pool](
+                Int(sl.unsafe_get(base + 2)), Int(sl.unsafe_get(base + 3)), id
+            )
+        elif input.unsafe_get(pos - 1) == CHAR_NEWLINE:
+            hit = hit or _slice_has[pool=pool](
+                Int(sl.unsafe_get(base + 4)), Int(sl.unsafe_get(base + 5)), id
+            )
+        if hit:
+            var bit = pos - floor
+            bits[off + (bit >> 6)] |= UInt64(1) << UInt64(bit & 63)
+        if pos <= floor:
+            return
         var nxt = Int(
             tbl[unsafe_offset=cur * 256 + Int(input.unsafe_get(pos - 1))]
         )

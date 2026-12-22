@@ -45,6 +45,7 @@ Engine ladder (MULTIPATTERN_PLAN.md), fastest first:
 `scan` is non-mutating by design — keep it that way.
 """
 
+from std.bit import count_trailing_zeros
 from std.builtin.globals import global_constant
 from std.math import max
 from std.os import abort
@@ -77,6 +78,7 @@ from .set_literal import (
 from .set_nfa import build_union_nfa, build_union_subset_nfa, _union_any_unicode
 from .set_pike import utf8_mid_codepoint
 from .set_pike import (
+    PikeReverse,
     SetMatch,
     SetSpan,
     set_pike_scan,
@@ -101,6 +103,7 @@ from .set_reverse import (
     rdfa_slices_arr,
     rdfa_view,
     reverse_som,
+    reverse_starts,
 )
 from .set_combine import (
     combos_error,
@@ -211,21 +214,141 @@ def _build_residual_nfa(
         abort(String("RegexSet residual: ", e))
 
 
+@fieldwise_init
+struct _SpanCand(ImplicitlyCopyable, Movable):
+    """A `scan_spans` candidate. `bits` is the word offset of its start
+    bitmap in the scan's arena — bit `p - base` set for every start `p` of
+    a match ending at `end` — or -1 while nobody has had to ask for it."""
+
+    var start: Int
+    var end: Int
+    var bits: Int
+    var base: Int
+
+
 @always_inline
-def _span_worse(a: SetSpan, b: SetSpan) -> Bool:
-    """`scan_spans` queue order: worst candidate first, so the list pops
-    in (start asc, end desc) order — the first survivor at a start is the
-    longest one there."""
-    return a.start > b.start or (a.start == b.start and a.end < b.end)
+def _span_before(a_start: Int, a_end: Int, b_start: Int, b_end: Int) -> Bool:
+    """`scan_spans` candidate order: (start, end) ascending."""
+    return a_start < b_start or (a_start == b_start and a_end < b_end)
 
 
-def _requeue_span(mut queue: List[SetSpan], span: SetSpan):
-    """Insert `span` into a `_span_worse`-ordered queue."""
-    var k = len(queue)
-    queue.append(span)
-    while k > 0 and _span_worse(queue[k], queue[k - 1]):
-        queue.swap_elements(k, k - 1)
-        k -= 1
+def _cand_push(mut heap: List[_SpanCand], c: _SpanCand):
+    """Push onto a binary min-heap in `_span_before` order."""
+    var k = len(heap)
+    heap.append(c)
+    while k > 0:
+        var parent = (k - 1) >> 1
+        if not _span_before(
+            heap[k].start, heap[k].end, heap[parent].start, heap[parent].end
+        ):
+            break
+        heap.swap_elements(k, parent)
+        k = parent
+
+
+def _cand_pop(mut heap: List[_SpanCand]) -> _SpanCand:
+    """Pop the first candidate of a non-empty heap."""
+    var top = heap[0]
+    var last = heap.pop()
+    var n = len(heap)
+    if n > 0:
+        heap[0] = last
+        var k = 0
+        while True:
+            var child = 2 * k + 1
+            if child >= n:
+                break
+            if child + 1 < n and _span_before(
+                heap[child + 1].start,
+                heap[child + 1].end,
+                heap[child].start,
+                heap[child].end,
+            ):
+                child += 1
+            if not _span_before(
+                heap[child].start, heap[child].end, heap[k].start, heap[k].end
+            ):
+                break
+            heap.swap_elements(k, child)
+            k = child
+    return top
+
+
+def _first_start(bits: List[UInt64], c: _SpanCand, floor: Int) -> Int:
+    """The leftmost start `>= floor` in `c`'s bitmap, or -1."""
+    var bit = floor - c.base
+    var words = ((c.end - c.base) >> 6) + 1
+    var w = bit >> 6
+    if w >= words:
+        return -1
+    var word = bits[c.bits + w] & (~UInt64(0) << UInt64(bit & 63))
+    while word == 0:
+        w += 1
+        if w >= words:
+            return -1
+        word = bits[c.bits + w]
+    return c.base + (w << 6) + Int(count_trailing_zeros(word))
+
+
+@always_inline
+def _run_before(runs: List[SetSpan], cur: List[Int], a: Int, b: Int) -> Bool:
+    """Heap order of two runs: by their heads' (start, id)."""
+    var sa = runs[cur[a]].start
+    var sb = runs[cur[b]].start
+    return sa < sb or (sa == sb and a < b)
+
+
+def _run_sift(
+    runs: List[SetSpan], cur: List[Int], mut heap: List[Int], n: Int, at: Int
+):
+    """Sift `heap[at]` down within `heap[:n]`."""
+    var k = at
+    while True:
+        var child = 2 * k + 1
+        if child >= n:
+            return
+        if child + 1 < n and _run_before(
+            runs, cur, heap[child + 1], heap[child]
+        ):
+            child += 1
+        if not _run_before(runs, cur, heap[child], heap[k]):
+            return
+        heap.swap_elements(k, child)
+        k = child
+
+
+def _merge_span_runs(
+    var runs: List[SetSpan], run_end: List[Int]
+) -> List[SetSpan]:
+    """Merge per-id runs — run `k` is `runs[run_end[k - 1]:run_end[k]]`,
+    in ascending start order — into (start, id) order.
+
+    A heap of run heads rather than `sort`: on a sorted list with a few
+    elements out of place (one pattern matching once among thousands of
+    spans of another) the library sort measured quadratic."""
+    var cur = List[Int](capacity=len(run_end))
+    var heap = List[Int]()
+    var lo = 0
+    for k in range(len(run_end)):
+        cur.append(lo)
+        if run_end[k] > lo:
+            heap.append(k)
+        lo = run_end[k]
+    var n = len(heap)
+    if n <= 1:
+        return runs^
+    for k in range((n >> 1) - 1, -1, -1):
+        _run_sift(runs, cur, heap, n, k)
+    var out = List[SetSpan](capacity=len(runs))
+    while n > 0:
+        var r = heap[0]
+        out.append(runs[cur[r]])
+        cur[r] += 1
+        if cur[r] == run_end[r]:
+            n -= 1
+            heap[0] = heap[n]
+        _run_sift(runs, cur, heap, n, 0)
+    return out^
 
 
 struct RegexSet[
@@ -692,38 +815,122 @@ struct RegexSet[
         start lies inside the taken span may still close a match that
         starts at or after `floor`: `x\\d|\\d+` on "x12" is "x1" then "2",
         but the leftmost match ending at 3 is "12", which starts inside
-        "x1". Such a candidate is asked again with the floor (`_som_from`)
-        instead of being dropped, which is what this did before — it lost
-        the "2", and every empty match directly after a non-empty one.
-        Only candidates that overlap a taken span are re-asked, one bounded
-        reverse walk (or windowed Pike scan) each.
+        "x1". Such a candidate is not dropped — that lost the "2", and
+        every empty match directly after a non-empty one — but asked for
+        ALL its starts from the floor on (`_starts_into`: one reverse
+        walk, kept as a bitmap), and goes back into the queue at the
+        first of them. When a later span claims that start too, the next
+        one is read from the bitmap: an end is walked once however many
+        spans it overlaps. (Walking again per floor was quadratic:
+        `ab|b[^z]*z` over "ab ab ... abz" re-walked the whole input for
+        every "ab", 240 ms at 24 KB.)
         """
         var spans = self.scan_som(input)
-
-        @always_inline
-        def start_then_id(a: SetSpan, b: SetSpan) -> Bool:
-            return a.start < b.start or (a.start == b.start and a.id < b.id)
-
         var out = List[SetSpan]()
+        if len(spans) == 0:
+            return out^
+
+        # Candidates grouped by id (a counting sort: one pass over the
+        # stream, not one per pattern).
+        var first = List[Int](fill=0, length=Self.num_patterns + 1)
+        for s in spans:
+            if s.start >= 0:
+                first[s.id + 1] += 1
         for id in range(Self.num_patterns):
-            var mine = List[SetSpan]()
-            for s in spans:
-                if s.id == id and s.start >= 0:
-                    mine.append(s)
-            sort(mine, _span_worse)
+            first[id + 1] += first[id]
+        var grouped = List[SetSpan](
+            fill=SetSpan(0, 0, 0), length=first[Self.num_patterns]
+        )
+        for s in spans:
+            if s.start >= 0:
+                grouped[first[s.id]] = s
+                first[s.id] += 1
+        # `first[id]` is now the END of id's group.
+
+        # Candidates that are out of (start, end) order, as a heap; the
+        # start bitmaps; the Pike lane's reverse walker; the thread's
+        # stack range for the exact confirms. All empty until a candidate
+        # needs them.
+        var moved = List[_SpanCand]()
+        var bits = List[UInt64]()
+        var rev = PikeReverse()
+        var stack_lo = 0
+        var stack_hi = 0
+        var run_end = List[Int](capacity=Self.num_patterns)
+        var lo = 0
+        for id in range(Self.num_patterns):
+            var top = first[id]
+            moved.clear()
+            bits.clear()
+            # The stream is in end order, and an id's leftmost starts
+            # rise with its ends except where a later end reaches further
+            # back. Those few go to the heap; the rest is already the
+            # queue. (No `sort` here either: see `_merge_span_runs`.)
+            var w = lo
+            for i in range(lo, top):
+                var s = grouped[i]
+                if w > lo and _span_before(
+                    s.start, s.end, grouped[w - 1].start, grouped[w - 1].end
+                ):
+                    _cand_push(moved, _SpanCand(s.start, s.end, -1, 0))
+                else:
+                    grouped[w] = s
+                    w += 1
+            var next = lo
+            lo = top
             var floor = 0
-            while len(mine) > 0:
-                var c = mine.pop()
+            while True:
+                # The first of the next queued candidate and the best
+                # heap one.
+                var c: _SpanCand
+                if next < w:
+                    var m = grouped[next]
+                    if len(moved) > 0 and _span_before(
+                        moved[0].start, moved[0].end, m.start, m.end
+                    ):
+                        c = _cand_pop(moved)
+                    else:
+                        c = _SpanCand(m.start, m.end, -1, 0)
+                        next += 1
+                elif len(moved) > 0:
+                    c = _cand_pop(moved)
+                else:
+                    break
                 if c.start >= floor:
-                    out.append(c)
+                    # The LONGEST candidate at this start: the others
+                    # follow directly in both sources, and end inside the
+                    # span about to be taken.
+                    while next < w and grouped[next].start == c.start:
+                        if grouped[next].end > c.end:
+                            c.end = grouped[next].end
+                        next += 1
+                    while len(moved) > 0 and moved[0].start == c.start:
+                        var o = _cand_pop(moved)
+                        if o.end > c.end:
+                            c.end = o.end
+                    out.append(SetSpan(id, c.start, c.end))
                     if c.end > c.start:
                         floor = c.end
                         comptime if Self.allow_empty:
                             # An empty match directly after this span
                             # shares its end, and the stream carries one
                             # start per end — this span's.
-                            if self._som_from(input, id, floor, floor) >= 0:
-                                _requeue_span(mine, SetSpan(id, floor, floor))
+                            var probe = _SpanCand(-1, floor, len(bits), floor)
+                            bits.append(0)
+                            self._starts_into(
+                                input, id, floor, floor, bits, probe.bits, rev
+                            )
+                            var at = _first_start(bits, probe, floor)
+                            _ = bits.pop()
+                            if at >= 0 and (
+                                self._gate_start(
+                                    input, id, at, floor, stack_lo, stack_hi
+                                )
+                                >= 0
+                            ):
+                                _cand_push(
+                                    moved, _SpanCand(floor, floor, -1, 0)
+                                )
                     else:
                         # An empty match must still advance, or iteration
                         # stalls.
@@ -734,48 +941,93 @@ struct RegexSet[
                 # past it — or AT it, for an empty match.
                 if c.end < floor or (c.end == floor and not Self.allow_empty):
                     continue
-                var start = self._som_from(input, id, c.end, floor)
+                if c.bits < 0:
+                    c.bits = len(bits)
+                    c.base = floor
+                    bits.resize(len(bits) + ((c.end - floor) >> 6) + 1, 0)
+                    self._starts_into(
+                        input, id, c.end, floor, bits, c.bits, rev
+                    )
+                var start = _first_start(bits, c, floor)
+                if start < 0:
+                    continue
+                start = self._gate_start(
+                    input, id, start, c.end, stack_lo, stack_hi
+                )
                 if start < 0:
                     continue
                 # Back into the queue at its new place. Its start is now
-                # >= floor, so it is not asked again before the next span
-                # is taken, and every span taken moves the floor right.
-                _requeue_span(mine, SetSpan(id, start, c.end))
+                # >= floor, so it is not asked again before a span that
+                # claims that start is taken, and each question reads the
+                # bitmap past the one before.
+                c.start = start
+                _cand_push(moved, c)
+            run_end.append(len(out))
         # (start, id) order across ids. Total: one id's spans have
         # strictly increasing starts.
-        sort(out, start_then_id)
-        return out^
+        comptime if Self.num_patterns == 1:
+            return out^
+        else:
+            return _merge_span_runs(out^, run_end)
 
-    def _som_from[
+    def _starts_into[
         origin: Origin, //
-    ](self, input: Span[Byte, origin], id: Int, end: Int, floor: Int) -> Int:
-        """The leftmost start `>= floor` of a match of `id` ending at
-        `end`, or -1: the start `scan_som` reports for `(id, end)` when the
-        bytes before `floor` are not available to start in. Goes through
-        the same exact confirm and `min_length` gate as the stream."""
-        var start = -1
+    ](
+        self,
+        input: Span[Byte, origin],
+        id: Int,
+        end: Int,
+        floor: Int,
+        mut bits: List[UInt64],
+        off: Int,
+        mut rev: PikeReverse,
+    ):
+        """Set bit `p - floor` of the zeroed words at `bits[off...]`
+        (`((end - floor) >> 6) + 1` of them) for every start `p >= floor`
+        of a match of `id` ending at `end` — of the SUPERSET for a widened
+        id, so `_gate_start` still has to pass the one that is used.
+        One walk leftward from `end`, stopped at `floor`: the reverse DFA
+        (`reverse_starts`), or the union NFA simulated backwards (`rev`)
+        for sets without one."""
         comptime if Self._use_rdfa:
-            var starts = List[Int](fill=-1, length=Self.num_patterns)
-            reverse_som[
+            reverse_starts[
                 d=Self._rdfa_v,
                 table=Self._RD_TABLE,
                 pool=Self._RD_POOL,
                 slices=Self._RD_SLICES,
-                bounded=True,
-            ](input, end, Self.num_patterns, starts, floor)
-            start = starts[id]
+            ](input, id, end, floor, bits, off)
         else:
-            for sp in set_pike_som_scan(self._nfa, input, floor, end):
-                if sp.id == id and sp.end == end:
-                    start = sp.start
-        if start < 0:
-            return -1
+            rev.starts(self._nfa, input, id, end, floor, bits, off)
+
+    def _gate_start[
+        origin: Origin, //
+    ](
+        self,
+        input: Span[Byte, origin],
+        id: Int,
+        var start: Int,
+        end: Int,
+        mut stack_lo: Int,
+        mut stack_hi: Int,
+    ) -> Int:
+        """The start `scan_som` would report for `(id, end)` given the
+        candidate start `start`: through the same exact confirm and
+        `min_length` gate as the stream. -1 when the candidate does not
+        survive. `stack_lo` / `stack_hi` cache the thread's stack range
+        across calls, as in `_confirm`."""
         comptime if Self._needs_confirm:
             comptime for k in range(len(Self._confirm_ids)):
                 comptime cid = Self._confirm_ids[k]
                 comptime cpat = Self.patterns[cid]
                 if id == cid:
-                    start = confirm_span[pattern=cpat](input, start, end)
+                    comptime if confirm_guarded[cpat]():
+                        if stack_hi == 0:
+                            var bounds = sbt_stack_bounds()
+                            stack_lo = bounds.low
+                            stack_hi = bounds.high
+                    start = confirm_span[pattern=cpat](
+                        input, start, end, stack_lo, stack_hi
+                    )
             if start < 0:
                 return -1
         comptime if Self._sem_needs_som:

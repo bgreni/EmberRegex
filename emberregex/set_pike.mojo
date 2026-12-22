@@ -518,3 +518,157 @@ def set_pike_som_scan[
     the leftmost ones that are `>= lo`.
     """
     return _pike_scan[som=True](nfa, input, lo, hi)
+
+
+struct PikeReverse(Movable):
+    """Leftward simulation of the union NFA from one pattern's MATCH
+    state: `starts` answers "where can a match of `id` ending at `end`
+    begin?" for sets the reverse DFA cannot serve (word boundaries, cap
+    blowups).
+
+    The mirror of `_pike_scan` with no starts to carry: the state set at
+    position `p` holds every state from which MATCH is reachable over
+    `input[p:end]`, so `p` is a start exactly when the pattern's fragment
+    entry is in it. Anchors — word boundaries included — resolve exactly
+    against `(input, p)`, as in the forward closure. `scan_spans` builds
+    one per call, on its first question; the predecessor lists and the
+    working buffers are then shared by every walk of that call.
+    """
+
+    var ready: Bool
+    var pred_off: List[Int]
+    var pred: List[Int]
+    var match_of: List[Int]
+    var gen: List[Int]
+    var gen_val: Int
+    var cur: List[Int]
+    var work: List[Int]
+
+    def __init__(out self):
+        self.ready = False
+        self.pred_off = List[Int]()
+        self.pred = List[Int]()
+        self.match_of = List[Int]()
+        self.gen = List[Int]()
+        self.gen_val = 0
+        self.cur = List[Int]()
+        self.work = List[Int]()
+
+    def _prepare(mut self, nfa: NFA):
+        """Predecessors of every state (flat: counted, then filled) and
+        the MATCH state of every id. LOOKAHEAD/LOOKBEHIND/BACKREF never
+        reach a union NFA (set_prefilter.mojo widens them away)."""
+        var n = len(nfa.states)
+        self.match_of = List[Int](fill=-1, length=len(nfa.pattern_starts))
+        self.pred_off = List[Int](fill=0, length=n + 1)
+        for s in range(n):
+            ref st = nfa.states.unsafe_get(s)
+            if st.kind == NFAStateKind.match:
+                if st.report_id >= 0 and st.report_id < len(self.match_of):
+                    self.match_of[st.report_id] = s
+                continue
+            if st.out1 >= 0 and st.out1 < n:
+                self.pred_off[st.out1 + 1] += 1
+            if st.kind == NFAStateKind.split and st.out2 >= 0 and st.out2 < n:
+                self.pred_off[st.out2 + 1] += 1
+        for t in range(n):
+            self.pred_off[t + 1] += self.pred_off[t]
+        self.pred = List[Int](fill=0, length=self.pred_off[n])
+        # `gen` is the fill cursor here, and zeroed again below.
+        self.gen = List[Int](fill=0, length=n)
+        for s in range(n):
+            ref st = nfa.states.unsafe_get(s)
+            if st.kind == NFAStateKind.match:
+                continue
+            if st.out1 >= 0 and st.out1 < n:
+                self.pred[self.pred_off[st.out1] + self.gen[st.out1]] = s
+                self.gen[st.out1] += 1
+            if st.kind == NFAStateKind.split and st.out2 >= 0 and st.out2 < n:
+                self.pred[self.pred_off[st.out2] + self.gen[st.out2]] = s
+                self.gen[st.out2] += 1
+        for t in range(n):
+            self.gen[t] = 0
+        self.gen_val = 0
+        self.ready = True
+
+    def starts[
+        origin: Origin, //
+    ](
+        mut self,
+        nfa: NFA,
+        input: Span[Byte, origin],
+        id: Int,
+        end: Int,
+        floor: Int,
+        mut bits: List[UInt64],
+        off: Int,
+    ):
+        """`reverse_starts`' contract (set_reverse.mojo): set bit
+        `p - floor` of the words at `bits[off...]` for every start
+        `p >= floor` of a match of `id` ending at `end`."""
+        if not self.ready:
+            self._prepare(nfa)
+        if id >= len(self.match_of) or self.match_of[id] < 0:
+            return
+        var entry = nfa.pattern_starts[id]
+        var input_len = len(input)
+        self.work.clear()
+        self.work.append(self.match_of[id])
+        var pos = end
+        while True:
+            # Reverse epsilon closure at `pos`.
+            self.gen_val += 1
+            self.cur.clear()
+            while len(self.work) > 0:
+                var s = self.work.pop()
+                if self.gen.unsafe_get(s) == self.gen_val:
+                    continue
+                self.gen.unsafe_set(s, self.gen_val)
+                self.cur.append(s)
+                if s == entry:
+                    var bit = pos - floor
+                    bits[off + (bit >> 6)] |= UInt64(1) << UInt64(bit & 63)
+                for k in range(
+                    self.pred_off.unsafe_get(s), self.pred_off.unsafe_get(s + 1)
+                ):
+                    var q = self.pred.unsafe_get(k)
+                    ref qs = nfa.states.unsafe_get(q)
+                    match qs.kind:
+                        case .split | .save:
+                            self.work.append(q)
+                        case .anchor:
+                            if _bt_check_anchor(
+                                qs.anchor_type, input, input_len, pos
+                            ):
+                                self.work.append(q)
+                        case _:
+                            pass
+            if pos <= floor:
+                return
+            # One byte to the left: the consuming predecessors that take
+            # `input[pos - 1]`.
+            var ch = UInt32(input.unsafe_get(pos - 1))
+            for i in range(len(self.cur)):
+                var t = self.cur.unsafe_get(i)
+                for k in range(
+                    self.pred_off.unsafe_get(t), self.pred_off.unsafe_get(t + 1)
+                ):
+                    var q = self.pred.unsafe_get(k)
+                    ref qs = nfa.states.unsafe_get(q)
+                    var ok: Bool
+                    match qs.kind:
+                        case .char:
+                            ok = ch == qs.char_value
+                        case .any:
+                            ok = ch != UInt32(CHAR_NEWLINE)
+                        case .charset:
+                            ok = nfa.charsets.unsafe_get(
+                                qs.charset_index
+                            ).contains(ch)
+                        case _:
+                            ok = False
+                    if ok:
+                        self.work.append(q)
+            if len(self.work) == 0:
+                return
+            pos -= 1
