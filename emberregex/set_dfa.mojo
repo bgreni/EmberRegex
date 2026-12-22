@@ -31,6 +31,7 @@ already disqualify via can_use_dfa), stay on the fallback ladder
 from std.bit import count_trailing_zeros
 from std.builtin.globals import global_constant
 from std.collections import Array
+from std.math import max
 from std.sys import simd_width_of
 
 from .ast import AnchorKind
@@ -657,8 +658,9 @@ def build_multi_dfa(nfa: NFA, enabled: Bool) -> MultiDFA:
     var gen = 0
     var cur = 0
     var work = 0
+    var budget = SET_DFA_WORK_BUDGET * max(1, len(nfa.pattern_starts) // 16)
     while cur < len(sets_bits):
-        if len(sets_bits) > MDFA_STATE_CAP or work > SET_DFA_WORK_BUDGET:
+        if len(sets_bits) > MDFA_STATE_CAP or work > budget:
             return result^  # state blowup: fall down the ladder
 
         var cur_bits = (

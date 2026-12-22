@@ -45,6 +45,7 @@ length, which is why SOM is a separate entry point rather than something
 from std.bit import count_trailing_zeros, pop_count
 from std.builtin.globals import global_constant
 from std.collections import Array
+from std.math import max
 
 from .ast import AnchorKind
 from .constants import CHAR_NEWLINE
@@ -735,8 +736,9 @@ def build_reverse_dfa(nfa: NFA, enabled: Bool) -> ReverseDFA:
     # Members stepped over plus members of the closures built: see
     # SET_DFA_WORK_BUDGET.
     var work = 0
+    var budget = SET_DFA_WORK_BUDGET * max(1, len(nfa.pattern_starts) // 16)
     while cur < len(sets_bits):
-        if len(sets_bits) > RDFA_STATE_CAP or work > SET_DFA_WORK_BUDGET:
+        if len(sets_bits) > RDFA_STATE_CAP or work > budget:
             return result^
         # Union of predecessors of every member that may be stepped past.
         var cur_bits = sets_bits.unsafe_ptr()[unsafe_offset=cur]
@@ -1067,9 +1069,11 @@ def reverse_som[
     num_patterns: Int,
     mut starts: List[Int],
     floor: Int = 0,
-):
+) -> Int:
     """Fill `starts[id]` with the leftmost start of a match of `id` ending
     at `end`, or leave it -1 when no match of `id` ends there.
+
+    Returns where the walk stopped, so a caller can bound the bytes read.
 
     `starts` must be `num_patterns` long; the caller resets it per end.
 
@@ -1105,7 +1109,7 @@ def reverse_som[
                 pos,
                 starts,
             )
-            return
+            return pos
         if input.unsafe_get(pos - 1) == CHAR_NEWLINE:
             _record[pool=pool](
                 Int(sl.unsafe_get(base + 4)),
@@ -1115,12 +1119,12 @@ def reverse_som[
             )
         comptime if bounded:
             if pos <= floor:
-                return
+                return pos
         var nxt = Int(
             tbl[unsafe_offset=cur * 256 + Int(input.unsafe_get(pos - 1))]
         )
         if nxt < 0:
-            return
+            return pos
         cur = nxt
         pos -= 1
 

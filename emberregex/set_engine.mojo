@@ -568,6 +568,12 @@ def _window(length: Int, pos: Int, endpos: Int) -> Tuple[Int, Int]:
     return (min(max(pos, 0), length), min(max(endpos, 0), length))
 
 
+comptime WINDOW_WALK_BUDGET = 16
+"""Bytes of reverse walk per input byte that `scan` from an offset spends
+on an anchored set before the Pike VM takes over, which reads each byte
+once at about that price."""
+
+
 struct RegexSet[
     patterns: List[String],
     allow_empty: Bool = False,
@@ -970,7 +976,7 @@ struct RegexSet[
             # One walk serves every id reporting at this end.
             for k in range(Self.num_patterns):
                 starts[k] = -1
-            reverse_som[
+            _ = reverse_som[
                 d=Self._rdfa_v,
                 table=Self._RD_TABLE,
                 pool=Self._RD_POOL,
@@ -1546,6 +1552,8 @@ struct RegexSet[
             var reports = self._scan_raw_from[ranged=ranged](input, lo)
             var starts = List[Int](fill=-1, length=Self.num_patterns)
             var walked = -1
+            comptime plain = not Self._needs_confirm and not Self._sem_needs_som
+            var left = WINDOW_WALK_BUDGET * (len(input) - lo + 1)
             for m in reports:
                 if not want.open(m.id, m.end):
                     continue
@@ -1554,13 +1562,19 @@ struct RegexSet[
                     walked = m.end
                     for k in range(Self.num_patterns):
                         starts[k] = -1
-                    reverse_som[
+                    left -= m.end - reverse_som[
                         d=Self._rdfa_v,
                         table=Self._RD_TABLE,
                         pool=Self._RD_POOL,
                         slices=Self._RD_SLICES,
                         bounded=ranged,
                     ](input, m.end, Self.num_patterns, starts, lo)
+                    comptime if plain:
+                        if left < 0:
+                            var rest = set_pike_scan_until(
+                                self._nfa, input, want, lo
+                            )
+                            return want.left <= 0 or want.enough(rest)
                 var start = starts[m.id]
                 if start >= lo:
                     start = self._gate_start(
@@ -1650,10 +1664,42 @@ struct RegexSet[
         var reports = self._scan_raw_from[ranged=ranged](input, lo)
         comptime if ranged and Self._left_ctx != 0:
             comptime if Self._use_rdfa:
-                if lo > 0:
-                    return _ends_of(
-                        self._with_starts[ranged=True](input, lo, reports)
-                    )
+                if lo > 0 and not self._starts_fresh(input, lo):
+                    return self._drop_before(input, lo, reports^)
+        return reports^
+
+    def _drop_before[
+        origin: Origin, //
+    ](
+        self, input: Span[Byte, origin], lo: Int, var reports: List[SetMatch]
+    ) -> List[SetMatch]:
+        """The reports a match starting at or after `lo` has, by the reverse
+        DFA — on the Pike VM from `lo` once the walks have read
+        `WINDOW_WALK_BUDGET` bytes per input byte: a walk per end is
+        quadratic where many ends reach far back."""
+        var left = WINDOW_WALK_BUDGET * (len(input) - lo + 1)
+        var starts = List[Int](fill=-1, length=Self.num_patterns)
+        var w = 0
+        var i = 0
+        while i < len(reports):
+            var end = reports[i].end
+            for k in range(Self.num_patterns):
+                starts[k] = -1
+            left -= end - reverse_som[
+                d=Self._rdfa_v,
+                table=Self._RD_TABLE,
+                pool=Self._RD_POOL,
+                slices=Self._RD_SLICES,
+                bounded=True,
+            ](input, end, Self.num_patterns, starts, lo)
+            if left < 0:
+                return set_pike_scan(self._nfa, input, lo)
+            while i < len(reports) and reports[i].end == end:
+                if starts[reports[i].id] >= lo:
+                    reports[w] = reports[i]
+                    w += 1
+                i += 1
+        reports.shrink(w)
         return reports^
 
     def _scan_raw_from[
