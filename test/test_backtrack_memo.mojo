@@ -310,6 +310,27 @@ def test_memo_concedes_when_it_cannot_collapse_the_search() raises:
             assert_equal(got.group_str(text, 1), want.group_str(text, 1))
 
 
+def test_giving_up_half_way_keeps_the_matches_so_far() raises:
+    # The list verbs hand the REST of the input to the Pike VM: "aab" is
+    # the backtracker's match, the run of 600 is where it gives up, and
+    # everything after comes from the VM. The lookahead keeps the pattern
+    # off the DFA lanes, whose search verbs never use this fallback.
+    comptime P = "(a+)+(?=b)b"
+    assert_false(Regex[P]._use_lf_lane)
+    var text = "aab-" + String("a") * 600 + "-ab-aaab"
+    assert_true(_sbt_concedes[P](String("a") * 600))
+    var re = Regex[P]()
+    var got = re.finditer(text)
+    var want = re._pike_finditer(text)
+    assert_equal(len(got), 3)
+    assert_equal(len(want), 3)
+    for i in range(3):
+        assert_equal(got[i].span(), want[i].span())
+        assert_equal(got[i].group_span(1), want[i].group_span(1))
+    assert_equal(got[1].span(), (605, 607))
+    assert_equal(re.replace(text, "<\\1>"), re._pike_replace(text, "<\\1>"))
+
+
 def test_memo_still_collapses_the_shape_it_is_for() raises:
     # The other side of the same boundary: `(a|aa)+b` has no simple loop
     # inside its cycle, so one visit per (SPLIT, position) is all it needs

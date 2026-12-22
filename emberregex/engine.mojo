@@ -3498,61 +3498,11 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 matched=True, start=rng[0], end=rng[1], slots=slots^
             )
         elif Self._strategy.use_teddy or Self._use_lazy_dfa:
-            var input_len = len(input)
             try:
-                # BOL anchor: matches can only start at position 0, so one
-                # anchored attempt replaces the whole scan (mirrors the
-                # backtracker lane and the findall() DFA lane).
-                comptime if Self._strategy.start_anchor == AnchorKind.bol:
-                    if start_pos > 0:
-                        return MatchResult[Self._num_slots].no_match()
-                    var match_end = self._dfa_match_at(input, 0)
-                    if match_end >= 0:
-                        return Self._span_result(
-                            0, self._lf_end_at(input, 0, match_end)
-                        )
+                var rng = self._dfa_next(input, start_pos)
+                if rng[0] < 0:
                     return MatchResult[Self._num_slots].no_match()
-
-                # BOL_MULTILINE: matches start only at position 0 or right
-                # after a newline — attempt those and SIMD-skip between them.
-                elif Self._strategy.start_anchor == AnchorKind.bol_multiline:
-                    var pos = start_pos
-                    while pos <= input_len:
-                        var match_end = self._dfa_match_at(input, pos)
-                        if match_end >= 0:
-                            return Self._span_result(
-                                pos,
-                                self._lf_end_at(input, pos, match_end),
-                            )
-                        var nl = simd_find_byte(input, CHAR_NEWLINE, pos)
-                        if nl < 0:
-                            break
-                        pos = nl + 1
-                    return MatchResult[Self._num_slots].no_match()
-
-                else:
-                    var pos = start_pos
-                    while pos <= input_len:
-                        comptime if Self._use_scan_filter:
-                            pos = self._scan_candidate(input, input_len, pos)
-                            if pos < 0:
-                                return MatchResult[Self._num_slots].no_match()
-                            var match_end = self._dfa_match_at(input, pos)
-                            if match_end >= 0:
-                                return Self._span_result(
-                                    pos,
-                                    self._lf_end_at(input, pos, match_end),
-                                )
-                            pos = _scan_bump[Self._is_unicode](input, pos)
-                        else:
-                            var range = self._dfa_search_forward(input, pos)
-                            if range[0] >= 0:
-                                return Self._span_result(
-                                    range[0],
-                                    self._lf_end_at(input, range[0], range[1]),
-                                )
-                            return MatchResult[Self._num_slots].no_match()
-                    return MatchResult[Self._num_slots].no_match()
+                return Self._span_result(rng[0], rng[1])
             except EngineGaveUp:
                 # See match(): only the lazy DFA can raise here.
                 comptime if Self._use_lazy_dfa:
@@ -3580,39 +3530,27 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     ](
         mut self, input: Span[Byte, origin], start_pos: Int
     ) raises EngineGaveUp -> MatchResult[Self._num_slots]:
-        var input_len = len(input)
-
-        # BOL anchor: only try position 0
-        comptime if Self._strategy.start_anchor == AnchorKind.bol:
-            if start_pos > 0:
-                return MatchResult[Self._num_slots].no_match()
-            # One attempt, so the buffer lives in this branch alone; the
-            # other two branches own theirs.
+        """search() on the backtracker lane."""
+        comptime if Self._strategy.start_anchor.is_bol_kind():
             var sbt_memo = List[UInt64]()
             var slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
-            var end = self._bt(input, 0, slots, sbt_memo)
-            if end >= 0:
-                return MatchResult[Self._num_slots](
-                    matched=True,
-                    start=0,
-                    end=end,
-                    slots=slots^,
-                )
-            return MatchResult[Self._num_slots].no_match()
-
+            var rng = self._bt_next_bol[filtered=True](
+                input, start_pos, slots, sbt_memo
+            )
+            return MatchResult[Self._num_slots](
+                matched=rng[0] >= 0, start=rng[0], end=rng[1], slots=slots^
+            )
         else:
-            comptime if Self._strategy.start_anchor == AnchorKind.bol_multiline:
-                return self._search_bol_multiline(input, input_len, start_pos)
-            else:
-                return self._search_general(input, input_len, start_pos)
+            return self._search_general(input, len(input), start_pos)
 
     def _search_general[
         origin: Origin, //
     ](
         mut self, input: Span[Byte, origin], input_len: Int, start_pos: Int
     ) raises EngineGaveUp -> MatchResult[Self._num_slots]:
-        """General search, accelerated by SIMD prefix scan or first-byte bitmap.
-        """
+        """search() on the backtracker for a pattern that may start
+        anywhere: the SIMD prefix scan or first-byte class proposes, the
+        backtracker decides."""
         # One (state, pos) memo for this whole walk — see _sbt_run.
         var sbt_memo = List[UInt64]()
         var pos = start_pos
@@ -3624,64 +3562,78 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             var end = self._bt(input, pos, slots, sbt_memo)
             if end >= 0:
                 return MatchResult[Self._num_slots](
-                    matched=True,
-                    start=pos,
-                    end=end,
-                    slots=slots^,
+                    matched=True, start=pos, end=end, slots=slots^
                 )
             pos = self._bt_fail_next(input, pos)
         return MatchResult[Self._num_slots].no_match()
 
-    def _search_bol_multiline[
-        origin: Origin, //
+    @always_inline
+    def _bt_next_bol[
+        origin: Origin, //, filtered: Bool
     ](
-        mut self, input: Span[Byte, origin], input_len: Int, start_pos: Int
-    ) raises EngineGaveUp -> MatchResult[Self._num_slots]:
-        """Search skipping to valid BOL_MULTILINE positions.
+        mut self,
+        input: Span[Byte, origin],
+        start_pos: Int,
+        mut slots: Array[Int, Self._num_slots],
+        mut sbt_memo: List[UInt64],
+    ) raises EngineGaveUp -> Tuple[Int, Int]:
+        """The leftmost-first match starting at or after `start_pos` of a
+        `^` or `(?m)^` pattern on the backtracker lane, as (start, end)
+        with its `slots`, or
+        (-1, -1) with every slot -1. `slots` are all -1 on entry, and a
+        failed attempt leaves them so. `sbt_memo` belongs to one input:
+        the caller keeps it for the whole walk (see _sbt_run).
 
-        When `post_leading_anchor_start` is set, the loop verifies the
-        BOL_MULTILINE condition externally and enters the backtracker at the
-        post-anchor state, eliminating one NFA state transition per attempt.
-        """
-        # One (state, pos) memo for this whole walk — see _sbt_run.
-        var sbt_memo = List[UInt64]()
-        # Selecting the entry state must happen at compile time so the
-        # backtracker is specialized to it.
-        comptime entry_state = Self._strategy.post_leading_anchor_start if Self._strategy.post_leading_anchor_start >= 0 else Self._start
-        comptime skip_anchor = Self._strategy.post_leading_anchor_start >= 0
-        var pos = start_pos
-        while pos <= input_len:
-            comptime if Self._use_scan_filter:
-                pos = self._scan_candidate(input, input_len, pos)
-                if pos < 0:
-                    return MatchResult[Self._num_slots].no_match()
-            comptime if skip_anchor:
-                # Verify BOL_MULTILINE here so the engine can skip the leading
-                # ANCHOR state. pos==0 always satisfies it; otherwise the
-                # preceding byte must be a newline.
-                if pos != 0 and input.unsafe_get(pos - 1) != CHAR_NEWLINE:
-                    var nl = simd_find_byte(input, CHAR_NEWLINE, pos)
-                    if nl < 0:
-                        break
-                    pos = nl + 1
-                    continue
-            var slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
-            var end = self._bt[state_idx=entry_state](
-                input, pos, slots, sbt_memo
-            )
-            if end >= 0:
-                return MatchResult[Self._num_slots](
-                    matched=True,
-                    start=pos,
-                    end=end,
-                    slots=slots^,
+        `filtered` puts the literal scan in front of each line start: one
+        jump over the lines without the literal, but a second scan per
+        line where every line has it (1.8x on such a findall that finds
+        nothing). search() asks for it, the list verbs do not."""
+        var input_len = len(input)
+
+        # BOL anchor: only try position 0
+        comptime if Self._strategy.start_anchor == AnchorKind.bol:
+            if start_pos > 0:
+                return (-1, -1)
+            var end = self._bt(input, 0, slots, sbt_memo)
+            return (min(end, 0), end)
+
+        # BOL_MULTILINE: skip to line starts. When
+        # `post_leading_anchor_start` is set, the loop verifies the
+        # BOL_MULTILINE condition externally and enters the backtracker at
+        # the post-anchor state, eliminating one NFA state transition per
+        # attempt.
+        else:
+            # Selecting the entry state must happen at compile time so the
+            # backtracker is specialized to it.
+            comptime entry_state = Self._strategy.post_leading_anchor_start if Self._strategy.post_leading_anchor_start >= 0 else Self._start
+            comptime skip_anchor = Self._strategy.post_leading_anchor_start >= 0
+            var pos = start_pos
+            while pos <= input_len:
+                comptime if filtered and Self._use_scan_filter:
+                    pos = self._scan_candidate(input, input_len, pos)
+                    if pos < 0:
+                        return (-1, -1)
+                comptime if skip_anchor:
+                    # Verify BOL_MULTILINE here so the engine can skip the
+                    # leading ANCHOR state. pos==0 always satisfies it;
+                    # otherwise the preceding byte must be a newline.
+                    if pos != 0 and input.unsafe_get(pos - 1) != CHAR_NEWLINE:
+                        var nl = simd_find_byte(input, CHAR_NEWLINE, pos)
+                        if nl < 0:
+                            break
+                        pos = nl + 1
+                        continue
+                var end = self._bt[state_idx=entry_state](
+                    input, pos, slots, sbt_memo
                 )
-            # Skip to next BOL position using SIMD scan for \n
-            var nl = simd_find_byte(input, CHAR_NEWLINE, pos)
-            if nl < 0:
-                break
-            pos = nl + 1
-        return MatchResult[Self._num_slots].no_match()
+                if end >= 0:
+                    return (pos, end)
+                # Skip to next BOL position using SIMD scan for \n
+                var nl = simd_find_byte(input, CHAR_NEWLINE, pos)
+                if nl < 0:
+                    break
+                pos = nl + 1
+            return (-1, -1)
 
     @always_inline
     @staticmethod
@@ -3694,12 +3646,184 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             slots=Array[Int, Self._num_slots](fill=-1),
         )
 
+    # --- The iteration every verb but match() and search() runs ----------
+
+    @always_inline
+    def _dfa_next[
+        origin: Origin, //
+    ](
+        mut self, input: Span[Byte, origin], start_pos: Int
+    ) raises EngineGaveUp -> Tuple[Int, Int]:
+        """The leftmost-first match starting at or after `start_pos` on the
+        Teddy / LazyDFA lane, as (start, end), or (-1, -1)."""
+        var input_len = len(input)
+        # BOL anchor: matches can only start at position 0, so one
+        # anchored attempt replaces the whole scan.
+        comptime if Self._strategy.start_anchor == AnchorKind.bol:
+            if start_pos > 0:
+                return (-1, -1)
+            var match_end = self._dfa_match_at(input, 0)
+            if match_end >= 0:
+                return (0, self._lf_end_at(input, 0, match_end))
+            return (-1, -1)
+
+        # BOL_MULTILINE: matches start only at position 0 or right after a
+        # newline — attempt those and SIMD-skip between them.
+        elif Self._strategy.start_anchor == AnchorKind.bol_multiline:
+            var pos = start_pos
+            while pos <= input_len:
+                var match_end = self._dfa_match_at(input, pos)
+                if match_end >= 0:
+                    return (pos, self._lf_end_at(input, pos, match_end))
+                var nl = simd_find_byte(input, CHAR_NEWLINE, pos)
+                if nl < 0:
+                    break
+                pos = nl + 1
+            return (-1, -1)
+
+        # `else`, not the literal complement: the compiler does not treat
+        # `elif x != A and x != B` as exhaustive, and a chain that can fall
+        # through elaborates the code after it.
+        else:
+            comptime if Self._use_scan_filter:
+                var pos = start_pos
+                while pos <= input_len:
+                    pos = self._scan_candidate(input, input_len, pos)
+                    if pos < 0:
+                        break
+                    var match_end = self._dfa_match_at(input, pos)
+                    if match_end >= 0:
+                        return (pos, self._lf_end_at(input, pos, match_end))
+                    pos = _scan_bump[Self._is_unicode](input, pos)
+                return (-1, -1)
+            else:
+                var rng = self._dfa_search_forward(input, start_pos)
+                if rng[0] < 0:
+                    return (-1, -1)
+                return (rng[0], self._lf_end_at(input, rng[0], rng[1]))
+
+    @always_inline
+    def _each_match[
+        origin: Origin,
+        //,
+        F: def(Int, Int, var Array[Int, Self._num_slots]) -> Bool,
+    ](mut self, input: Span[Byte, origin], start: Int, fill: Bool, f: F,):
+        """Calls `f(start, end, slots)` for every non-overlapping match
+        that starts at or after `start`, left to right, until there is
+        none or `f` returns False. The one copy of the lanes' iteration
+        loops: finditer, spans, findall, replace and split differ only in
+        `f`. Always inlined, `f` with it, so each verb compiles to the
+        loop it would have written by hand.
+
+        `slots` are the capture slots, -1 where a group did not
+        participate — and everywhere when `fill` is False, which spares
+        the leftmost-first lane its span confirm.
+
+        `pos` is the whole state between two matches: where the next one
+        may start. After an empty match it is one position on (one
+        character in UTF-8 mode), and the byte in between belongs to the
+        text between the matches. So an engine that gives up half-way
+        hands over to the Pike VM at `pos`, with everything `f` has seen
+        so far still standing."""
+        var input_len = len(input)
+        if start > input_len or self._required_byte_absent(input, start):
+            return
+        var pos = start
+        comptime if Self._strategy.use_simd_literal:
+            var lit = self._simd_lit
+            while True:
+                pos = self._lit_find(input, lit, pos)
+                if pos < 0:
+                    return
+                var at = pos
+                pos += Self._strategy.prefix_len
+                if not f(at, pos, Array[Int, Self._num_slots](fill=-1)):
+                    return
+        elif Self._use_lf_lane:
+            # Per-walk state in this frame, see `_LFWalk`.
+            var pike = _SpanPike[Self._num_slots, Self._span_lane]()
+            var walk = _LFWalk(Pointer(to=pike))
+            while pos <= input_len:
+                var slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
+                var rng = self._lf_next_match(
+                    input, pos, walk, slots, fill=fill
+                )
+                if rng[0] < 0:
+                    return
+                if not f(rng[0], rng[1], slots^):
+                    return
+                if rng[1] > rng[0]:
+                    pos = rng[1]
+                else:
+                    pos = _scan_bump[Self._is_unicode](input, rng[0])
+        elif Self._strategy.use_teddy or Self._use_lazy_dfa:
+            try:
+                while pos <= input_len:
+                    var rng = self._dfa_next(input, pos)
+                    if rng[0] < 0:
+                        return
+                    if not f(
+                        rng[0], rng[1], Array[Int, Self._num_slots](fill=-1)
+                    ):
+                        return
+                    if rng[1] > rng[0]:
+                        pos = rng[1]
+                    else:
+                        pos = _scan_bump[Self._is_unicode](input, rng[0])
+            except EngineGaveUp:
+                # See match(): only the lazy DFA can raise here.
+                comptime if Self._use_lazy_dfa:
+                    self._pike_each(input, pos, f)
+                else:
+                    assert False, "eager DFA walker raised"
+        else:
+            # `else`, not a trailing fallthrough (see match()).
+            #
+            # One (state, pos) memo for this whole walk — see _sbt_run.
+            var sbt_memo = List[UInt64]()
+            try:
+                while pos <= input_len:
+                    var slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
+                    var end: Int
+                    comptime if Self._strategy.start_anchor.is_bol_kind():
+                        var rng = self._bt_next_bol[filtered=False](
+                            input, pos, slots, sbt_memo
+                        )
+                        if rng[0] < 0:
+                            return
+                        pos = rng[0]
+                        end = rng[1]
+                    else:
+                        # `_search_general`'s loop, folded into this one:
+                        # as a step returning a tuple it cost 5-10% on
+                        # short inputs.
+                        pos = self._bt_candidate(input, input_len, pos)
+                        if pos < 0:
+                            return
+                        end = self._bt(input, pos, slots, sbt_memo)
+                        if end < 0:
+                            pos = self._bt_fail_next(input, pos)
+                            continue
+                    if not f(pos, end, slots^):
+                        return
+                    if end > pos:
+                        pos = end
+                    else:
+                        pos = _scan_bump[Self._is_unicode](input, pos)
+            except EngineGaveUp:
+                # See match(): dead for a backreference pattern, gated so
+                # the Pike VM is not elaborated into its binary.
+                comptime if Self._has_backref:
+                    assert False, "backref lane raised"
+                else:
+                    self._pike_each(input, pos, f)
+
     def finditer(mut self, input: String) -> List[MatchResult[Self._num_slots]]:
         """All non-overlapping matches as MatchResults (spans plus capture
         slots), eagerly collected.
 
         No per-match String allocation: slice lazily via span() /
-        group_str(). findall() is a wrapper over this."""
+        group_str()."""
         return self._finditer_in(input.as_bytes())
 
     def finditer[
@@ -3716,142 +3840,21 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     ](mut self, input: Span[Byte, origin]) -> List[
         MatchResult[Self._num_slots]
     ]:
-        if self._required_byte_absent(input, 0):
-            return List[MatchResult[Self._num_slots]]()
-        comptime if Self._strategy.use_simd_literal:
-            var lit = self._simd_lit
-            var results = List[MatchResult[Self._num_slots]]()
-            var pos = 0
-            while True:
-                pos = self._lit_find(input, lit, pos)
-                if pos < 0:
-                    break
-                results.append(
-                    Self._span_result(pos, pos + Self._strategy.prefix_len)
-                )
-                pos += Self._strategy.prefix_len
-            return results^
-        elif Self._use_lf_lane:
-            var results = List[MatchResult[Self._num_slots]]()
-            var input_len = len(input)
-            var pos = 0
-            var pike = _SpanPike[Self._num_slots, Self._span_lane]()
-            var walk = _LFWalk(Pointer(to=pike))
-            while pos <= input_len:
-                var slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
-                var rng = self._lf_next_match(
-                    input, pos, walk, slots, fill=True
-                )
-                if rng[0] < 0:
-                    break
-                results.append(
-                    MatchResult[Self._num_slots](
-                        matched=True, start=rng[0], end=rng[1], slots=slots^
-                    )
-                )
-                # Empty match: advance one position (mirrors every other
-                # lane; a codepoint in UTF-8 mode).
-                if rng[1] > rng[0]:
-                    pos = rng[1]
-                else:
-                    pos = _scan_bump[Self._is_unicode](input, rng[0])
-            return results^
-        elif Self._strategy.use_teddy or Self._use_lazy_dfa:
-            var results = List[MatchResult[Self._num_slots]]()
-            var input_len = len(input)
-            var pos = 0
+        var results = List[MatchResult[Self._num_slots]]()
 
-            try:
-                # BOL: only position 0
-                comptime if Self._strategy.start_anchor == AnchorKind.bol:
-                    var match_end = self._dfa_match_at(input, 0)
-                    if match_end >= 0:
-                        var end = self._lf_end_at(input, 0, match_end)
-                        results.append(Self._span_result(0, end))
-                    return results^
+        @always_inline
+        def add(
+            start: Int, end: Int, var slots: Array[Int, Self._num_slots]
+        ) {mut results} -> Bool:
+            results.append(
+                MatchResult[Self._num_slots](
+                    matched=True, start=start, end=end, slots=slots^
+                )
+            )
+            return True
 
-                # BOL_MULTILINE: skip to BOL positions via SIMD newline scan
-                elif Self._strategy.start_anchor == AnchorKind.bol_multiline:
-                    while pos <= input_len:
-                        var match_end = self._dfa_match_at(input, pos)
-                        if match_end >= 0:
-                            match_end = self._lf_end_at(input, pos, match_end)
-                            results.append(Self._span_result(pos, match_end))
-                            if match_end > pos:
-                                pos = match_end
-                            else:
-                                pos = _scan_bump[Self._is_unicode](input, pos)
-                            # If the match ended right after a newline, pos
-                            # is already a BOL — don't skip past it.
-                            if (
-                                pos <= input_len
-                                and input.unsafe_get(pos - 1) == CHAR_NEWLINE
-                            ):
-                                continue
-                        # Skip to next BOL position
-                        var nl = simd_find_byte(input, CHAR_NEWLINE, pos)
-                        if nl < 0:
-                            break
-                        pos = nl + 1
-                    return results^
-
-                # General case
-                # `else`, not the literal complement: the compiler does not
-                # treat `elif x != A and x != B` as exhaustive, and a chain
-                # that can fall through elaborates the code after it.
-                else:
-                    while pos <= input_len:
-                        comptime if Self._use_scan_filter:
-                            pos = self._scan_candidate(input, input_len, pos)
-                            if pos < 0:
-                                break
-                            var match_end = self._dfa_match_at(input, pos)
-                            if match_end >= 0:
-                                match_end = self._lf_end_at(
-                                    input, pos, match_end
-                                )
-                                results.append(
-                                    Self._span_result(pos, match_end)
-                                )
-                                if match_end > pos:
-                                    pos = match_end
-                                else:
-                                    pos = _scan_bump[Self._is_unicode](
-                                        input, pos
-                                    )
-                                continue
-                            pos = _scan_bump[Self._is_unicode](input, pos)
-                        else:
-                            var range = self._dfa_search_forward(input, pos)
-                            if range[0] < 0:
-                                break
-                            var start = range[0]
-                            var end = self._lf_end_at(input, start, range[1])
-                            results.append(Self._span_result(start, end))
-                            if end > start:
-                                pos = end
-                            else:
-                                pos = _scan_bump[Self._is_unicode](input, start)
-                    return results^
-            except EngineGaveUp:
-                # See match(): only the lazy DFA can raise here.
-                comptime if Self._use_lazy_dfa:
-                    return self._pike_finditer(input)
-                else:
-                    assert False, "eager DFA walker raised"
-                    return List[MatchResult[Self._num_slots]]()
-        else:
-            # `else`, not a trailing fallthrough (see match()).
-            try:
-                return self._finditer_impl(input)
-            except EngineGaveUp:
-                # See match(): dead for a backreference pattern, gated so
-                # the Pike VM is not elaborated into its binary.
-                comptime if Self._has_backref:
-                    assert False, "backref lane raised"
-                    return List[MatchResult[Self._num_slots]]()
-                else:
-                    return self._pike_finditer(input)
+        self._each_match(input, 0, True, add)
+        return results^
 
     def spans(mut self, input: String) -> List[Tuple[Int, Int]]:
         """All non-overlapping match spans `(start, end)`, leftmost-first
@@ -3872,30 +3875,16 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         origin: Origin, //
     ](mut self, input: Span[Byte, origin]) -> List[Tuple[Int, Int]]:
         var out = List[Tuple[Int, Int]]()
-        comptime if Self._use_lf_lane:
-            if self._required_byte_absent(input, 0):
-                return out^
-            var input_len = len(input)
-            var pos = 0
-            var pike = _SpanPike[Self._num_slots, Self._span_lane]()
-            var walk = _LFWalk(Pointer(to=pike))
-            while pos <= input_len:
-                var slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
-                var rng = self._lf_next_match(
-                    input, pos, walk, slots, fill=False
-                )
-                if rng[0] < 0:
-                    break
-                out.append(rng)
-                if rng[1] > rng[0]:
-                    pos = rng[1]
-                else:
-                    pos = _scan_bump[Self._is_unicode](input, rng[0])
-            return out^
-        else:
-            for m in self.finditer(input):
-                out.append((m.start, m.end))
-            return out^
+
+        @always_inline
+        def add(
+            start: Int, end: Int, var slots: Array[Int, Self._num_slots]
+        ) {mut out} -> Bool:
+            out.append((start, end))
+            return True
+
+        self._each_match(input, 0, False, add)
+        return out^
 
     def findall(mut self, input: String) -> List[String]:
         """Find all non-overlapping matches and return their text.
@@ -3903,223 +3892,38 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         With capture groups, returns group 1's text instead, and "" for
         a match in which group 1 did not participate (Python's rule for a
         one-group pattern; several groups do not yield tuples here). Use
-        finditer() for full spans and slots.
-
-        Deliberately a direct single-pass sibling of finditer(), not a
-        wrapper over it: materializing the intermediate MatchResult list
-        measured 1.3-1.9x on findall-heavy rows. Keep the iteration
-        structure of the two in sync."""
+        finditer() for full spans and slots."""
         return self._findall_in(input.as_bytes())
 
     def findall[
         origin: Origin, //
     ](mut self, input: Span[Byte, origin]) -> List[String]:
         """`findall` over a byte span."""
-        return self._findall_in(input)
+        return self._findall_in(Span[Byte, ImmOrigin(origin)](input))
 
     @always_inline
     def _findall_in[
-        origin: Origin, //
+        origin: ImmOrigin, //
     ](mut self, input: Span[Byte, origin]) -> List[String]:
-        if self._required_byte_absent(input, 0):
-            return List[String]()
-        comptime if Self._strategy.use_simd_literal:
-            var lit = self._simd_lit
-            var results = List[String]()
-            var pos = 0
-            while True:
-                pos = self._lit_find(input, lit, pos)
-                if pos < 0:
-                    break
-                results.append(
-                    string_of(input[pos : pos + Self._strategy.prefix_len])
-                )
-                pos += Self._strategy.prefix_len
-            return results^
-        elif Self._use_lf_lane:
-            var results = List[String]()
-            var input_len = len(input)
-            var pos = 0
-            var pike = _SpanPike[Self._num_slots, Self._span_lane]()
-            var walk = _LFWalk(Pointer(to=pike))
-            while pos <= input_len:
-                var slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
-                var rng = self._lf_next_match(
-                    input, pos, walk, slots, fill=True
-                )
-                if rng[0] < 0:
-                    break
-                comptime if Self._use_dfa_span:
-                    self._findall_append(results, input, rng[0], rng[1], slots)
-                else:
-                    results.append(string_of(input[rng[0] : rng[1]]))
-                if rng[1] > rng[0]:
-                    pos = rng[1]
-                else:
-                    pos = _scan_bump[Self._is_unicode](input, rng[0])
-            return results^
-        elif Self._strategy.use_teddy or Self._use_lazy_dfa:
-            var results = List[String]()
-            var input_len = len(input)
-            var pos = 0
-
-            try:
-                # BOL: only position 0
-                comptime if Self._strategy.start_anchor == AnchorKind.bol:
-                    var match_end = self._dfa_match_at(input, 0)
-                    if match_end >= 0:
-                        var end = self._lf_end_at(input, 0, match_end)
-                        results.append(string_of(input[0:end]))
-                    return results^
-
-                # BOL_MULTILINE: skip to BOL positions via SIMD newline scan
-                elif Self._strategy.start_anchor == AnchorKind.bol_multiline:
-                    while pos <= input_len:
-                        var match_end = self._dfa_match_at(input, pos)
-                        if match_end >= 0:
-                            match_end = self._lf_end_at(input, pos, match_end)
-                            results.append(string_of(input[pos:match_end]))
-                            if match_end > pos:
-                                pos = match_end
-                            else:
-                                pos = _scan_bump[Self._is_unicode](input, pos)
-                            # If the match ended right after a newline, pos
-                            # is already a BOL — don't skip past it.
-                            if (
-                                pos <= input_len
-                                and input.unsafe_get(pos - 1) == CHAR_NEWLINE
-                            ):
-                                continue
-                        # Skip to next BOL position
-                        var nl = simd_find_byte(input, CHAR_NEWLINE, pos)
-                        if nl < 0:
-                            break
-                        pos = nl + 1
-                    return results^
-
-                # General case
-                # `else`, not the literal complement: the compiler does not
-                # treat `elif x != A and x != B` as exhaustive, and a chain
-                # that can fall through elaborates the code after it.
-                else:
-                    while pos <= input_len:
-                        comptime if Self._use_scan_filter:
-                            pos = self._scan_candidate(input, input_len, pos)
-                            if pos < 0:
-                                break
-                            var match_end = self._dfa_match_at(input, pos)
-                            if match_end >= 0:
-                                match_end = self._lf_end_at(
-                                    input, pos, match_end
-                                )
-                                results.append(string_of(input[pos:match_end]))
-                                if match_end > pos:
-                                    pos = match_end
-                                else:
-                                    pos = _scan_bump[Self._is_unicode](
-                                        input, pos
-                                    )
-                                continue
-                            pos = _scan_bump[Self._is_unicode](input, pos)
-                        else:
-                            var range = self._dfa_search_forward(input, pos)
-                            if range[0] < 0:
-                                break
-                            var start = range[0]
-                            var end = self._lf_end_at(input, start, range[1])
-                            results.append(string_of(input[start:end]))
-                            if end > start:
-                                pos = end
-                            else:
-                                pos = _scan_bump[Self._is_unicode](input, start)
-                    return results^
-            except EngineGaveUp:
-                # See match(): only the lazy DFA can raise here.
-                comptime if Self._use_lazy_dfa:
-                    return self._pike_findall(input)
-                else:
-                    assert False, "eager DFA walker raised"
-                    return List[String]()
-        else:
-            # `else`, not a trailing fallthrough (see match()).
-            try:
-                return self._findall_impl(input)
-            except EngineGaveUp:
-                # See match(): dead for a backreference pattern, gated so
-                # the Pike VM is not elaborated into its binary.
-                comptime if Self._has_backref:
-                    assert False, "backref lane raised"
-                    return List[String]()
-                else:
-                    return self._pike_findall(input)
-
-    def _findall_impl[
-        origin: Origin, //
-    ](mut self, input: Span[Byte, origin]) raises EngineGaveUp -> List[String]:
-        """findall() implementation for the backtracker path."""
-        # One (state, pos) memo for this whole walk — see _sbt_run.
-        var sbt_memo = List[UInt64]()
+        # Not a wrapper over finditer(): materializing the intermediate
+        # MatchResult list measured 1.3-1.9x on findall-heavy rows.
         var results = List[String]()
-        var input_len = len(input)
 
-        # BOL anchor: only position 0
-        comptime if Self._strategy.start_anchor == AnchorKind.bol:
-            var slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
-            var end = self._bt(input, 0, slots, sbt_memo)
-            if end >= 0:
-                self._findall_append(results, input, 0, end, slots)
-            return results^
+        @always_inline
+        def add(
+            start: Int, end: Int, var slots: Array[Int, Self._num_slots]
+        ) {mut results, var input} -> Bool:
+            Self._findall_append(results, input, start, end, slots)
+            return True
 
-        else:
-            comptime if Self._strategy.start_anchor == AnchorKind.bol_multiline:
-                # Skip to BOL positions using SIMD newline scan
-                var pos = 0
-                while pos <= input_len:
-                    var slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
-                    var end = self._bt(input, pos, slots, sbt_memo)
-                    if end >= 0:
-                        self._findall_append(results, input, pos, end, slots)
-                        if end > pos:
-                            pos = end
-                        else:
-                            pos = _scan_bump[Self._is_unicode](input, pos)
-                        # If the match ended right after a newline, pos is
-                        # already a BOL — don't skip past it.
-                        if (
-                            pos <= input_len
-                            and input.unsafe_get(pos - 1) == CHAR_NEWLINE
-                        ):
-                            continue
-                    # Skip to next BOL position
-                    var nl = simd_find_byte(input, CHAR_NEWLINE, pos)
-                    if nl < 0:
-                        break
-                    pos = nl + 1
-                return results^
+        self._each_match(input, 0, True, add)
+        return results^
 
-            else:
-                var pos = 0
-                while pos <= input_len:
-                    pos = self._bt_candidate(input, input_len, pos)
-                    if pos < 0:
-                        break
-                    var slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
-                    var end = self._bt(input, pos, slots, sbt_memo)
-                    if end < 0:
-                        pos = self._bt_fail_next(input, pos)
-                        continue
-                    self._findall_append(results, input, pos, end, slots)
-                    if end > pos:
-                        pos = end
-                    else:
-                        pos = _scan_bump[Self._is_unicode](input, pos)
-                return results^
-
+    @staticmethod
     @always_inline
     def _findall_append[
         origin: Origin, //
     ](
-        self,
         mut results: List[String],
         input: Span[Byte, origin],
         pos: Int,
@@ -4138,499 +3942,126 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         else:
             results.append(string_of(input[pos:end]))
 
-    def _pike_findall(self, input: String) -> List[String]:
-        """`_pike_findall` for a String (the tests call it with literals)."""
-        return self._pike_findall(input.as_bytes())
-
-    def _pike_findall[
-        origin: Origin, //
-    ](self, input: Span[Byte, origin]) -> List[String]:
-        """PikeVM fallback for findall when backtracker exhausts budget."""
-        var nfa = materialize[Self.nfa]()
-        var num_states = len(nfa.states)
-        var vm = PikeVM[Self._num_slots](nfa^)
-        var bufs = _VMBuffers(num_states, Self._num_slots)
-        # One input for the whole loop: lookahead tables last it.
-        bufs.look.keep = True
-        var results = List[String]()
-        var input_len = len(input)
-        var pos = 0
-        while pos <= input_len:
-            var result = vm._execute_with_bufs(
-                input, pos, bufs, unanchored=True
-            )
-            if not result.matched:
-                # Unanchored: a miss covers every start >= pos.
-                break
-            self._findall_append(
-                results, input, result.start, result.end, result.slots
-            )
-            if result.end > result.start:
-                pos = result.end
-            else:
-                pos = _scan_bump[Self._is_unicode](input, result.end)
-        return results^
-
-    def _finditer_impl[
-        origin: Origin, //
-    ](mut self, input: Span[Byte, origin]) raises EngineGaveUp -> List[
-        MatchResult[Self._num_slots]
-    ]:
-        """finditer() implementation for the backtracker path (carries the
-        real capture slots per match)."""
-        # One (state, pos) memo for this whole walk — see _sbt_run.
-        var sbt_memo = List[UInt64]()
-        var results = List[MatchResult[Self._num_slots]]()
-        var input_len = len(input)
-
-        # BOL anchor: only position 0
-        comptime if Self._strategy.start_anchor == AnchorKind.bol:
-            var slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
-            var end = self._bt(input, 0, slots, sbt_memo)
-            if end >= 0:
-                results.append(
-                    MatchResult[Self._num_slots](
-                        matched=True, start=0, end=end, slots=slots^
-                    )
-                )
-            return results^
-
-        else:
-            comptime if Self._strategy.start_anchor == AnchorKind.bol_multiline:
-                # Skip to BOL positions using SIMD newline scan
-                var pos = 0
-                while pos <= input_len:
-                    var slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
-                    var end = self._bt(input, pos, slots, sbt_memo)
-                    if end >= 0:
-                        results.append(
-                            MatchResult[Self._num_slots](
-                                matched=True, start=pos, end=end, slots=slots^
-                            )
-                        )
-                        if end > pos:
-                            pos = end
-                        else:
-                            pos = _scan_bump[Self._is_unicode](input, pos)
-                        # If the match ended right after a newline, pos is
-                        # already a BOL — don't skip past it.
-                        if (
-                            pos <= input_len
-                            and input.unsafe_get(pos - 1) == CHAR_NEWLINE
-                        ):
-                            continue
-                    # Skip to next BOL position
-                    var nl = simd_find_byte(input, CHAR_NEWLINE, pos)
-                    if nl < 0:
-                        break
-                    pos = nl + 1
-                return results^
-
-            else:
-                var pos = 0
-                while pos <= input_len:
-                    pos = self._bt_candidate(input, input_len, pos)
-                    if pos < 0:
-                        break
-                    var slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
-                    var end = self._bt(input, pos, slots, sbt_memo)
-                    if end < 0:
-                        pos = self._bt_fail_next(input, pos)
-                        continue
-                    results.append(
-                        MatchResult[Self._num_slots](
-                            matched=True, start=pos, end=end, slots=slots^
-                        )
-                    )
-                    if end > pos:
-                        pos = end
-                    else:
-                        pos = _scan_bump[Self._is_unicode](input, pos)
-                return results^
-
     def replace(mut self, input: String, replacement: String) -> String:
         """Replace all non-overlapping matches with replacement string.
 
         The template references groups as `\\1`-`\\9`, `\\g<N>` or
         `\\g<name>` (see `_expand_replacement`).
         """
-        # The same fast-fail the other search verbs open with: a byte
-        # every match contains is missing, so there is nothing to replace.
-        # In the shells, because only this one can hand back the caller's
-        # String without a copy.
-        if self._required_byte_absent(input.as_bytes(), 0):
+        var output = String()
+        if self._replace_in(output, input.as_bytes(), replacement) == 0:
+            # Nothing was written: hand back the caller's String, no copy.
             return input
-        return self._replace_in(input.as_bytes(), replacement)
+        return output^
 
     def replace[
         origin: Origin, //
     ](mut self, input: Span[Byte, origin], replacement: String) -> String:
-        """`replace` over a byte span."""
-        if self._required_byte_absent(input, 0):
+        """`replace` over a byte span (valid UTF-8: the result is a
+        `String`)."""
+        var output = String()
+        var bytes = Span[Byte, ImmOrigin(origin)](input)
+        if self._replace_in(output, bytes, replacement) == 0:
             return string_of(input)
-        return self._replace_in(input, replacement)
+        return output^
 
     @always_inline
     def _replace_in[
-        origin: Origin, //
-    ](mut self, input: Span[Byte, origin], replacement: String) -> String:
-        comptime if Self._strategy.use_simd_literal:
-            var lit = self._simd_lit
-            var output = String()
-            var input_len = len(input)
-            var literal_replacement = (
-                simd_find_byte(replacement.as_bytes(), CHAR_BACKSLASH, 0) < 0
-            )
-            var prev_end = 0
-            while prev_end < input_len:
-                var pos = self._lit_find(input, lit, prev_end)
-                if pos < 0:
-                    break
-                if pos > prev_end:
-                    output += StringSpan(unsafe_from_utf8=input[prev_end:pos])
-                if literal_replacement:
-                    output += replacement
-                else:
-                    var match_result = Self._span_result(
-                        pos, pos + Self._strategy.prefix_len
-                    )
-                    output += self._expand_replacement(
-                        input, match_result, replacement
-                    )
-                prev_end = pos + Self._strategy.prefix_len
-            if prev_end < input_len:
-                output += StringSpan(unsafe_from_utf8=input[prev_end:input_len])
-            return output^
-        elif Self._use_lf_lane:
-            return self._replace_lf(input, replacement)
-        elif Self._strategy.use_teddy or Self._use_lazy_dfa:
-            try:
-                return self._replace_dfa(input, replacement)
-            except EngineGaveUp:
-                # See match(): only the lazy DFA can raise here.
-                comptime if Self._use_lazy_dfa:
-                    return self._pike_replace(input, replacement)
-                else:
-                    assert False, "eager DFA walker raised"
-                    return string_of(input)
-        else:
-            try:
-                return self._replace_impl(input, replacement)
-            except EngineGaveUp:
-                # See match(): dead for a backreference pattern, gated so
-                # the Pike VM is not elaborated into its binary.
-                comptime if Self._has_backref:
-                    assert False, "backref lane raised"
-                    return string_of(input)
-                else:
-                    return self._pike_replace(input, replacement)
-
-    def _replace_lf[
-        origin: Origin, //
-    ](mut self, input: Span[Byte, origin], replacement: String) -> String:
-        """replace() on the leftmost-first lane: the same loop as
-        _replace_dfa over _lf_next_match spans, and nothing can raise.
-        On the capture lane the slots are filled only when the
-        replacement has backreferences to expand."""
-        var output = String()
-        var input_len = len(input)
+        origin: ImmOrigin, //
+    ](
+        mut self,
+        mut output: String,
+        input: Span[Byte, origin],
+        replacement: String,
+    ) -> Int:
+        """Appends `input` with every match replaced to `output` and
+        returns how many there were; 0 leaves `output` untouched."""
+        # Replacements without backslashes need no per-match expansion
+        # (which allocates an intermediate String per match), and no
+        # capture slots.
         var literal_replacement = (
             simd_find_byte(replacement.as_bytes(), CHAR_BACKSLASH, 0) < 0
         )
         var prev_end = 0
-        var pos = 0
-        var pike = _SpanPike[Self._num_slots, Self._span_lane]()
-        var walk = _LFWalk(Pointer(to=pike))
-        while pos <= input_len:
-            var slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
-            var rng = self._lf_next_match(
-                input, pos, walk, slots, fill=not literal_replacement
-            )
-            if rng[0] < 0:
-                break
-            var start = rng[0]
-            var end = rng[1]
+        var count = 0
+
+        @always_inline
+        def add(
+            start: Int, end: Int, var slots: Array[Int, Self._num_slots]
+        ) {
+            mut output,
+            mut prev_end,
+            mut count,
+            var input,
+            imm replacement,
+            var literal_replacement,
+        } -> Bool:
             if start > prev_end:
                 output += StringSpan(unsafe_from_utf8=input[prev_end:start])
             if literal_replacement:
                 output += replacement
             else:
-                var match_result = MatchResult[Self._num_slots](
-                    matched=True, start=start, end=end, slots=slots^
+                output += Self._expand_replacement(
+                    input,
+                    MatchResult[Self._num_slots](
+                        matched=True, start=start, end=end, slots=slots^
+                    ),
+                    replacement,
                 )
-                output += self._expand_replacement(
-                    input, match_result, replacement
-                )
-            if end > start:
-                prev_end = end
-                pos = end
-            else:
-                # Empty match: keep the byte at start in the next segment
-                # (mirrors _replace_impl).
-                prev_end = start
-                pos = _scan_bump[Self._is_unicode](input, start)
-        if prev_end < input_len:
-            output += StringSpan(unsafe_from_utf8=input[prev_end:input_len])
-        return output^
+            # An empty match consumed nothing: the byte at `start` still
+            # belongs to the text up to the next match (Python re.sub:
+            # sub('a?', '-', 'xyz') == '-x-y-z-').
+            prev_end = end
+            count += 1
+            return True
 
-    def _replace_dfa[
-        origin: Origin, //
-    ](
-        mut self, input: Span[Byte, origin], replacement: String
-    ) raises EngineGaveUp -> String:
-        """replace() implementation for the Teddy / LazyDFA lane (the
-        leftmost-first lane has _replace_lf), mirroring the split() DFA
-        loop: literal-prefix candidate scan when the pattern has one,
-        search_forward otherwise. Anchored patterns resolve through the
-        DFA's start-state contexts."""
-        var output = String()
-        var input_len = len(input)
-        # Replacements without backslashes need no per-match backreference
-        # expansion (which allocates an intermediate String per match).
-        var literal_replacement = (
-            simd_find_byte(replacement.as_bytes(), CHAR_BACKSLASH, 0) < 0
-        )
-        var prev_end = 0
-        var pos = 0
-        while pos <= input_len:
-            var start: Int
-            var dfa_end: Int
-            comptime if Self._use_scan_filter:
-                pos = self._scan_candidate(input, input_len, pos)
-                if pos < 0:
-                    break
-                start = pos
-                dfa_end = self._dfa_match_at(input, pos)
-                if dfa_end < 0:
-                    pos = _scan_bump[Self._is_unicode](input, pos)
-                    continue
-            else:
-                var rng = self._dfa_search_forward(input, pos)
-                if rng[0] < 0:
-                    break
-                start = rng[0]
-                dfa_end = rng[1]
-            var end = self._lf_end_at(input, start, dfa_end)
-            if start > prev_end:
-                output += StringSpan(unsafe_from_utf8=input[prev_end:start])
-            if literal_replacement:
-                output += replacement
-            else:
-                var match_result = Self._span_result(start, end)
-                output += self._expand_replacement(
-                    input, match_result, replacement
-                )
-            if end > start:
-                prev_end = end
-                pos = end
-            else:
-                # Empty match: keep the byte at start in the next segment
-                # (mirrors _replace_impl).
-                prev_end = start
-                pos = _scan_bump[Self._is_unicode](input, start)
-        if prev_end < input_len:
-            output += StringSpan(unsafe_from_utf8=input[prev_end:input_len])
-        return output^
-
-    def _replace_impl[
-        origin: Origin, //
-    ](
-        mut self, input: Span[Byte, origin], replacement: String
-    ) raises EngineGaveUp -> String:
-        """replace() implementation for the backtracker path."""
-        # One (state, pos) memo for this whole walk — see _sbt_run.
-        var sbt_memo = List[UInt64]()
-        var output = String()
-        var input_len = len(input)
-        # Replacements without backslashes need no per-match backreference
-        # expansion (which allocates an intermediate String per match).
-        var literal_replacement = (
-            simd_find_byte(replacement.as_bytes(), CHAR_BACKSLASH, 0) < 0
-        )
-        var prev_end = 0
-        var pos = 0
-        while pos <= input_len:
-            pos = self._bt_candidate(input, input_len, pos)
-            if pos < 0:
-                break
-            var slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
-            var end = self._bt(input, pos, slots, sbt_memo)
-            if end < 0:
-                pos = self._bt_fail_next(input, pos)
-                continue
-            # Add text before match
-            if pos > prev_end:
-                output += StringSpan(unsafe_from_utf8=input[prev_end:pos])
-            if literal_replacement:
-                output += replacement
-            else:
-                # Expand replacement with backreferences
-                var match_result = MatchResult[Self._num_slots](
-                    matched=True,
-                    start=pos,
-                    end=end,
-                    slots=slots^,
-                )
-                output += self._expand_replacement(
-                    input, match_result, replacement
-                )
-            if end > pos:
-                prev_end = end
-                pos = end
-            else:
-                # Empty match: nothing was consumed, so the byte at pos still
-                # belongs to the next inter-match segment (Python re.sub:
-                # sub('a?', '-', 'xyz') == '-x-y-z-').
-                prev_end = pos
-                pos = _scan_bump[Self._is_unicode](input, pos)
-        # Remaining text
-        if prev_end < input_len:
-            output += StringSpan(unsafe_from_utf8=input[prev_end:input_len])
-        return output^
+        self._each_match(input, 0, not literal_replacement, add)
+        if count > 0 and prev_end < len(input):
+            output += StringSpan(unsafe_from_utf8=input[prev_end:])
+        return count
 
     def split(mut self, input: String) -> List[String]:
         """Split input by matches of the pattern."""
-        if self._required_byte_absent(input.as_bytes(), 0):
-            # No match anywhere (see replace()): one part, the input.
-            return [input]
-        return self._split_in(input.as_bytes())
+        var parts = List[String]()
+        if self._split_in(parts, input.as_bytes()) == 0:
+            # No match anywhere: one part, the input itself (no copy).
+            parts.append(input)
+        return parts^
 
     def split[
         origin: Origin, //
     ](mut self, input: Span[Byte, origin]) -> List[String]:
         """`split` over a byte span."""
-        if self._required_byte_absent(input, 0):
-            return [string_of(input)]
-        return self._split_in(input)
+        var parts = List[String]()
+        if self._split_in(parts, Span[Byte, ImmOrigin(origin)](input)) == 0:
+            parts.append(string_of(input))
+        return parts^
 
     @always_inline
     def _split_in[
-        origin: Origin, //
-    ](mut self, input: Span[Byte, origin]) -> List[String]:
-        comptime if Self._use_lf_lane:
-            var parts = List[String]()
-            var input_len = len(input)
-            var pos = 0
-            var prev_end = 0
-            var pike = _SpanPike[Self._num_slots, Self._span_lane]()
-            var walk = _LFWalk(Pointer(to=pike))
-            while pos <= input_len:
-                # split() never reports groups: the span alone.
-                var slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
-                var rng = self._lf_next_match(
-                    input, pos, walk, slots, fill=False
-                )
-                if rng[0] < 0:
-                    break
-                var start = rng[0]
-                var end = rng[1]
-                parts.append(string_of(input[prev_end:start]))
-                if end > start:
-                    prev_end = end
-                    pos = end
-                else:
-                    # Empty match: the byte at start still belongs to the
-                    # next segment (Python re.split keeps it).
-                    prev_end = start
-                    pos = _scan_bump[Self._is_unicode](input, start)
-            if prev_end <= input_len:
-                parts.append(string_of(input[prev_end:input_len]))
-            return parts^
-        elif Self._strategy.use_teddy or Self._use_lazy_dfa:
-            var parts = List[String]()
-            var input_len = len(input)
-            var pos = 0
-            var prev_end = 0
-            try:
-                while pos <= input_len:
-                    comptime if Self._use_scan_filter:
-                        pos = self._scan_candidate(input, input_len, pos)
-                        if pos < 0:
-                            break
-                        var match_end = self._dfa_match_at(input, pos)
-                        if match_end >= 0:
-                            match_end = self._lf_end_at(input, pos, match_end)
-                            parts.append(string_of(input[prev_end:pos]))
-                            if match_end > pos:
-                                prev_end = match_end
-                                pos = match_end
-                            else:
-                                # Unreachable with a literal prefix (matches
-                                # are never empty); keep the invariant anyway.
-                                prev_end = pos
-                                pos = _scan_bump[Self._is_unicode](input, pos)
-                            continue
-                        pos = _scan_bump[Self._is_unicode](input, pos)
-                    else:
-                        var range = self._dfa_search_forward(input, pos)
-                        if range[0] < 0:
-                            break
-                        var start = range[0]
-                        var end = self._lf_end_at(input, start, range[1])
-                        parts.append(string_of(input[prev_end:start]))
-                        if end > start:
-                            prev_end = end
-                            pos = end
-                        else:
-                            # Empty match: the byte at start still belongs to
-                            # the next segment (Python re.split keeps it).
-                            prev_end = start
-                            pos = _scan_bump[Self._is_unicode](input, start)
-            except EngineGaveUp:
-                # See match(): only the lazy DFA can raise here.
-                comptime if Self._use_lazy_dfa:
-                    return self._pike_split(input)
-                else:
-                    assert False, "eager DFA walker raised"
-                    return List[String]()
-            if prev_end <= input_len:
-                parts.append(string_of(input[prev_end:input_len]))
-            return parts^
-        else:
-            # `else`, not a trailing fallthrough (see match()).
-            try:
-                return self._split_impl(input)
-            except EngineGaveUp:
-                # See match(): dead for a backreference pattern, gated so
-                # the Pike VM is not elaborated into its binary.
-                comptime if Self._has_backref:
-                    assert False, "backref lane raised"
-                    return [string_of(input)]
-                else:
-                    return self._pike_split(input)
-
-    def _split_impl[
-        origin: Origin, //
-    ](mut self, input: Span[Byte, origin]) raises EngineGaveUp -> List[String]:
-        """split() implementation for the backtracker path."""
-        # One (state, pos) memo for this whole walk — see _sbt_run.
-        var sbt_memo = List[UInt64]()
-        var parts = List[String]()
-        var input_len = len(input)
-        var pos = 0
+        origin: ImmOrigin, //
+    ](mut self, mut parts: List[String], input: Span[Byte, origin]) -> Int:
+        """Appends the pieces of `input` between matches to `parts` and
+        returns how many matches there were; 0 appends nothing."""
         var prev_end = 0
-        while pos <= input_len:
-            pos = self._bt_candidate(input, input_len, pos)
-            if pos < 0:
-                break
-            var slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
-            var end = self._bt(input, pos, slots, sbt_memo)
-            if end < 0:
-                pos = self._bt_fail_next(input, pos)
-                continue
-            parts.append(string_of(input[prev_end:pos]))
-            if end > pos:
-                prev_end = end
-                pos = end
-            else:
-                # Empty match: the byte at pos still belongs to the next
-                # segment (Python re.split keeps it).
-                prev_end = pos
-                pos = _scan_bump[Self._is_unicode](input, pos)
-        # Remaining text
-        if prev_end <= input_len:
-            parts.append(string_of(input[prev_end:input_len]))
-        return parts^
+        var count = 0
+
+        @always_inline
+        def add(
+            start: Int, end: Int, var slots: Array[Int, Self._num_slots]
+        ) {mut parts, mut prev_end, mut count, var input} -> Bool:
+            parts.append(string_of(input[prev_end:start]))
+            # An empty match: the byte at `start` still belongs to the
+            # next piece (Python re.split keeps it).
+            prev_end = end
+            count += 1
+            return True
+
+        # split() never reports groups: the spans alone.
+        self._each_match(input, 0, False, add)
+        if count > 0:
+            parts.append(string_of(input[prev_end:]))
+        return count
 
     @always_inline
     def _scan_candidate[
@@ -5367,10 +4798,10 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         comptime TEXT = static_bytes[Self._explain_text()]()
         return String(TEXT)
 
+    @staticmethod
     def _expand_replacement[
         origin: Origin, //
     ](
-        self,
         input: Span[Byte, origin],
         result: MatchResult[Self._num_slots],
         replacement: String,
@@ -5528,113 +4959,84 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         var bufs = _VMBuffers(num_states, Self._num_slots)
         return vm._execute_with_bufs(input, start_pos, bufs, unanchored=True)
 
-    def _pike_finditer(
-        self, input: String
-    ) -> List[MatchResult[Self._num_slots]]:
-        """`_pike_finditer` for a String (the tests call it with literals)."""
-        return self._pike_finditer(input.as_bytes())
-
-    def _pike_finditer[
-        origin: Origin, //
-    ](self, input: Span[Byte, origin]) -> List[MatchResult[Self._num_slots]]:
-        """PikeVM fallback for finditer when backtracker exhausts budget."""
+    @no_inline
+    def _pike_each[
+        origin: Origin,
+        //,
+        F: def(Int, Int, var Array[Int, Self._num_slots]) -> Bool,
+    ](self, input: Span[Byte, origin], start: Int, f: F):
+        """`_each_match` on the Pike VM, from `start`: what an engine that
+        gave up continues on."""
         var nfa = materialize[Self.nfa]()
         var num_states = len(nfa.states)
         var vm = PikeVM[Self._num_slots](nfa^)
         var bufs = _VMBuffers(num_states, Self._num_slots)
         # One input for the whole loop: lookahead tables last it.
         bufs.look.keep = True
-        var results = List[MatchResult[Self._num_slots]]()
-        var input_len = len(input)
-        var pos = 0
-        while pos <= input_len:
+        var pos = start
+        while pos <= len(input):
             var result = vm._execute_with_bufs(
                 input, pos, bufs, unanchored=True
             )
             if not result.matched:
                 # Unanchored: a miss covers every start >= pos.
-                break
-            var start = result.start
-            var end = result.end
-            results.append(result^)
-            if end > start:
-                pos = end
-            else:
-                pos = _scan_bump[Self._is_unicode](input, end)
+                return
+            var s = result.start
+            var e = result.end
+            if not f(s, e, result.slots.copy()):
+                return
+            pos = e if e > s else _scan_bump[Self._is_unicode](input, e)
+
+    # The list verbs on the Pike VM alone: the reference the tests compare
+    # the lanes with. No verb calls them.
+
+    def _pike_finditer(
+        self, input: String
+    ) -> List[MatchResult[Self._num_slots]]:
+        """`finditer` on the Pike VM."""
+        var results = List[MatchResult[Self._num_slots]]()
+
+        def add(
+            start: Int, end: Int, var slots: Array[Int, Self._num_slots]
+        ) {mut results} -> Bool:
+            results.append(
+                MatchResult[Self._num_slots](
+                    matched=True, start=start, end=end, slots=slots^
+                )
+            )
+            return True
+
+        self._pike_each(input.as_bytes(), 0, add)
+        return results^
+
+    def _pike_findall(self, input: String) -> List[String]:
+        """`findall` on the Pike VM."""
+        var results = List[String]()
+        for m in self._pike_finditer(input):
+            Self._findall_append(
+                results, input.as_bytes(), m.start, m.end, m.slots
+            )
         return results^
 
     def _pike_replace(self, input: String, replacement: String) -> String:
-        """`_pike_replace` for a String (the tests call it with literals)."""
-        return self._pike_replace(input.as_bytes(), replacement)
-
-    def _pike_replace[
-        origin: Origin, //
-    ](self, input: Span[Byte, origin], replacement: String) -> String:
-        """PikeVM fallback for replace when backtracker exhausts budget."""
-        var nfa = materialize[Self.nfa]()
-        var num_states = len(nfa.states)
-        var vm = PikeVM[Self._num_slots](nfa^)
-        var bufs = _VMBuffers(num_states, Self._num_slots)
-        # One input for the whole loop: lookahead tables last it.
-        bufs.look.keep = True
+        """`replace` on the Pike VM."""
         var output = String()
-        var input_len = len(input)
-        var pos = 0
+        var bytes = input.as_bytes()
         var prev_end = 0
-        while pos <= input_len:
-            var result = vm._execute_with_bufs(
-                input, pos, bufs, unanchored=True
-            )
-            if not result.matched:
-                break
-            if result.start > prev_end:
-                output += StringSpan(
-                    unsafe_from_utf8=input[prev_end : result.start]
-                )
-            output += self._expand_replacement(input, result, replacement)
-            prev_end = result.end
-            if result.end > result.start:
-                pos = result.end
-            else:
-                # Empty match: keep the byte at result.start in the next
-                # segment (mirrors _replace_impl).
-                pos = _scan_bump[Self._is_unicode](input, result.end)
-        if prev_end < input_len:
-            output += StringSpan(unsafe_from_utf8=input[prev_end:input_len])
+        for m in self._pike_finditer(input):
+            output += StringSpan(unsafe_from_utf8=bytes[prev_end : m.start])
+            output += Self._expand_replacement(bytes, m, replacement)
+            prev_end = m.end
+        output += StringSpan(unsafe_from_utf8=bytes[prev_end:])
         return output^
 
     def _pike_split(self, input: String) -> List[String]:
-        """`_pike_split` for a String (the tests call it with literals)."""
-        return self._pike_split(input.as_bytes())
-
-    def _pike_split[
-        origin: Origin, //
-    ](self, input: Span[Byte, origin]) -> List[String]:
-        """PikeVM fallback for split when backtracker exhausts budget."""
-        var nfa = materialize[Self.nfa]()
-        var num_states = len(nfa.states)
-        var vm = PikeVM[Self._num_slots](nfa^)
-        var bufs = _VMBuffers(num_states, Self._num_slots)
-        # One input for the whole loop: lookahead tables last it.
-        bufs.look.keep = True
+        """`split` on the Pike VM."""
         var parts = List[String]()
-        var input_len = len(input)
-        var pos = 0
+        var bytes = input.as_bytes()
         var prev_end = 0
-        while pos <= input_len:
-            var result = vm._execute_with_bufs(
-                input, pos, bufs, unanchored=True
-            )
-            if not result.matched:
-                break
-            parts.append(string_of(input[prev_end : result.start]))
-            prev_end = result.end
-            if result.end > result.start:
-                pos = result.end
-            else:
-                # Empty match: keep the byte at result.start in the next
-                # segment.
-                pos = _scan_bump[Self._is_unicode](input, result.end)
-        if prev_end <= input_len:
-            parts.append(string_of(input[prev_end:input_len]))
+        for m in self._pike_finditer(input):
+            parts.append(string_of(bytes[prev_end : m.start]))
+            prev_end = m.end
+        parts.append(string_of(bytes[prev_end:]))
         return parts^
