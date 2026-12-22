@@ -1512,5 +1512,107 @@ def test_parse_posix_class_negated_and_fallbacks() raises:
     _assert_class(a, a.root, [91, 58, 120, 97], [93, 98])
 
 
+# --- (?V1) sets: nested classes and set operators ---------------------------
+
+
+def test_parse_v1_flag() raises:
+    # Without the flag a class reads as it always has (Python `re`): one
+    # class holding '&', '[', '^' ..., closed by the first ']', and the
+    # second ']' a literal.
+    var a = parse("[a-z&&[^aeiou]]")
+    assert_equal(_nchildren(a, a.root), 2)
+    _assert_class(a, _child(a, a.root, 0), [97, 38, 91, 94, 122], [93, 65])
+    assert_equal(_lit(a, _child(a, a.root, 1)), 93)
+    assert_false(a.flags.version1())
+    # (?V0) is the explicit spelling of that default.
+    a = parse("(?V0)[[a]")
+    assert_false(a.flags.version1())
+    _assert_class(a, _after_flags(a), [91, 97], [93])
+    # (?V1) alone or among other flags, in either order.
+    a = parse("(?V1)[[a]]")
+    assert_equal(a.flags.value, RegexFlags.VERSION1)
+    _assert_class(a, _after_flags(a), [97], [91, 93])
+    a = parse("(?iV1)a")
+    assert_equal(a.flags.value, RegexFlags.IGNORECASE | RegexFlags.VERSION1)
+    a = parse("(?V1i)a")
+    assert_equal(a.flags.value, RegexFlags.IGNORECASE | RegexFlags.VERSION1)
+    # The class syntax is one decision per pattern: not scoped, not
+    # switched off.
+    var global_only = (
+        ": V1 is a global flag: write (?V1) once, at the start of the pattern"
+    )
+    assert_equal(_err("(?V1:[a])"), "RegexError at position 4" + global_only)
+    assert_equal(_err("(?-V1)[a]"), "RegexError at position 5" + global_only)
+    assert_equal(
+        _err("(?V2)a"),
+        "RegexError at position 2: Expected ')' or ':' after inline flags",
+    )
+
+
+def test_parse_v1_sets() raises:
+    def cls(pattern: String, inside: List[Int], outside: List[Int]) raises:
+        var a = parse("(?V1)" + pattern)
+        var idx = _after_flags(a)
+        # One ordinary positive class: sorted, disjoint, merged ranges.
+        ref rs = a.charsets[a.nodes[idx].charset_index].ranges
+        for i in range(1, len(rs)):
+            assert_true(rs[i].lo > rs[i - 1].hi + 1, "unmerged: " + pattern)
+        _assert_class(a, idx, inside, outside)
+
+    # Nested sets and the four operators (a=97 e=101 z=122).
+    cls("[a-c[x-z]]", [97, 99, 120, 122], [100, 119, 91, 93])
+    cls("[a-z&&[^aeiou]]", [98, 122], [97, 101, 117, 38, 91])
+    cls("[[a-z]--[aeiou]]", [98, 122], [97, 101, 45])
+    cls("[a-z--aeiou]", [98, 122], [97, 117])
+    cls("[a-f~~d-k]", [97, 99, 103, 107], [100, 102, 108, 126])
+    cls("[a-c||x-z]", [97, 99, 120, 122], [100, 124])
+    # Precedence, loosest first: || ~~ && --, then juxtaposition.
+    cls("[a-m||x-z&&a-c]", [97, 109], [120])  # a-m || (x-z && a-c)
+    cls("[a-m~~h-z&&f-p]", [97, 103, 110, 112], [104, 109, 113])
+    cls("[a-z&&f-p--h]", [102, 103, 105, 112], [104, 101, 113])
+    cls("[ab&&bc]", [98], [97, 99])  # [[ab]&&[bc]]
+    cls("[a-z--b--c]", [97, 100], [98, 99])  # left to right
+    # Top-level negation stays the charset's flag; a nested one is ranges.
+    var n = parse("(?V1)[^a-z&&[^aeiou]]")
+    assert_true(n.charsets[0].negated)
+    _assert_class(n, _after_flags(n), [97, 48], [98])
+    cls("[[^a-z]0-9]", [65, 48, 0x3B1], [97, 122])
+    # Operands: shorthands, POSIX classes, escapes.
+    cls("[\\w--\\d]", [97, 90, 95], [48, 57, 45])
+    cls("[[:alnum:]&&[:xdigit:]]", [48, 65, 70, 102], [71, 103])
+    cls("[\\x41-\\x5A--[\\x45]]", [65, 68, 70], [69])
+    # What stays a literal: single operator characters, an escaped
+    # bracket, a leading ']', a '-' before ']', the first character
+    # after an operator.
+    cls("[a|&~b]", [97, 124, 38, 126, 98], [45])
+    cls("[\\[a\\]]", [91, 97, 93], [92])
+    cls("[]a]", [93, 97], [91])
+    cls("[a-]", [97, 45], [98])
+    cls("[ab||]cd]", [97, 98, 93, 99, 100], [124])
+    # `x--` is the operator, never a range to '-'.
+    cls("[ab--a]", [98], [97, 45])
+    var at = "RegexError at position "
+    assert_equal(_err("(?V1)[[a]"), at + "9: Unterminated character class")
+    assert_equal(_err("(?V1)[a--]"), at + "10: Unterminated character class")
+    assert_equal(_err("(?V1)[z-a]"), at + "7: Invalid character range")
+    var endpoint = ": Bad character range: a class cannot be a range endpoint"
+    assert_equal(_err("(?V1)[a-[b]]"), at + "8" + endpoint)
+    assert_equal(_err("(?V1)[a-\\d]"), at + "8" + endpoint)
+
+
+def test_parse_v1_sets_fold_before_operating() raises:
+    # Under (?i) each operand is closed under case BEFORE the operator
+    # runs: the consonants in both cases. Folding the finished difference
+    # instead would hand 'A' back (it is the other case of nothing that
+    # was removed, but 'a' was).
+    var a = parse("(?iV1)[a-z--[aeiou]]")
+    _assert_class(a, _after_flags(a), [98, 66, 122, 90], [97, 65, 117, 85])
+    a = parse("(?iV1)[[^a]&&[a-c]]")
+    _assert_class(a, _after_flags(a), [98, 66, 99, 67], [97, 65])
+    # UTF-8 mode folds with the Unicode orbits: Σ σ ς are one orbit.
+    a = parse("(?iuV1)[\\x{3B1}-\\x{3C9}--[\\x{3C3}]]")
+    _assert_class(a, _after_flags(a), [0x3B1, 0x391], [0x3C3, 0x3A3, 0x3C2])
+
+
 def main() raises:
     TestSuite.discover_tests[__functions_in_module()]().run()

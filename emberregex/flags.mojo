@@ -14,6 +14,12 @@ struct RegexFlags(ImplicitlyCopyable, Movable):
     rather than one byte, by compiling codepoint ranges into byte-sequence
     automata (utf8.mojo). The engines stay byte-level either way."""
 
+    comptime VERSION1 = 32
+    """(?V1) — the Python `regex` module's VERSION1 reading of bracket
+    classes: a `[` inside a class opens a nested set, and `||`, `~~`, `&&`
+    and `--` are set operators. Nothing else of that module's version 1
+    is implied (no full case folding)."""
+
     var value: Int
 
     def __init__(out self, value: Int = 0):
@@ -45,3 +51,6 @@ struct RegexFlags(ImplicitlyCopyable, Movable):
 
     def unicode(self) -> Bool:
         return self.has(Self.UNICODE)
+
+    def version1(self) -> Bool:
+        return self.has(Self.VERSION1)

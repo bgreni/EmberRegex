@@ -48,5 +48,12 @@ def test_named_groups_example() raises:
     assert_equal(named["host"], "example.com")
 
 
+def test_class_set_operations_example() raises:
+    # README "Class set operations": consonants, by intersection with a
+    # negated nested set.
+    var re = Regex["(?V1)[a-z&&[^aeiou]]+"]()
+    assert_equal(re.search("eau xyz hello").span(), (4, 7))
+
+
 def main() raises:
     TestSuite.discover_tests[__functions_in_module()]().run()

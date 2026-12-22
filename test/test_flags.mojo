@@ -150,6 +150,10 @@ def test_explicit_flags_param() raises:
         | RegexFlags.UNICODE
     )
     assert_equal(apply_flags("ab", ALL), "(?imsxu)ab")
+    assert_equal(
+        apply_flags("[a--b]", RegexFlags.VERSION1 | RegexFlags.IGNORECASE),
+        "(?iV1)[a--b]",
+    )
     assert_equal(apply_flags("(*UTF8)ab", RegexFlags.DOTALL), "(*UTF8)(?s)ab")
     assert_equal(apply_flags("(*UTF8", RegexFlags.MULTILINE), "(?m)(*UTF8")
 

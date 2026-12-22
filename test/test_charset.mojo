@@ -1,6 +1,6 @@
 """Tests for character class edge cases."""
 
-from emberregex import Regex
+from emberregex import Regex, RegexFlags
 from emberregex.charset import CharRange, CharSet
 from std.testing import assert_true, assert_false, assert_equal, TestSuite
 
@@ -48,6 +48,29 @@ def test_charset_empty_class_never_matches() raises:
     var parts = re.split("a b\n")
     assert_equal(len(parts), 1)
     assert_equal(parts[0], "a b\n")
+
+
+def test_charset_v1_set_operations() raises:
+    # (?V1): nested sets and set operators, lowered to one plain class —
+    # the verbs and the Pike VM agree, and without the flag the same text
+    # keeps Python `re`'s reading.
+    var re = Regex["(?V1)[a-z&&[^aeiou]]+"]()
+    assert_equal(re.search("xyz hello").span(), (0, 3))
+    assert_equal(re._pike_search("xyz hello").span(), (0, 3))
+    var words = re.findall("xyz hello")
+    assert_equal(len(words), 3)
+    assert_equal(words[1], "h")
+    assert_equal(words[2], "ll")
+    assert_true(re.match("rhythm").matched)
+    assert_true(not re.match("rhyme").matched)
+    assert_true(not re._pike_match("rhyme").matched)
+    var plain = Regex["[a-z&&[^aeiou]]+"]()
+    assert_true(not plain.search("xyz hello").matched)
+    assert_equal(plain.search("&]]").span(), (0, 3))
+    # The flag as a RegexFlags bit, with a difference and a nested set.
+    var hex = Regex["[[:xdigit:]--[a-f]]+", RegexFlags(RegexFlags.VERSION1)]()
+    assert_equal(hex.search("abcDEF09g").span(), (3, 8))
+    assert_equal(hex._pike_search("abcDEF09g").span(), (3, 8))
 
 
 def test_charset_hyphen_first() raises:

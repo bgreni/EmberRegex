@@ -1827,7 +1827,7 @@ def _add_case_folding(mut cs: CharSet):
 
 def apply_flags(pattern: String, flag_bits: Int) -> String:
     """`pattern` with `flags` spelled as one leading inline group
-    (`(?imsxu)`), placed after any leading `(*UTF8)` verbs — the parser
+    (`(?imsxuV1)`), placed after any leading `(*UTF8)` verbs — the parser
     only accepts those first (see `Parser._consume_verbs`)."""
     var flags = RegexFlags(flag_bits)
     var letters = String()
@@ -1841,6 +1841,8 @@ def apply_flags(pattern: String, flag_bits: Int) -> String:
         letters += "x"
     if flags.unicode():
         letters += "u"
+    if flags.version1():
+        letters += "V1"
     var b = pattern.as_bytes()
     var pos = 0
     while (

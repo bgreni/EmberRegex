@@ -243,6 +243,7 @@ re4.match("a\nb").matched  # True
 | `RegexFlags.UNICODE` | `(?u)`, `(*UTF8)` | UTF-8 mode: `.` and classes match one codepoint (see below) |
 | — | `(?U)` | ungreedy mode (PCRE, Rust): quantifiers are lazy and a trailing `?` makes them greedy — `(?U)<.+>` is `<.+?>` |
 | — | `(?a)` | Python's ASCII flag, accepted and without effect: `\d` `\w` `\s` `\b` are ASCII already. `(?-a)` is a compile error |
+| `RegexFlags.VERSION1` | `(?V1)` | bracket classes take nested sets and the set operators `\|\|` `~~` `&&` `--` (see Class set operations); global only |
 
 Bare inline flag groups like `(?i)` must appear **before any pattern
 content** (Python's rule — `a(?i)b` is a compile error). To apply flags
@@ -409,6 +410,44 @@ two differ when what follows `\R` can only match that `\n`: `\R\n`
 matches `"\r\n"` here and does not in PCRE. Without `(?u)` the byte 0x85
 is not a line break (in PCRE's 8-bit mode it is): the input is normally
 UTF-8, where 0x85 is the second byte of other characters.
+
+### Class set operations (`(?V1)`)
+
+By default a bracket class reads as in Python `re`: `[a-z&&[^aeiou]]` is
+the class `{a-z & [ ^}` followed by a literal `]`. The `(?V1)` flag (or
+`RegexFlags.VERSION1`) switches the whole pattern to the Python `regex`
+module's *version 1* classes, where an unescaped `[` inside a class opens
+a nested set and four operators combine sets:
+
+| Syntax | Meaning |
+| --- | --- |
+| `[a-c[x-z]]` | Nested set (here a union: `a-c` or `x-z`); `[^...]` nests too |
+| `[x\|\|y]` | Union |
+| `[x~~y]` | Symmetric difference: in `x` or in `y`, not both |
+| `[x&&y]` | Intersection |
+| `[x--y]` | Difference: in `x` but not in `y` |
+
+```mojo
+var re = Regex["(?V1)[a-z&&[^aeiou]]+"]()        # consonants
+re.search("eau xyz hello").span()                # (4, 7)
+var gl = Regex["(?V1u)[\\p{Greek}--\\p{Lu}]+"]()   # Greek, not uppercase
+```
+
+The operators are listed loosest first; plain juxtaposition binds
+tightest, so `[ab&&cd]` is `[[ab]&&[cd]]` and `[a-m||x-z&&a-c]` is
+`a-m` or (`x-z` and `a-c`). Operands are anything a class can hold:
+characters and ranges, `\d \w \s`, `\p{...}`, POSIX classes, nested
+sets. A single `|`, `~`, `&` or `-` is still the character, `\[` is a
+literal bracket, and under `(?i)` every operand is case-folded before
+its operator runs (`(?iV1)[a-z--[aeiou]]` is the consonants in both
+cases). The class compiles to one ordinary class, so every engine and
+`RegexSet` handle it unchanged.
+
+`(?V1)` selects **only** this class syntax; nothing else of the `regex`
+module's version 1 comes with it (no full case folding). It is a global
+flag: `(?V1:...)` and `(?-V1)` are errors, and `(?V0)` names the
+default. A class cannot end a range: `[a-[b]]` and `[a-\d]` are errors
+(the `regex` module reads that `-` as a literal).
 
 ### Unicode (UTF-8 mode)
 

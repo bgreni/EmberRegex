@@ -61,5 +61,19 @@ def test_property_in_class() raises:
     assert_equal(keyed[1], 9)
 
 
+def test_property_set_operations() raises:
+    """(?V1) set operators over properties: lowercase Greek only."""
+    var lower = Regex["(?V1u)[\\p{Greek}--\\p{Lu}]+"]()
+    var m = lower.search("ΑΒγδΕ")
+    assert_equal(m.start, 4)
+    assert_equal(m.end, 8)
+    var pk = lower._pike_search("ΑΒγδΕ")
+    assert_equal(pk.start, 4)
+    assert_equal(pk.end, 8)
+    assert_true(lower.match("αβγ").matched)
+    assert_true(not lower.match("αΒγ").matched)
+    assert_true(not lower._pike_match("αΒγ").matched)
+
+
 def main() raises:
     TestSuite.discover_tests[__functions_in_module()]().run()
