@@ -29,6 +29,7 @@ from emberregex.simd_kernels import (
     table_lookup_32,
     table_lookup_64,
 )
+from emberregex.simd_scan import simd_find_any, simd_find_byte
 from emberregex.static_dfa import _find_exit2
 from emberregex.static_rdfa import _rfind_exit2
 from std.sys import simd_width_of
@@ -234,21 +235,68 @@ def test_exit2_scans_match_scalar() raises:
                     )
 
 
+def test_byte_scans_match_scalar() raises:
+    """`simd_find_byte` (with and without the narrow-vector path) and
+    `simd_find_any` against a byte loop for every length up to two chunks
+    + 5 and every start: inputs under NARROW_MIN bytes (byte loop), under
+    one native chunk (the narrower vectors, where the target has them),
+    and the native loops with their overlapping tail."""
+    comptime W = simd_width_of[DType.uint8]()
+    comptime T3 = SIMD[DType.uint8, 4](
+        UInt8(ord("x")), UInt8(ord("y")), UInt8(ord("\n")), 0
+    )
+    for length in range(2 * W + 6):
+        var buf = _lcg_text(length, 3 * length + 1, "a" * 50 + "xy\n")
+        var sp = Span(buf)
+        for start in range(length + 2):
+            var one = -1
+            var any3 = -1
+            for i in range(start, length):
+                var c = Int(buf[i])
+                if one < 0 and c == ord("x"):
+                    one = i
+                if any3 < 0 and (
+                    c == ord("x") or c == ord("y") or c == ord("\n")
+                ):
+                    any3 = i
+            var g1 = simd_find_byte(sp, UInt8(ord("x")), start)
+            var g2 = simd_find_byte[narrow=False](sp, UInt8(ord("x")), start)
+            var g3 = simd_find_any[n=3, targets=T3](sp, start)
+            if g1 != one or g2 != one or g3 != any3:
+                assert_equal(g1, one, String("byte len ", length, " @", start))
+                assert_equal(g2, one, String("wide len ", length, " @", start))
+                assert_equal(g3, any3, String("any len ", length, " @", start))
+
+
 def test_class_scans_match_scalar() raises:
-    """`rfind_in_class` and `find_word_start` against byte loops, same
-    sweep as the exit-byte scans: their tails are one masked chunk
-    overlapping the last, where a byte loop used to run."""
+    """`find_in_class`, `rfind_in_class` and `find_word_start` against
+    byte loops, same sweep as the exit-byte scans: the tails that are one
+    masked chunk overlapping the last, and `find_in_class`'s narrower
+    vectors for inputs shorter than a native chunk."""
     comptime W = simd_width_of[DType.uint8]()
     comptime stops = _digit_dot_stops()
     comptime km = build_class_masks(stops)
     comptime lm = build_class_masks(_abc_bytes())
     comptime wm = build_class_masks(_word_stops_complement())
+    comptime nw = build_class_masks(_nonword_stops())
+    comptime assert nw[0] == AccelKind.truffle
     var is_stop = List[Bool](fill=False, length=256)
     for b in _digit_dot_stops():
         is_stop[b] = True
     for length in range(2 * W + 6):
         var buf = _lcg_text(length, 7 * length + 3, "x" * 40 + "7.")
         var sp = Span(buf)
+        for start in range(length + 1):
+            var fwd = length
+            for i in range(start, length):
+                if is_stop[Int(buf[i])]:
+                    fwd = i
+                    break
+            var got = find_in_class[kind=km[0], t0=km[1], t1=km[2]](sp, start)
+            if got != fwd:
+                assert_equal(
+                    got, fwd, String("fwd len ", length, " start ", start)
+                )
         for pos in range(length + 1):
             for floor in [0, pos // 2, max(pos - 3, 0), pos]:
                 var back = pos
@@ -268,6 +316,18 @@ def test_class_scans_match_scalar() raises:
         # Word starts of [abc] runs: words, digits and separators mixed.
         var text = _lcg_text(length, 11 * length + 5, "abcZ9_   --")
         var tp = Span(text)
+        # The same text for the truffle encoding (first non-word byte).
+        for start in range(length + 1):
+            var fwd = length
+            for i in range(start, length):
+                if not _is_word(Int(text[i])):
+                    fwd = i
+                    break
+            var got = find_in_class[kind=nw[0], t0=nw[1], t1=nw[2]](tp, start)
+            if got != fwd:
+                assert_equal(
+                    got, fwd, String("truffle len ", length, " start ", start)
+                )
         for start in range(length + 1):
             var expect = length
             for i in range(start, length):

@@ -32,7 +32,14 @@ from std.sys.info import CompilationTarget
 from std.sys.intrinsics import llvm_intrinsic
 
 from .charset import BITMAP_WIDTH
-from .simd_scan import first_lane_index, lane_bits, last_lane_index
+from .simd_scan import (
+    NARROW_MIN,
+    NARROW_NEAR,
+    NARROW_STEPS,
+    first_lane_index,
+    lane_bits,
+    last_lane_index,
+)
 from .static_bytes import (
     pack_int_lists,
     static_bytes,
@@ -572,6 +579,59 @@ def find_in_class[
             & iota[DType.uint8, W]().ge(UInt8(pos - base))
         )
         return base + first_lane_index(bits) if bits != 0 else input_len
+    comptime if NARROW_STEPS > 0:
+        if input_len >= NARROW_MIN:
+            # Shorter than a native chunk. A few bytes one at a time
+            # first: a class scan is usually for a pattern's first byte,
+            # and on a line with a match every few bytes (`\\s+` over
+            # words) the next one is closer than a call and a vector test
+            # cost. Past them, the narrower vectors.
+            var near = min(pos + NARROW_NEAR, input_len)
+            while pos < near:
+                if _class_contains[kind, t0, t1](input.unsafe_get(pos)):
+                    return pos
+                pos += 1
+            if pos >= input_len:
+                return input_len
+            return _find_in_class_narrow[kind=kind, t0=t0, t1=t1](input, pos)
+    while pos < input_len:
+        if _class_contains[kind, t0, t1](input.unsafe_get(pos)):
+            return pos
+        pos += 1
+    return input_len
+
+
+@no_inline
+def _find_in_class_narrow[
+    origin: Origin, //, kind: AccelKind, t0: _NibbleTable, t1: _NibbleTable
+](input: Span[Byte, origin], start: Int) -> Int:
+    """`find_in_class` for NARROW_MIN <= len(input) < the native chunk:
+    the widest narrower vector that fits (NARROW_STEPS, simd_scan.mojo),
+    at most one whole chunk and one overlapping the input's end."""
+    comptime W = simd_width_of[DType.uint8]()
+    var ptr = Pointer(input.unsafe_ptr())
+    var input_len = len(input)
+    var pos = start
+    if pos >= input_len:
+        return input_len
+    comptime for s in range(NARROW_STEPS):
+        comptime V = W >> (s + 1)
+        if input_len >= V:
+            if pos + V <= input_len:
+                var v = ptr.unsafe_offset(pos).unsafe_load[width=V]()
+                var bits = lane_bits(_class_hit[kind=kind, t0=t0, t1=t1](v))
+                if bits != 0:
+                    return pos + first_lane_index(bits)
+                pos += V
+                if pos >= input_len:
+                    return input_len
+            var base = input_len - V
+            var v = ptr.unsafe_offset(base).unsafe_load[width=V]()
+            var bits = lane_bits(
+                _class_hit[kind=kind, t0=t0, t1=t1](v)
+                & iota[DType.uint8, V]().ge(UInt8(pos - base))
+            )
+            return base + first_lane_index(bits) if bits != 0 else input_len
     while pos < input_len:
         if _class_contains[kind, t0, t1](input.unsafe_get(pos)):
             return pos

@@ -23,6 +23,7 @@ from emberregex.static_bytes import list_arr
 from emberregex.optimize import select_probe_offsets
 from emberregex.simd_scan import LIT_VERIFY_VEC_MIN, simd_find_literal_rare
 from std.benchmark import keep
+from std.sys import simd_width_of
 from std.testing import assert_true, assert_false, assert_equal, TestSuite
 from std.time import perf_counter_ns
 
@@ -309,6 +310,40 @@ def test_memmem_across_simd_boundaries() raises:
             lit=_TXT_LIT, cl=_TXT_CL, off_a=0, off_b=2, alt=3
         ](eb, 0)
         assert_equal(from0, hit, String("hit at ", hit, " from 0"))
+
+
+def test_memmem_short_inputs_match_scalar() raises:
+    # Every length up to two chunks + 8 and every start, against a byte
+    # loop: the first-byte hop (inputs under NARROW_MIN + 3 bytes), the
+    # narrower-vector two-probe filter where the target has one (under a
+    # native chunk + 3), the native loop and its tail. The text is dense
+    # in probe-pair near misses (".tx.", ".qxt").
+    comptime W = simd_width_of[DType.uint8]()
+    var alphabet = ".txq".as_bytes()
+    var x = UInt64(99)
+    for length in range(2 * W + 9):
+        var body = List[Byte]()
+        for _ in range(length):
+            x = x * 6364136223846793005 + 1442695040888963407
+            body.append(alphabet[Int((x >> 33) % 4)])
+        var s = String(unsafe_from_utf8=Span(body))
+        var b = s.as_bytes()
+        for start in range(length + 2):
+            var expect = -1
+            for i in range(start, length - 3):
+                if (
+                    b[i] == 0x2E
+                    and b[i + 1] == 0x74
+                    and b[i + 2] == 0x78
+                    and b[i + 3] == 0x74
+                ):
+                    expect = i
+                    break
+            var got = _find_txt(s, start)
+            if got != expect:
+                assert_equal(
+                    got, expect, String("len ", length, " from ", start)
+                )
 
 
 def test_memmem_caseless_positions() raises:
