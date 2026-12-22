@@ -158,6 +158,22 @@ def test_pike_lookaround_arms() raises:
     assert_false(_pike_search[0]("(?<=x)a", "a").matched)
 
 
+def test_pike_unanchored_starts_at_character_boundaries() raises:
+    # UTF-8 mode: the unanchored pass seeds a start thread per CHARACTER,
+    # like the verbs' own scans. `\B` holds between the two bytes of "é"
+    # (neither is an ASCII word byte), and the fallback used to report
+    # the empty match there, at 2, where the lanes and Python say 3.
+    var b = _pike_search[0]("(?u)\\B", "a\u00e9")
+    assert_equal(b.start, 3)
+    assert_equal(b.end, 3)
+    # Same for a lookahead that fails at the character and holds inside it.
+    var n = _pike_search[0]("(?u)(?!\u00e9)", "\u00e9a")
+    assert_equal(n.start, 2)
+    # Byte mode keeps every offset.
+    var raw = _pike_search[0]("\\B", "a\u00e9")
+    assert_equal(raw.start, 2)
+
+
 def test_pike_nullable_loop_iterations() raises:
     # A loop iteration that matches empty ends the loop, at the priority
     # its body gave the empty way through, and its SAVEs run: Python's

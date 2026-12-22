@@ -270,7 +270,21 @@ struct PikeVM[num_slots: Int](Copyable):
             # Unanchored: seed a fresh lowest-priority thread at the next
             # position while no match is recorded (earlier-start threads
             # already in the list outrank it, so leftmost-first holds).
-            if unanchored and not matched:
+            # In UTF-8 mode a match starts at a character boundary, as
+            # in the verbs' own scans (`_scan_bump`): without this an
+            # assertion that holds inside a character gave the fallback
+            # an empty match there — `(?u)\B` on "aé" at 2, between the
+            # two bytes of é, where every lane (and Python) says 3.
+            if (
+                unanchored
+                and not matched
+                and not (
+                    self.nfa.is_unicode
+                    and pos + 1 < input_len
+                    and (ptr.unsafe_offset(pos + 1).unsafe_load() & 0xC0)
+                    == 0x80
+                )
+            ):
                 bufs.init_slots.unsafe_set(Self.num_slots, pos + 1)
                 self._add_state(
                     bufs.next_states,
