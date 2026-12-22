@@ -390,194 +390,331 @@ from .unicode_tables import (
 )
 
 
+comptime _GC_NAMES = (
+    " l=l letter=l lc=lc casedletter=lc l&=lc lu=lu uppercaseletter=lu"
+    " ll=ll lowercaseletter=ll lt=lt titlecaseletter=lt lm=lm"
+    " modifierletter=lm lo=lo otherletter=lo m=m mark=m combiningmark=m"
+    " mn=mn nonspacingmark=mn mc=mc spacingmark=mc me=me enclosingmark=me"
+    " n=n number=n nd=nd decimalnumber=nd digit=nd nl=nl letternumber=nl"
+    " no=no othernumber=no p=p punctuation=p punct=p pc=pc"
+    " connectorpunctuation=pc pd=pd dashpunctuation=pd ps=ps"
+    " openpunctuation=ps pe=pe closepunctuation=pe pi=pi"
+    " initialpunctuation=pi pf=pf finalpunctuation=pf po=po"
+    " otherpunctuation=po s=s symbol=s sm=sm mathsymbol=sm sc=sc"
+    " currencysymbol=sc sk=sk modifiersymbol=sk so=so othersymbol=so"
+    " z=z separator=z zs=zs spaceseparator=zs zl=zl lineseparator=zl"
+    " zp=zp paragraphseparator=zp c=c other=c cc=cc control=cc cntrl=cc"
+    " cf=cf format=cf cs=cs surrogate=cs co=co privateuse=co cn=cn"
+    " unassigned=cn "
+)
+"""Every General_Category value name in loose form — short code, long
+name, alias (UCD PropertyValueAliases.txt) — each followed by its short
+code. `L&` is Perl's and PCRE2's spelling of `LC`."""
+
+
+def _loose_name(b: Span[Byte, _], lo: Int, hi: Int) -> String:
+    """Loose form of the property name `b[lo:hi]` (UAX #44 LM3, the rule
+    UTS #18 asks for): ASCII lowercase, with spaces, hyphens and
+    underscores dropped — `Lowercase_Letter`, `lowercase letter` and
+    `LOWERCASELETTER` are one name."""
+    var out = String("")
+    for i in range(lo, hi):
+        var c = Int(b[i])
+        if c == 0x20 or c == 0x2D or c == 0x5F or (c >= 0x09 and c <= 0x0D):
+            continue
+        if c >= 0x41 and c <= 0x5A:
+            c += 32
+        out += chr(c)
+    return out^
+
+
+def _gc_short(name: String) -> String:
+    """Short code of the General_Category value `name` (loose form) names,
+    or "" when it names none."""
+    if name.byte_length() == 0:
+        return ""
+    var names = String(_GC_NAMES)
+    if case .some(at) = names.find(" " + name + "="):
+        var b = names.as_bytes()
+        var s = at + name.byte_length() + 2
+        var e = s
+        while b[e] != 0x20:
+            e += 1
+        return String(unsafe_from_utf8=b[s:e])
+    return ""
+
+
+def _is_property_shorthand(name: String) -> Bool:
+    return (
+        name == "any"
+        or name == "alpha"
+        or name == "digit"
+        or name == "alnum"
+        or name == "word"
+        or name == "space"
+    )
+
+
+def _property_value(key: String, value: String, mut ok: Bool) -> List[Int]:
+    """Ranges for loose `value` of the property loose `key` names ("" =
+    unqualified: general category, then script, then shorthand)."""
+    var gc = _gc_short(value)
+    if key == "gc" or key == "generalcategory":
+        if gc == "":
+            ok = False
+            return List[Int]()
+        return _property_table(gc, ok)
+    if key == "sc" or key == "script":
+        if gc != "" or _is_property_shorthand(value):
+            # `_property_table` holds the three kinds in one namespace.
+            ok = False
+            return List[Int]()
+        return _property_table(value, ok)
+    if key != "":
+        ok = False
+        return List[Int]()
+    return _property_table(gc if gc != "" else value, ok)
+
+
 def unicode_property(name: String, mut ok: Bool) -> List[Int]:
     """Comptime: codepoint ranges (flat lo,hi pairs) for `\\p{name}`.
 
-    Recognised: every general category (`L M N P S Z C` and their
-    two-letter refinements), the POSIX-ish shorthands `Alpha Digit Alnum
-    Space Word Any`, and the scripts listed in `unicode_tables`.
+        name := ['^'] [key ('=' | ':')] value
+
+    Names match loosely (`_loose_name`). Recognised values: every general
+    category by short code, long name or alias (`L`, `Letter`,
+    `Lowercase_Letter`, `LC` / `L&`, ...), the POSIX-ish shorthands
+    `Alpha Digit Alnum Space Word Any`, and the scripts listed in
+    `unicode_tables`. `key` restricts the lookup: `gc` /
+    `General_Category`, `sc` / `Script`. A leading `Is` is dropped when
+    the name is unknown with it (`IsGreek`, `IsL`), and a leading `^`
+    complements the result. `ok` is False for an unknown name.
+
     `Cn` (unassigned) is available and IS part of `C`, which is how
     Unicode defines it — leaving it out would make `\\P{C}` match every
     unassigned codepoint.
     """
+    var b = name.as_bytes()
+    var start = 0
+    var n = len(b)
+    while start < n and b[start] == 0x20:
+        start += 1
+    var negate = start < n and b[start] == 0x5E  # '^'
+    if negate:
+        start += 1
+    var sep = -1
+    for i in range(start, n):
+        if b[i] == 0x3D or b[i] == 0x3A:  # '=' ':'
+            sep = i
+            break
+    var key = String("")
+    var vstart = start
+    if sep >= 0:
+        key = _loose_name(b, start, sep)
+        vstart = sep + 1
+        if key == "":
+            ok = False
+            return List[Int]()
+    var value = _loose_name(b, vstart, n)
+    var out = _property_value(key, value, ok)
+    if not ok and key == "" and value.startswith("is"):
+        out = _property_value(
+            key, String(unsafe_from_utf8=value.as_bytes()[2:]), ok
+        )
+    if ok and negate:
+        out = negate_ranges(out)
+    return out^
+
+
+def _property_table(name: String, mut ok: Bool) -> List[Int]:
+    """Ranges of the property value whose LOOSE name (`_loose_name`) is
+    `name`: a general category, a POSIX-ish shorthand, or a script."""
     ok = True
-    if name == "Any":
+    if name == "any":
         return [0, 0x10FFFF]
 
     # Shorthands, spelled as aliases of the category tables.
-    if name == "Alpha":
+    if name == "alpha":
         return materialize[UC_L]()
-    if name == "Digit":
+    if name == "digit":
         return materialize[UC_Nd]()
-    if name == "Alnum":
+    if name == "alnum":
         return materialize[UC_Alnum]()
-    if name == "Word":
+    if name == "word":
         return materialize[UC_Word]()
-    if name == "Space":
+    if name == "space":
         return materialize[UC_Space]()
 
     # General categories.
-    if name == "L":
+    if name == "lc":
+        return ranges_combine(
+            ranges_combine(
+                materialize[UC_Lu](), materialize[UC_Ll](), RANGES_UNION
+            ),
+            materialize[UC_Lt](),
+            RANGES_UNION,
+        )
+    if name == "l":
         return materialize[UC_L]()
-    if name == "M":
+    if name == "m":
         return materialize[UC_M]()
-    if name == "N":
+    if name == "n":
         return materialize[UC_N]()
-    if name == "P":
+    if name == "p":
         return materialize[UC_P]()
-    if name == "S":
+    if name == "s":
         return materialize[UC_S]()
-    if name == "Z":
+    if name == "z":
         return materialize[UC_Z]()
-    if name == "C":
+    if name == "c":
         return materialize[UC_C]()
-    if name == "Lu":
+    if name == "lu":
         return materialize[UC_Lu]()
-    if name == "Ll":
+    if name == "ll":
         return materialize[UC_Ll]()
-    if name == "Lt":
+    if name == "lt":
         return materialize[UC_Lt]()
-    if name == "Lm":
+    if name == "lm":
         return materialize[UC_Lm]()
-    if name == "Lo":
+    if name == "lo":
         return materialize[UC_Lo]()
-    if name == "Mn":
+    if name == "mn":
         return materialize[UC_Mn]()
-    if name == "Mc":
+    if name == "mc":
         return materialize[UC_Mc]()
-    if name == "Me":
+    if name == "me":
         return materialize[UC_Me]()
-    if name == "Nd":
+    if name == "nd":
         return materialize[UC_Nd]()
-    if name == "Nl":
+    if name == "nl":
         return materialize[UC_Nl]()
-    if name == "No":
+    if name == "no":
         return materialize[UC_No]()
-    if name == "Pc":
+    if name == "pc":
         return materialize[UC_Pc]()
-    if name == "Pd":
+    if name == "pd":
         return materialize[UC_Pd]()
-    if name == "Ps":
+    if name == "ps":
         return materialize[UC_Ps]()
-    if name == "Pe":
+    if name == "pe":
         return materialize[UC_Pe]()
-    if name == "Pi":
+    if name == "pi":
         return materialize[UC_Pi]()
-    if name == "Pf":
+    if name == "pf":
         return materialize[UC_Pf]()
-    if name == "Po":
+    if name == "po":
         return materialize[UC_Po]()
-    if name == "Sm":
+    if name == "sm":
         return materialize[UC_Sm]()
-    if name == "Sc":
+    if name == "sc":
         return materialize[UC_Sc]()
-    if name == "Sk":
+    if name == "sk":
         return materialize[UC_Sk]()
-    if name == "So":
+    if name == "so":
         return materialize[UC_So]()
-    if name == "Zs":
+    if name == "zs":
         return materialize[UC_Zs]()
-    if name == "Zl":
+    if name == "zl":
         return materialize[UC_Zl]()
-    if name == "Zp":
+    if name == "zp":
         return materialize[UC_Zp]()
-    if name == "Cc":
+    if name == "cc":
         return materialize[UC_Cc]()
-    if name == "Cf":
+    if name == "cf":
         return materialize[UC_Cf]()
-    if name == "Cs":
+    if name == "cs":
         return materialize[UC_Cs]()
-    if name == "Co":
+    if name == "co":
         return materialize[UC_Co]()
-    if name == "Cn":
+    if name == "cn":
         return materialize[UC_Cn]()
 
     # Scripts.
-    if name == "Adlam":
+    if name == "adlam":
         return materialize[US_Adlam]()
-    if name == "Arabic":
+    if name == "arabic":
         return materialize[US_Arabic]()
-    if name == "Armenian":
+    if name == "armenian":
         return materialize[US_Armenian]()
-    if name == "Balinese":
+    if name == "balinese":
         return materialize[US_Balinese]()
-    if name == "Bengali":
+    if name == "bengali":
         return materialize[US_Bengali]()
-    if name == "Bopomofo":
+    if name == "bopomofo":
         return materialize[US_Bopomofo]()
-    if name == "Braille":
+    if name == "braille":
         return materialize[US_Braille]()
-    if name == "Buginese":
+    if name == "buginese":
         return materialize[US_Buginese]()
-    if name == "Cham":
+    if name == "cham":
         return materialize[US_Cham]()
-    if name == "Cherokee":
+    if name == "cherokee":
         return materialize[US_Cherokee]()
-    if name == "Coptic":
+    if name == "coptic":
         return materialize[US_Coptic]()
-    if name == "Cyrillic":
+    if name == "cyrillic":
         return materialize[US_Cyrillic]()
-    if name == "Devanagari":
+    if name == "devanagari":
         return materialize[US_Devanagari]()
-    if name == "Ethiopic":
+    if name == "ethiopic":
         return materialize[US_Ethiopic]()
-    if name == "Georgian":
+    if name == "georgian":
         return materialize[US_Georgian]()
-    if name == "Greek":
+    if name == "greek":
         return materialize[US_Greek]()
-    if name == "Gujarati":
+    if name == "gujarati":
         return materialize[US_Gujarati]()
-    if name == "Gurmukhi":
+    if name == "gurmukhi":
         return materialize[US_Gurmukhi]()
-    if name == "Han":
+    if name == "han":
         return materialize[US_Han]()
-    if name == "Hangul":
+    if name == "hangul":
         return materialize[US_Hangul]()
-    if name == "Hebrew":
+    if name == "hebrew":
         return materialize[US_Hebrew]()
-    if name == "Hiragana":
+    if name == "hiragana":
         return materialize[US_Hiragana]()
-    if name == "Javanese":
+    if name == "javanese":
         return materialize[US_Javanese]()
-    if name == "Kannada":
+    if name == "kannada":
         return materialize[US_Kannada]()
-    if name == "Katakana":
+    if name == "katakana":
         return materialize[US_Katakana]()
-    if name == "Khmer":
+    if name == "khmer":
         return materialize[US_Khmer]()
-    if name == "Lao":
+    if name == "lao":
         return materialize[US_Lao]()
-    if name == "Latin":
+    if name == "latin":
         return materialize[US_Latin]()
-    if name == "Malayalam":
+    if name == "malayalam":
         return materialize[US_Malayalam]()
-    if name == "Mongolian":
+    if name == "mongolian":
         return materialize[US_Mongolian]()
-    if name == "Myanmar":
+    if name == "myanmar":
         return materialize[US_Myanmar]()
-    if name == "Oriya":
+    if name == "oriya":
         return materialize[US_Oriya]()
-    if name == "Osage":
+    if name == "osage":
         return materialize[US_Osage]()
-    if name == "Sinhala":
+    if name == "sinhala":
         return materialize[US_Sinhala]()
-    if name == "Syriac":
+    if name == "syriac":
         return materialize[US_Syriac]()
-    if name == "Tagalog":
+    if name == "tagalog":
         return materialize[US_Tagalog]()
-    if name == "Tamil":
+    if name == "tamil":
         return materialize[US_Tamil]()
-    if name == "Telugu":
+    if name == "telugu":
         return materialize[US_Telugu]()
-    if name == "Thaana":
+    if name == "thaana":
         return materialize[US_Thaana]()
-    if name == "Thai":
+    if name == "thai":
         return materialize[US_Thai]()
-    if name == "Tibetan":
+    if name == "tibetan":
         return materialize[US_Tibetan]()
-    if name == "Vai":
+    if name == "vai":
         return materialize[US_Vai]()
-    if name == "Yi":
+    if name == "yi":
         return materialize[US_Yi]()
 
     ok = False
@@ -628,6 +765,58 @@ def negate_ranges(ranges: List[Int]) -> List[Int]:
     if cursor <= 0x10FFFF:
         out.append(cursor)
         out.append(0x10FFFF)
+    return out^
+
+
+comptime RANGES_UNION = 0b1110
+comptime RANGES_INTERSECT = 0b1000
+comptime RANGES_SUBTRACT = 0b0010
+comptime RANGES_SYMDIFF = 0b0110
+"""Truth tables for `ranges_combine`: bit `in_a | in_b << 1` says whether a
+codepoint with that membership is in the result."""
+
+
+@no_inline
+def ranges_combine(a: List[Int], b: List[Int], op: Int) -> List[Int]:
+    """One set operation (`RANGES_*`) on two range lists, each flat
+    (lo, hi) pairs sorted and disjoint; so is the result, with touching
+    ranges merged.
+
+    One sweep over the boundaries of both lists, through raw pointers:
+    the comptime interpreter charges ~0.5 us for a pointer read and
+    35-70 us for a List element, and a class that unites `\\p{L}` with
+    anything walks 1400 of them. (Concatenating and sorting instead
+    shifts the whole list once per out-of-order pair.)"""
+    var na = len(a)
+    var nb = len(b)
+    # Every output bound is an input bound, so `na + nb` slots hold it.
+    var out = List[Int](unsafe_uninit_length=na + nb)
+    var po = out.unsafe_ptr()
+    var pa = a.unsafe_ptr()
+    var pb = b.unsafe_ptr()
+    var n = 0
+    var ia = 0
+    var ib = 0
+    # Boundary `i` of a list is the start `lo` (even i) or the
+    # one-past-the-end `hi + 1` (odd i), so an odd index means "inside".
+    comptime DONE = 0x110001
+    var xa = pa[unsafe_offset=0] if na > 0 else DONE
+    var xb = pb[unsafe_offset=0] if nb > 0 else DONE
+    var inside = False
+    while ia < na or ib < nb:
+        var x = xa if xa < xb else xb
+        while xa == x:
+            ia += 1
+            xa = pa[unsafe_offset=ia] + (ia & 1) if ia < na else DONE
+        while xb == x:
+            ib += 1
+            xb = pb[unsafe_offset=ib] + (ib & 1) if ib < nb else DONE
+        var now = ((op >> ((ia & 1) | ((ib & 1) << 1))) & 1) != 0
+        if now != inside:
+            po[unsafe_offset=n] = x if now else x - 1
+            n += 1
+            inside = now
+    out.shrink(n)
     return out^
 
 

@@ -77,7 +77,13 @@ from .constants import (
 )
 from .ast import AST, ASTNode, ASTNodeKind, AstAnchor
 from .charset import CharSet, CharRange
-from .utf8 import negate_ranges, unicode_property
+from .utf8 import (
+    RANGES_UNION,
+    negate_ranges,
+    normalize_ranges,
+    ranges_combine,
+    unicode_property,
+)
 from .flags import RegexFlags
 
 # Bytes of the named-group spellings (?'name'...), \k'name' and \k<name>.
@@ -1388,11 +1394,7 @@ struct Parser[origin: Origin](Movable):
         if ch == CHAR_P_LOWER or ch == CHAR_P_UPPER:
             var prop_at = self.pos - 2
             var negated_prop = ch == CHAR_P_UPPER
-            self._expect(CHAR_LBRACE)
-            var pname = String("")
-            while not self._at_end() and self._peek() != CHAR_RBRACE:
-                pname += String(chr(Int(self._advance())))
-            self._expect(CHAR_RBRACE)
+            var pname = self._parse_property_name()
             var known = True
             var pranges = unicode_property(pname, known)
             if not known:
@@ -1473,6 +1475,75 @@ struct Parser[origin: Origin](Movable):
         if self.inline_flags.unicode() and ch >= 0xC0:
             return self.ast.add_node(ASTNode.literal(self._utf8_tail(ch)))
         return self.ast.add_node(ASTNode.literal(UInt32(ch)))
+
+    def _parse_property_name(mut self) raises -> String:
+        """The name after `\\p` / `\\P`: everything between braces
+        (`\\p{Lu}`, `\\p{Script=Greek}`, `\\p{^L}` — `unicode_property`
+        reads it), or one bare letter naming a major general category
+        (`\\pL` is `\\p{L}`; Perl, PCRE2 and the `regex` module agree
+        on exactly these seven)."""
+        if not self._at_end() and self._peek() != CHAR_LBRACE:
+            var c = Int(self._peek())
+            if (
+                c == 0x43  # C
+                or (c >= 0x4C and c <= 0x4E)  # L M N
+                or c == 0x50  # P
+                or c == 0x53  # S
+                or c == 0x5A  # Z
+            ):
+                self.pos += 1
+                return chr(c)
+            raise _regex_error(
+                (
+                    "Expected '{' or a one-letter general category"
+                    " (C L M N P S Z) after \\p"
+                ),
+                self.pos,
+            )
+        self._expect(CHAR_LBRACE)
+        var pname = String("")
+        while not self._at_end() and self._peek() != CHAR_RBRACE:
+            pname += String(chr(Int(self._advance())))
+        self._expect(CHAR_RBRACE)
+        return pname^
+
+    def _class_property(mut self, mut props: List[Int]) raises:
+        """A `\\p{..}` / `\\P{..}` member of a bracket class, at its
+        backslash: its codepoint ranges are united into `props` (flat
+        pairs, sorted and disjoint).
+
+        The member is parsed by the atom arm of `_parse_escape` itself and
+        the node it made is taken back, so a property means in a class
+        exactly what it means outside one — names, `\\P`, errors, and the
+        byte-mode reading all come from that one place."""
+        var at = self.pos
+        var node_idx = self._parse_escape()
+        if (
+            node_idx != len(self.ast.nodes) - 1
+            or self.ast.nodes[node_idx].kind != ASTNodeKind.char_class
+            or self.ast.nodes[node_idx].charset_index
+            != len(self.ast.charsets) - 1
+        ):
+            raise _regex_error(
+                "This escape is not a class of characters here", at
+            )
+        _ = self.ast.nodes.pop()
+        var pcs = self.ast.charsets.pop()
+        # Raw pointers: a comptime List element costs ~100x a pointer
+        # read, and `\\p{L}` is 684 ranges.
+        var n = len(pcs.ranges)
+        var flat = List[Int](unsafe_uninit_length=2 * n)
+        var src = pcs.ranges.unsafe_ptr()
+        var dst = flat.unsafe_ptr()
+        for i in range(n):
+            dst[unsafe_offset=2 * i] = Int(src[unsafe_offset=i].lo)
+            dst[unsafe_offset=2 * i + 1] = Int(src[unsafe_offset=i].hi)
+        if pcs.negated:
+            flat = negate_ranges(flat)
+        if len(props) == 0:
+            props = flat^
+        else:
+            props = ranges_combine(props, flat, RANGES_UNION)
 
     def _parse_cc_codepoint(mut self) raises -> UInt32:
         """Parse one code-point value inside a char class (after consuming the
@@ -1702,6 +1773,9 @@ struct Parser[origin: Origin](Movable):
             self.pos += 1
 
         var cs = CharSet()
+        # Property members (`\\p{..}`), kept apart as one sorted disjoint
+        # range list and merged into `cs` after the loop: see below.
+        var props = List[Int]()
 
         # A `\Q` / `\E` mark is not a member: `[\Q\E]` is `[]`, whose `]`
         # is the literal below (PCRE).
@@ -1808,6 +1882,9 @@ struct Parser[origin: Origin](Movable):
                     cs.add_range(14, 0x10FFFF)
                     cs.mark_plain(first)
                     continue
+                elif esc == CHAR_P_LOWER or esc == CHAR_P_UPPER:
+                    self._class_property(props)
+                    continue
 
             # Single code-point (literal or single-char escape)
             var lo = self._parse_cc_codepoint()
@@ -1841,6 +1918,8 @@ struct Parser[origin: Origin](Movable):
                         or esc == CHAR_H_UPPER
                         or esc == CHAR_V_LOWER
                         or esc == CHAR_V_UPPER
+                        or esc == CHAR_P_LOWER
+                        or esc == CHAR_P_UPPER
                     ):
                         raise _regex_error(
                             (
@@ -1865,6 +1944,31 @@ struct Parser[origin: Origin](Movable):
         if self._at_end():
             raise _regex_error("Unterminated character class", self.pos)
         self.pos += 1  # consume ']'
+
+        if len(props) > 0:
+            # A property is hundreds of ranges (684 for `\\p{L}`) and the
+            # UTF-8 lowering wants them sorted: appended after or before
+            # the other members they would be insertion-sorted there, one
+            # shift of the whole list per out-of-order range. One linear
+            # merge here hands it a sorted disjoint list instead.
+            if len(cs.ranges) > 0:
+                var plain = List[Int]()
+                for r in cs.ranges:
+                    plain.append(Int(r.lo))
+                    plain.append(Int(r.hi))
+                props = ranges_combine(
+                    props, normalize_ranges(plain), RANGES_UNION
+                )
+            var n = len(props) // 2
+            var merged = List[CharRange](unsafe_uninit_length=n)
+            var src = props.unsafe_ptr()
+            var dst = merged.unsafe_ptr()
+            for i in range(n):
+                dst[unsafe_offset=i] = CharRange(
+                    UInt32(src[unsafe_offset=2 * i]),
+                    UInt32(src[unsafe_offset=2 * i + 1]),
+                )
+            cs.ranges = merged^
 
         if negated:
             cs.negate()

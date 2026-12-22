@@ -399,7 +399,7 @@ participate. For groups by name see Named Groups above.
 | `[abc]` | Character class |
 | `[a-z]` | Character range |
 | `[^abc]` | Negated class |
-| `\p{L}`, `\P{L}` | Unicode property / negation — only in UTF-8 mode (`(?u)`), a compile error without it; see below |
+| `\p{L}`, `\P{L}`, `\pL` | Unicode property / negation, also as a class member (`[\p{L}\d_]`) — only in UTF-8 mode (`(?u)`), a compile error without it; see below |
 | `\.`, `\-`, `\#`, … | Any escaped non-alphanumeric character is that character (Python's rule); an escaped ASCII letter or digit that is not a known escape is a compile error |
 
 `\R` is the plain alternation `(?:\r\n|[\n\x0b\f\r])` with `\r\n` tried
@@ -432,10 +432,23 @@ without `(?u)` does not compile.
 
 | Form | Examples |
 | --- | --- |
-| General category | `\p{L}` `\p{N}` `\p{P}` `\p{S}` `\p{Z}` `\p{M}` `\p{C}` |
-| Subcategory | `\p{Lu}` `\p{Ll}` `\p{Nd}` `\p{Sc}` `\p{Pd}` `\p{Mn}` … |
+| General category | `\p{L}` `\p{N}` `\p{P}` `\p{S}` `\p{Z}` `\p{M}` `\p{C}`, or by long name: `\p{Letter}` `\p{Punctuation}` |
+| Subcategory | `\p{Lu}` `\p{Ll}` `\p{Nd}` `\p{Sc}` `\p{Pd}` `\p{Mn}` …, `\p{Lowercase_Letter}` `\p{Decimal_Number}` …, and `\p{LC}` / `\p{L&}` / `\p{Cased_Letter}` (`Lu`, `Ll` or `Lt`) |
 | Shorthand | `\p{Alpha}` `\p{Digit}` `\p{Alnum}` `\p{Word}` `\p{Space}` `\p{Any}` |
 | Script | `\p{Latin}` `\p{Greek}` `\p{Han}` `\p{Devanagari}` … (43 scripts) |
+| Keyed | `\p{gc=Lu}` `\p{General_Category=Letter}` `\p{sc=Greek}` `\p{Script=Greek}` (`:` works as `=`); the key restricts the lookup |
+| `Is` prefix | `\p{IsGreek}` `\p{IsL}` `\p{IsLu}` |
+| Negation | `\P{L}`, `\p{^L}` (and `\P{^L}` is `\p{L}` again) |
+| One letter | `\pL` `\PN`: the seven major categories `C L M N P S Z` only, so `\pLu` is `\p{L}` then `u` |
+
+Names match loosely, as UTS #18 asks: case, spaces, hyphens and
+underscores are ignored, so `\p{greek}`, `\p{ Lowercase Letter }` and
+`\p{lowercase-letter}` all work. An unknown name is a compile error.
+
+`\p` and `\P` are also members of a bracket class, mixed freely with
+ranges and the other shorthands: `[\p{L}\d_]`, `[^\p{Greek}\s]`,
+`[\P{L}0-9]`. As with `\d`, a property cannot end a range (`[a-\p{L}]`
+is an error) and a `-` after one is a literal.
 
 Tables are generated from the Unicode Character Database (17.0) by
 `tools/gen_unicode_tables.py` and checked in, so building needs no
@@ -562,7 +575,6 @@ places where it deliberately does not:
 | A repeated group whose body holds a backreference and can match empty keeps RE2's captures (see Quantifiers) | an empty iteration ends the repetition |
 | `^*a` and a backreference to a still-open group (`(a\1?)`) compile; a brace with nothing to repeat is text (`{2}`, `x\|{2}`, as in PCRE) | all are errors |
 | Possessive quantifiers, atomic groups and conditionals are compile errors (see Not supported) | supported |
-| `\p{...}` is an atom only, not a member of a `[...]` class | `re` has no `\p` at all |
 
 `RegexSet.scan_spans` differs further (leftmost-longest per pattern); see
 Multi-Pattern Scanning.

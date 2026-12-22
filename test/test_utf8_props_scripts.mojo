@@ -29,5 +29,37 @@ def test_property_scripts() raises:
     assert_true(_m["(?u)\\p{Hiragana}"]("ひ"))
 
 
+def test_property_in_class() raises:
+    """`\\p` as a bracket-class member, its short and keyed spellings: the
+    class is the union, on every engine the pattern resolves to and on
+    the Pike VM."""
+    var mixed = Regex["(?u)[\\p{Greek}\\d_]+"]()
+    var m = mixed.search("ab αβ1_γ2 cd")
+    assert_equal(m.start, 3)
+    assert_equal(m.end, 12)
+    var pk = mixed._pike_search("ab αβ1_γ2 cd")
+    assert_equal(pk.start, 3)
+    assert_equal(pk.end, 12)
+    assert_true(mixed.match("αβγ_42").matched)
+    assert_true(mixed._pike_match("αβγ_42").matched)
+    assert_true(not mixed.match("αβγ-42").matched)
+    assert_true(not mixed._pike_match("αβγ-42").matched)
+    # Negated: neither a Greek letter nor whitespace.
+    var neg = Regex["(?u)[^\\p{Greek}\\s]+"]()
+    var n = neg.search("αβ дa1 γ")
+    assert_equal(n.start, 5)
+    assert_equal(n.end, 9)
+    var npk = neg._pike_search("αβ дa1 γ")
+    assert_equal(npk.start, 5)
+    assert_equal(npk.end, 9)
+    # One-letter form and a keyed loose name, outside a class.
+    var z = _span["(?u)\\pZ+"]("a \u2003\u3000b")
+    assert_equal(z[0], 1)
+    assert_equal(z[1], 8)
+    var keyed = _span["(?u)\\p{script=greek}+"]("ab αβγ")
+    assert_equal(keyed[0], 3)
+    assert_equal(keyed[1], 9)
+
+
 def main() raises:
     TestSuite.discover_tests[__functions_in_module()]().run()

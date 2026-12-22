@@ -1013,11 +1013,10 @@ def test_parse_unicode_property() raises:
         "RegexError at position 7: Unknown Unicode property '\\p{Foo}'",
     )
     assert_equal(_err("\\p{L"), "RegexError at position 4: Expected '}'")
-    assert_equal(_err("\\pL"), "RegexError at position 2: Expected '{'")
     # Codepoint ranges have no byte-mode reading: without (?u) the class
     # tested single bytes against them, so `\p{L}` matched the lead byte
     # of "é" (0xC3, Latin-1 'Ã') and split the character.
-    for pat in ["a\\p{L}", "a\\P{L}"]:
+    for pat in ["a\\p{L}", "a\\P{L}", "a\\pL"]:
         assert_equal(
             _err(pat),
             (
@@ -1025,6 +1024,78 @@ def test_parse_unicode_property() raises:
                 " prefix the pattern with (?u) or (*UTF8)"
             ),
         )
+    # A class member is the same atom, so it is refused the same way.
+    assert_true("needs UTF-8 mode" in _err("[\\p{L}]"))
+    # The one-letter form names a major general category and nothing else:
+    # \pLu is \p{L} followed by a literal 'u'.
+    a = parse("(*UTF8)\\pNu")
+    assert_equal(_nchildren(a, a.root), 2)
+    _assert_class(a, _child(a, a.root, 0), [48, 0x663, 0x2160], [97])
+    assert_equal(_lit(a, _child(a, a.root, 1)), 117)
+    n = parse("(*UTF8)\\PN")
+    _assert_class(n, n.root, [97], [48, 0x663])
+    assert_equal(
+        _err("\\pq"),
+        (
+            "RegexError at position 2: Expected '{' or a one-letter general"
+            " category (C L M N P S Z) after \\p"
+        ),
+    )
+    # \p{^..} complements; under \P it cancels out.
+    n = parse("(*UTF8)\\p{^Nd}")
+    _assert_class(n, n.root, [47, 97], [48, 0x663])
+    a = parse("(*UTF8)\\P{^Nd}")
+    _assert_class(a, a.root, [48, 0x663], [47, 97])
+    # A keyed name that the key does not own is unknown, not a fallback.
+    assert_equal(
+        _err("\\p{sc=Nd}"),
+        "RegexError at position 9: Unknown Unicode property '\\p{sc=Nd}'",
+    )
+
+
+def test_parse_class_property() raises:
+    # \p / \P are class members like \d: the class is one positive
+    # charset holding the union, SORTED and disjoint (the UTF-8 lowering
+    # insertion-sorts what it is given, one shift of the whole list per
+    # out-of-order range).
+    def sorted_class(pattern: String) raises -> AST:
+        var a = parse("(*UTF8)" + pattern)
+        assert_equal(len(a.nodes), 1)
+        assert_equal(len(a.charsets), 1)
+        ref rs = a.charsets[0].ranges
+        for i in range(1, len(rs)):
+            assert_true(rs[i].lo > rs[i - 1].hi + 1, "unsorted class")
+        return a^
+
+    var a = sorted_class("[\\p{Greek}\\d_]")
+    assert_false(a.charsets[0].negated)
+    _assert_class(a, a.root, [0x3B1, 0x1F00, 48, 57, 95], [97, 0x430, 47])
+    # Members before, between and after; ranges that overlap a property.
+    a = sorted_class("[z\\p{Nd}a-f\\pZ0-5]")
+    _assert_class(a, a.root, [122, 0x663, 97, 102, 32, 0x2028, 48], [103, 95])
+    a = sorted_class("[^\\p{Greek}\\s]")
+    assert_true(a.charsets[0].negated)
+    _assert_class(a, a.root, [97, 0x430], [0x3B1, 32, 10])
+    # \P and \p{^..} members are complements over every codepoint.
+    a = sorted_class("[\\P{Nd}5]")
+    _assert_class(a, a.root, [97, 0x3B1, 0x10FFFF, 53], [48, 57, 0x663])
+    a = sorted_class("[\\p{^Nd}]")
+    _assert_class(a, a.root, [97, 0x10FFFF], [48, 0x663])
+    # After a property '-' is a literal (as after \d); a property cannot
+    # END a range.
+    a = sorted_class("[\\p{Nd}-a]")
+    _assert_class(a, a.root, [45, 97, 0x663], [46, 96])
+    assert_equal(
+        _err("[a-\\p{Nd}]"),
+        (
+            "RegexError at position 3: Bad character range: shorthand class"
+            " cannot be a range endpoint"
+        ),
+    )
+    assert_equal(
+        _err("[\\p{Foo}]"),
+        "RegexError at position 8: Unknown Unicode property '\\p{Foo}'",
+    )
 
 
 # --- groups, lookaround, comments, flags ------------------------------------

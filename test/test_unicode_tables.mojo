@@ -323,6 +323,81 @@ def test_unknown_property_still_reports() raises:
     assert_false(ok, "bogus two-letter category must clear ok")
 
 
+def _same(a: String, b: String) raises:
+    """`\\p{a}` and `\\p{b}` are the same range list."""
+    var ok_a = True
+    var ok_b = True
+    var ra = unicode_property(a, ok_a)
+    var rb = unicode_property(b, ok_b)
+    assert_true(ok_a, "unknown property " + a)
+    assert_true(ok_b, "unknown property " + b)
+    assert_equal(len(ra), len(rb), a + " vs " + b)
+    for i in range(len(ra)):
+        assert_equal(ra[i], rb[i], a + " vs " + b)
+
+
+def _unknown(name: String) raises:
+    var ok = True
+    _ = unicode_property(name, ok)
+    assert_false(ok, name + " must be unknown")
+
+
+def test_property_name_forms() raises:
+    """One table, many spellings: loose matching (UAX #44 LM3: case,
+    spaces, hyphens, underscores), long names and aliases, the `gc=` /
+    `sc=` keys, the `Is` prefix, `^`."""
+    _same("lu", "Lu")
+    _same("Uppercase_Letter", "Lu")
+    _same(" upper-case LETTER ", "Lu")
+    _same("gc=Lu", "Lu")
+    _same("General_Category = Uppercase_Letter", "Lu")
+    _same("gc:Lu", "Lu")
+    _same("IsLu", "Lu")
+    _same("Letter", "L")
+    _same("Combining_Mark", "M")
+    _same("Decimal_Number", "Nd")
+    _same("digit", "Nd")
+    _same("punct", "P")
+    _same("cntrl", "Cc")
+    _same("Private_Use", "Co")
+    _same("Unassigned", "Cn")
+    _same("greek", "Greek")
+    _same("sc=Greek", "Greek")
+    _same("Script=greek", "Greek")
+    _same("IsGreek", "Greek")
+    # A key restricts the lookup to its own property.
+    _unknown("gc=Greek")
+    _unknown("sc=Lu")
+    _unknown("sc=Alpha")
+    _unknown("Block=Lu")
+    _unknown("=Lu")
+    _unknown("gc=")
+    _unknown("")
+    _unknown("IsIsGreek")
+    # `^` complements.
+    var ok = True
+    var not_nd = unicode_property("^Nd", ok)
+    var neg = negate_ranges(unicode_property("Nd", ok))
+    assert_true(ok)
+    assert_equal(len(not_nd), len(neg))
+    assert_equal(not_nd[1], 0x2F)
+
+
+def test_cased_letter_is_lu_ll_lt() raises:
+    """`LC` — also spelled `L&`, Perl's and PCRE2's name for it — is
+    Lu | Ll | Lt and nothing else."""
+    _same("L&", "LC")
+    _same("Cased_Letter", "LC")
+    for cp in [0x41, 0x61, 0x1C5, 0x2B0, 0x1BB, 0x30, 0x3B1, 0x4E00]:
+        assert_equal(
+            _has("LC", cp),
+            _has("Lu", cp) or _has("Ll", cp) or _has("Lt", cp),
+            "LC disagrees with Lu|Ll|Lt at " + hex(cp),
+        )
+    assert_true(_has("LC", 0x1C5), "titlecase digraph is cased")
+    assert_false(_has("LC", 0x2B0), "modifier letter is not cased")
+
+
 def test_c_includes_unassigned() raises:
     """Unicode defines C as Cc|Cf|Cs|Co|Cn. Dropping Cn — which the first
     cut of the generator did — makes `\\P{C}` match every unassigned
