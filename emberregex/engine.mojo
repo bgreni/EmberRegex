@@ -3790,6 +3790,18 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         `start` is now known to start at `start`, so its end is the one
         wanted. Asking it alone would be wrong as well as O(n): `abcd|b`
         on "abcx" has a match, only not at 0."""
+        comptime if (
+            Self._strategy.use_eager_dfa
+            and not Self._strategy.use_teddy
+            and not Self._lf_end_is_dfa_end
+        ):
+            # The longest end can lie far past Python's (`<.*?>`: the last
+            # ">" of the line), so a budgeted backtracker attempt goes
+            # first; only an exhausted one leaves the question to the
+            # tables.
+            var end = self._sbt_match_at(input, start)
+            if end != -2:
+                return end
         comptime if Self._strategy.use_teddy:
             return self._dfa_match_at(input, start)
         elif Self._strategy.use_eager_dfa:
@@ -4378,7 +4390,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 p = self._lf_candidate(input, len(input), p)
                 if p < 0:
                     return False
-                comptime if Self._use_dfa_span:
+                comptime if Self._lf_anchored_sbt:
                     # As in `_lf_next_match`: on short dense matches one
                     # anchored attempt is half the price of the scan, and
                     # a failed one is bounded.
