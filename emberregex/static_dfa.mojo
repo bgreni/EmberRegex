@@ -2039,9 +2039,8 @@ def _edfa_finish(
 
     # One 256-lane vector store per row: the comptime interpreter runs it
     # as a single op, where the 256 appends it replaces cost ~35 us each
-    # (a 128-state table: ~1.1 s -> ~0). `fill=` is ~1.6 us per element.
-    # No `fill=` (~5 us per element, 1.4 ms per state): every row is
-    # stored whole below.
+    # (a 128-state table: ~1.1 s -> ~0). No `fill=` either (~5 us per
+    # element, 1.4 ms per state): every row is stored whole below.
     var new_table = List[Int](unsafe_uninit_length=nsets * 256)
     var table_p = new_table.unsafe_ptr().unsafe_bitcast[Int64]()
     for s in range(nsets):
@@ -2338,6 +2337,9 @@ def edfa_ladders(d: EagerDFA) -> EdfaLadders:
     var stamp = 0
     for pi in range(4):
         var probe = Int(LADDER_PROBES[pi])
+        # Comptime only: compiled natively (Mojo 1.3.0), a 64- or 256-lane
+        # `SIMD[DType.bool, N]` read back out of a List is all-False. Store
+        # `pack_bits` words instead before running this at runtime.
         var cls = List[SIMD[DType.bool, 256]]()
         for s in range(n):
             var row = rows.unsafe_offset(s * 256).unsafe_load[width=256]()

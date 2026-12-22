@@ -146,9 +146,7 @@ for i in range(len(matches)):
 ### Spans
 
 `spans()` returns the `(start, end)` of every match `finditer()` would
-report, without the capture slots. For a pattern with groups this is
-cheaper than `finditer()`: the DFA lanes find a span without ever running
-a capture engine.
+report, without the capture slots.
 
 ```mojo
 var re = Regex["(\\w+)@(\\w+)"]()
@@ -286,6 +284,7 @@ The `MatchResult` type is returned by `match()` and `search()`:
 | `\f`, `\a` | Form feed (`\x0c`), bell (`\x07`) |
 | `[\b]` | Backspace (`\x08`) **inside a class** — outside, `\b` is a word boundary |
 | `\xHH`, `\x{...}` | Hex escape: exactly two digits, or PCRE's braced form (`\x{2603}` needs `(?u)` above U+00FF) |
+| `\uHHHH`, `\UHHHHHHHH` | Code point escape (above U+00FF needs `(?u)`) |
 | `\0oo`, `\ooo` | Octal escape: `\0` plus up to two octal digits, or exactly three (`\101` = `A`); inside a class all numeric escapes are octal |
 | `\cX` | Control character (PCRE formula: uppercase X, then XOR `0x40`) |
 | `\h`, `\H` | Horizontal whitespace `[ \t]` / negation |
@@ -394,8 +393,30 @@ behaviour) and a group inside it may keep an earlier iteration's span.
 | `(?:...)` | Non-capturing group |
 | `(?P<name>...)` | Named capture group |
 | `\1` - `\99` | Backreference to captured group (Python's rule: exactly three octal digits read as an octal escape instead) |
+| `\g<N>`, `\g<name>` | Backreference by number or by name |
 | `a\|b` | Alternation |
 | `(?# ...)` | Comment (ignored) |
+
+### Differences from Python `re`
+
+Matching follows CPython's `re` on `bytes` patterns: leftmost-first
+alternation, greedy and lazy quantifiers, last-iteration captures. The
+places where it deliberately does not:
+
+| Here | Python |
+| --- | --- |
+| `match()` must consume the whole input | that is `re.fullmatch`; `re.match` anchors only the start |
+| `$` (without `(?m)`) matches only at the very end of the input: `^a$` does not match `"a\n"` | `$` also matches before a final newline |
+| After an empty match at `p`, iteration (`finditer`, `findall`, `spans`, `replace`, `split`) resumes at `p + 1`: `a*?` over `"a"` gives `(0, 0)`, `(1, 1)` | retries at `p` for a non-empty match first: `(0, 0)`, `(0, 1)`, `(1, 1)` |
+| `findall()` on a pattern with groups returns group 1, or the whole match where group 1 did not participate | `''` for a group that did not participate, and a tuple per match when there are several groups |
+| `split()` returns only the pieces between matches | also inserts every capture group's text |
+| `replace()` templates know `\1`-`\9`, `\g<N>`, `\g<name>` and `\\`; anything else is copied as written (`\n` stays a backslash and an `n`, `\10` is group 1 then `0`) and no template raises | processes string escapes, reads `\10` as group 10, and raises on a bad reference |
+| A repeated group whose body holds a backreference or a lookaround and can match empty keeps RE2's captures (see Quantifiers) | an empty iteration ends the repetition |
+| `^*a` and a backreference to a still-open group (`(a\1?)`) compile | both are errors |
+| `\p{...}` is an atom only, not a member of a `[...]` class | `re` has no `\p` at all |
+
+`RegexSet.scan_spans` differs further (leftmost-longest per pattern); see
+Multi-Pattern Scanning.
 
 ## Multi-Pattern Scanning
 

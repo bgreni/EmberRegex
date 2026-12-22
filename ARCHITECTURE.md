@@ -377,7 +377,7 @@ bare restart state. A cache that stops paying raises, and the call re-runs
 on the Pike VM.
 
 The **specialized backtracker** is comptime-specialized per NFA state: each
-`_sbt_try_match[pattern, state_idx]` instantiation (the NFA is re-derived
+`_sbt_walk[pattern, state_idx]` instantiation (the NFA is re-derived
 inside via the memoized `_build_static_nfa(pattern)`, so symbol names carry
 the pattern string rather than a printed NFA) handles exactly one state kind
 with all fields baked in. The body is an exhaustive `comptime match` over the kind, so
@@ -388,7 +388,7 @@ field loads for branches that no longer exist. The leaf primitives
 and the acyclic parts of the call graph are small and terminating, so chains
 inline aggressively.
 
-What it is *not* is one flat function — `_sbt_try_match` carries no
+What it is *not* is one flat function — `_sbt_walk` carries no
 `@always_inline`, and could not honour one: a cyclic SPLIT reaches its own
 instantiation, which is unflattenable in principle. So the general-SPLIT
 branch is genuine recursion, and the engine carries **two** independent caps:
