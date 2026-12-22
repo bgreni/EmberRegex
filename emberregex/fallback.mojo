@@ -1,4 +1,5 @@
-"""The signal an engine raises to hand its input to a fallback engine."""
+"""The signal an engine raises to hand its input to a fallback engine,
+and which engine that is."""
 
 
 enum EngineGaveUp(Writable):
@@ -18,3 +19,17 @@ enum EngineGaveUp(Writable):
     (see `LazyDFA._cache_full_gives_up`)."""
     case llf_state_cap
     """The lazy leftmost-first DFA's cache did the same (lazy_lf.mojo)."""
+
+
+enum SbtFallback(Writable):
+    """What a pattern of the specialized backtracker runs on when that
+    walk gives up (`sbt_fallback`, nfa.mojo). One answer for every place
+    that has to ask: `_sbt_run`, the verbs' `except` handlers
+    (`Regex._has_backref`), and the set lane's `confirm_span`."""
+
+    case pike
+    """The Pike VM. The walk has SBT_BUDGET steps."""
+    case heap
+    """The heap-stack backtracker, because the Pike VM cannot run a
+    backreference. The walk is unbudgeted, like Python's and PCRE's, so
+    only the stack bound can stop it, and it never raises."""

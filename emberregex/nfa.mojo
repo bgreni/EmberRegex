@@ -29,6 +29,7 @@ from .utf8 import (
     utf8_encoded_len,
     utf8_seq_table,
 )
+from .fallback import SbtFallback
 from .flags import RegexFlags
 from .parser import parse
 from .static_bytes import filled_string
@@ -568,11 +569,8 @@ def _split_cycle_flags_ptr(nfa: NFA) -> List[Bool]:
 def _nfa_has_backref(nfa: NFA) -> Bool:
     """Comptime: does the NFA carry a BACKREF state? `can_use_dfa` does
     not say (the set lanes widen backreferences at the AST level and
-    confirm with the backtracker), and no table can model one. Read by
-    the single-pattern engine (`Regex._has_backref`, `_sbt_run`) and by
-    the set lane's `confirm_span`: both run such a pattern unbudgeted
-    and continue on the heap-stack backtracker when the stack guard
-    trips, because the Pike VM cannot execute a backreference."""
+    confirm with the backtracker), and no table can model one. What such
+    a pattern falls back to is `sbt_fallback`'s answer."""
     var sp = nfa.states.unsafe_ptr()
     for i in range(len(nfa.states)):
         match sp[unsafe_offset=i].kind:
@@ -581,6 +579,12 @@ def _nfa_has_backref(nfa: NFA) -> Bool:
             case _:
                 pass
     return False
+
+
+def sbt_fallback(nfa: NFA) -> SbtFallback:
+    """Comptime: the engine behind the specialized backtracker for this
+    pattern."""
+    return .heap if _nfa_has_backref(nfa) else .pike
 
 
 def split_cycle_flags[fast: Bool = True](nfa: NFA) -> List[Bool]:

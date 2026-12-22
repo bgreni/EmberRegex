@@ -32,6 +32,7 @@ from .nfa import (
     group_table_find,
     named_group_index,
     _nfa_has_backref,
+    sbt_fallback,
     split_cycle_flags,
     NFA,
     NFAStateKind,
@@ -45,7 +46,7 @@ from .template import (
     static_template,
     template_error,
 )
-from .fallback import EngineGaveUp
+from .fallback import EngineGaveUp, SbtFallback
 from .flags import RegexFlags
 from .optimize import (
     extract_alt_prefix,
@@ -220,7 +221,7 @@ def _sbt_run[
     # The Pike VM cannot execute BACKREF states, so there is no fallback
     # engine for backreference patterns: run unbudgeted, like Python and
     # PCRE (worst-case exponential is inherent to backreferences).
-    comptime unbudgeted = _nfa_has_backref(nfa)
+    comptime unbudgeted = sbt_fallback(nfa) != SbtFallback.pike
     var budget: Int
     comptime if unbudgeted:
         budget = Int.max
@@ -1837,7 +1838,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     comptime _cyclic = split_cycle_flags(Self.nfa)
     comptime _sbt_plan = sbt_depth_plan(Self.nfa, Self._cyclic)
     comptime _is_unicode = Self.nfa.is_unicode
-    comptime _has_backref = _nfa_has_backref(Self.nfa)
+    # "The fallback is not the Pike VM": the walk is unbudgeted and never
+    # raises (see `SbtFallback`).
+    comptime _has_backref = sbt_fallback(Self.nfa) != SbtFallback.pike
     comptime _group_count = Self.nfa.group_count
     comptime _num_slots = 2 * Self.nfa.group_count
     comptime _start = Self.nfa.start

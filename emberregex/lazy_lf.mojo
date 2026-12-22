@@ -88,14 +88,11 @@ def lazy_lf_eligible(nfa: NFA) -> Bool:
     state — nothing whose outcome depends on a position context the
     lazy leftmost-first states do not carry."""
     for i in range(len(nfa.states)):
-        var k = nfa.states[i].kind
-        if (
-            k == NFAStateKind.anchor
-            or k == NFAStateKind.lookahead
-            or k == NFAStateKind.lookbehind
-            or k == NFAStateKind.backref
-        ):
-            return False
+        match nfa.states[i].kind:
+            case .anchor | .lookahead | .lookbehind | .backref:
+                return False
+            case .char | .charset | .any | .split | .save | .match:
+                pass
     return True
 
 

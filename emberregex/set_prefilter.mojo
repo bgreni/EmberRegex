@@ -48,12 +48,13 @@ from .backtrack import (
 )
 from .charset import CharSet
 from .executor import heapbt_match, PikeVM, _VMBuffers
+from .fallback import SbtFallback
 from .flags import RegexFlags
 from .nfa import (
     _ast_nullable,
     _build_static_nfa,
-    _nfa_has_backref,
     NFA,
+    sbt_fallback,
     split_cycle_flags,
 )
 from .utf8 import negate_ranges
@@ -521,7 +522,7 @@ def confirm_span[
     comptime cyclic = split_cycle_flags(nfa)
     comptime plan = sbt_depth_plan(nfa, cyclic)
     comptime NS = 2 if nfa.group_count <= 0 else 2 * nfa.group_count
-    comptime unbudgeted = _nfa_has_backref(nfa)
+    comptime unbudgeted = sbt_fallback(nfa) != SbtFallback.pike
     var lo = leftmost if leftmost >= 0 else 0
     # Once per candidate, not once per start: every attempt below runs
     # from this frame, so the floor is the same, and on Linux the query

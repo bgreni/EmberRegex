@@ -63,13 +63,11 @@ def approx_supported(base: NFA) -> Bool:
     context the copy no longer shares. Backreferences likewise.
     """
     for i in range(len(base.states)):
-        var k = base.states[i].kind
-        if (
-            k == NFAStateKind.lookahead
-            or k == NFAStateKind.lookbehind
-            or k == NFAStateKind.backref
-        ):
-            return False
+        match base.states[i].kind:
+            case .lookahead | .lookbehind | .backref:
+                return False
+            case .char | .charset | .any | .split | .save | .match | .anchor:
+                pass
     return base.can_use_dfa and not base.has_word_boundary
 
 

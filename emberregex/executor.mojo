@@ -560,8 +560,12 @@ struct PikeVM[num_slots: Int](Copyable):
                                 slots.unsafe_set(s, sub_slots.unsafe_get(s))
                         state_idx = state.out1
 
-                    case _:
-                        # Consuming state (CHAR, CHARSET, ANY, MATCH) — commit to flat array
+                    case .char | .charset | .any | .match | .backref:
+                        # Commit to the flat array. (A BACKREF never gets
+                        # here in a pattern this engine is given, see
+                        # `sbt_fallback`: a thread's own captures would
+                        # decide it, and threads are merged by state. As
+                        # a listed state it just dies.)
                         state_list.append(state_idx)
                         for s in range(Self._stride):
                             slot_data.append(slots.unsafe_get(s))

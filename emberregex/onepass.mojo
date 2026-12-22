@@ -318,21 +318,21 @@ def build_onepass(nfa: NFA, enabled: Bool) -> OnePass:
     var has_bol = False
     var has_bol_ml = False
     for i in range(n):
-        var kind = nfa.states[i].kind
-        if (
-            kind == NFAStateKind.lookahead
-            or kind == NFAStateKind.lookbehind
-            or kind == NFAStateKind.backref
-        ):
-            return result^
-        if kind == NFAStateKind.anchor:
-            match nfa.states[i].anchor_type:
-                case .bol:
-                    has_bol = True
-                case .bol_multiline:
-                    has_bol_ml = True
-                case _:
-                    pass
+        match nfa.states[i].kind:
+            case .lookahead | .lookbehind | .backref:
+                return result^
+            case .anchor:
+                match nfa.states[i].anchor_type:
+                    case .bol:
+                        has_bol = True
+                    case .bol_multiline:
+                        has_bol_ml = True
+                    case .eol | .eol_multiline | .none:
+                        pass
+                    case .word_boundary | .not_word_boundary:
+                        pass
+            case .char | .charset | .any | .split | .save | .match:
+                pass
     var has_wb = _nfa_has_word_anchor(nfa)
 
     # Byte classes and the flat NFA views (shared with the eager DFAs).

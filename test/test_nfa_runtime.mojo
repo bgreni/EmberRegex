@@ -883,6 +883,7 @@ def _assert_same_nfa(a: NFA, b: NFA, what: String) raises:
     assert_equal(a.confirm_ids, b.confirm_ids, what)
     assert_equal(a.pattern_starts, b.pattern_starts, what)
     assert_equal(a.pattern_unicode, b.pattern_unicode, what)
+    assert_equal(a.hidden_slots, b.hidden_slots, what)
     for i in range(len(a.states)):
         ref x = a.states[i]
         ref y = b.states[i]
@@ -925,6 +926,7 @@ def test_light_copy_round_trips_every_field() raises:
         "(a)(b+)?\\1",
         "(?i)(k)\\1",
         "(?iu)(\\w)\\1",
+        "(?:(a|b\\1)c)+",
         "(?<=ab)c(?!d)(?=e)(?<!fg)",
         "[^a-c\\n]+",
         "(?u)(\\p{Lu})(\\p{Ll}+)",

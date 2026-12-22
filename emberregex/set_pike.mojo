@@ -221,9 +221,11 @@ def _set_add_state[
                 case .match:
                     ids.append(state.report_id)
                     break
-                case _:
-                    # Consuming state (CHAR, CHARSET, ANY)
+                case .char | .charset | .any:
                     state_list.append(idx)
+                    break
+                case .lookahead | .lookbehind | .backref:
+                    # Widened out of a union NFA (set_prefilter.mojo).
                     break
         if len(work) == base:
             return

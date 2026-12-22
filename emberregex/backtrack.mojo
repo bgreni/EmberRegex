@@ -1529,13 +1529,11 @@ def sbt_memo_ok(nfa: NFA) -> Bool:
     be read back by a walk whose MATCH accepts anywhere.
     """
     for i in range(len(nfa.states)):
-        var kind = nfa.states[i].kind
-        if (
-            kind == NFAStateKind.backref
-            or kind == NFAStateKind.lookahead
-            or kind == NFAStateKind.lookbehind
-        ):
-            return False
+        match nfa.states[i].kind:
+            case .backref | .lookahead | .lookbehind:
+                return False
+            case .char | .charset | .any | .split | .save | .match | .anchor:
+                pass
     return True
 
 

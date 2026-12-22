@@ -42,6 +42,7 @@ from .ast import AnchorKind
 from .charset import BITMAP_WIDTH, CharRange, CharSet
 from .nfa import NFA, NFAState, NFAStateKind
 from .static_bytes import table_bytes
+from std.os import abort
 
 comptime _HEADER_CELLS = 14
 comptime _STATE_CELLS = 15
@@ -50,7 +51,9 @@ comptime _CHARSET_FIXED_CELLS = 3 + BITMAP_WIDTH
 
 
 def _kind_of_code(code: Int) -> NFAStateKind:
-    """Inverse of `NFAStateKind.code()`."""
+    """Inverse of `NFAStateKind.code()`. A code no kind has aborts: read
+    as some default kind, a new kind missing here would be a silently
+    wrong automaton."""
     match code:
         case 0:
             return .char
@@ -70,13 +73,17 @@ def _kind_of_code(code: Int) -> NFAStateKind:
             return .lookahead
         case 8:
             return .lookbehind
-        case _:
+        case 9:
             return .backref
+        case _:
+            abort(String("nfa_light: no NFAStateKind has code ", code))
 
 
 def _anchor_of_code(code: Int) -> AnchorKind:
-    """Inverse of `AnchorKind.code()`."""
+    """Inverse of `AnchorKind.code()`; aborts like `_kind_of_code`."""
     match code:
+        case -1:
+            return .none
         case 0:
             return .bol
         case 1:
@@ -90,7 +97,7 @@ def _anchor_of_code(code: Int) -> AnchorKind:
         case 5:
             return .eol_multiline
         case _:
-            return .none
+            abort(String("nfa_light: no AnchorKind has code ", code))
 
 
 def nfa_pack(nfa: NFA) -> String:
