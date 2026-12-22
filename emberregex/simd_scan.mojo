@@ -267,6 +267,47 @@ def probe_eq1[caseless: Bool, target: UInt8](b: Byte) -> Bool:
         return b == target
 
 
+# Literal length from which `_lit_verify_rest` compares vector chunks
+# instead of one byte at a time. x86 from 4 bytes: one 4-lane compare
+# against two byte compares measured 1-5 % on 5- and 6-byte literals
+# ("world" in 11 bytes, "needle" in 100) in every layout tried, and
+# nothing on the 1 KB rows. NEON was not measured: it starts at a full
+# 16-byte register, where one compare replaces at least 14.
+comptime LIT_VERIFY_VEC_MIN = 16 if CompilationTarget.has_neon() else 4
+
+
+def _lit_chunk_width(n: Int) -> Int:
+    """Comptime: the widest power of two that is <= `n` and <= the
+    target's byte-vector width."""
+    var v = 1
+    while 2 * v <= n and 2 * v <= simd_width_of[DType.uint8]():
+        v *= 2
+    return v
+
+
+def _lit_chunk[
+    n: Int, //, V: Int
+](lit: Array[UInt8, n], off: Int) -> SIMD[DType.uint8, V]:
+    """Comptime: literal bytes [off, off + V) as a vector constant."""
+    var v = SIMD[DType.uint8, V](0)
+    for i in range(V):
+        v[i] = lit[off + i]
+    return v
+
+
+def _lit_fold_chunk[
+    n: Int, //, V: Int
+](cl: Array[Bool, n], off: Int) -> SIMD[DType.uint8, V]:
+    """Comptime: 0x20 in the caseless lanes of [off, off + V), 0 elsewhere
+    — OR-ed into the input chunk, it folds those bytes to the lowercase
+    letter the literal stores (see `probe_eq`)."""
+    var v = SIMD[DType.uint8, V](0)
+    for i in range(V):
+        if cl[off + i]:
+            v[i] = 0x20
+    return v
+
+
 @always_inline
 def _lit_verify_rest[
     origin: Origin,
@@ -278,9 +319,29 @@ def _lit_verify_rest[
     off_b: Int,
 ](input: Span[Byte, origin], pos: Int) -> Bool:
     """Verify the literal bytes the probe masks didn't check (every
-    offset except the two probe offsets)."""
+    offset except the two probe offsets).
+
+    A literal of LIT_VERIFY_VEC_MIN bytes or more is compared in vector
+    chunks instead (the probe bytes included, which costs nothing): V
+    bytes per compare, V the widest power of two the literal and the
+    target hold, the last chunk overlapping the one before it. The byte
+    chain is one compare-and-branch per literal byte on a TRUE candidate —
+    62 of them for a 64-byte literal, which was most of a 2 KB search for
+    it."""
     var ptr = Pointer(input.unsafe_ptr())
     var ok = True
+    comptime if n >= LIT_VERIFY_VEC_MIN:
+        comptime V = _lit_chunk_width(n)
+        comptime for c in range((n + V - 1) // V):
+            comptime off = min(c * V, n - V)
+            comptime lv = _lit_chunk[V](lit, off)
+            comptime fold = _lit_fold_chunk[V](cl, off)
+            if ok:
+                var v = ptr.unsafe_offset(pos + off).unsafe_load[width=V]()
+                comptime if fold.ne(0).reduce_or():
+                    v = v | fold
+                ok = not v.ne(lv).reduce_or()
+        return ok
     comptime for k in range(n):
         comptime if k != off_a and k != off_b:
             comptime pb = lit[k]
@@ -526,7 +587,7 @@ def _rare_scan[
     # per-position verify.
     comptime c0 = cl[0]
     # An exact first byte is already verified by the hop.
-    comptime j0 = 0 if c0 else 1
+    comptime j0 = -1 if c0 else 0
     while True:
         comptime if not c0:
             comptime fb = lit[0]
@@ -536,15 +597,7 @@ def _rare_scan[
             pos = candidate
         if pos + n > input_len:
             return -1
-        var ok = True
-        comptime for j in range(j0, n):
-            comptime cj = cl[j]
-            comptime bj = lit[j]
-            if ok:
-                ok = probe_eq1[caseless=cj, target=bj](
-                    input.unsafe_get(pos + j)
-                )
-        if ok:
+        if _lit_verify_rest[lit=lit, cl=cl, off_a=j0, off_b=-1](input, pos):
             return pos
         pos += 1
 

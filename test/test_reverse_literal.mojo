@@ -21,7 +21,7 @@ matches, adjacent matches, matches at 0 and EOF, newlines and bytes >=
 from emberregex import Regex
 from emberregex.static_bytes import list_arr
 from emberregex.optimize import select_probe_offsets
-from emberregex.simd_scan import simd_find_literal_rare
+from emberregex.simd_scan import LIT_VERIFY_VEC_MIN, simd_find_literal_rare
 from std.benchmark import keep
 from std.testing import assert_true, assert_false, assert_equal, TestSuite
 from std.time import perf_counter_ns
@@ -342,6 +342,60 @@ def test_probe_ties_take_the_widest_spread() raises:
     assert_equal(
         select_probe_offsets(aaab, List[Bool](fill=False, length=4))[1], 0
     )
+
+
+# "sherlock holmes!!" (17 bytes): letters caseless, the space and the two
+# '!' exact — verified as two overlapping 16-byte chunks, or one byte at a
+# time below LIT_VERIFY_VEC_MIN.
+comptime _SH_BYTES = "sherlock holmes!!"
+comptime _SH_N = 17
+
+
+def _sh_lit() -> List[UInt8]:
+    var out = List[UInt8]()
+    for b in _SH_BYTES.as_bytes():
+        out.append(b)
+    return out^
+
+
+def _sh_cl() -> List[Bool]:
+    var out = List[Bool]()
+    for b in _SH_BYTES.as_bytes():
+        out.append(b >= 0x61 and b <= 0x7A)
+    return out^
+
+
+comptime _SH_LIT = list_arr[UInt8, _SH_N](_sh_lit(), 0)
+comptime _SH_CL = list_arr[Bool, _SH_N](_sh_cl(), False)
+
+
+def test_memmem_long_literal_vector_verify() raises:
+    assert_true(_SH_N >= LIT_VERIFY_VEC_MIN)
+
+    def find(s: String) -> Int:
+        # Probes on the two '!' (offsets 16 and 15): every near miss
+        # below passes both and is decided by the verify alone.
+        return simd_find_literal_rare[
+            lit=_SH_LIT, cl=_SH_CL, off_a=16, off_b=15
+        ](s.as_bytes(), 0)
+
+    var pad = String("-") * 70
+    for lead in [String(""), String("-") * 3, pad, pad + pad]:
+        var at = lead.byte_length()
+        assert_equal(find(lead + "sherlock holmes!!" + pad), at)
+        assert_equal(find(lead + "SHERLOCK HoLmEs!!"), at)
+        # One byte off, at the first, a middle and the last-but-probes
+        # position; then the real one after it.
+        for miss in [
+            "therlock holmes!!",
+            "sherlock_holmes!!",
+            "sherlock holmez!!",
+        ]:
+            assert_equal(find(lead + miss + pad), -1)
+            assert_equal(find(lead + miss + "Sherlock Holmes!!"), at + _SH_N)
+        # The |0x20 fold applies to the caseless (letter) lanes only:
+        # NUL | 0x20 is the space, which is an exact position.
+        assert_equal(find(lead + "sherlock\x00holmes!!" + pad), -1)
 
 
 # --- Hand-picked engine semantics -------------------------------------------
