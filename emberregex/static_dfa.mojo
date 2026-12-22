@@ -2993,6 +2993,7 @@ def _edfa_walk_from[
     accel: Bool,
     cap: Int,
     stops: SIMD[DType.int32, 4] = SIMD[DType.int32, 4](-1),
+    window: Int = 0,
 ](
     input: Span[Byte, origin],
     start: Int,
@@ -3013,7 +3014,11 @@ def _edfa_walk_from[
 
     The table walk (`cap == 0`) runs on the premultiplied table
     (`edfa_pm_bytes`): `cur` then holds the state's row offset, and
-    `cur >> SH` its id wherever an id is needed off the state chain."""
+    `cur >> SH` its id wherever an id is needed off the state chain.
+
+    `window > 0` walks at most that many bytes: a walk without a match
+    then answers `-2 - pos`, `pos` being where it died (or the input's
+    end), and one still alive at the window's edge EDFA_UNDECIDED."""
     comptime pm = cap == 0 and d.num_states <= 128
     comptime SH = EDFA_PM_SHIFT if pm else 0
     comptime dt = edfa_id_dtype(d.num_states)
@@ -3024,6 +3029,8 @@ def _edfa_walk_from[
     var last_match = match0
     var pos = start
     var input_len = len(input)
+    comptime if window > 0:
+        input_len = min(input_len, start + window)
     var skips = 0
     var skipped = 0
     var lad_on = True
@@ -3085,6 +3092,9 @@ def _edfa_walk_from[
                                         )
                                         pos = q
                                         if nid < 0:
+                                            comptime if window > 0:
+                                                if last_match < 0:
+                                                    return -2 - pos
                                             return last_match
                                         cur = nid << SH
                                         comptime if cap > 0:
@@ -3147,6 +3157,9 @@ def _edfa_walk_from[
                     cur_vec = _sheng_step[cap](table, b, cur_vec)
                     cur = Int(cur_vec[0])
                     if cur == d.num_states:
+                        comptime if window > 0:
+                            if last_match < 0:
+                                return -2 - pos
                         return last_match
                 elif pm:
                     var nxt = Int(
@@ -3155,11 +3168,17 @@ def _edfa_walk_from[
                         ]()[]
                     )
                     if nxt == EDFA_PM_DEAD:
+                        comptime if window > 0:
+                            if last_match < 0:
+                                return -2 - pos
                         return last_match
                     cur = nxt
                 else:
                     var nxt = Int(tbl[unsafe_offset=cur * 256 + Int(b)])
                     if nxt < 0:
+                        comptime if window > 0:
+                            if last_match < 0:
+                                return -2 - pos
                         return last_match
                     cur = nxt
                 pos += 1
@@ -3179,9 +3198,15 @@ def _edfa_walk_from[
                             input, pos, cur >> SH
                         ):
                             return -2 - pos
+    comptime if window > 0:
+        if input_len < len(input):
+            return EDFA_UNDECIDED
     comptime if d.any_eol_end:
         if (flg.unsafe_get(cur >> SH) & EDFA_EOL_AT_END) != 0:
             last_match = pos
+    comptime if window > 0:
+        if last_match < 0:
+            return -2 - pos
     return last_match
 
 
@@ -3236,6 +3261,40 @@ def edfa_anchored_probe[
         if (flg.unsafe_get(cur) & EDFA_EOL_AT_END) != 0:
             last_match = pos
     return (last_match, pos)
+
+
+# `edfa_attempt_at`: the walk was still alive at the end of its window.
+comptime EDFA_UNDECIDED = Int.min
+
+
+@always_inline
+def edfa_attempt_at[
+    origin: Origin,
+    ns: Int,
+    //,
+    d: EagerDFA,
+    table: StringLiteral,
+    flags: Array[UInt8, ns],
+    cap: Int,
+    window: Int,
+](input: Span[Byte, origin], start: Int) -> Int:
+    """`edfa_match_at` for a speculative anchored attempt: at most
+    `window` bytes, on the plain loop. The match end; `-2 - stop` when
+    nothing matches at `start`, `stop` being where the walk ended; or
+    EDFA_UNDECIDED."""
+    var cur = d.start_at_0
+    if start > 0:
+        cur = _edfa_start_after[d](input.unsafe_get(start - 1))
+    var accel_ok = False
+    return _edfa_walk_from[
+        d=d, table=table, flags=flags, accel=False, cap=cap, window=window
+    ](
+        input,
+        start,
+        cur,
+        start if cur < d.num_match_states else -1,
+        accel_ok,
+    )
 
 
 @always_inline

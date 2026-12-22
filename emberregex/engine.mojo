@@ -110,7 +110,9 @@ from .static_dfa import (
     build_eager_dfa,
     edfa_table_len,
     edfa_id_dtype,
+    EDFA_UNDECIDED,
     edfa_anchored_probe,
+    edfa_attempt_at,
     edfa_full_match,
     edfa_match_at,
     edfa_match_at_adaptive,
@@ -1171,6 +1173,13 @@ comptime LF_FAIL_ALLOWANCE = 256
 comptime LF_FAIL_CHARGE = 16
 comptime LF_FAIL_CHARGE_RESCAN = 48
 comptime LF_FAIL_DENSE = 8
+# The capture-free lane's attempts at short tokens (see
+# Regex._lf_classic_attempts): the longest one, in bytes, and the bytes the
+# failed ones of one call may walk, each counted with
+# LF_CLASSIC_WASTE_BASE more for the hop to the next candidate.
+comptime LF_CLASSIC_WINDOW = 32
+comptime LF_CLASSIC_WASTE = 64
+comptime LF_CLASSIC_WASTE_BASE = 16
 # Largest NFA `_attempts_linear` analyses, and the most alternation or
 # optional SPLITs it lets through (each can double an attempt's work).
 comptime LINEAR_MAX_STATES = 256
@@ -2000,6 +2009,14 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     comptime _lf_anchored_classic = (
         Self._lf_end_is_dfa_end and not Self._use_dfa_span
     )
+    # A first-byte class to aim those attempts with, where no better source
+    # of candidates exists (`_lf_classic_attempts`).
+    comptime _classic_class_scan = (
+        Self._lf_anchored_classic
+        and Self._strategy.first_byte_useful
+        and not Self._use_scan_filter
+        and Self._lf_pivot[0] < 0
+    )
     # ...and on the backtracker for lazy patterns whose every loop is a
     # simple (iterative, SIMD-skipping) loop — `<.*?>`, `"[^"]*?"`: the
     # attempt is a literal check plus one class scan, cheaper than the
@@ -2656,6 +2673,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             comptime if Self._lf_anchored_classic:
                 # Capture-free only (`_lf_anchored_classic` is off on
                 # the capture lane), so no slots to fill here.
+                comptime if Self._classic_class_scan:
+                    if pos > 0 and walk.speculate:
+                        return self._lf_classic_attempts(input, s0, walk, slots)
                 var aend = self._edfa_match_at(input, s0)
                 if aend >= 0:
                     return (s0, aend)
@@ -2747,6 +2767,64 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             return self._lf_scan_match(
                 input, s0, walk.pike, slots, fill, walk.accel
             )
+
+    @no_inline
+    def _lf_classic_attempts[
+        origin: Origin, wo: MutOrigin, //
+    ](
+        self,
+        input: Span[Byte, origin],
+        pos: Int,
+        mut walk: _LFWalk[Self._num_slots, Self._span_lane, wo],
+        mut slots: Array[Int, Self._num_slots],
+    ) -> Tuple[Int, Int]:
+        """`_lf_next_match` past the walk's first match, for a
+        `_classic_class_scan` pattern: a verb's loop is a tokenizer there,
+        and one attempt at `pos` — the end of the match before, where no
+        match starts as a rule — left every short token to the scan and
+        the reverse walk (findall of `(?:\\d\\d)+` over text with short
+        numbers 1.6x the backtracker's time). So the attempts go to the
+        bytes that can start a match, and are repeated while they fail
+        cheaply.
+
+        Once a call's failures add up to LF_CLASSIC_WASTE (`[a-z]+ing`
+        over prose), or a token does not fit LF_CLASSIC_WINDOW, the text
+        is not like that: the scan decides, and `speculate` is cleared,
+        so the rest of the walk takes the caller's own path."""
+        var input_len = len(input)
+        var s0 = pos
+        var waste = 0
+        while waste < LF_CLASSIC_WASTE:
+            s0 = self._next_candidate_pos(input, input_len, s0)
+            var aend: Int
+            comptime if Self._strategy.use_sheng:
+                aend = edfa_attempt_at[
+                    d=Self._edfa,
+                    table=Self._SHENG_MASKS,
+                    flags=Self._EDFA_FLAGS,
+                    cap=Self._SHENG_CAP,
+                    window=LF_CLASSIC_WINDOW,
+                ](input, s0)
+            else:
+                aend = edfa_attempt_at[
+                    d=Self._edfa,
+                    table=Self._EDFA_TABLE,
+                    flags=Self._EDFA_FLAGS,
+                    cap=0,
+                    window=LF_CLASSIC_WINDOW,
+                ](input, s0)
+            if aend >= 0:
+                return (s0, aend)
+            if s0 >= input_len:
+                return (-1, -1)
+            if aend == EDFA_UNDECIDED:
+                break
+            waste += -2 - aend - s0 + LF_CLASSIC_WASTE_BASE
+            s0 = self._bt_fail_next(input, s0)
+        walk.speculate = False
+        return self._lf_scan_match(
+            input, s0, walk.pike, slots, False, walk.accel
+        )
 
     @no_inline
     def _lf_retry_candidate[

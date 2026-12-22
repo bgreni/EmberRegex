@@ -13,12 +13,15 @@ newlines and bytes >= 0x80.
 
 from emberregex import Regex
 from emberregex.constants import is_word_byte
+from emberregex.engine import _LFWalk, _SpanPike, LF_CLASSIC_WINDOW
 from emberregex.simd_kernels import HAS_FAST_BYTE_SHUFFLE
 from emberregex.static_bytes import int_arr, static_bytes, table_bytes
 from emberregex.static_dfa import (
     edfa_ladders,
     EDFA_TABLE_MIN_BYTES,
+    EDFA_UNDECIDED,
     EagerDFA,
+    edfa_attempt_at,
     edfa_id_dtype,
     edfa_match_at,
     _edfa_start_after,
@@ -26,6 +29,8 @@ from emberregex.static_dfa import (
 from emberregex.static_rdfa import rdfa_find_start
 from emberregex.static_lfdfa import LF_LIST_CAP, build_lf_dfa
 from std.benchmark import keep
+from std.collections import Array
+from std.memory import Pointer
 from std.testing import assert_true, assert_false, assert_equal, TestSuite
 from std.time import perf_counter_ns
 
@@ -354,6 +359,52 @@ def test_anchored_first_attempt_on_classic_table() raises:
     # The bench shapes ride it.
     assert_true(Regex["[a-z]+x"]._lf_anchored_classic)
     assert_true(Regex[".*x"]._lf_anchored_classic)
+
+
+def test_short_token_attempts() raises:
+    # Past its first match a walk over a class-led pattern aims its
+    # attempts at the bytes that can start one, until they stop paying.
+    comptime S = Regex["[a-z]+x[0-9]"]
+    assert_true(S._classic_class_scan)
+
+    def still_trying(input: String) raises -> Bool:
+        """All matches of one walk against finditer on the Pike VM;
+        returns whether the walk still speculates at its end."""
+        var re = S()
+        var want = re._pike_finditer(input)
+        var pike = _SpanPike[S._num_slots, S._span_lane]()
+        var walk = _LFWalk(Pointer(to=pike))
+        var slots = Array[Int, S._num_slots](fill=-1)
+        var pos = 0
+        for i in range(len(want)):
+            var rng = re._lf_next_match(
+                input.as_bytes(), pos, walk, slots, fill=False
+            )
+            assert_equal(rng[0], want[i].start, String(input, " start ", i))
+            assert_equal(rng[1], want[i].end, String(input, " end ", i))
+            pos = rng[1]
+        return walk.speculate
+
+    assert_true(still_trying("ax1 bx2, q cxx3 (d) ex4"))
+    # Failures that add up: the scan finds the rest.
+    assert_false(still_trying("ax1 the quick brown dog jumped bx2 cx3"))
+    # A token the window does not hold, matching or not.
+    var long = String("a") * LF_CLASSIC_WINDOW
+    assert_false(still_trying(String("ax1 ", long, "x2 cx3")))
+    assert_false(still_trying(String("ax1 ", long, " cx3")))
+    # The attempt itself: an end, the stop of a failure, the two edges.
+    comptime F = S._EDFA_FLAGS
+
+    def attempt(input: String, start: Int) raises -> Int:
+        return edfa_attempt_at[
+            d=S._edfa, table=S._EDFA_TABLE, flags=F, cap=0, window=4
+        ](input.as_bytes(), start)
+
+    assert_equal(attempt(" abx1", 1), 5)
+    assert_equal(attempt(" ab-", 1), -2 - 3)
+    assert_equal(attempt(" ab", 1), -2 - 3)
+    assert_equal(attempt("abcde", 0), EDFA_UNDECIDED)
+    assert_equal(attempt("abcd", 0), -2 - 4)
 
 
 def test_anchored_first_attempt_on_backtracker() raises:
