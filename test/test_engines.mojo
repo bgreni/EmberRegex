@@ -283,8 +283,12 @@ def test_teddy_prefix_backtracker_lane() raises:
 def test_deep_recursion_falls_back_to_pike() raises:
     # Non-simple loops recurse once per consumed byte; long inputs must hit
     # the SBT depth cap and fall back to the Pike VM instead of blowing the
-    # stack (this input crashed before the cap existed).
-    var re = Regex["(?:ab)+"]()
+    # stack (this input crashed before the cap existed). With a capture:
+    # the capture-free `(?:ab)+` is a table walk now.
+    assert_false(Regex["(ab)+"]._strategy.use_dfa)
+    assert_false(Regex["(ab)+"]._use_dfa_span)
+    assert_true(Regex["(ab)+"]._sbt_general_loop)
+    var re = Regex["(ab)+"]()
     var big = "ab" * 25000
     assert_true(re.match(big).matched)
     assert_false(re.match(big + "a").matched)
@@ -292,6 +296,25 @@ def test_deep_recursion_falls_back_to_pike() raises:
     var mid = "ab" * 2000
     assert_true(re.match(mid).matched)
     assert_false(re.match(mid + "a").matched)
+
+
+def test_capture_free_general_loop_takes_the_tables() raises:
+    # A loop whose body is more than one state, with no arm to try and
+    # nothing to give back, is still a DFA shape when it is capture-free:
+    # the backtracker recurses per iteration and handed any match past
+    # ~100 KB to the Pike VM (12-22 ns per byte against 0.4 on the
+    # table). With a capture it stays on the backtracker (above).
+    assert_true(Regex["(?:ab)+"]._strategy.use_dfa)
+    assert_true(Regex["(?:ab)+"]._use_lf_dfa)
+    var re = Regex["(?:ab)+"]()
+    var big = "ab" * 150000
+    assert_true(re.match(big).matched)
+    assert_false(re.match(big + "a").matched)
+    var hay = "x" + big + "a"
+    var r = re.search(hay)
+    assert_equal(r.start, 1)
+    assert_equal(r.end, 300001)
+    assert_false(re.search("b" * 50 + "a").matched)
 
 
 def test_search_run_skip_class_arm_still_matches() raises:

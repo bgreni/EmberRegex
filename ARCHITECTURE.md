@@ -400,8 +400,9 @@ What it is *not* is one flat function — `_sbt_walk` carries no
 instantiation, which is unflattenable in principle. So the general-SPLIT
 branch is genuine recursion, and the engine carries **two** independent caps:
 `SBT_BUDGET` bounds total work, while `SBT_STACK_BUDGET` bounds the *stack* —
-budget alone does not, since `(?:ab)+` recurses once per byte consumed and has
-overflowed the stack on a 50KB input. Exhausting either falls through to the
+budget alone does not, since a group loop like `(ab)+` recurses once per byte
+consumed (`(?:ab)+` overflowed the stack on a 50KB input before the bound
+existed; capture-free, it runs on the DFA tables now). Exhausting either falls through to the
 Pike VM — except for a pattern with a backreference, which the Pike VM cannot
 execute (a thread's own captures decide the match, so threads cannot be merged
 by state): such a pattern runs unbudgeted, like Python and PCRE, and when its

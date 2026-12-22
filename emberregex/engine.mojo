@@ -81,6 +81,7 @@ from .backtrack import (
     sbt_stack_floor,
     SBT_BUDGET,
     SBT_MEMO_BITS,
+    _sbt_is_simple_body,
     _sbt_try_match,
     sbt_memo_budget,
     sbt_memo_ok,
@@ -594,6 +595,26 @@ def _quantifier_has_suffix(nfa: NFA, cyclic: List[Bool]) -> Bool:
         # greedy, out1 for lazy) leads to consuming states before MATCH.
         var exit_idx = st.out2 if st.greedy else st.out1
         if _reaches_consuming_before_match(nfa, exit_idx, stamp, i, stack):
+            return True
+    return False
+
+
+def _has_general_loop(nfa: NFA, cyclic: List[Bool]) -> Bool:
+    """Return True if some loop's body is more than one consuming state
+    (`(?:ab)+`, `(?:\\d\\d)*`).
+
+    The backtracker runs such a loop by recursion — a frame and two or
+    more steps per iteration — so a long match first runs out of
+    SBT_BUDGET or of stack and is then redone on the Pike VM: `(?:ab)+`
+    held 1.4-1.9 ns per byte up to 100 KB and cost 12-22 from 150 KB on.
+    A table walks it at 0.4-0.6 ns per byte at any length."""
+    var sp = nfa.states.unsafe_ptr()
+    for i in range(len(nfa.states)):
+        ref s = sp[unsafe_offset=i]
+        if s.kind != NFAStateKind.split or s.out2 == -1 or not cyclic[i]:
+            continue
+        var body = s.out1 if s.greedy else s.out2
+        if not _sbt_is_simple_body(nfa, i, body):
             return True
     return False
 
@@ -1127,6 +1148,13 @@ def _dfa_candidate(nfa: NFA, cyclic: List[Bool]) -> Bool:
     alternation arm to try, or a loop with a suffix to give back into),
     which is what the DFA's single pass saves in either case.
 
+    A capture-free pattern is also admitted for a general loop alone
+    (`_has_general_loop`: `(?:ab)+`): no arm to try and nothing to give
+    back, but the backtracker recurses per iteration and falls off a
+    cliff on long matches. With captures such a pattern stays where it
+    is — the lane's span confirm would be that same recursive walk,
+    after two table walks.
+
     Lazy quantifiers no longer exclude a pattern: the leftmost-first
     table (static_lfdfa.mojo) stops `<.*?>` at the first `>` by
     construction, so the search verbs get the lazy end from the DFA
@@ -1164,6 +1192,7 @@ def _dfa_candidate(nfa: NFA, cyclic: List[Bool]) -> Bool:
     if not (
         _has_alternation_splits(nfa, cyclic)
         or _quantifier_has_suffix(nfa, cyclic)
+        or (nfa.group_count == 0 and _has_general_loop(nfa, cyclic))
         or (
             nfa.has_word_boundary
             and _min_match_len(nfa, WB_DFA_MIN_LEN) >= WB_DFA_MIN_LEN
