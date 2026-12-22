@@ -294,7 +294,7 @@ The `MatchResult` type is returned by `match()` and `search()`:
 | `[abc]` | Character class |
 | `[a-z]` | Character range |
 | `[^abc]` | Negated class |
-| `\p{L}`, `\P{L}` | Unicode property / negation — needs `(?u)`, see below |
+| `\p{L}`, `\P{L}` | Unicode property / negation — only in UTF-8 mode (`(?u)`), a compile error without it; see below |
 | `\.`, `\-`, `\#`, … | Any escaped non-alphanumeric character is that character (Python's rule); an escaped ASCII letter or digit that is not a known escape is a compile error |
 
 ### Unicode (UTF-8 mode)
@@ -309,7 +309,9 @@ var m = re.search("hi αβγ there")   # matches "αβγ"
 ```
 
 Without `(?u)`, `[α]` keeps its byte-mode reading ("either UTF-8 byte of
-α"), which is deliberate and pinned by a test.
+α"), which is deliberate and pinned by a test. `\p{...}` has no byte-mode
+reading — a property is a set of codepoints — so a pattern that uses it
+without `(?u)` does not compile.
 
 `\p{...}` accepts:
 

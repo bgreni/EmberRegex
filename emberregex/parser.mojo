@@ -943,9 +943,12 @@ struct Parser[origin: Origin](Movable):
             return self.ast.add_node(ASTNode.literal(self._parse_control()))
 
         # Unicode properties: \p{L}, \P{Nd}, \p{Greek}. The ranges are
-        # CODEPOINT ranges; UTF-8 mode compiles them to byte sequences,
-        # and byte mode keeps only their ASCII part (see nfa.mojo).
+        # CODEPOINT ranges, which only UTF-8 mode can compile (to byte
+        # sequences). Byte mode refuses them below: its charsets test one
+        # byte against the ranges, so `\p{L}` read each byte as a
+        # Latin-1 letter and matched the lead byte of "é" alone.
         if ch == CHAR_P_LOWER or ch == CHAR_P_UPPER:
+            var prop_at = self.pos - 2
             var negated_prop = ch == CHAR_P_UPPER
             self._expect(CHAR_LBRACE)
             var pname = String("")
@@ -958,6 +961,14 @@ struct Parser[origin: Origin](Movable):
                 raise _regex_error(
                     "Unknown Unicode property '\\p{" + pname + "}'",
                     self.pos,
+                )
+            if not self.inline_flags.unicode():
+                raise _regex_error(
+                    (
+                        "\\p{...} needs UTF-8 mode — prefix the pattern"
+                        " with (?u) or (*UTF8)"
+                    ),
+                    prop_at,
                 )
             if negated_prop:
                 pranges = negate_ranges(pranges)

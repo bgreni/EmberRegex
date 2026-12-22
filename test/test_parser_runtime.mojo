@@ -482,21 +482,32 @@ def test_parse_literal_escapes() raises:
 
 
 def test_parse_unicode_property() raises:
-    var a = parse("\\p{Nd}")
+    var a = parse("(*UTF8)\\p{Nd}")
     assert_equal(_kind(a, a.root), ASTNodeKind.char_class)
     assert_false(a.charsets[0].negated)
     # ASCII digits, an Arabic-Indic digit (above the bitmap), no letters.
     _assert_class(a, a.root, [48, 57, 0x663], [47, 58, 97, 0x3B1])
     # \P{...} negates the RANGES (a positive charset), not the flag.
-    var n = parse("\\P{Nd}")
+    var n = parse("(?u)\\P{Nd}")
     assert_false(n.charsets[0].negated)
-    _assert_class(n, n.root, [47, 58, 97, 0x3B1], [48, 57, 0x663])
+    _assert_class(n, _after_flags(n), [47, 58, 97, 0x3B1], [48, 57, 0x663])
     assert_equal(
         _err("\\p{Foo}"),
         "RegexError at position 7: Unknown Unicode property '\\p{Foo}'",
     )
     assert_equal(_err("\\p{L"), "RegexError at position 4: Expected '}'")
     assert_equal(_err("\\pL"), "RegexError at position 2: Expected '{'")
+    # Codepoint ranges have no byte-mode reading: without (?u) the class
+    # tested single bytes against them, so `\p{L}` matched the lead byte
+    # of "é" (0xC3, Latin-1 'Ã') and split the character.
+    for pat in ["a\\p{L}", "a\\P{L}"]:
+        assert_equal(
+            _err(pat),
+            (
+                "RegexError at position 1: \\p{...} needs UTF-8 mode —"
+                " prefix the pattern with (?u) or (*UTF8)"
+            ),
+        )
 
 
 # --- groups, lookaround, comments, flags ------------------------------------
