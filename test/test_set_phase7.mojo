@@ -8,6 +8,8 @@ change or reorder the survivors).
 """
 
 from emberregex import SetFlags, SetMatch, SetSpan, RegexSet
+from emberregex.set_nfa import build_union_nfa
+from emberregex.set_pike import set_pike_scan
 from std.testing import assert_equal, assert_false, assert_true, TestSuite
 
 
@@ -249,6 +251,64 @@ def test_backref_with_literal_factor_is_not_a_rose_pattern() raises:
     assert_true(spans[0] == SetSpan(0, 0, 5), "foo11")
     assert_true(spans[1] == SetSpan(1, 12, 16), "bar7")
     assert_true(spans[2] == SetSpan(0, 17, 22), "foo22")
+
+
+def _candidate(pattern: String, input: String) raises -> Bool:
+    """Is the end of `input` a candidate of the widened pattern? The
+    tagged Pike over the runtime-built union: no comptime elaboration."""
+    var nfa = build_union_nfa([pattern])
+    assert_equal(nfa.confirm_ids, [0], pattern)
+    var n = input.byte_length()
+    for m in set_pike_scan(nfa, input.as_bytes()):
+        if m.end == n:
+            return True
+    return False
+
+
+def test_backref_widening_covers_what_the_group_captured() raises:
+    # A widened pattern must accept every string the exact one matches.
+    # The copy of the group's body used to compile under the flags at the
+    # REFERENCE: `(?i:(a))\\1` needed a lowercase second "a".
+    var hold: List[Tuple[String, String]] = [
+        ("(?i:(a))\\1", "AA"),
+        ("(?s:(.))\\1", "\n\n"),
+        ("(?u:(\u00e9))\\1", "\u00e9\u00e9"),
+        ("(?i:(?-i:(a))b)\\1", "aBa"),
+        # The reference folds case and the group does not: "A" is in
+        # [^a], and "a" is equal to it but not in it.
+        ("(a)(?i:\\1)", "aA"),
+        ("([^a])(?i:\\1)", "Aa"),
+        ("((?-i:[^a])b)(?i:\\1)", "AbaB"),
+        # Unicode lowercase: the Kelvin sign equals "k", three bytes
+        # against one, and is in no ASCII shorthand.
+        ("(?iu)(\\w)\\1", "k\u212a"),
+        ("(k)(?iu:\\1)", "k\u212a"),
+        # The group's anchors held where it captured, not at the copy.
+        ("(^a)\\1", "aa"),
+        ("(\\bfoo\\b)-\\1x", "foo-foox"),
+        # A group captured inside a lookahead, which the widening drops.
+        ("(?=(ab))\\1", "ab"),
+        # A reference inside its own group is the last completed capture.
+        ("(?:(a|bb\\1)c)+", "acbbac"),
+        ("(?:(a|b(?i:\\1))c)+", "acbAc"),
+        ("(?:(a|(b|c\\1))d)+\\2", "adcadca"),
+    ]
+    for h in hold:
+        assert_true(_candidate(h[0], h[1]), h[0])
+    # Still far from "any bytes".
+    assert_false(_candidate("(?i:(a))\\1", "ab"))
+    assert_false(_candidate("([^a])\\1", "ba"))
+    assert_false(_candidate("(?:(a|bb\\1)c)+", "acbbxc"))
+
+
+def test_backref_to_a_group_under_scoped_flags() raises:
+    var db = RegexSet[["(?i:(a))\\1", "(?s:([\\n!]))\\1"]]()
+    var spans = db.scan_som("AA aA aa !!\n\n")
+    assert_equal(len(spans), 4)
+    assert_true(spans[0] == SetSpan(0, 0, 2), "AA")
+    assert_true(spans[1] == SetSpan(0, 6, 8), "aa, not aA")
+    assert_true(spans[2] == SetSpan(1, 9, 11), "!!")
+    assert_true(spans[3] == SetSpan(1, 11, 13), "newlines")
 
 
 def test_backref_quantified_group_all_ends() raises:

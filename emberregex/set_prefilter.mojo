@@ -22,7 +22,12 @@ The widening rules, and why each is a superset:
   text is by construction a member of group k's own language. Replacing
   `\\k` with a non-capturing COPY of group k's body is therefore a
   superset — and a far tighter one than "any bytes", which is what makes
-  the candidate stream small enough for confirmation to be cheap.
+  the candidate stream small enough for confirmation to be cheap. The
+  copy compiles under the GROUP's flags, not those at the reference
+  (`(?i:(a))\\1` repeats what was captured, "A" included), widened by
+  case when the reference itself ignores case; and it drops the group's
+  anchors, which held where the text was captured. A reference inside its
+  own group stands for any run of what the group's leaves match.
 
 Confirmation needs a start to anchor at, which is what phase 5's
 start-of-match provides: any real match ending at `end` is also a
@@ -32,6 +37,7 @@ superset match rather than to the input.
 """
 
 from std.collections import Array
+from std.math import max
 
 from .ast import AST, ASTNode, ASTNodeKind
 from .backtrack import (
@@ -40,54 +46,371 @@ from .backtrack import (
     sbt_depth_plan,
     sbt_stack_floor,
 )
+from .charset import CharSet
 from .executor import heapbt_match, PikeVM, _VMBuffers
-from .nfa import _build_static_nfa, _nfa_has_backref, NFA, split_cycle_flags
+from .flags import RegexFlags
+from .nfa import (
+    _ast_nullable,
+    _build_static_nfa,
+    _nfa_has_backref,
+    NFA,
+    split_cycle_flags,
+)
+from .utf8 import negate_ranges
 
 
-def _clone_subtree(mut ast: AST, node_idx: Int, depth: Int) -> Int:
-    """Deep-copy a subtree into fresh pool slots; returns the new root.
+comptime PREFILTER_COPY_MAX = 1024
+"""Largest group body, in AST nodes, that a backreference copies. A copy
+can hold copies (`(a)(\\1\\1)(\\2\\2)...` doubles at every group), so
+past this the coarser `_leaf_run` stands in for the text."""
+
+
+def _fold_level(flags: RegexFlags) -> Int:
+    """How a backreference under `flags` compares: 0 exactly, 1 with ASCII
+    case folded, 2 codepoint by codepoint under Unicode lowercase."""
+    if not flags.ignorecase():
+        return 0
+    return 2 if flags.unicode() else 1
+
+
+def _scoped(flags: RegexFlags, add: Int, remove: Int) -> RegexFlags:
+    """The flags inside a SCOPED_FLAGS node, as `_build_fragment` reads
+    them."""
+    return RegexFlags((flags.value | add) & ~remove)
+
+
+def _with_flags(
+    mut ast: AST, child: Int, have: RegexFlags, want: RegexFlags
+) -> Int:
+    """`child` compiled under `want` where the context has `have`: a
+    SCOPED_FLAGS node, or `child` itself when they agree."""
+    if have == want:
+        return child
+    return ast.add_node(
+        ASTNode.scoped_flags(
+            child,
+            RegexFlags(want.value & ~have.value),
+            RegexFlags(have.value & ~want.value),
+        )
+    )
+
+
+def _fold_leaf(mut ast: AST, leaf: Int, flags: RegexFlags, fold: Int) -> Int:
+    """`leaf` — a fresh copy of a LITERAL, DOT or CHAR_CLASS that `flags`
+    apply to — turned into one that, compiled under `flags` plus
+    IGNORECASE, matches everything equal to the original's text when a
+    backreference compares at `fold` (1 or 2, see `_fold_level`).
+
+    IGNORECASE alone does that for a literal and for the listed members
+    of a class. It does not for a negated class (`[^a]` captures "A",
+    which `(?i:\\1)` matches against "a") or, in UTF-8 mode, for what a
+    shorthand contributes, which is never folded (`(?iu)(\\w)\\1` matches
+    "k" and the Kelvin sign): those become a plain positive class."""
+    if fold == 2 and not flags.unicode():
+        # Codepoints compared over text captured byte by byte: the two
+        # sides need not even have the same length (the Kelvin sign is
+        # three bytes, "k" one). Any bytes.
+        ast.nodes[leaf] = ASTNode(ASTNodeKind.dot)
+        return _with_flags(
+            ast,
+            ast.add_node(ASTNode.quantifier(leaf, 0, -1, True)),
+            flags | RegexFlags(RegexFlags.UNICODE),
+            RegexFlags(RegexFlags.DOTALL),
+        )
+    if ast.nodes[leaf].kind != ASTNodeKind.char_class:
+        return leaf
+    ref cs = ast.charsets[ast.nodes[leaf].charset_index]
+    var shorthand = flags.unicode() and len(cs.plain) > 0
+    if not shorthand and (flags.ignorecase() or not cs.negated):
+        return leaf
+    var ranges = List[Int]()
+    for r in cs.ranges:
+        ranges.append(Int(r.lo))
+        ranges.append(Int(r.hi))
+    if cs.negated:
+        ranges = negate_ranges(ranges)
+    var positive = CharSet()
+    for i in range(0, len(ranges), 2):
+        positive.add_range(UInt32(ranges[i]), UInt32(ranges[i + 1]))
+    positive.build_bitmap()
+    ast.nodes[leaf].charset_index = len(ast.charsets)
+    ast.charsets.append(positive^)
+    return leaf
+
+
+def _clone_text(
+    mut ast: AST, node_idx: Int, flags: RegexFlags, fold: Int
+) -> Int:
+    """Copy a subtree that `flags` apply to into fresh pool slots, as a
+    superset of the TEXT it can have matched when compared at `fold`;
+    returns the new root, to be compiled under `flags` (plus IGNORECASE
+    when `fold` is not 0).
 
     Capturing groups in the copy are demoted to non-capturing: the copy
     stands in for text that was already captured elsewhere, and a second
-    writer to the same slot would corrupt it.
+    writer to the same slot would corrupt it. Anchors and lookaround held
+    where the text was captured and say nothing about where it is
+    repeated (`(^a)\\1` matches "aa"), so the copy has none.
     """
-    if node_idx < 0 or node_idx >= len(ast.nodes) or depth > 64:
-        return -1
-    var src_kind = ast.nodes[node_idx].kind
-    var new_node = ASTNode(src_kind)
-    new_node.char_value = ast.nodes[node_idx].char_value
-    new_node.quantifier_min = ast.nodes[node_idx].quantifier_min
-    new_node.quantifier_max = ast.nodes[node_idx].quantifier_max
-    new_node.greedy = ast.nodes[node_idx].greedy
-    new_node.group_index = -1  # demote
-    new_node.charset_index = ast.nodes[node_idx].charset_index
-    new_node.negated = ast.nodes[node_idx].negated
-    new_node.anchor_type = ast.nodes[node_idx].anchor_type
-    new_node.flags_val = ast.nodes[node_idx].flags_val
-
-    var kids = List[Int]()
-    for i in range(len(ast.nodes[node_idx].children)):
-        kids.append(ast.nodes[node_idx].children[i])
-
-    var new_idx = len(ast.nodes)
-    ast.nodes.append(new_node^)
-    var cloned = List[Int]()
+    var kind = ast.nodes[node_idx].kind
+    if (
+        kind == ASTNodeKind.anchor
+        or kind == ASTNodeKind.lookahead
+        or kind == ASTNodeKind.lookbehind
+    ):
+        return ast.add_node(ASTNode.concat(List[Int]()))
+    var copy = ASTNode(kind)
+    copy.char_value = ast.nodes[node_idx].char_value
+    copy.quantifier_min = ast.nodes[node_idx].quantifier_min
+    copy.quantifier_max = ast.nodes[node_idx].quantifier_max
+    copy.greedy = ast.nodes[node_idx].greedy
+    copy.charset_index = ast.nodes[node_idx].charset_index
+    copy.flags_val = ast.nodes[node_idx].flags_val
+    copy.group_index = -1
+    var inner = flags
+    if kind == ASTNodeKind.scoped_flags:
+        inner = _scoped(flags, copy.flags_val, copy.charset_index)
+        if fold != 0:
+            copy.flags_val |= RegexFlags.IGNORECASE
+            copy.charset_index &= ~RegexFlags.IGNORECASE
+    var kids = ast.nodes[node_idx].children.copy()
+    var out = ast.add_node(copy^)
+    if len(kids) == 0:
+        if fold == 0 or kind == ASTNodeKind.concat:
+            return out
+        return _fold_leaf(ast, out, flags, fold)
+    var cloned = List[Int](capacity=len(kids))
     for k in kids:
-        var c = _clone_subtree(ast, k, depth + 1)
-        if c < 0:
-            return -1
-        cloned.append(c)
-    ast.nodes[new_idx].children = cloned^
-    return new_idx
+        cloned.append(_clone_text(ast, k, inner, fold))
+    ast.nodes[out].children = cloned^
+    return out
 
 
-def _find_group(ast: AST, group_index: Int) -> Int:
-    """Node index of the capturing group with this 1-based index."""
-    for i in range(len(ast.nodes)):
-        if ast.nodes[i].kind == ASTNodeKind.group:
-            if ast.nodes[i].group_index == group_index:
-                return i
-    return -1
+struct _Leaves(Movable):
+    """The distinct consuming leaves of a group, for a stand-in that is a
+    run of them (`_leaf_run`)."""
+
+    var nodes: List[Int]
+    """Copies, each wrapped to compile the same under the reference's
+    flags."""
+    var keys: List[Int]
+    """What each copy is a copy of. Without this a group with several
+    self-references doubles its leaves at every one of them."""
+    var seen: List[Int]
+    """By group: 1 + the fold level its body was collected at, 0 = not
+    yet."""
+
+    def __init__(out self, num_groups: Int):
+        self.nodes = List[Int]()
+        self.keys = List[Int]()
+        self.seen = List[Int](fill=0, length=num_groups)
+
+    def collect(
+        mut self,
+        mut ast: AST,
+        node_idx: Int,
+        flags: RegexFlags,
+        fold: Int,
+        context: RegexFlags,
+        groups: _GroupTable,
+    ):
+        """Add every leaf under `node_idx`, widened for `fold`. A
+        backreference that is still one contributes the leaves of its
+        group."""
+        var kind = ast.nodes[node_idx].kind
+        match kind:
+            case .literal | .dot | .char_class:
+                var want = flags
+                if fold != 0:
+                    want = want | RegexFlags(RegexFlags.IGNORECASE)
+                var what = 0
+                var value = 0
+                if kind == ASTNodeKind.literal:
+                    what = 1
+                    value = Int(ast.nodes[node_idx].char_value)
+                elif kind == ASTNodeKind.char_class:
+                    what = 2
+                    value = ast.nodes[node_idx].charset_index
+                var key = (
+                    ((value << 10 | flags.value) << 2 | what) << 2
+                ) | fold
+                if key in self.keys:
+                    return
+                self.keys.append(key)
+                var leaf = _clone_text(ast, node_idx, flags, fold)
+                self.nodes.append(_with_flags(ast, leaf, context, want))
+            case .anchor | .lookahead | .lookbehind:
+                pass
+            case .backreference:
+                var g = ast.nodes[node_idx].group_index
+                self.collect_group(
+                    ast, g, max(fold, _fold_level(flags)), context, groups
+                )
+            case .scoped_flags:
+                var inner = _scoped(
+                    flags,
+                    ast.nodes[node_idx].flags_val,
+                    ast.nodes[node_idx].charset_index,
+                )
+                var child = ast.nodes[node_idx].children[0]
+                self.collect(ast, child, inner, fold, context, groups)
+            case .concat | .alternation | .quantifier | .group:
+                var kids = ast.nodes[node_idx].children.copy()
+                for k in kids:
+                    self.collect(ast, k, flags, fold, context, groups)
+
+    def collect_group(
+        mut self,
+        mut ast: AST,
+        g: Int,
+        fold: Int,
+        context: RegexFlags,
+        groups: _GroupTable,
+    ):
+        """`collect` over the body of group `g`, once per fold level."""
+        if (
+            g < 1
+            or g >= len(self.seen)
+            or self.seen[g] > fold
+            or groups.node[g] < 0
+        ):
+            return
+        self.seen[g] = fold + 1
+        var body = ast.nodes[groups.node[g]].children[0]
+        var flags = RegexFlags(groups.flags[g])
+        self.collect(ast, body, flags, fold, context, groups)
+
+
+def _leaf_run(
+    mut ast: AST, g: Int, fold: Int, context: RegexFlags, groups: _GroupTable
+) -> Int:
+    """A stand-in for the text of group `g`, compared at `fold`, that needs
+    no copy of its body: a run of what its leaves match, in any order. Every
+    capture is one, whatever the group nests or refers to."""
+    var leaves = _Leaves(len(groups.node))
+    leaves.collect_group(ast, g, fold, context, groups)
+    if len(leaves.nodes) == 0:
+        return ast.add_node(ASTNode.concat(List[Int]()))
+    var one = leaves.nodes[0]
+    if len(leaves.nodes) > 1:
+        one = ast.add_node(ASTNode.alternation(leaves.nodes.copy()))
+    var body = ast.nodes[groups.node[g]].children[0]
+    var least = 0 if _ast_nullable(ast, body) else 1
+    return ast.add_node(ASTNode.quantifier(one, least, -1, True))
+
+
+def _copyable(ast: AST, node_idx: Int, mut left: Int):
+    """Count the nodes of a subtree down from `left`, stopping below 0."""
+    left -= 1
+    for i in range(len(ast.nodes[node_idx].children)):
+        if left < 0:
+            return
+        _copyable(ast, ast.nodes[node_idx].children[i], left)
+
+
+struct _GroupTable(Movable):
+    """What the widening needs of each group, by 1-based index."""
+
+    var node: List[Int]
+    """Its GROUP node, or -1 when the pattern has none."""
+    var flags: List[Int]
+    """The flags its body compiles under."""
+    var state: List[Int]
+    """Where the widening walk is: before it, inside it (a backreference
+    met there is a self-reference), or past it."""
+
+    comptime AHEAD = 0
+    comptime OPEN = 1
+    comptime DONE = 2
+
+    def __init__(out self, ast: AST):
+        self.node = List[Int](fill=-1, length=ast.group_count + 1)
+        self.flags = List[Int](fill=0, length=ast.group_count + 1)
+        self.state = List[Int](fill=Self.AHEAD, length=ast.group_count + 1)
+        self._index(ast, ast.root, ast.flags)
+
+    def _index(mut self, ast: AST, node_idx: Int, flags: RegexFlags):
+        ref node = ast.nodes[node_idx]
+        var inner = flags
+        if node.kind == ASTNodeKind.scoped_flags:
+            inner = _scoped(flags, node.flags_val, node.charset_index)
+        elif (
+            node.kind == ASTNodeKind.group
+            and node.group_index > 0
+            and node.group_index < len(self.node)
+            and len(node.children) > 0
+        ):
+            self.node[node.group_index] = node_idx
+            self.flags[node.group_index] = flags.value
+        for i in range(len(node.children)):
+            self._index(ast, node.children[i], inner)
+
+
+def _widen(
+    mut ast: AST, node_idx: Int, flags: RegexFlags, mut groups: _GroupTable
+) -> Bool:
+    """`prefilter_ast` below one node that `flags` apply to: children
+    first, left to right, so whatever a backreference copies is already
+    rewritten."""
+    var kind = ast.nodes[node_idx].kind
+    if kind == ASTNodeKind.backreference:
+        var g = ast.nodes[node_idx].group_index
+        if (
+            g < 1
+            or g >= len(groups.node)
+            or groups.node[g] < 0
+            or groups.state[g] == _GroupTable.AHEAD
+        ):
+            return False
+        var body = ast.nodes[groups.node[g]].children[0]
+        var fold = _fold_level(flags)
+        var left = PREFILTER_COPY_MAX
+        _copyable(ast, body, left)
+        var text: Int
+        if groups.state[g] == _GroupTable.OPEN or left < 0:
+            # A self-reference repeats the group's last completed capture,
+            # which can hold an earlier one in turn: not a regular
+            # language, so no copy covers it.
+            text = _leaf_run(ast, g, fold, flags, groups)
+        else:
+            var want = RegexFlags(groups.flags[g])
+            text = _clone_text(ast, body, want, fold)
+            if fold != 0:
+                want = want | RegexFlags(RegexFlags.IGNORECASE)
+            text = _with_flags(ast, text, flags, want)
+        # Become a non-capturing group wrapping the copy.
+        ast.nodes[node_idx].kind = ASTNodeKind.group
+        ast.nodes[node_idx].group_index = -1
+        ast.nodes[node_idx].children = [text]
+        return True
+
+    var inner = flags
+    var g = -1
+    if kind == ASTNodeKind.scoped_flags:
+        inner = _scoped(
+            flags,
+            ast.nodes[node_idx].flags_val,
+            ast.nodes[node_idx].charset_index,
+        )
+    elif kind == ASTNodeKind.group:
+        g = ast.nodes[node_idx].group_index
+        if g >= len(groups.node):
+            return False
+        if g > 0:
+            groups.state[g] = _GroupTable.OPEN
+    var kids = ast.nodes[node_idx].children.copy()
+    for k in kids:
+        if not _widen(ast, k, inner, groups):
+            return False
+    if g > 0:
+        groups.state[g] = _GroupTable.DONE
+    if kind == ASTNodeKind.lookahead or kind == ASTNodeKind.lookbehind:
+        # Zero-width and purely restrictive: dropping it widens. An empty
+        # CONCAT is what the NFA builder turns into epsilon. Its groups
+        # stay in `groups`: `(?=(a))\\1` repeats what one captured.
+        ast.nodes[node_idx].kind = ASTNodeKind.concat
+        ast.nodes[node_idx].children = List[Int]()
+    return True
 
 
 def prefilter_ast(mut ast: AST, mut needs_confirm: Bool) -> Bool:
@@ -101,37 +424,20 @@ def prefilter_ast(mut ast: AST, mut needs_confirm: Bool) -> Bool:
     GROUP it emits has exactly one child — so it guards a hand-built AST,
     where the alternative is indexing the node pool at -1.
     """
-    # The node pool grows while we walk it (cloning appends), so bound the
-    # walk to the original nodes — clones contain no lookaround or
-    # backreferences of their own, since those were already rewritten.
-    var original = len(ast.nodes)
-    for i in range(original):
-        var kind = ast.nodes[i].kind
-        match kind:
-            case .lookahead | .lookbehind:
-                # Zero-width and purely restrictive: dropping it widens.
-                # An empty CONCAT is what the NFA builder turns into epsilon.
-                ast.nodes[i].kind = ASTNodeKind.concat
-                ast.nodes[i].children = List[Int]()
-                needs_confirm = True
-            case .backreference:
-                var g = _find_group(ast, ast.nodes[i].group_index)
-                if g < 0 or len(ast.nodes[g].children) == 0:
-                    return False
-                var body = ast.nodes[g].children[0]
-                var copy = _clone_subtree(ast, body, 0)
-                if copy < 0:
-                    return False
-                # Become a non-capturing group wrapping the copy.
-                ast.nodes[i].kind = ASTNodeKind.group
-                ast.nodes[i].group_index = -1
-                var kids = List[Int]()
-                kids.append(copy)
-                ast.nodes[i].children = kids^
-                needs_confirm = True
+    var found = False
+    for i in range(len(ast.nodes)):
+        match ast.nodes[i].kind:
+            case .lookahead | .lookbehind | .backreference:
+                found = True
+                break
             case _:
                 pass
-    return True
+    if not found:
+        return True
+    needs_confirm = True
+    var groups = _GroupTable(ast)
+    var flags = ast.flags
+    return _widen(ast, ast.root, flags, groups)
 
 
 # --- Confirmation -----------------------------------------------------------

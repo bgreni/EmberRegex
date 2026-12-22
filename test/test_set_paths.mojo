@@ -154,13 +154,21 @@ def test_backref_widening_clones_the_group_body() raises:
         [SetMatch(0, 4)],
         "widened (ab)\\1",
     )
-    # The clone is depth-bounded: past 64 nested nodes the group cannot
-    # be copied soundly and the set refuses to build, while a shallower
-    # nest still widens.
-    with assert_raises():
-        _ = build_union_nfa([_nested_backref(70)])
-    var shallow = build_union_nfa([_nested_backref(40)])
-    assert_equal(len(shallow.confirm_ids), 1)
+    # However deep the group nests (past 64 levels the set used to refuse),
+    # and however often copies hold copies: here the last body would be
+    # 2^20 nodes, and a run of its leaves stands in for the text instead.
+    var deep = build_union_nfa([_nested_backref(70)])
+    assert_reports(
+        set_pike_scan(deep, "aaa".as_bytes()),
+        [SetMatch(0, 2), SetMatch(0, 3)],
+        "70 nested groups",
+    )
+    var doubling = String("(ab)")
+    for k in range(1, 21):
+        doubling += String("(\\", k, "\\", k, ")")
+    var copies = build_union_nfa([doubling])
+    assert_equal(len(copies.confirm_ids), 1)
+    assert_true(len(copies.states) < 20000)
 
 
 def test_approximate_patterns_build_at_runtime() raises:
