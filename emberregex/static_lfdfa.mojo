@@ -973,7 +973,12 @@ def build_lf_dfa(nfa: NFA, enabled: Bool) -> EagerDFA:
                     if rtr:
                         trunc = True
                 var new_restart = lrestart and not trunc
-                if acc_len == 0 and not new_restart:
+                # Dead only when nothing at all is left: no thread and no
+                # restart tail. A tail whose closure ends in MATCH clears
+                # `new_restart` (the truncation above) but is itself the
+                # new state's content — `(?m)^b?` mid-line holds nothing
+                # but the restart, and its '\n' step lands on [b, MATCH].
+                if acc_len == 0 and tail == 0:
                     continue  # dead transition: the group's lanes stay -1
                 # Look-behind class of the new state: the class of this
                 # byte, recorded only when a word anchor is pending in the

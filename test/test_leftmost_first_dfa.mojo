@@ -475,6 +475,34 @@ def test_bol_multiline_with_unanchored_arm() raises:
     assert_equal(all[2], "ab")
 
 
+def test_bol_multiline_restart_tail_ending_in_match() raises:
+    # A fully `^`-anchored (?m) pattern holds nothing mid-line but the
+    # restart, and when it can match empty at a line start the '\n' step
+    # appends a restart tail that ends in MATCH — which truncates and
+    # clears the restart bit. That state is the tail, not a dead
+    # transition: the builder used to drop it, so a scan that began
+    # mid-line died at the first '\n' and every later line was lost.
+    # Python spans.
+    comptime S = Regex["(?m)^b?"]
+    assert_true(S._use_lf_dfa)
+    comptime mid = S._lfdfa.start_other
+    comptime nl_step = S._lfdfa.table[mid * 256 + 10]
+    assert_equal(nl_step, S._lfdfa.start_after_nl)
+    var re = S()
+    var r = re.search("ab\nb", 1)
+    assert_true(r.matched)
+    assert_equal(r.start, 3)
+    assert_equal(r.end, 4)
+    var ms = re.finditer("ab\nb\n")
+    assert_equal(len(ms), 3)
+    assert_equal(ms[0].start, 0)
+    assert_equal(ms[0].end, 0)
+    assert_equal(ms[1].start, 3)
+    assert_equal(ms[1].end, 4)
+    assert_equal(ms[2].start, 5)
+    assert_equal(ms[2].end, 5)
+
+
 def test_bol_anchored_has_no_restart() raises:
     # Nothing can start mid-input, so the unanchored table IS the
     # anchored one and search is a single attempt at 0.
