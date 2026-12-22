@@ -44,9 +44,8 @@ What the oracle deliberately mirrors instead of flagging (README,
 "Differences from Python re"): `$` without (?m) is end of input (Python's
 `\Z`); after an empty match the iteration verbs resume one position on
 (Python retries a non-empty match at the same position); `findall`
-returns the whole match when group 1 did not participate; `\B` on the
-empty string; a nullable loop body that holds a backreference or a
-lookaround (tagged `+nl`, compared on spans only unless `--strict`).
+returns group 1 alone when there are several; `\B` on the empty string;
+a nullable loop body that holds a backreference (tagged `+nl`, compared on spans only unless `--strict`).
 
 Inputs are bytes: ASCII, valid UTF-8, and raw bytes that are not UTF-8
 at all, from empty to 70 KB, with the pattern's own samples placed at
@@ -364,18 +363,18 @@ def nullable(n):
 
 def has_opaque(n):
     k = n.k
-    if k in ("ref", "look"):
+    if k == "ref":
         return True
     if k in ("cat", "alt"):
         return any(has_opaque(x) for x in n.a)
-    if k in ("rep", "grp"):
+    if k in ("rep", "grp", "look"):
         return has_opaque(n.a)
     return False
 
 
 def has_nullable_loop(n):
     """A repetition (loop or counted) of a nullable body holding a
-    backreference or a lookaround: the one shape where the library keeps
+    backreference: the one shape where the library keeps
     RE2's empty-iteration behaviour and group spans may differ."""
     k = n.k
     if k in ("cat", "alt"):
@@ -1827,8 +1826,8 @@ def expected_line(rx, ngroups, data, ascii_ok):
     if ascii_ok:
         a = []
         for m in its:
-            if ngroups >= 1 and m.start(1) >= 0:
-                a.append("[" + ck(m.group(1)) + "]")
+            if ngroups >= 1:
+                a.append("[" + ck(m.group(1) or b"") + "]")
             else:
                 a.append("[" + ck(m.group(0)) + "]")
         line += " A" + fold(a)
@@ -2216,8 +2215,8 @@ def compare(outdir, show=3, strict=False):
     Python, then where its lanes disagree with its Pike VM. Returns the
     number of patterns with a disagreement.
 
-    A pattern tagged `+nl` (a nullable loop body holding a backreference
-    or a lookaround — the documented RE2-captures exception) is compared
+    A pattern tagged `+nl` (a nullable loop body holding a
+    backreference — the documented RE2-captures exception) is compared
     on spans only unless `strict`."""
     pats = {}
     for ln in open(os.path.join(outdir, "patterns.txt")):
