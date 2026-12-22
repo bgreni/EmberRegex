@@ -199,7 +199,12 @@ var sp = re.spans("mail bob@host now x@y")
 
 ### Replace
 
-`replace()` substitutes all matches with a replacement string. The template may reference groups as `\1`-`\9`, `\g<N>` (any group number; `\g<0>` is the whole match) or `\g<name>`; `\\` is one backslash. A group that did not participate expands to nothing, and anything else — including a reference to a group the pattern does not have — is copied as written (`replace()` never raises):
+`replace()` substitutes all matches with a replacement string. The
+template may reference groups as `\1`-`\99`, `\g<N>` (`\g<0>` is the whole
+match) or `\g<name>`; `\\` is one backslash. A group that did not
+participate expands to nothing. Anything else is copied as written — a
+reference to a group the pattern does not have included: `replace()` never
+raises.
 
 ```mojo
 var re = Regex["(\\w+)@(\\w+)"]()
@@ -211,6 +216,25 @@ var re2 = Regex["(?P<first>\\w+) (?P<last>\\w+)"]()
 var result2 = re2.replace("Jane Doe", "\\g<last>, \\g<first>")
 # result2: "Doe, Jane"
 ```
+
+`\10` is group 10, as in Python: a second digit always belongs to the
+number, and a pattern with fewer groups does not have that group. For
+group 1 followed by a "0" write `\g<1>0`.
+
+A template that is known when the program is built can be a compile-time
+parameter. It is then checked against the pattern, and a mistake is a
+**compile error**:
+
+```mojo
+re2.replace["\\g<last>, \\g<first>"]("Jane Doe")   # "Doe, Jane"
+re2.replace["\\g<lats>"]("Jane Doe")               # does not compile
+```
+
+For a template that comes from outside, the static
+`Regex[p].check_template(text)` raises on the same mistakes: a bad or
+unfinished reference, an octal escape (`\0`, `\101`: Python writes the
+character), a letter that is no escape in Python, a lone backslash at the
+end.
 
 A third argument limits the number of replacements, and `subn()` also
 returns how many there were:
@@ -752,7 +776,7 @@ places where it deliberately does not:
 | `findall()` on a pattern with several groups returns group 1's text only; `findall_groups()` returns them all | a tuple of all the groups per match |
 | `split()` returns only the pieces between matches, unless `keep_groups=True` | always inserts every capture group's text |
 | A group that did not participate reads `""` from `group_str()` and `groupdict()`; `group_matched()` tells it from an empty capture | `None` |
-| `replace()` templates know `\1`-`\9`, `\g<N>`, `\g<name>` and `\\`; anything else — a reference to a group the pattern does not have included — is copied as written (`\n` stays a backslash and an `n`, `\10` is group 1 then `0`) and no template raises | processes string escapes, reads `\10` as group 10, and raises on a bad reference |
+| A mistake in a `replace()` template — a reference to a group the pattern does not have included — is copied as written; `replace[template]` and `check_template()` reject it. `\n` stays a backslash and an `n`, and there are no octal escapes | an exception; `\n` is a newline, `\0` and `\101` are characters |
 | A repeated group whose body holds a backreference and can match empty keeps RE2's captures (see Quantifiers) | an empty iteration ends the repetition |
 | `^*a` and a backreference to a still-open group (`(a\1?)`) compile; a brace with nothing to repeat is text (`{2}`, `x\|{2}`, as in PCRE) | all are errors |
 | Possessive quantifiers, atomic groups and conditionals are compile errors (see Not supported) | supported |

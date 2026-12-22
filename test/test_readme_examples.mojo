@@ -9,7 +9,7 @@ outputs the library does not produce.
 """
 
 from emberregex import Regex, RegexSet, SetMatch
-from std.testing import assert_equal, assert_true, TestSuite
+from std.testing import assert_equal, assert_raises, assert_true, TestSuite
 
 
 def test_quickstart_scan() raises:
@@ -75,6 +75,15 @@ def test_limits_and_groups_examples() raises:
     assert_equal(
         op.split("a + b*c", keep_groups=True), ["a", "+", "b", "*", "c"]
     )
+
+
+def test_checked_template_example() raises:
+    # README "Replace": the compile-time template.
+    comptime R = Regex["(?P<first>\\w+) (?P<last>\\w+)"]
+    var re2 = R()
+    assert_equal(re2.replace["\\g<last>, \\g<first>"]("Jane Doe"), "Doe, Jane")
+    with assert_raises():
+        R.check_template("\\g<lats>")
 
 
 def test_window_example() raises:

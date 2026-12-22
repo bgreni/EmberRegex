@@ -38,6 +38,13 @@ from .nfa import (
 )
 from .ast import AnchorKind
 from .result import MatchResult, string_of
+from .template import (
+    Template,
+    append_group,
+    expand_template,
+    static_template,
+    template_error,
+)
 from .fallback import EngineGaveUp
 from .flags import RegexFlags
 from .optimize import (
@@ -4515,8 +4522,11 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         the first `count` of them, or all when `count` is 0 (none when it
         is negative, as in Python).
 
-        The template references groups as `\\1`-`\\9`, `\\g<N>` or
-        `\\g<name>` (see `_expand_replacement`).
+        The template references groups as `\\1`-`\\99`, `\\g<N>` (0 is the
+        whole match) or `\\g<name>`; `\\\\` is one backslash. Anything
+        else, a group the pattern does not have included, is copied as
+        written: this never raises. `replace[template](input)` checks the
+        template while the program is built, `check_template` at run time.
         """
         var output = String()
         if (
@@ -4633,6 +4643,141 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             return (string_of(input), 0)
         return (output^, n)
 
+    def replace[
+        template: String
+    ](
+        mut self,
+        input: String,
+        count: Int = 0,
+        *,
+        pos: Int = 0,
+        endpos: Int = Int.max,
+    ) -> String:
+        """`replace(input, template)` with the template a compile-time
+        value: `re.replace["\\g<last>, \\g<first>"](s)`. It is parsed while
+        the program is built, so it costs nothing per call, and a mistake
+        in it (see `check_template`) is a COMPILE error."""
+        var output = String()
+        var n = self._replace_static[template](
+            output, input.as_bytes(), count, pos, endpos
+        )
+        if n == 0:
+            return input
+        return output^
+
+    def replace[
+        origin: Origin, //, template: String
+    ](
+        mut self,
+        input: Span[Byte, origin],
+        count: Int = 0,
+        *,
+        pos: Int = 0,
+        endpos: Int = Int.max,
+    ) -> String:
+        """`replace[template]` over a byte span."""
+        var output = String()
+        var n = self._replace_static[template](
+            output, Span[Byte, ImmOrigin(origin)](input), count, pos, endpos
+        )
+        if n == 0:
+            return string_of(input)
+        return output^
+
+    def subn[
+        template: String
+    ](
+        mut self,
+        input: String,
+        count: Int = 0,
+        *,
+        pos: Int = 0,
+        endpos: Int = Int.max,
+    ) -> Tuple[String, Int]:
+        """`replace[template]`, and how many matches it replaced."""
+        var output = String()
+        var n = self._replace_static[template](
+            output, input.as_bytes(), count, pos, endpos
+        )
+        if n == 0:
+            return (input, 0)
+        return (output^, n)
+
+    def subn[
+        origin: Origin, //, template: String
+    ](
+        mut self,
+        input: Span[Byte, origin],
+        count: Int = 0,
+        *,
+        pos: Int = 0,
+        endpos: Int = Int.max,
+    ) -> Tuple[String, Int]:
+        """`subn[template]` over a byte span."""
+        var output = String()
+        var n = self._replace_static[template](
+            output, Span[Byte, ImmOrigin(origin)](input), count, pos, endpos
+        )
+        if n == 0:
+            return (string_of(input), 0)
+        return (output^, n)
+
+    @always_inline
+    def _replace_static[
+        origin: ImmOrigin, //, template: String
+    ](
+        mut self,
+        mut output: String,
+        input: Span[Byte, origin],
+        limit: Int,
+        pos: Int,
+        endpos: Int,
+    ) -> Int:
+        """`_replace_each` with a compile-time template."""
+        comptime T = static_template(
+            template,
+            Self._group_count,
+            group_name_table(Self.pattern, Self.flags.value),
+            Self.pattern,
+        )
+        comptime TEXT = static_bytes[template]()
+
+        @always_inline
+        def emit(
+            mut out: String,
+            start: Int,
+            end: Int,
+            slots: Array[Int, Self._num_slots],
+        ) {imm input}:
+            comptime for k in range(0, len(T.pieces), 3):
+                comptime at = T.pieces[k]
+                comptime to = T.pieces[k + 1]
+                comptime group = T.pieces[k + 2]
+                comptime if to > at:
+                    out += StringSpan(unsafe_from_utf8=TEXT.as_bytes()[at:to])
+                comptime if group >= 0:
+                    append_group(out, input, start, end, slots, group)
+
+        comptime fill = T.needs_slots()
+        return self._replace_each[True](
+            output, input, limit, pos, endpos, fill, emit
+        )
+
+    @staticmethod
+    def check_template(t: String) raises:
+        """Raises for a replacement template `replace` would not take as
+        meant: a reference to a group the pattern does not have, an
+        unfinished `\\g<`, an octal or unknown escape. `replace` itself
+        copies such text as written and never raises; check a template
+        from outside the program once, with this, before using it."""
+        comptime NAMES = static_bytes[
+            group_name_table(Self.pattern, Self.flags.value)
+        ]()
+        var parsed = Template(t.as_bytes(), Self._group_count, NAMES.as_bytes())
+        var error = template_error(parsed, t.as_bytes(), Self._group_count)
+        if error.byte_length() > 0:
+            raise Error(error)
+
     @always_inline
     def _replace_in[
         origin: ImmOrigin, //, windowed: Bool
@@ -4645,17 +4790,68 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         pos: Int,
         endpos: Int,
     ) -> Int:
-        """Appends `input` with its first `limit` matches replaced (0: all
-        of them) to `output` and returns how many were; 0 leaves `output`
-        untouched."""
-        if limit < 0:
-            return 0
-        # Replacements without backslashes need no per-match expansion
-        # (which allocates an intermediate String per match), and no
-        # capture slots.
-        var literal_replacement = (
+        """`_replace_each` with a run-time template."""
+        comptime NAMES = static_bytes[
+            group_name_table(Self.pattern, Self.flags.value)
+        ]()
+        # A template without a backslash is its own expansion, and needs
+        # no capture slots.
+        var literal = (
             simd_find_byte(replacement.as_bytes(), CHAR_BACKSLASH, 0) < 0
         )
+
+        @always_inline
+        def emit(
+            mut out: String,
+            start: Int,
+            end: Int,
+            slots: Array[Int, Self._num_slots],
+        ) {var input, imm replacement, var literal}:
+            if literal:
+                out += replacement
+            else:
+                expand_template(
+                    out,
+                    replacement.as_bytes(),
+                    NAMES.as_bytes(),
+                    input,
+                    start,
+                    end,
+                    slots,
+                )
+
+        return self._replace_each[windowed](
+            output,
+            input,
+            limit,
+            pos,
+            endpos,
+            not literal,
+            emit,
+        )
+
+    @always_inline
+    def _replace_each[
+        origin: ImmOrigin,
+        //,
+        windowed: Bool,
+        E: def(mut String, Int, Int, Array[Int, Self._num_slots]),
+    ](
+        mut self,
+        mut output: String,
+        input: Span[Byte, origin],
+        limit: Int,
+        pos: Int,
+        endpos: Int,
+        fill: Bool,
+        emit: E,
+    ) -> Int:
+        """Appends `input` to `output` with its first `limit` matches (0:
+        all of them) replaced by what `emit` appends for each, and returns
+        how many were; 0 leaves `output` untouched. `fill`: `emit` reads
+        the capture slots."""
+        if limit < 0:
+            return 0
         var prev_end = 0
         # Counts down to the last match allowed; from 0 it never gets there.
         var left = limit
@@ -4663,26 +4859,10 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         @always_inline
         def add(
             start: Int, end: Int, var slots: Array[Int, Self._num_slots]
-        ) {
-            mut output,
-            mut prev_end,
-            mut left,
-            var input,
-            imm replacement,
-            var literal_replacement,
-        } -> Bool:
+        ) {mut output, mut prev_end, mut left, var input, imm emit} -> Bool:
             if start > prev_end:
                 output += StringSpan(unsafe_from_utf8=input[prev_end:start])
-            if literal_replacement:
-                output += replacement
-            else:
-                output += Self._expand_replacement(
-                    input,
-                    MatchResult[Self._num_slots](
-                        matched=True, start=start, end=end, slots=slots^
-                    ),
-                    replacement,
-                )
+            emit(output, start, end, slots)
             # An empty match consumed nothing: the byte at `start` still
             # belongs to the text up to the next match (Python re.sub:
             # sub('a?', '-', 'xyz') == '-x-y-z-').
@@ -4690,9 +4870,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             left -= 1
             return left != 0
 
-        self._each_in[windowed](
-            input, pos, endpos, not literal_replacement, add
-        )
+        self._each_in[windowed](input, pos, endpos, fill, add)
         if left != limit and prev_end < len(input):
             output += StringSpan(unsafe_from_utf8=input[prev_end:])
         return limit - left
@@ -5121,29 +5299,6 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                     return p
                 p += 1
             return input_len
-
-    @staticmethod
-    def _template_group[origin: Origin, //](name: Span[Byte, origin]) -> Int:
-        """The group a `\\g<...>` template reference names: a decimal
-        number (0 is the whole match) or a `(?P<name>...)` name. -1 when
-        this pattern has no such group."""
-        var n = len(name)
-        if n == 0:
-            return -1
-        if name[0] >= CHAR_ZERO and name[0] <= CHAR_NINE:
-            var value = 0
-            for k in range(n):
-                var c = name[k]
-                if c < CHAR_ZERO or c > CHAR_NINE:
-                    return -1
-                value = value * 10 + Int(c - CHAR_ZERO)
-                if value > Self._group_count:
-                    return -1
-            return value
-        comptime NAMES = static_bytes[
-            group_name_table(Self.pattern, Self.flags.value)
-        ]()
-        return group_table_find(NAMES.as_bytes(), name)
 
     # --- Groups by name ---------------------------------------------------
     #
@@ -5576,87 +5731,6 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         comptime TEXT = static_bytes[Self._explain_text()]()
         return String(TEXT)
 
-    @staticmethod
-    def _expand_replacement[
-        origin: Origin, //
-    ](
-        input: Span[Byte, origin],
-        result: MatchResult[Self._num_slots],
-        replacement: String,
-    ) -> String:
-        """Expand the group references of a replacement template:
-        `\\1`-`\\9`, `\\g<N>` (any group number; 0 is the whole match),
-        `\\g<name>`, and `\\\\` for one backslash. A group that did not
-        participate expands to nothing. Anything else — including a
-        `\\N` or `\\g<...>` that names no group of this pattern — is
-        copied as written: replace() does not raise."""
-        var output = String()
-        var rep_bytes = replacement.as_bytes()
-        var rep_len = replacement.byte_length()
-        var i = 0
-        var chunk_start = 0
-        while i < rep_len:
-            if rep_bytes[i] == CHAR_BACKSLASH and i + 1 < rep_len:
-                var next_ch = rep_bytes[i + 1]
-                if (
-                    next_ch >= CHAR_ONE
-                    and next_ch <= CHAR_NINE
-                    and Int(next_ch - CHAR_ZERO) <= Self._group_count
-                ):
-                    if i > chunk_start:
-                        output += StringSpan(
-                            unsafe_from_utf8=rep_bytes[chunk_start:i]
-                        )
-                    var group = Int(next_ch - CHAR_ZERO)
-                    output += result.group_str(input, group)
-                    i += 2
-                    chunk_start = i
-                    continue
-                elif (
-                    next_ch == CHAR_G_LOWER
-                    and i + 2 < rep_len
-                    and rep_bytes[i + 2] == CHAR_LESS_THAN
-                ):
-                    var close = i + 3
-                    while close < rep_len and rep_bytes[close] != (
-                        CHAR_GREATER_THAN
-                    ):
-                        close += 1
-                    var group = -1
-                    if close < rep_len:
-                        group = Self._template_group(rep_bytes[i + 3 : close])
-                    if group >= 0:
-                        if i > chunk_start:
-                            output += StringSpan(
-                                unsafe_from_utf8=rep_bytes[chunk_start:i]
-                            )
-                        if group == 0:
-                            output += StringSpan(
-                                unsafe_from_utf8=input[
-                                    result.start : result.end
-                                ]
-                            )
-                        else:
-                            output += result.group_str(input, group)
-                        i = close + 1
-                        chunk_start = i
-                        continue
-                elif next_ch == CHAR_BACKSLASH:
-                    if i > chunk_start:
-                        output += StringSpan(
-                            unsafe_from_utf8=rep_bytes[chunk_start:i]
-                        )
-                    output += "\\"
-                    i += 2
-                    chunk_start = i
-                    continue
-            i += 1
-        if chunk_start < rep_len:
-            output += StringSpan(
-                unsafe_from_utf8=rep_bytes[chunk_start:rep_len]
-            )
-        return output^
-
     def _lf_end_at[
         origin: Origin, //, wanted: Bool = True
     ](self, input: Span[Byte, origin], start: Int, dfa_end: Int) -> Int:
@@ -5817,12 +5891,23 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
 
     def _pike_replace(self, input: String, replacement: String) -> String:
         """`replace` on the Pike VM."""
+        comptime NAMES = static_bytes[
+            group_name_table(Self.pattern, Self.flags.value)
+        ]()
         var output = String()
         var bytes = input.as_bytes()
         var prev_end = 0
         for m in self._pike_finditer(input):
             output += StringSpan(unsafe_from_utf8=bytes[prev_end : m.start])
-            output += Self._expand_replacement(bytes, m, replacement)
+            expand_template(
+                output,
+                replacement.as_bytes(),
+                NAMES.as_bytes(),
+                bytes,
+                m.start,
+                m.end,
+                m.slots,
+            )
             prev_end = m.end
         output += StringSpan(unsafe_from_utf8=bytes[prev_end:])
         return output^

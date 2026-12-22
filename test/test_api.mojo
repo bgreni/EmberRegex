@@ -1,7 +1,13 @@
 """Tests for the Regex API: search, findall, replace, split."""
 
 from emberregex import Regex
-from std.testing import assert_true, assert_false, assert_equal, TestSuite
+from std.testing import (
+    assert_equal,
+    assert_false,
+    assert_raises,
+    assert_true,
+    TestSuite,
+)
 
 
 def test_search_middle() raises:
@@ -153,13 +159,57 @@ def test_replace_g_references() raises:
     # Whole-match reference on a pattern without groups.
     var digits = Regex["\\d+"]()
     assert_equal(digits.replace("a1b22", "<\\g<0>>"), "a<1>b<22>")
-    # Groups past 9 are reachable only through `\g<N>` (`\10` is group 1
-    # then "0"); a group that did not participate expands to nothing.
+    # A group that did not participate expands to nothing.
     var wide = Regex["(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)(?P<k>k)(l)?"]()
     assert_equal(
-        wide.replace("abcdefghijk", "\\g<10>\\g<11>\\g<k>[\\g<12>]\\10"),
-        "jkk[]a0",
+        wide.replace("abcdefghijk", "\\g<10>\\g<11>\\g<k>[\\g<12>]"),
+        "jkk[]",
     )
+    # `\N` takes two digits when there are two (Python): `\10` is group
+    # 10, and a group with fewer is a bad reference, not group 1 and "0".
+    assert_equal(
+        wide.replace("abcdefghijk", "\\10\\11|\\118|\\1x|\\g<1>0"),
+        "jk|k8|ax|a0",
+    )
+    assert_equal(re.replace("Jane Doe", "\\10|\\1\\2"), "\\10|JaneDoe")
+    # Three octal digits are an octal escape before they are a group
+    # (Python writes the character; here they stay as written), so no
+    # part of `\100` or `\012` is taken for one.
+    assert_equal(
+        wide.replace("abcdefghijk", "\\100|\\012|\\0|\\128"),
+        "\\100|\\012|\\0|8",
+    )
+
+
+def test_checked_templates() raises:
+    # The compile-time template gives what the run-time one gives; one
+    # with a mistake does not compile (test/compile_fail/template_*).
+    var re = Regex["(?P<first>\\w+) (?P<last>\\w+)"]()
+    var text = "Jane Doe, John Roe"
+    assert_equal(
+        re.replace["\\g<last> \\1\\\\"](text),
+        re.replace(text, "\\g<last> \\1\\\\"),
+    )
+    assert_equal(re.replace["\\2-\\g<0>"](text, 1), "Doe-Jane Doe, John Roe")
+    assert_equal(re.replace["x"](text.as_bytes(), pos=9), "Jane Doe, x")
+    var pair = re.subn["<\\2>"](text)
+    assert_equal(pair[0], "<Doe>, <Roe>")
+    assert_equal(pair[1], 2)
+    # check_template() reports at run time what the strict form rejects.
+    comptime R = Regex["(?P<first>\\w+) (?P<last>\\w+)"]
+    R.check_template("\\2, \\g<first>\\g<0>\\\\\\n")
+    var bad: List[Tuple[String, String]] = [
+        ("a\\3", "\\3 at byte 1: the pattern has 2 group(s)"),
+        ("\\g<lats>", "no group of that name"),
+        ("\\g<last", "missing >"),
+        ("\\glast", "must follow \\g"),
+        ("\\101", "octal"),
+        ("\\q", "unknown escape"),
+        ("x\\", "lone backslash"),
+    ]
+    for case_ in bad:
+        with assert_raises(contains=case_[1]):
+            R.check_template(case_[0])
 
 
 def test_groups_by_name() raises:
