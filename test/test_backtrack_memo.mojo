@@ -11,11 +11,15 @@ every result still agrees with the Pike VM.
 
 from emberregex import Regex
 from emberregex.backtrack import (
+    SBT_ARM_VISITS,
     SBT_BUDGET,
     SBT_MEMO_BUDGET_FACTOR,
     SBT_MEMO_BUDGET_MIN,
+    _sbt_arm_filter,
+    _sbt_try_match,
     sbt_memo_budget,
     sbt_memo_rows_of,
+    sbt_saves_eagerly,
 )
 from emberregex.engine import _sbt_run
 from std.collections import Array
@@ -391,6 +395,89 @@ def test_backreference_gives_back_when_the_reference_overruns() raises:
     assert_equal(m.end, 3)
     assert_equal(m.group_str(text, 1), "a")
     assert_false(re.match("aaab").matched)
+
+
+def _sbt_slots[p: String](input: String) raises -> List[Int]:
+    """[end, slot 0, slot 1, ...] of the backtracker's attempt at 0."""
+    comptime R = Regex[p]
+    var slots = Array[Int, R._num_slots](fill=-1)
+    var memo = List[UInt64]()
+    var end = _sbt_run[
+        pattern=R.pattern, state_idx=R._start, num_slots=R._num_slots
+    ](input.as_bytes(), 0, slots, memo)
+    var out = List[Int]()
+    out.append(end)
+    for k in range(R._num_slots):
+        out.append(slots[k])
+    return out^
+
+
+def _assert_ints(got: List[Int], want: List[Int], label: String) raises:
+    assert_equal(len(got), len(want), label)
+    for i in range(len(want)):
+        assert_equal(got[i], want[i], String(label, " [", i, "]"))
+
+
+def test_slots_written_through_an_address() raises:
+    # The walk reaches the slots through their address and, without a
+    # BACKREF or a lookaround, writes them in one of two ways.
+    assert_false(comptime (sbt_saves_eagerly(Regex["(a)x|ab"].nfa)))
+    assert_true(comptime (sbt_saves_eagerly(Regex["(a|b)\\1"].nfa)))
+    assert_true(comptime (sbt_saves_eagerly(Regex["(?=(a))a"].nfa)))
+    # A group's only SAVE, on no cycle: written on the way in, reset when
+    # its arm fails — the failed first arm leaves nothing behind.
+    _assert_ints(_sbt_slots["(a)x|ab"]("ab"), [2, -1, -1], "(a)x|ab")
+    _assert_ints(_sbt_slots["(a)x|ab"]("ax"), [2, 0, 1], "(a)x|ab on ax")
+    _assert_ints(_sbt_slots["(a)x|ab"]("ac"), [-1, -1, -1], "(a)x|ab miss")
+    # Groups under a quantifier: written on the way out, the LAST
+    # iteration that set a group wins and an earlier group is kept.
+    _assert_ints(
+        _sbt_slots["(?:(a)|(b))*c"]("abac"), [4, 2, 3, 1, 2], "last a, kept b"
+    )
+    _assert_ints(
+        _sbt_slots["(?:(a)|(b))*c"]("aab"), [-1, -1, -1, -1, -1], "loop miss"
+    )
+    # A counted repetition copies the group: several SAVE states for one
+    # slot, the last copy's position is the answer.
+    _assert_ints(_sbt_slots["(a){3}"]("aaa"), [3, 2, 3], "(a){3}")
+    # Written on the way in (a lookaround reads slots mid-walk): the
+    # assertion's capture is kept, the failed arm's is undone.
+    _assert_ints(
+        _sbt_slots["(?=(a))(?:(a)x|ab)"]("ab"), [2, 0, 1, -1, -1], "lookahead"
+    )
+
+
+def test_split_arms_filtered_by_first_byte() raises:
+    comptime P = "(if)|(else)|(x+)"
+    comptime R = Regex[P]
+    comptime st = R.nfa.states[R._start]
+    # The first arm must start with 'i', and only with it.
+    comptime a1 = _sbt_arm_filter(R.nfa, st.out1, SBT_ARM_VISITS)
+    assert_true(a1.prune)
+    assert_equal(a1.single, ord("i"))
+    # An arm that can match the empty string is never filtered.
+    comptime E = Regex["(a*)|b"]
+    comptime e1 = _sbt_arm_filter(
+        E.nfa, E.nfa.states[E._start].out1, SBT_ARM_VISITS
+    )
+    assert_false(e1.prune)
+    # Same answers as without the filter...
+    assert_equal(_sbt_end[P]("if"), 2)
+    assert_equal(_sbt_end[P]("else"), 4)
+    assert_equal(_sbt_end[P]("xxx"), 3)
+    assert_equal(_sbt_end[P]("ix"), -1)
+    assert_equal(_sbt_end[P](""), -1)
+    assert_equal(_sbt_end["(a*)|b"]("b"), 0)
+    # ...for a fraction of the work: on a byte no arm starts with, the
+    # two SPLITs of the chain are the only states that run (three arms
+    # entered and failed cost a unit per state they reached).
+    var slots = Array[Int, R._num_slots](fill=-1)
+    var budget = SBT_BUDGET
+    var end = _sbt_try_match[
+        pattern=R.pattern, state_idx=R._start, num_slots=R._num_slots
+    ]("zzz".as_bytes(), 0, slots, budget, 0, 0, -1)
+    assert_equal(end, -1)
+    assert_true(SBT_BUDGET - budget <= 2)
 
 
 def main() raises:

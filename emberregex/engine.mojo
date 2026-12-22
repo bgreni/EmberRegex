@@ -2893,14 +2893,18 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 var end = self._bt[anchored_end=True](
                     input.as_bytes(), 0, slots, sbt_memo
                 )
-                if end >= 0:
-                    return MatchResult[Self._num_slots](
-                        matched=True,
-                        start=0,
-                        end=end,
-                        slots=slots^,
-                    )
-                return MatchResult[Self._num_slots].no_match()
+                # One result either way: a failed walk returns -1 and
+                # leaves every slot at -1, which IS `no_match()`. Choosing
+                # between `slots` and a constant array here made the
+                # optimizer reload the slots ahead of every failing branch
+                # of the inlined walk (5 loads per state on the log-line
+                # pattern) once the walk wrote them through an address.
+                return MatchResult[Self._num_slots](
+                    matched=end >= 0,
+                    start=min(end, 0),
+                    end=end,
+                    slots=slots^,
+                )
             except EngineGaveUp:
                 # Unreachable for a backreference pattern: its `_sbt_run`
                 # never raises (unbudgeted; a stack-guard trip continues

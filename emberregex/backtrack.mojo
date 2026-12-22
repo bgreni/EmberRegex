@@ -53,7 +53,12 @@ from .nfa import (
 )
 from .charset import BITMAP_WIDTH
 from .ast import AnchorKind
-from .optimize import _state_bytes, first_byte_bitmap_of, loop_body_bitmap
+from .optimize import (
+    _any_byte_bitmap,
+    _state_bytes,
+    first_byte_bitmap_of,
+    loop_body_bitmap,
+)
 from .nfa_light import nfa_pack, nfa_unpack
 from .static_bytes import static_bytes
 from .simd_kernels import (
@@ -219,6 +224,89 @@ def _sbt_loop_filter(nfa: NFA, body_idx: Int, exit_idx: Int) -> SbtLoopFilter:
     if (body & exit_fb.bitmap).reduce_or() == 0:
         return SbtLoopFilter(SbtGiveback.possessive, exit_fb.bitmap, stop_bits)
     return SbtLoopFilter(SbtGiveback.filter, exit_fb.bitmap, stop_bits)
+
+
+# Epsilon states `_sbt_arm_filter` may visit from one SPLIT arm before it
+# gives up (an arm that is itself a long alternation chain is not worth
+# its walk: every SPLIT of the chain filters its own first arm).
+comptime SBT_ARM_VISITS = 24
+# The same for a SPLIT's SECOND arm, which in an alternation chain is the
+# rest of the chain: only a short last arm is analysed.
+comptime SBT_ARM_VISITS_REST = 8
+
+
+@fieldwise_init
+struct SbtArm(Copyable, Movable):
+    """Comptime: what a general SPLIT knows about one of its arms."""
+
+    var prune: Bool
+    """The arm must consume a byte first, and not every byte will do: it
+    is skipped, without a call, at a position whose byte is not in `bits`
+    (and at end of input)."""
+    var bits: SIMD[DType.uint8, BITMAP_WIDTH]
+    var single: Int
+    """The only byte in `bits`, or -1 (see `_sbt_first_byte_test`)."""
+
+
+def _sbt_arm_filter(nfa: NFA, idx: Int, max_visits: Int) -> SbtArm:
+    """Comptime: the first-byte set of the SPLIT arm rooted at `idx`, when
+    a bounded epsilon walk can prove the arm consumes a byte before
+    anything else — `first_byte_bitmap_of`'s rules (SPLIT, SAVE and ANCHOR
+    are transparent; MATCH, a lookaround or a BACKREF ends the analysis),
+    capped at `max_visits` states so an alternation of N arms costs N
+    short walks, not N walks over the whole chain."""
+    var off = SbtArm(False, SIMD[DType.uint8, BITMAP_WIDTH](0xFF), -1)
+    var n = len(nfa.states)
+    if idx < 0 or idx >= n:
+        return off^
+    var bitmap = SIMD[DType.uint8, BITMAP_WIDTH](0)
+    var seen = List[Int]()
+    var stack = List[Int]()
+    stack.append(idx)
+    # The arm's single first byte while every contribution so far is that
+    # one CHAR: -1 none yet, -2 more than one byte.
+    var single = -1
+    while len(stack) > 0:
+        var s = stack.pop()
+        if s < 0 or s >= n:
+            return off^
+        var dup = False
+        for v in seen:
+            if v == s:
+                dup = True
+        if dup:
+            continue
+        if len(seen) >= max_visits:
+            return off^
+        seen.append(s)
+        match nfa.states[s].kind:
+            case .split:
+                stack.append(nfa.states[s].out1)
+                if nfa.states[s].out2 >= 0:
+                    stack.append(nfa.states[s].out2)
+            case .save | .anchor:
+                stack.append(nfa.states[s].out1)
+            case .char:
+                var ch = Int(nfa.states[s].char_value)
+                if ch >= 256:
+                    return off^
+                bitmap[ch >> 3] = bitmap[ch >> 3] | (UInt8(1) << UInt8(ch & 7))
+                single = ch if (single == -1 or single == ch) else -2
+            case .charset:
+                var ci = nfa.states[s].charset_index
+                var cb = nfa.charsets[ci].bitmap
+                if nfa.charsets[ci].negated:
+                    cb = ~cb
+                bitmap = bitmap | cb
+                single = -2
+            case .any:
+                bitmap = bitmap | _any_byte_bitmap()
+                single = -2
+            case _:
+                return off^
+    if bitmap.reduce_and() == 0xFF:
+        return off^
+    return SbtArm(True, bitmap, single if single >= 0 else -1)
 
 
 def sbt_loop_modes(nfa: NFA) -> List[SbtGiveback]:
@@ -1436,6 +1524,85 @@ def sbt_memo_rows_of(nfa: NFA) -> Int:
     return sbt_memo_rows(nfa, _sbt_needs_depth_guard(nfa))
 
 
+def sbt_saves_eagerly(nfa: NFA) -> Bool:
+    """Comptime: must a SAVE write its slot BEFORE its continuation runs?
+    True when something reads capture slots mid-walk: a BACKREF, or a
+    lookaround (its sub-walk runs on a copy of the slots, and a positive
+    one hands its writes back). Without either, `_sbt_walk` writes slots
+    on the unwind of a successful walk instead."""
+    for i in range(len(nfa.states)):
+        match nfa.states[i].kind:
+            case .backref | .lookahead | .lookbehind:
+                return True
+            case _:
+                pass
+    return False
+
+
+def sbt_save_once_bytes(nfa: NFA, cyclic: List[Bool]) -> String:
+    """Comptime: one byte per state, 1 for a SAVE whose slot it alone
+    writes and which lies on no cycle (`cyclic`, `split_cycle_flags`) —
+    so it runs at most once on any path, and on a successful one it is
+    the slot's only write. A group under a quantifier (cyclic) or copied
+    by a counted repetition (several SAVE states per slot) reads 0."""
+    var n = len(nfa.states)
+    var writers = List[Int](fill=0, length=2 * nfa.group_count + 2)
+    for i in range(n):
+        match nfa.states[i].kind:
+            case .save:
+                var slot = nfa.states[i].save_slot
+                if slot >= 0 and slot < len(writers):
+                    writers[slot] += 1
+            case _:
+                pass
+    var out = String(unsafe_uninit_length=n)
+    var p = out.unsafe_ptr_mut()
+    for i in range(n):
+        var once = False
+        match nfa.states[i].kind:
+            case .save:
+                var slot = nfa.states[i].save_slot
+                once = (
+                    slot >= 0
+                    and slot < len(writers)
+                    and writers[slot] == 1
+                    and not cyclic[i]
+                )
+            case _:
+                pass
+        Pointer(to=p[unsafe_offset=i]).unsafe_store(UInt8(1 if once else 0))
+    return out^
+
+
+@always_inline
+def _sbt_slots_load[n: Int](slots_addr: Int) -> Array[Int, n]:
+    """The `n` capture slots at `slots_addr`, as a value."""
+    var a = Array[Int, n](fill=-1)
+    comptime if n > 0:
+        var sl = Pointer[Int, MutAnyOrigin](unsafe_from_address=slots_addr)
+        for k in range(n):
+            a[k] = sl[unsafe_offset=k]
+    return a^
+
+
+@always_inline
+def _sbt_slots_store[n: Int](slots_addr: Int, a: Array[Int, n]):
+    """Write `a` over the `n` capture slots at `slots_addr`."""
+    comptime if n > 0:
+        var sl = Pointer[Int, MutAnyOrigin](unsafe_from_address=slots_addr)
+        for k in range(n):
+            sl[unsafe_offset=k] = a[k]
+
+
+@always_inline
+def _sbt_slots_alive[n: Int](a: Array[Int, n]):
+    """A use of `a` and nothing else: a local whose ADDRESS was handed to
+    a walk must still be in use after that walk returns, or its stack
+    slot's lifetime ends at the address-of and the walk writes into a
+    slot the optimizer is free to reuse."""
+    pass
+
+
 @always_inline
 def _sbt_giveback[
     origin: Origin,
@@ -1450,7 +1617,7 @@ def _sbt_giveback[
     input: Span[Byte, origin],
     lo_pos: Int,
     max_pos: Int,
-    mut slots: Array[Int, num_slots],
+    slots_addr: Int,
     mut budget: Int,
     memo_addr: Int,
     stack_floor: Int,
@@ -1538,7 +1705,7 @@ def _sbt_giveback[
                 # here: the exit's own first state runs exactly
                 # that test, specialized, one call deeper.
                 if max_pos < input_len:
-                    return _sbt_try_match[
+                    return _sbt_walk[
                         pattern=pattern,
                         state_idx=exit_idx,
                         num_slots=num_slots,
@@ -1547,7 +1714,7 @@ def _sbt_giveback[
                     ](
                         input,
                         max_pos,
-                        slots,
+                        slots_addr,
                         budget,
                         memo_addr,
                         stack_floor,
@@ -1567,7 +1734,7 @@ def _sbt_giveback[
                         ](input.unsafe_get(p)):
                             p -= 1
                             continue
-                    var result = _sbt_try_match[
+                    var result = _sbt_walk[
                         pattern=pattern,
                         state_idx=exit_idx,
                         num_slots=num_slots,
@@ -1576,7 +1743,7 @@ def _sbt_giveback[
                     ](
                         input,
                         p,
-                        slots,
+                        slots_addr,
                         budget,
                         memo_addr,
                         stack_floor,
@@ -1588,6 +1755,7 @@ def _sbt_giveback[
                 return -1
 
 
+@always_inline
 def _sbt_try_match[
     origin: Origin,
     //,
@@ -1605,7 +1773,56 @@ def _sbt_try_match[
     stack_floor: Int = 0,
     end_at: Int = -1,
 ) -> Int:
+    """The specialized backtracker from `state_idx` at `pos`, on the
+    caller's `slots`: the match end, or -1. See `_sbt_walk`, which is the
+    walk; this entry only turns `slots` into the address the walk threads
+    through its calls.
+
+    `slots` must be all -1 on entry unless the pattern has a BACKREF or a
+    lookaround (`sbt_saves_eagerly`): the walk then writes a slot only on
+    the way out of a successful match, and only where it still reads -1.
+    A failed attempt leaves `slots` as it found them either way."""
+    # No slots, no address: taking one would pin an empty array in the
+    # caller's frame for a walk that never reads it.
+    var slots_addr = 0
+    comptime if num_slots > 0:
+        slots_addr = Int(slots.unsafe_ptr())
+    return _sbt_walk[
+        pattern=pattern,
+        state_idx=state_idx,
+        num_slots=num_slots,
+        anchored_end=anchored_end,
+        memo_on=memo_on,
+    ](input, pos, slots_addr, budget, memo_addr, stack_floor, end_at)
+
+
+def _sbt_walk[
+    origin: Origin,
+    //,
+    pattern: String,
+    state_idx: Int,
+    num_slots: Int,
+    anchored_end: Bool = False,
+    memo_on: Bool = False,
+](
+    input: Span[Byte, origin],
+    pos: Int,
+    slots_addr: Int,
+    mut budget: Int,
+    memo_addr: Int,
+    stack_floor: Int = 0,
+    end_at: Int = -1,
+) -> Int:
     """Compile-time specialized backtracking match.
+
+    The capture slots are reached through `slots_addr`, the address of
+    the caller's `num_slots` Ints — an Int in a register, not the `Array`.
+    A `mut Array` argument of an out-of-line function is passed and
+    returned BY VALUE (the walk's LLVM signature was `{ i64, { [N x i64]
+    }, i64 } (..., { [N x i64] }, ...)`): every call that was not inlined
+    copied all the slots in and all of them back out, and every merge of
+    two paths selected between two copies of them. `heapbt_match` and the
+    memo bitset (`memo_addr`) travel the same way.
 
     Each instantiation of [pattern, state_idx] produces a specialized function
     that handles exactly one NFA state kind with all fields baked in.
@@ -1768,7 +1985,7 @@ def _sbt_try_match[
                 input,
                 min_pos,
                 max_pos,
-                slots,
+                slots_addr,
                 budget,
                 memo_addr,
                 stack_floor,
@@ -1802,7 +2019,7 @@ def _sbt_try_match[
                         return -1
                 if budget < 0:
                     return -1
-                var result = _sbt_try_match[
+                var result = _sbt_walk[
                     pattern=pattern,
                     state_idx=cexit,
                     num_slots=num_slots,
@@ -1811,7 +2028,7 @@ def _sbt_try_match[
                 ](
                     input,
                     cur,
-                    slots,
+                    slots_addr,
                     budget,
                     memo_addr,
                     stack_floor,
@@ -1845,7 +2062,7 @@ def _sbt_try_match[
             if pos >= len(input):
                 return -1
             if UInt32(input.unsafe_get(pos)) == state.char_value:
-                return _sbt_try_match[
+                return _sbt_walk[
                     pattern=pattern,
                     state_idx=state.out1,
                     num_slots=num_slots,
@@ -1854,7 +2071,7 @@ def _sbt_try_match[
                 ](
                     input,
                     pos + 1,
-                    slots,
+                    slots_addr,
                     budget,
                     memo_addr,
                     stack_floor,
@@ -1866,7 +2083,7 @@ def _sbt_try_match[
             if pos >= len(input):
                 return -1
             if input.unsafe_get(pos) != CHAR_NEWLINE:
-                return _sbt_try_match[
+                return _sbt_walk[
                     pattern=pattern,
                     state_idx=state.out1,
                     num_slots=num_slots,
@@ -1875,7 +2092,7 @@ def _sbt_try_match[
                 ](
                     input,
                     pos + 1,
-                    slots,
+                    slots_addr,
                     budget,
                     memo_addr,
                     stack_floor,
@@ -1894,7 +2111,7 @@ def _sbt_try_match[
                 return -1
             var ch = UInt32(input.unsafe_get(pos))
             if _sbt_bitmap_check[bitmap](negated, ch):
-                return _sbt_try_match[
+                return _sbt_walk[
                     pattern=pattern,
                     state_idx=state.out1,
                     num_slots=num_slots,
@@ -1903,7 +2120,7 @@ def _sbt_try_match[
                 ](
                     input,
                     pos + 1,
-                    slots,
+                    slots_addr,
                     budget,
                     memo_addr,
                     stack_floor,
@@ -1964,7 +2181,7 @@ def _sbt_try_match[
                     input,
                     pos,
                     max_pos,
-                    slots,
+                    slots_addr,
                     budget,
                     memo_addr,
                     stack_floor,
@@ -1997,7 +2214,7 @@ def _sbt_try_match[
                             return -1
                     if budget < 0:
                         return -1
-                    var result = _sbt_try_match[
+                    var result = _sbt_walk[
                         pattern=pattern,
                         state_idx=out1,
                         num_slots=num_slots,
@@ -2006,7 +2223,7 @@ def _sbt_try_match[
                     ](
                         input,
                         cur,
-                        slots,
+                        slots_addr,
                         budget,
                         memo_addr,
                         stack_floor,
@@ -2097,7 +2314,7 @@ def _sbt_try_match[
                         if not ok1:
                             if not ok2:
                                 return -1
-                            return _sbt_try_match[
+                            return _sbt_walk[
                                 pattern=pattern,
                                 state_idx=out2,
                                 num_slots=num_slots,
@@ -2106,14 +2323,14 @@ def _sbt_try_match[
                             ](
                                 input,
                                 pos,
-                                slots,
+                                slots_addr,
                                 budget,
                                 memo_addr,
                                 stack_floor,
                                 end_at,
                             )
                         if not ok2:
-                            return _sbt_try_match[
+                            return _sbt_walk[
                                 pattern=pattern,
                                 state_idx=out1,
                                 num_slots=num_slots,
@@ -2122,23 +2339,43 @@ def _sbt_try_match[
                             ](
                                 input,
                                 pos,
-                                slots,
+                                slots_addr,
                                 budget,
                                 memo_addr,
                                 stack_floor,
                                 end_at,
                             )
+                # First-byte filter of the two arms (`_sbt_arm_filter`): an
+                # arm that must consume a byte the input does not hold here
+                # fails in its first state, after a call, a budget unit and
+                # — through a group — a slot written and put back. An
+                # alternation of N words tried N arms that way to reach its
+                # last one. `take1` / `take2` fold to True where the
+                # analysis proves nothing.
+                comptime A1 = _sbt_arm_filter(nfa, out1, SBT_ARM_VISITS)
+                comptime A2 = _sbt_arm_filter(nfa, out2, SBT_ARM_VISITS_REST)
+                var take1 = True
+                var take2 = True
+                comptime if A1.prune or A2.prune:
+                    if pos < len(input):
+                        var b0 = input.unsafe_get(pos)
+                        comptime if A1.prune:
+                            take1 = _sbt_first_byte_test[A1.bits, A1.single](b0)
+                        comptime if A2.prune:
+                            take2 = _sbt_first_byte_test[A2.bits, A2.single](b0)
+                    else:
+                        take1 = not A1.prune
+                        take2 = not A2.prune
                 comptime if memo_on:
                     var memo_idx = state_idx * (len(input) + 1) + pos
-                    # The bitset arrives as a bare address and is reached
-                    # through an origin borrowed from `slots`. Handing the
+                    # The bitset arrives as a bare address. Handing the
                     # walker the `List` instead — even touched only inside
                     # this branch, which is dead whenever memo_on is False
                     # — measured 2.3x on `([a-z]+[0-9]+)+x` (5.7 -> 13.1
                     # us): a List in the body costs the whole function,
                     # dead branch or not, while an Int and a pointer cost
                     # nothing.
-                    var mp = Pointer[UInt64, origin_of(slots)](
+                    var mp = Pointer[UInt64, MutAnyOrigin](
                         unsafe_from_address=memo_addr
                     )
                     var word = memo_idx >> 6
@@ -2160,38 +2397,41 @@ def _sbt_try_match[
                         # bound again, and `sbt_memo_budget` sets it where
                         # conceding is the better bet.
                         return -1
-                    var memo_r = _sbt_try_match[
-                        pattern=pattern,
-                        state_idx=out1,
-                        num_slots=num_slots,
-                        anchored_end=anchored_end,
-                        memo_on=memo_on,
-                    ](
-                        input,
-                        pos,
-                        slots,
-                        budget,
-                        memo_addr,
-                        stack_floor,
-                        end_at,
-                    )
+                    var memo_r = -1
+                    if take1:
+                        memo_r = _sbt_walk[
+                            pattern=pattern,
+                            state_idx=out1,
+                            num_slots=num_slots,
+                            anchored_end=anchored_end,
+                            memo_on=memo_on,
+                        ](
+                            input,
+                            pos,
+                            slots_addr,
+                            budget,
+                            memo_addr,
+                            stack_floor,
+                            end_at,
+                        )
                     if memo_r >= 0:
                         return memo_r
-                    memo_r = _sbt_try_match[
-                        pattern=pattern,
-                        state_idx=out2,
-                        num_slots=num_slots,
-                        anchored_end=anchored_end,
-                        memo_on=memo_on,
-                    ](
-                        input,
-                        pos,
-                        slots,
-                        budget,
-                        memo_addr,
-                        stack_floor,
-                        end_at,
-                    )
+                    if take2:
+                        memo_r = _sbt_walk[
+                            pattern=pattern,
+                            state_idx=out2,
+                            num_slots=num_slots,
+                            anchored_end=anchored_end,
+                            memo_on=memo_on,
+                        ](
+                            input,
+                            pos,
+                            slots_addr,
+                            budget,
+                            memo_addr,
+                            stack_floor,
+                            end_at,
+                        )
                     if memo_r < 0:
                         # Record only a COMPLETED failure. A subtree still
                         # on the stack stays unmarked, so an epsilon cycle
@@ -2202,94 +2442,90 @@ def _sbt_try_match[
                         # the same "no".
                         mp[unsafe_offset=word] |= mask
                     return memo_r
-                var result = _sbt_try_match[
-                    pattern=pattern,
-                    state_idx=out1,
-                    num_slots=num_slots,
-                    anchored_end=anchored_end,
-                    memo_on=memo_on,
-                ](input, pos, slots, budget, memo_addr, stack_floor, end_at)
-                if result >= 0:
-                    return result
-                return _sbt_try_match[
-                    pattern=pattern,
-                    state_idx=out2,
-                    num_slots=num_slots,
-                    anchored_end=anchored_end,
-                    memo_on=memo_on,
-                ](input, pos, slots, budget, memo_addr, stack_floor, end_at)
-
-        case .save:
-            comptime slot = state.save_slot
-            comptime if slot >= 0:
-                var old_val = slots[slot]
-                slots[slot] = pos
-                var result = _sbt_try_match[
-                    pattern=pattern,
-                    state_idx=state.out1,
-                    num_slots=num_slots,
-                    anchored_end=anchored_end,
-                    memo_on=memo_on,
-                ](input, pos, slots, budget, memo_addr, stack_floor, end_at)
-                if result < 0:
-                    slots[slot] = old_val
-                return result
-            else:
-                return _sbt_try_match[
-                    pattern=pattern,
-                    state_idx=state.out1,
-                    num_slots=num_slots,
-                    anchored_end=anchored_end,
-                    memo_on=memo_on,
-                ](input, pos, slots, budget, memo_addr, stack_floor, end_at)
-
-        case .anchor:
-            if _sbt_check_anchor[anchor_type=state.anchor_type](
-                input, len(input), pos
-            ):
-                return _sbt_try_match[
-                    pattern=pattern,
-                    state_idx=state.out1,
-                    num_slots=num_slots,
-                    anchored_end=anchored_end,
-                    memo_on=memo_on,
-                ](input, pos, slots, budget, memo_addr, stack_floor, end_at)
-            return -1
-
-        case .lookahead | .lookbehind:
-            var matched = False
-            var sub_slots = slots.copy()
-            comptime if kind == NFAStateKind.lookahead:
-                var sub_result = _sbt_try_match[
-                    pattern=pattern,
-                    state_idx=state.sub_start,
-                    num_slots=num_slots,
-                    anchored_end=False,
-                    memo_on=memo_on,
-                ](input, pos, sub_slots, budget, memo_addr, stack_floor, end_at)
-                matched = sub_result >= 0
-            else:
-                comptime lb_len = state.lookbehind_len
-                if pos >= lb_len:
-                    var sub_result = _sbt_try_match[
+                var result = -1
+                if take1:
+                    result = _sbt_walk[
                         pattern=pattern,
-                        state_idx=state.sub_start,
+                        state_idx=out1,
                         num_slots=num_slots,
-                        anchored_end=False,
+                        anchored_end=anchored_end,
                         memo_on=memo_on,
                     ](
                         input,
-                        pos - lb_len,
-                        sub_slots,
+                        pos,
+                        slots_addr,
                         budget,
                         memo_addr,
                         stack_floor,
                         end_at,
                     )
-                    matched = sub_result >= 0 and sub_result == pos
-            comptime if state.negated:
-                if not matched:
-                    return _sbt_try_match[
+                if result >= 0:
+                    return result
+                if not take2:
+                    return -1
+                return _sbt_walk[
+                    pattern=pattern,
+                    state_idx=out2,
+                    num_slots=num_slots,
+                    anchored_end=anchored_end,
+                    memo_on=memo_on,
+                ](
+                    input,
+                    pos,
+                    slots_addr,
+                    budget,
+                    memo_addr,
+                    stack_floor,
+                    end_at,
+                )
+
+        case .save:
+            comptime slot = state.save_slot
+            # Memoized per pattern (a decl-level apply on the original).
+            comptime EAGER = sbt_saves_eagerly(nfa_full)
+            comptime if slot >= 0 and EAGER:
+                # A BACKREF or a lookaround reads the slots while the walk
+                # is still running, so the slot is written before the
+                # continuation and put back if it fails.
+                var sl = Pointer[Int, MutAnyOrigin](
+                    unsafe_from_address=slots_addr
+                )
+                var old_val = sl[unsafe_offset=slot]
+                sl[unsafe_offset=slot] = pos
+                var result = _sbt_walk[
+                    pattern=pattern,
+                    state_idx=state.out1,
+                    num_slots=num_slots,
+                    anchored_end=anchored_end,
+                    memo_on=memo_on,
+                ](
+                    input,
+                    pos,
+                    slots_addr,
+                    budget,
+                    memo_addr,
+                    stack_floor,
+                    end_at,
+                )
+                if result < 0:
+                    sl[unsafe_offset=slot] = old_val
+                return result
+            elif slot >= 0:
+                # Nothing reads a slot before the walk has succeeded, and
+                # every attempt starts with the slots all -1 (each caller
+                # guarantees it, and a failed attempt leaves them so).
+                comptime ONCE = static_bytes[
+                    sbt_save_once_bytes(nfa_full, CYC)
+                ]()
+                var sl = Pointer[Int, MutAnyOrigin](
+                    unsafe_from_address=slots_addr
+                )
+                comptime if ONCE.ptr()[unsafe_offset=state_idx] != 0:
+                    # The slot's only SAVE, on no cycle: the slot is -1
+                    # here, so the write needs no saved value to undo it —
+                    # nothing stays live across the continuation.
+                    sl[unsafe_offset=slot] = pos
+                    var result = _sbt_walk[
                         pattern=pattern,
                         state_idx=state.out1,
                         num_slots=num_slots,
@@ -2298,7 +2534,128 @@ def _sbt_try_match[
                     ](
                         input,
                         pos,
-                        slots,
+                        slots_addr,
+                        budget,
+                        memo_addr,
+                        stack_floor,
+                        end_at,
+                    )
+                    if result < 0:
+                        sl[unsafe_offset=slot] = -1
+                    return result
+                else:
+                    # A group under a quantifier, or copied by a counted
+                    # repetition: written on the way OUT of a successful
+                    # walk, and only if no later SAVE of the slot (deeper
+                    # in the walk, so already returned) wrote it — the
+                    # last SAVE on the matching path wins, as with a write
+                    # on the way in, and a failed iteration touches no
+                    # memory.
+                    var result = _sbt_walk[
+                        pattern=pattern,
+                        state_idx=state.out1,
+                        num_slots=num_slots,
+                        anchored_end=anchored_end,
+                        memo_on=memo_on,
+                    ](
+                        input,
+                        pos,
+                        slots_addr,
+                        budget,
+                        memo_addr,
+                        stack_floor,
+                        end_at,
+                    )
+                    if result >= 0:
+                        if sl[unsafe_offset=slot] < 0:
+                            sl[unsafe_offset=slot] = pos
+                    return result
+            else:
+                return _sbt_walk[
+                    pattern=pattern,
+                    state_idx=state.out1,
+                    num_slots=num_slots,
+                    anchored_end=anchored_end,
+                    memo_on=memo_on,
+                ](
+                    input,
+                    pos,
+                    slots_addr,
+                    budget,
+                    memo_addr,
+                    stack_floor,
+                    end_at,
+                )
+
+        case .anchor:
+            if _sbt_check_anchor[anchor_type=state.anchor_type](
+                input, len(input), pos
+            ):
+                return _sbt_walk[
+                    pattern=pattern,
+                    state_idx=state.out1,
+                    num_slots=num_slots,
+                    anchored_end=anchored_end,
+                    memo_on=memo_on,
+                ](
+                    input,
+                    pos,
+                    slots_addr,
+                    budget,
+                    memo_addr,
+                    stack_floor,
+                    end_at,
+                )
+            return -1
+
+        case .lookahead | .lookbehind:
+            var matched = False
+            # The assertion walks its own copy of the slots; it is handed
+            # the copy's address, so the copy must stay in use past the
+            # sub-walk (`_sbt_slots_alive` in the arm that never reads it).
+            var sub_slots = _sbt_slots_load[num_slots](slots_addr)
+            var sub_addr = Int(sub_slots.unsafe_ptr())
+            comptime if kind == NFAStateKind.lookahead:
+                var sub_result = _sbt_walk[
+                    pattern=pattern,
+                    state_idx=state.sub_start,
+                    num_slots=num_slots,
+                    anchored_end=False,
+                    memo_on=memo_on,
+                ](input, pos, sub_addr, budget, memo_addr, stack_floor, end_at)
+                matched = sub_result >= 0
+            else:
+                comptime lb_len = state.lookbehind_len
+                if pos >= lb_len:
+                    var sub_result = _sbt_walk[
+                        pattern=pattern,
+                        state_idx=state.sub_start,
+                        num_slots=num_slots,
+                        anchored_end=False,
+                        memo_on=memo_on,
+                    ](
+                        input,
+                        pos - lb_len,
+                        sub_addr,
+                        budget,
+                        memo_addr,
+                        stack_floor,
+                        end_at,
+                    )
+                    matched = sub_result >= 0 and sub_result == pos
+            comptime if state.negated:
+                _sbt_slots_alive[num_slots](sub_slots)
+                if not matched:
+                    return _sbt_walk[
+                        pattern=pattern,
+                        state_idx=state.out1,
+                        num_slots=num_slots,
+                        anchored_end=anchored_end,
+                        memo_on=memo_on,
+                    ](
+                        input,
+                        pos,
+                        slots_addr,
                         budget,
                         memo_addr,
                         stack_floor,
@@ -2311,9 +2668,9 @@ def _sbt_try_match[
                     # writes (Python/PCRE/Perl/Ruby/JS all agree); restore
                     # them if the continuation fails so outer backtracking
                     # cannot leak them into other attempts.
-                    var saved_slots = slots.copy()
-                    slots = sub_slots^
-                    var cont = _sbt_try_match[
+                    var saved_slots = _sbt_slots_load[num_slots](slots_addr)
+                    _sbt_slots_store[num_slots](slots_addr, sub_slots)
+                    var cont = _sbt_walk[
                         pattern=pattern,
                         state_idx=state.out1,
                         num_slots=num_slots,
@@ -2322,14 +2679,14 @@ def _sbt_try_match[
                     ](
                         input,
                         pos,
-                        slots,
+                        slots_addr,
                         budget,
                         memo_addr,
                         stack_floor,
                         end_at,
                     )
                     if cont < 0:
-                        slots = saved_slots^
+                        _sbt_slots_store[num_slots](slots_addr, saved_slots)
                     return cont
                 return -1
 
@@ -2337,8 +2694,9 @@ def _sbt_try_match[
             comptime group = state.backref_group
             comptime slot_start = 2 * group - 2
             comptime slot_end = 2 * group - 1
-            var gs = slots[slot_start]
-            var ge = slots[slot_end]
+            var sl = Pointer[Int, MutAnyOrigin](unsafe_from_address=slots_addr)
+            var gs = sl[unsafe_offset=slot_start]
+            var ge = sl[unsafe_offset=slot_end]
             if gs < 0 or ge < 0:
                 return -1
             var ref_len = ge - gs
@@ -2364,7 +2722,7 @@ def _sbt_try_match[
                             pos + i
                         ):
                             return -1
-            return _sbt_try_match[
+            return _sbt_walk[
                 pattern=pattern,
                 state_idx=state.out1,
                 num_slots=num_slots,
@@ -2373,7 +2731,7 @@ def _sbt_try_match[
             ](
                 input,
                 pos + ref_len,
-                slots,
+                slots_addr,
                 budget,
                 memo_addr,
                 stack_floor,
