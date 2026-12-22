@@ -206,6 +206,15 @@ def build_union_subset_nfa(
                     + ": edit_distance and hamming_distance are mutually"
                     " exclusive"
                 )
+            if widened:
+                # `approx_nfa` would accept the widened form, and the exact
+                # confirm would then drop every match that used an edit.
+                raise Error(
+                    "pattern "
+                    + String(i)
+                    + ": approximate matching is not supported for a"
+                    " pattern with lookaround or backreferences"
+                )
             var base = build_nfa(ast^, flags)
             var k = edit if edit > 0 else hamming
             var approx = approx_nfa(base, k, hamming > 0)
@@ -214,8 +223,8 @@ def build_union_subset_nfa(
                     "pattern "
                     + String(i)
                     + ": approximate matching is not supported for this"
-                    " pattern (word boundaries or lookaround), or the"
-                    " layered automaton would exceed APPROX_MAX_STATES"
+                    " pattern (word boundaries), or the layered automaton"
+                    " would exceed APPROX_MAX_STATES"
                 )
             var mark = len(nfa.states)
             var spliced = splice_nfa(nfa, approx)

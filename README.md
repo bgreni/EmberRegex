@@ -745,6 +745,11 @@ under its own `min_offset` / `max_offset` / `min_length`; `QUIET` and
 `SINGLEMATCH` only hide reports and do not affect it. Compile-time facts are
 available too: `RegexSet[...].info[0]().min_width`.
 
+A pattern with an `edit_distance` or a `hamming_distance` matches everything
+within that many single-byte edits (or substitutions) of one of its matches.
+Neither can be combined with `\b`, `\B`, lookaround or a backreference in the
+same pattern: that is a compile error.
+
 ### Backreferences and lookaround
 
 Hyperscan rejects both. EmberRegex accepts them in a set and reports them

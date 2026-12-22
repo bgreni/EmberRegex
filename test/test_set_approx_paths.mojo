@@ -409,6 +409,14 @@ def test_distance_covering_the_whole_pattern() raises:
 def test_invalid_distance_options_raise() raises:
     with assert_raises():  # edit and hamming are mutually exclusive
         _ = build_union_nfa(["abc"], False, [-1, -1, -1, 1, 1])
+    # A pattern the union builder widens (its lookaround dropped, its
+    # backreference expanded) would pass as supported, and the exact
+    # confirm would then reject every match that used an edit.
+    for p in ["fo(?=bar)", "(?<!a)foo", "(ab)c\\1"]:
+        with assert_raises(contains="lookaround or backreferences"):
+            _ = build_union_nfa([p], False, edit(1))
+        with assert_raises(contains="lookaround or backreferences"):
+            _ = build_union_nfa([p], False, hamming(1))
     with assert_raises():  # word boundaries are refused
         _ = build_union_nfa(["\\bcat\\b"], False, edit(1))
 
