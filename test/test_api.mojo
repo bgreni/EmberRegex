@@ -94,8 +94,17 @@ def test_replace_no_match() raises:
 
 
 def test_replace_named_group_numeric_backref() raises:
-    var re = Regex["(?P<first>\\w+) (?P<last>\\w+)"]()
+    comptime R = Regex["(?P<first>\\w+) (?P<last>\\w+)"]
+    var re = R()
     assert_equal(re.replace("John Doe", "\\2, \\1"), "Doe, John")
+    # No space at all: replace() and split() open with the required-byte
+    # fast-fail the other search verbs have, and hand the input back
+    # whole.
+    assert_equal(R._strategy.required_byte, 32)
+    assert_equal(re.replace("JohnDoe", "\\2, \\1"), "JohnDoe")
+    var parts = re.split("JohnDoe")
+    assert_equal(len(parts), 1)
+    assert_equal(parts[0], "JohnDoe")
 
 
 def test_replace_g_references() raises:

@@ -3750,6 +3750,10 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         The template references groups as `\\1`-`\\9`, `\\g<N>` or
         `\\g<name>` (see `_expand_replacement`).
         """
+        # The same fast-fail the other search verbs open with: a byte
+        # every match contains is missing, so there is nothing to replace.
+        if self._required_byte_absent(input):
+            return input
 
         comptime if Self._strategy.use_simd_literal:
             var lit = self._simd_lit
@@ -3979,6 +3983,11 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
 
     def split(mut self, input: String) -> List[String]:
         """Split input by matches of the pattern."""
+        if self._required_byte_absent(input):
+            # No match anywhere (see replace()): one part, the input.
+            var whole = List[String]()
+            whole.append(input)
+            return whole^
         comptime if Self._use_lf_lane:
             var parts = List[String]()
             var input_bytes = input.as_bytes()
