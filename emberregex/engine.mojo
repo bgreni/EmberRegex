@@ -658,6 +658,27 @@ def _scan_bump[
     return p
 
 
+@always_inline
+def _window(length: Int, pos: Int, endpos: Int) -> Tuple[Int, Int]:
+    """Python's `pos` / `endpos`, clamped to an input of `length` bytes:
+    `(start, end)`. The input is cut at `end` (`$`, `\\b` and lookahead
+    see it end there); the bytes before `start` stay context. `start` is
+    NOT clamped to `end`: a start beyond the cut matches nothing, not even
+    empty (`re.compile("").search("abc", 2, 1)` is None)."""
+    var end = length
+    if endpos < length:
+        end = max(endpos, 0)
+    return (min(max(pos, 0), length), end)
+
+
+def _window_bytes[
+    origin: Origin, //
+](input: Span[Byte, origin], pos: Int, endpos: Int) -> Span[Byte, origin]:
+    """The bytes of the window, empty when it is upside down."""
+    var w = _window(len(input), pos, endpos)
+    return input[min(w[0], w[1]) : w[1]]
+
+
 def _has_alternation_splits(nfa: NFA, cyclic: List[Bool]) -> Bool:
     """Return True if the NFA has SPLIT states that are alternations (not quantifier loops).
 
@@ -3261,18 +3282,54 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         and usually fails within a few bytes, so an O(n) scan of the whole
         input for a required byte only adds work.
         """
-        return self._match_in(input.as_bytes())
+        return self._match_in[ranged=False](input.as_bytes(), 0)
+
+    def match(
+        mut self, input: String, pos: Int, endpos: Int = Int.max
+    ) -> MatchResult[Self._num_slots]:
+        """Match exactly `input[pos:endpos]` (Python's
+        `Pattern.fullmatch(string, pos, endpos)`): the input is cut at
+        `endpos`, while the bytes before `pos` are still context — `^`
+        without (?m) needs `pos` 0, lookbehind and `\\b` see them. A
+        separate overload with `pos` required, because for some engines
+        starting mid-input is a different walk; `match(input, 0, endpos)`
+        cuts the end alone."""
+        return self._match_window(input.as_bytes(), pos, endpos)
 
     def match[
         origin: Origin, //
     ](mut self, input: Span[Byte, origin]) -> MatchResult[Self._num_slots]:
         """`match` over a byte span."""
-        return self._match_in(input)
+        return self._match_in[ranged=False](input, 0)
+
+    def match[
+        origin: Origin, //
+    ](
+        mut self, input: Span[Byte, origin], pos: Int, endpos: Int = Int.max
+    ) -> MatchResult[Self._num_slots]:
+        """`match` of a window over a byte span."""
+        return self._match_window(input, pos, endpos)
+
+    @always_inline
+    def _match_window[
+        origin: Origin, //
+    ](
+        mut self, input: Span[Byte, origin], pos: Int, endpos: Int
+    ) -> MatchResult[Self._num_slots]:
+        var w = _window(len(input), pos, endpos)
+        if w[0] > w[1]:
+            return MatchResult[Self._num_slots].no_match()
+        return self._match_in[ranged=True](input[: w[1]], w[0])
 
     @always_inline
     def _match_in[
-        origin: Origin, //
-    ](mut self, input: Span[Byte, origin]) -> MatchResult[Self._num_slots]:
+        origin: Origin, //, ranged: Bool
+    ](mut self, input: Span[Byte, origin], start: Int) -> MatchResult[
+        Self._num_slots
+    ]:
+        """Does a match span exactly `[start, len(input))`? `ranged` is
+        False when `start` is the constant 0, which some lanes have a
+        shorter answer for."""
         # Suffix fast-fail: match() must consume the entire input, so when
         # the pattern has a guaranteed literal suffix the input must end
         # with it — an O(suffix) check that short-circuits misses that
@@ -3281,13 +3338,17 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         comptime suffix_n = len(Self._match_suffix)
         comptime if suffix_n > 0:
             var suffix_input_len = len(input)
-            if suffix_input_len < suffix_n:
+            if suffix_input_len - start < suffix_n:
                 return MatchResult[Self._num_slots].no_match()
             comptime for i in range(suffix_n):
                 comptime sb = Self._match_suffix[i]
                 if input.unsafe_get(suffix_input_len - suffix_n + i) != sb:
                     return MatchResult[Self._num_slots].no_match()
-        comptime if Self._strategy.use_sandwich_match:
+        comptime if ranged and Self._strategy.use_sandwich_match:
+            # The two end checks imply a leading `^` only from offset 0.
+            if start == 0:
+                return self._match_in[ranged=False](input, 0)
+        comptime if Self._strategy.use_sandwich_match and not ranged:
             comptime prefix_len = Self._strategy.prefix_len
             comptime suffix_len = Self._strategy.sandwich_suffix_len
             var input_len = len(input)
@@ -3305,17 +3366,33 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             return Self._span_result(0, input_len)
         elif Self._strategy.use_simd_literal:
             var lit = self._simd_lit
-            if len(input) == Self._strategy.prefix_len:
-                var chunk = Pointer(input.unsafe_ptr()).unsafe_load[
-                    width=Self._strategy.prefix_len
-                ]()
+            if len(input) - start == Self._strategy.prefix_len:
+                var chunk = (
+                    Pointer(input.unsafe_ptr())
+                    .unsafe_offset(start)
+                    .unsafe_load[width=Self._strategy.prefix_len]()
+                )
                 if chunk == lit:
-                    return Self._span_result(0, Self._strategy.prefix_len)
+                    return Self._span_result(start, len(input))
             return MatchResult[Self._num_slots].no_match()
         elif Self._strategy.use_dfa:
             try:
-                if self._dfa_full_match(input):
-                    return Self._span_result(0, len(input))
+                var full: Bool
+                comptime if not ranged:
+                    full = self._dfa_full_match(input)
+                elif Self._strategy.use_teddy:
+                    # Not `teddy_match_at`, which stops at the first
+                    # literal (`foo|foobar`). Literals have no context,
+                    # so the bytes before `start` can go.
+                    full = teddy_full_match[alt=Self._lit_alt_rt](input[start:])
+                elif Self._strategy.use_eager_dfa:
+                    # The classic table's end is the LONGEST one, so it is
+                    # the end of the input exactly when that is an end.
+                    full = self._edfa_match_at(input, start) == len(input)
+                else:
+                    full = self._dfa_match_at(input, start) == len(input)
+                if full:
+                    return Self._span_result(start, len(input))
                 return MatchResult[Self._num_slots].no_match()
             except EngineGaveUp:
                 # Only the lazy DFA can raise here (`dfa_state_cap`): for
@@ -3330,7 +3407,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 # error here ("unhandled error types in try body") and
                 # not a silent re-run on the slower engine.
                 comptime if Self._use_lazy_dfa:
-                    return self._pike_match(input)
+                    return self._pike_match(input, start)
                 else:
                     assert False, "eager DFA walker raised"
                     return MatchResult[Self._num_slots].no_match()
@@ -3339,10 +3416,10 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             # slots; a dead walk is a definitive no-match (no budget, no
             # fallback engine).
             var slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
-            var end = self._onepass_walk(input, 0, len(input), slots)
+            var end = self._onepass_walk(input, start, len(input), slots)
             if end >= 0:
                 return MatchResult[Self._num_slots](
-                    matched=True, start=0, end=end, slots=slots^
+                    matched=True, start=start, end=end, slots=slots^
                 )
             return MatchResult[Self._num_slots].no_match()
         else:
@@ -3355,36 +3432,43 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             # elaborated only for patterns that actually reach the
             # backtracker (lookaround, backrefs, general shapes).
             comptime if Self._match_dfa_precheck:
-                if len(input) >= MATCH_PRECHECK_MIN:
+                if len(input) - start >= MATCH_PRECHECK_MIN:
                     comptime if Self._rdfa.valid:
                         # Both ends: a short forward probe (a dead walk is
                         # final whatever follows), then the reverse DFA
                         # from the end, which decides fullmatch on its own
-                        # — a match `[0, len)` exists iff position 0 is
-                        # its leftmost accepting start. Misses near either
+                        # — a match `[start, len)` exists iff `start`
+                        # is its leftmost accepting start. Misses near either
                         # end die in a few steps.
                         var head = edfa_anchored_probe[
                             d=Self._edfa,
                             table=Self._EDFA_TABLE,
                             flags=Self._EDFA_FLAGS,
-                        ](input[:MATCH_PRECHECK_HEAD], 0)
-                        if head[1] < MATCH_PRECHECK_HEAD:
+                        ](input[: start + MATCH_PRECHECK_HEAD], start)
+                        if head[1] < start + MATCH_PRECHECK_HEAD:
                             return MatchResult[Self._num_slots].no_match()
                         if (
                             rdfa_find_start[
                                 d=Self._rdfa,
                                 table=Self._RDFA_TABLE,
                                 flags=Self._RDFA_FLAGS,
-                            ](input, len(input), 0)
-                            != 0
+                            ](input, len(input), start)
+                            != start
                         ):
                             return MatchResult[Self._num_slots].no_match()
                     else:
-                        if not edfa_full_match[
-                            d=Self._edfa,
-                            table=Self._EDFA_TABLE,
-                            flags=Self._EDFA_FLAGS,
-                        ](input):
+                        var full: Bool
+                        comptime if ranged:
+                            full = self._edfa_match_at(input, start) == len(
+                                input
+                            )
+                        else:
+                            full = edfa_full_match[
+                                d=Self._edfa,
+                                table=Self._EDFA_TABLE,
+                                flags=Self._EDFA_FLAGS,
+                            ](input)
+                        if not full:
                             return MatchResult[Self._num_slots].no_match()
             try:
                 var sbt_memo = List[UInt64]()
@@ -3392,7 +3476,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 # anchored_end: MATCH only accepts at end of input, so
                 # alternatives that prefer a shorter match (e.g. `(a|ab)`
                 # on "ab") can't mask a valid full match.
-                var end = self._bt[anchored_end=True](input, 0, slots, sbt_memo)
+                var end = self._bt[anchored_end=True](
+                    input, start, slots, sbt_memo
+                )
                 # One result either way: a failed walk returns -1 and
                 # leaves every slot at -1, which IS `no_match()`. Choosing
                 # between `slots` and a constant array here made the
@@ -3401,7 +3487,10 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 # pattern) once the walk wrote them through an address.
                 return MatchResult[Self._num_slots](
                     matched=end >= 0,
-                    start=min(end, 0),
+                    # -1 on a miss, else `start` (0 folds the select away).
+                    start=min(end, 0) if not ranged else (
+                        start if end >= 0 else -1
+                    ),
                     end=end,
                     slots=slots^,
                 )
@@ -3416,7 +3505,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                     assert False, "backref lane raised"
                     return MatchResult[Self._num_slots].no_match()
                 else:
-                    return self._pike_match(input)
+                    return self._pike_match(input, start)
 
     def search(
         mut self, input: String, pos: Int = 0
@@ -3426,7 +3515,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         pos)`: the rest of the input is still context — lookbehind and
         `\\b` see the bytes before `pos` — while `^` without (?m) still
         only matches at the real start)."""
-        return self._search_in(input.as_bytes(), pos)
+        return self._search_in[False](input.as_bytes(), pos, Int.max)
 
     def search[
         origin: Origin, //
@@ -3434,15 +3523,46 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         Self._num_slots
     ]:
         """`search` over a byte span."""
-        return self._search_in(input, pos)
+        return self._search_in[False](input, pos, Int.max)
+
+    def search(
+        mut self, input: String, pos: Int, endpos: Int
+    ) -> MatchResult[Self._num_slots]:
+        """`search` in the window `pos` .. `endpos`, as Python's
+        `Pattern.search(string, pos, endpos)`: the input is cut at
+        `endpos` (`$`, `\\b` and lookahead see it end there), but the
+        bytes before `pos` are still context, as above. Offsets out of
+        range are clamped; `pos > endpos` finds nothing.
+
+        Every verb takes this window. Where the verb also has a form
+        without one, as here, that form is an overload of its own and
+        `pos` has to be given with `endpos`: as a defaulted argument the
+        window cost a 2 ns `^` search another 2 ns."""
+        return self._search_in[True](input.as_bytes(), pos, endpos)
+
+    def search[
+        origin: Origin, //
+    ](
+        mut self, input: Span[Byte, origin], pos: Int, endpos: Int
+    ) -> MatchResult[Self._num_slots]:
+        """`search` in a window of a byte span."""
+        return self._search_in[True](input, pos, endpos)
 
     @always_inline
     def _search_in[
-        origin: Origin, //
-    ](mut self, input: Span[Byte, origin], pos: Int) -> MatchResult[
-        Self._num_slots
-    ]:
-        var start_pos = min(max(pos, 0), len(input))
+        origin: Origin, //, windowed: Bool
+    ](
+        mut self, whole: Span[Byte, origin], pos: Int, endpos: Int
+    ) -> MatchResult[Self._num_slots]:
+        # `windowed` False: no `endpos`. Not left to constant folding, which
+        # comes too late to have the smallest searches inlined.
+        var input = whole
+        var start_pos = min(max(pos, 0), len(whole))
+        comptime if windowed:
+            var w = _window(len(whole), pos, endpos)
+            if start_pos > w[1]:
+                return MatchResult[Self._num_slots].no_match()
+            input = whole[: w[1]]
         if self._required_byte_absent(input, start_pos):
             return MatchResult[Self._num_slots].no_match()
         comptime if Self._strategy.use_simd_literal:
@@ -3818,13 +3938,35 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 else:
                     self._pike_each(input, pos, f)
 
+    @always_inline
+    def _each_in[
+        origin: Origin,
+        //,
+        windowed: Bool,
+        F: def(Int, Int, var Array[Int, Self._num_slots]) -> Bool,
+    ](
+        mut self,
+        input: Span[Byte, origin],
+        pos: Int,
+        endpos: Int,
+        fill: Bool,
+        f: F,
+    ):
+        """`_each_match` over the window `pos` .. `endpos`, or over the
+        whole input when not `windowed`."""
+        comptime if windowed:
+            var w = _window(len(input), pos, endpos)
+            self._each_match(input[: w[1]], w[0], fill, f)
+        else:
+            self._each_match(input, 0, fill, f)
+
     def finditer(mut self, input: String) -> List[MatchResult[Self._num_slots]]:
         """All non-overlapping matches as MatchResults (spans plus capture
         slots), eagerly collected.
 
         No per-match String allocation: slice lazily via span() /
         group_str()."""
-        return self._finditer_in(input.as_bytes())
+        return self._finditer_in[False](input.as_bytes(), 0, Int.max)
 
     def finditer[
         origin: Origin, //
@@ -3832,12 +3974,26 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         MatchResult[Self._num_slots]
     ]:
         """`finditer` over a byte span."""
-        return self._finditer_in(input)
+        return self._finditer_in[False](input, 0, Int.max)
+
+    def finditer(
+        mut self, input: String, pos: Int, endpos: Int = Int.max
+    ) -> List[MatchResult[Self._num_slots]]:
+        """`finditer` in a window of the input (see `search`)."""
+        return self._finditer_in[True](input.as_bytes(), pos, endpos)
+
+    def finditer[
+        origin: Origin, //
+    ](
+        mut self, input: Span[Byte, origin], pos: Int, endpos: Int = Int.max
+    ) -> List[MatchResult[Self._num_slots]]:
+        """`finditer` in a window of a byte span."""
+        return self._finditer_in[True](input, pos, endpos)
 
     @always_inline
     def _finditer_in[
-        origin: Origin, //
-    ](mut self, input: Span[Byte, origin]) -> List[
+        origin: Origin, //, windowed: Bool
+    ](mut self, input: Span[Byte, origin], pos: Int, endpos: Int) -> List[
         MatchResult[Self._num_slots]
     ]:
         var results = List[MatchResult[Self._num_slots]]()
@@ -3853,7 +4009,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             )
             return True
 
-        self._each_match(input, 0, True, add)
+        self._each_in[windowed](input, pos, endpos, True, add)
         return results^
 
     def spans(mut self, input: String) -> List[Tuple[Int, Int]]:
@@ -3862,18 +4018,34 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         lane the slots are never computed (the span confirm is the whole
         cost of a capture pattern's match there); elsewhere the engine
         produces them anyway and they are dropped."""
-        return self._spans_in(input.as_bytes())
+        return self._spans_in[False](input.as_bytes(), 0, Int.max)
 
     def spans[
         origin: Origin, //
     ](mut self, input: Span[Byte, origin]) -> List[Tuple[Int, Int]]:
         """`spans` over a byte span."""
-        return self._spans_in(input)
+        return self._spans_in[False](input, 0, Int.max)
+
+    def spans(
+        mut self, input: String, pos: Int, endpos: Int = Int.max
+    ) -> List[Tuple[Int, Int]]:
+        """`spans` in a window of the input (see `search`)."""
+        return self._spans_in[True](input.as_bytes(), pos, endpos)
+
+    def spans[
+        origin: Origin, //
+    ](
+        mut self, input: Span[Byte, origin], pos: Int, endpos: Int = Int.max
+    ) -> List[Tuple[Int, Int]]:
+        """`spans` in a window of a byte span."""
+        return self._spans_in[True](input, pos, endpos)
 
     @always_inline
     def _spans_in[
-        origin: Origin, //
-    ](mut self, input: Span[Byte, origin]) -> List[Tuple[Int, Int]]:
+        origin: Origin, //, windowed: Bool
+    ](mut self, input: Span[Byte, origin], pos: Int, endpos: Int) -> List[
+        Tuple[Int, Int]
+    ]:
         var out = List[Tuple[Int, Int]]()
 
         @always_inline
@@ -3883,7 +4055,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             out.append((start, end))
             return True
 
-        self._each_match(input, 0, False, add)
+        self._each_in[windowed](input, pos, endpos, False, add)
         return out^
 
     def findall(mut self, input: String) -> List[String]:
@@ -3893,18 +4065,38 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         a match in which group 1 did not participate (Python's rule for a
         one-group pattern; several groups do not yield tuples here). Use
         finditer() for full spans and slots."""
-        return self._findall_in(input.as_bytes())
+        return self._findall_in[False](input.as_bytes(), 0, Int.max)
 
     def findall[
         origin: Origin, //
     ](mut self, input: Span[Byte, origin]) -> List[String]:
         """`findall` over a byte span."""
-        return self._findall_in(Span[Byte, ImmOrigin(origin)](input))
+        return self._findall_in[False](
+            Span[Byte, ImmOrigin(origin)](input), 0, Int.max
+        )
+
+    def findall(
+        mut self, input: String, pos: Int, endpos: Int = Int.max
+    ) -> List[String]:
+        """`findall` in a window of the input (see `search`)."""
+        return self._findall_in[True](input.as_bytes(), pos, endpos)
+
+    def findall[
+        origin: Origin, //
+    ](
+        mut self, input: Span[Byte, origin], pos: Int, endpos: Int = Int.max
+    ) -> List[String]:
+        """`findall` in a window of a byte span."""
+        return self._findall_in[True](
+            Span[Byte, ImmOrigin(origin)](input), pos, endpos
+        )
 
     @always_inline
     def _findall_in[
-        origin: ImmOrigin, //
-    ](mut self, input: Span[Byte, origin]) -> List[String]:
+        origin: ImmOrigin, //, windowed: Bool
+    ](mut self, input: Span[Byte, origin], pos: Int, endpos: Int) -> List[
+        String
+    ]:
         # Not a wrapper over finditer(): materializing the intermediate
         # MatchResult list measured 1.3-1.9x on findall-heavy rows.
         var results = List[String]()
@@ -3916,7 +4108,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             Self._findall_append(results, input, start, end, slots)
             return True
 
-        self._each_match(input, 0, True, add)
+        self._each_in[windowed](input, pos, endpos, True, add)
         return results^
 
     @staticmethod
@@ -3949,7 +4141,12 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         `\\g<name>` (see `_expand_replacement`).
         """
         var output = String()
-        if self._replace_in(output, input.as_bytes(), replacement) == 0:
+        if (
+            self._replace_in[False](
+                output, input.as_bytes(), replacement, 0, Int.max
+            )
+            == 0
+        ):
             # Nothing was written: hand back the caller's String, no copy.
             return input
         return output^
@@ -3961,18 +4158,59 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         `String`)."""
         var output = String()
         var bytes = Span[Byte, ImmOrigin(origin)](input)
-        if self._replace_in(output, bytes, replacement) == 0:
+        if self._replace_in[False](output, bytes, replacement, 0, Int.max) == 0:
+            return string_of(input)
+        return output^
+
+    def replace(
+        mut self,
+        input: String,
+        replacement: String,
+        *,
+        pos: Int,
+        endpos: Int = Int.max,
+    ) -> String:
+        """`replace` for the matches in a window of the input (see
+        `search`); the text outside it is kept as it is."""
+        var output = String()
+        if (
+            self._replace_in[True](
+                output, input.as_bytes(), replacement, pos, endpos
+            )
+            == 0
+        ):
+            # Nothing was written: hand back the caller's String, no copy.
+            return input
+        return output^
+
+    def replace[
+        origin: Origin, //
+    ](
+        mut self,
+        input: Span[Byte, origin],
+        replacement: String,
+        *,
+        pos: Int,
+        endpos: Int = Int.max,
+    ) -> String:
+        """`replace` in a window of a byte span (valid UTF-8: the result is a
+        `String`)."""
+        var output = String()
+        var bytes = Span[Byte, ImmOrigin(origin)](input)
+        if self._replace_in[True](output, bytes, replacement, pos, endpos) == 0:
             return string_of(input)
         return output^
 
     @always_inline
     def _replace_in[
-        origin: ImmOrigin, //
+        origin: ImmOrigin, //, windowed: Bool
     ](
         mut self,
         mut output: String,
         input: Span[Byte, origin],
         replacement: String,
+        pos: Int,
+        endpos: Int,
     ) -> Int:
         """Appends `input` with every match replaced to `output` and
         returns how many there were; 0 leaves `output` untouched."""
@@ -4015,7 +4253,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             count += 1
             return True
 
-        self._each_match(input, 0, not literal_replacement, add)
+        self._each_in[windowed](
+            input, pos, endpos, not literal_replacement, add
+        )
         if count > 0 and prev_end < len(input):
             output += StringSpan(unsafe_from_utf8=input[prev_end:])
         return count
@@ -4023,7 +4263,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     def split(mut self, input: String) -> List[String]:
         """Split input by matches of the pattern."""
         var parts = List[String]()
-        if self._split_in(parts, input.as_bytes()) == 0:
+        if self._split_in[False](parts, input.as_bytes(), 0, Int.max) == 0:
             # No match anywhere: one part, the input itself (no copy).
             parts.append(input)
         return parts^
@@ -4033,17 +4273,62 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     ](mut self, input: Span[Byte, origin]) -> List[String]:
         """`split` over a byte span."""
         var parts = List[String]()
-        if self._split_in(parts, Span[Byte, ImmOrigin(origin)](input)) == 0:
+        var bytes = Span[Byte, ImmOrigin(origin)](input)
+        if self._split_in[False](parts, bytes, 0, Int.max) == 0:
             parts.append(string_of(input))
+        return parts^
+
+    def split(
+        mut self,
+        input: String,
+        *,
+        pos: Int,
+        endpos: Int = Int.max,
+    ) -> List[String]:
+        """`split` in a window (see `search`): the pieces of
+        `input[pos:endpos]`."""
+        var parts = List[String]()
+        if self._split_in[True](parts, input.as_bytes(), pos, endpos) == 0:
+            parts.append(
+                string_of(_window_bytes(input.as_bytes(), pos, endpos))
+            )
+        return parts^
+
+    def split[
+        origin: Origin, //
+    ](
+        mut self,
+        input: Span[Byte, origin],
+        *,
+        pos: Int,
+        endpos: Int = Int.max,
+    ) -> List[String]:
+        """`split` in a window of a byte span."""
+        var parts = List[String]()
+        var bytes = Span[Byte, ImmOrigin(origin)](input)
+        if self._split_in[True](parts, bytes, pos, endpos) == 0:
+            parts.append(string_of(_window_bytes(bytes, pos, endpos)))
         return parts^
 
     @always_inline
     def _split_in[
-        origin: ImmOrigin, //
-    ](mut self, mut parts: List[String], input: Span[Byte, origin]) -> Int:
-        """Appends the pieces of `input` between matches to `parts` and
+        origin: ImmOrigin, //, windowed: Bool
+    ](
+        mut self,
+        mut parts: List[String],
+        whole: Span[Byte, origin],
+        pos: Int,
+        endpos: Int,
+    ) -> Int:
+        """Appends the pieces of the window between matches to `parts` and
         returns how many matches there were; 0 appends nothing."""
+        var input = whole
         var prev_end = 0
+        comptime if windowed:
+            var w = _window(len(whole), pos, endpos)
+            input = whole[: w[1]]
+            prev_end = w[0]
+        var start = prev_end
         var count = 0
 
         @always_inline
@@ -4058,7 +4343,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             return True
 
         # split() never reports groups: the spans alone.
-        self._each_match(input, 0, False, add)
+        self._each_match(input, start, False, add)
         if count > 0:
             parts.append(string_of(input[prev_end:]))
         return count
@@ -4927,19 +5212,23 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                     return result.end
             return dfa_end
 
-    def _pike_match(self, input: String) -> MatchResult[Self._num_slots]:
+    def _pike_match(
+        self, input: String, start: Int = 0
+    ) -> MatchResult[Self._num_slots]:
         """`_pike_match` for a String (the tests call it with literals)."""
-        return self._pike_match(input.as_bytes())
+        return self._pike_match(input.as_bytes(), start)
 
     def _pike_match[
         origin: Origin, //
-    ](self, input: Span[Byte, origin]) -> MatchResult[Self._num_slots]:
+    ](self, input: Span[Byte, origin], start: Int = 0) -> MatchResult[
+        Self._num_slots
+    ]:
         """PikeVM fallback for match when backtracker exhausts budget."""
         var nfa = materialize[Self.nfa]()
         var num_states = len(nfa.states)
         var vm = PikeVM[Self._num_slots](nfa^)
         var bufs = _VMBuffers(num_states, Self._num_slots)
-        return vm._execute_with_bufs(input, 0, bufs, full=True)
+        return vm._execute_with_bufs(input, start, bufs, full=True)
 
     def _pike_search(
         self, input: String, start_pos: Int = 0

@@ -120,16 +120,6 @@ if result:
     print(result.start, result.end)  # 4 6
 ```
 
-An optional start offset works like Python's `Pattern.search(string, pos)`:
-the search begins at `pos`, but the bytes before it are still context, so
-lookbehind and `\b` see them, while `^` (without MULTILINE) still only
-matches at offset 0:
-
-```mojo
-var r = re.search("abc 42 def 99", 6)
-print(r.start, r.end)  # 11 13
-```
-
 ### Find All
 
 `findall()` returns all non-overlapping matches as a list of strings. If the pattern has a capture group, it returns group 1's text instead of the full match, and `""` for a match in which group 1 did not participate (as Python does for a one-group pattern):
@@ -201,6 +191,40 @@ var re = Regex["[,;\\s]+"]()
 var parts = re.split("one, two; three   four")
 # parts: ["one", "two", "three", "four"]
 ```
+
+### Searching part of the input: `pos` and `endpos`
+
+Every verb takes Python's `pos` and `endpos`, as byte offsets into the
+input. They are not a slice:
+
+- `endpos` cuts the input there: `$`, `\b` and lookahead see it end;
+- `pos` is only where a match may start. The bytes before it are still
+  context, so lookbehind and `\b` see them, and `^` (without MULTILINE)
+  still matches at offset 0 alone.
+
+```mojo
+var re = Regex["\\d+"]()
+re.search("abc 42 def 99", 6).span()             # (11, 13)
+re.search("abc 42 def 99", 6, 12).span()         # (11, 12)
+re.match("abc 42 def", 4, 6).matched             # True: exactly input[4:6]
+re.findall("1 22 333", 2)                        # ["22", "333"]
+re.replace("1 22 333", "#", pos=2, endpos=4)     # "1 # 333"
+
+var after_a = Regex["(?<=a)b"]()
+after_a.search("ab", 1).matched                  # True: the "a" is seen
+var first = Regex["^b"]()
+first.search("ab", 1).matched                    # False
+```
+
+`match`, `search`, `finditer`, `findall` and `spans` take the two
+positionally, `replace` and `split` by keyword. Give `pos` whenever you
+give `endpos`: `search(input, 0, endpos)`. `replace` keeps the
+text outside the window as it is; `split` returns the pieces of
+`input[pos:endpos]`. Offsets out of range are clamped, and `pos > endpos`
+matches nothing. All reported offsets count from the start of the input.
+
+In UTF-8 mode the two should fall between characters; inside one, `.` and
+the classes do not match the partial character.
 
 ### Escaping literal text
 

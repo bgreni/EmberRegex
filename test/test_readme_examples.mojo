@@ -47,6 +47,20 @@ def test_byte_input_example() raises:
     assert_equal(re.findall("abc 42 7".as_bytes()[4:]), ["42", "7"])
 
 
+def test_window_example() raises:
+    # README "Searching part of the input: `pos` and `endpos`".
+    var re = Regex["\\d+"]()
+    assert_equal(re.search("abc 42 def 99", 6).span(), (11, 13))
+    assert_equal(re.search("abc 42 def 99", 6, 12).span(), (11, 12))
+    assert_true(re.match("abc 42 def", 4, 6).matched)
+    assert_equal(re.findall("1 22 333", 2), ["22", "333"])
+    assert_equal(re.replace("1 22 333", "#", pos=2, endpos=4), "1 # 333")
+    var after_a = Regex["(?<=a)b"]()
+    assert_true(after_a.search("ab", 1).matched)
+    var first = Regex["^b"]()
+    assert_true(not first.search("ab", 1).matched)
+
+
 def test_named_groups_example() raises:
     # README "Named Groups": groups read by name through the Regex.
     var re = Regex["(?P<proto>https?)://(?P<host>[^/]+)"]()

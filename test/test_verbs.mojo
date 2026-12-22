@@ -7,6 +7,7 @@ CPython's (`re` 3.13) unless a line says otherwise.
 
 from std.testing import assert_equal, assert_false, assert_true, TestSuite
 from emberregex import Regex
+from emberregex.result import string_of
 from emberregex.simd_kernels import HAS_FAST_BYTE_SHUFFLE
 
 comptime LIT = "ab"
@@ -15,6 +16,11 @@ comptime LF = "a|ab|[0-9]+"
 comptime SPAN = "(\\w+)@(\\w+)"
 comptime BT = "(?<=a)b|b(?=c)"
 comptime BACKREF = "(\\w)\\1"
+# match() lanes and pre-checks of their own.
+comptime ONEPASS = "(?:(x)|y)+"
+comptime EMPTY = "x*"
+comptime SANDWICH = "^(?s:.*)x"
+comptime PRECHECK = "([a-z]+[0-9]+)+x"
 
 
 def test_lane_pins() raises:
@@ -28,6 +34,10 @@ def test_lane_pins() raises:
     assert_true(Regex[SPAN]._use_dfa_span)
     assert_false(Regex[BT]._use_lf_lane or Regex[BT]._strategy.use_dfa)
     assert_true(Regex[BACKREF]._has_backref)
+    assert_true(Regex[ONEPASS]._use_onepass)
+    assert_true(Regex[SANDWICH]._strategy.use_sandwich_match)
+    assert_true(Regex[PRECHECK]._match_dfa_precheck)
+    assert_equal(comptime (len(Regex[PRECHECK]._match_suffix)), 1)
 
 
 def _check_span[p: String](text: String, matches: Int) raises:
@@ -81,6 +91,117 @@ def test_input_types() raises:
     assert_equal(re.search("xbc").span(), (1, 2))
     assert_equal(re.replace(bytes[:3], "-"), "x-c")
     assert_equal(re.split(bytes[:3]), ["x", "c"])
+
+
+def _window[p: String](text: String, i: Int, j: Int, want: String) raises:
+    """`want` is the span of `match(text, i, j)` and those of `spans`, "-"
+    for none; the other verbs of the window must agree with them."""
+    var re = Regex[p]()
+    var m = re.match(text, i, j)
+    var got = String(m.span()) if m else "-"
+    var spans = re.spans(text, i, j)
+    got += " -" if len(spans) == 0 else " "
+    for sp in spans:
+        got += String(sp)
+    assert_equal(got, want, String(p, " ", i, " ", j))
+    var first = re.search(text, i, j)
+    assert_equal(first.span(), spans[0] if len(spans) > 0 else (-1, -1))
+    var all = re.finditer(text, i, j)
+    var texts = re.findall(text, i, j)
+    assert_equal(len(all), len(spans))
+    assert_equal(len(texts), len(spans))
+    var bytes = text.as_bytes()
+    var replaced = String()
+    var parts = List[String]()
+    var prev = 0
+    for k in range(len(all)):
+        ref a = all[k]
+        assert_equal(a.span(), spans[k])
+        assert_equal(texts[k], a.group_str(text, min(1, a.group_count)))
+        replaced += string_of(bytes[prev : a.start]) + "."
+        parts.append(string_of(bytes[max(prev, i) : a.start]))
+        prev = a.end
+    parts.append(string_of(bytes[max(prev, i) : max(j, i)]))
+    assert_equal(
+        re.replace(text, ".", pos=i, endpos=j),
+        replaced + string_of(bytes[prev:]),
+    )
+    assert_equal(re.split(text, pos=i, endpos=j), parts)
+
+
+def test_windows() raises:
+    # CPython's fullmatch / finditer (text, pos, endpos): the input ends
+    # at endpos, the bytes before pos are context.
+    _window[LIT]("xabab", 1, 3, "(1, 3) (1, 3)")
+    _window[LIT]("xabab", 2, 5, "- (3, 5)")
+    _window[LIT]("xabab", 1, 4, "- (1, 3)")
+    _window[LIT]("xabab", 2, 4, "- -")
+    _window[LIT]("xabab", 3, 2, "- -")
+    _window[TEDDY]("xfoobar", 1, 7, "(1, 7) (1, 4)")
+    _window[TEDDY]("xfoobar", 1, 4, "(1, 4) (1, 4)")
+    _window[TEDDY]("xfoobar", 1, 6, "- (1, 4)")
+    _window[TEDDY]("xfoobar", 2, 7, "- -")
+    _window[LF]("xab12", 1, 3, "(1, 3) (1, 2)")
+    _window[LF]("xab12", 1, 2, "(1, 2) (1, 2)")
+    _window[LF]("xab12", 2, 4, "- (3, 4)")
+    _window[LF]("xab12", 3, 5, "(3, 5) (3, 5)")
+    _window[SPAN]("a@b c@d", 4, 7, "(4, 7) (4, 7)")
+    _window[SPAN]("a@b c@d", 0, 3, "(0, 3) (0, 3)")
+    _window[SPAN]("a@b c@d", 1, 7, "- (4, 7)")
+    _window[SPAN]("a@b c@d", 4, 6, "- -")
+    _window[BT]("abbc", 1, 3, "- (1, 2)")
+    _window[BT]("abbc", 1, 4, "- (1, 2)(2, 3)")
+    _window[BT]("abbc", 1, 2, "(1, 2) (1, 2)")
+    _window[BT]("abbc", 2, 4, "- (2, 3)")
+    _window[BACKREF]("xaab", 1, 3, "(1, 3) (1, 3)")
+    _window[BACKREF]("xaab", 1, 2, "- -")
+    _window[BACKREF]("xaab", 2, 4, "- -")
+    _window[ONEPASS]("zxyx", 1, 4, "(1, 4) (1, 4)")
+    _window[ONEPASS]("zxyx", 1, 3, "(1, 3) (1, 3)")
+    _window[ONEPASS]("zxyx", 2, 3, "(2, 3) (2, 3)")
+    _window[ONEPASS]("zxyx", 0, 4, "- (1, 4)")
+    _window[SANDWICH]("xabx", 0, 4, "(0, 4) (0, 4)")
+    _window[SANDWICH]("xabx", 1, 4, "- -")
+    _window[SANDWICH]("xabx", 0, 3, "- (0, 1)")
+
+
+def test_ranged_match_prechecks() raises:
+    # match() on a long input asks three cheap questions first, each of
+    # which used to assume it starts at 0: the literal suffix, the forward
+    # probe of the first bytes, the reverse walk back to the start.
+    var re = Regex[PRECHECK]()
+    var body = String("ab12") * 20 + "x"  # 81 bytes
+    var text = "-" + body + "-"
+    assert_equal(re.match(text, 1, 82).span(), (1, 82))
+    assert_equal(re.match(text, 1, 82).group_span(1), (77, 81))
+    assert_equal(re.match(text, 2, 82).span(), (2, 82))  # b12ab12...
+    assert_false(re.match(text, 3, 82).matched)  # 12ab12...: dead in the probe
+    assert_false(re.match(text, 0, 82).matched)
+    assert_false(re.match(text, 1, 81).matched)  # no "x" at the cut
+    assert_false(re.match(text, 1).matched)
+    # The suffix is there, and so is the whole tail up to a hole.
+    var hole = String("ab12") * 10 + "--" + body
+    assert_false(re.match("-" + hole, 1).matched)
+    # Shorter than the suffix alone.
+    assert_false(re.match("x", 1).matched)
+
+
+def test_window_clamping() raises:
+    # Offsets out of range clamp to the input, but a start beyond the cut
+    # is not moved back to it: Python's compile("").search("abc", 2, 1) is
+    # None where (2, 2) matches.
+    var re = Regex[EMPTY]()
+    assert_equal(re.search("ab", 99).span(), (2, 2))
+    assert_equal(re.search("ab", -5, -1).span(), (0, 0))
+    assert_equal(re.search("abc", 2, 2).span(), (2, 2))
+    assert_false(re.search("abc", 2, 1).matched)
+    assert_false(re.match("abc", 2, 1).matched)
+    assert_equal(len(re.spans("abc", 2, 1)), 0)
+    assert_equal(re.split("abc", pos=2, endpos=1), [""])
+    assert_equal(re.replace("abc", "-", pos=2, endpos=1), "abc")
+    # The resume rule after an empty match, inside a window.
+    assert_equal(re.spans("axb", 1), [(1, 2), (2, 2), (3, 3)])
+    assert_equal(re.replace("axb", "-", pos=1, endpos=2), "a--b")
 
 
 def main() raises:
