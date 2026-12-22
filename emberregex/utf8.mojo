@@ -23,6 +23,7 @@ stay byte-level.
 """
 
 from .case_tables import (
+    CASE_CHAR0,
     CASE_CPS,
     CASE_LOWER_KEYS,
     CASE_LOWER_VALS,
@@ -35,7 +36,7 @@ from .case_tables import (
     CASE_W,
 )
 from .constants import is_word_byte
-from .static_bytes import static_bytes, table_bytes
+from .static_bytes import filled_string, static_bytes, table_bytes
 
 # Largest codepoint encodable in n bytes.
 comptime _MAX1 = 0x7F
@@ -638,21 +639,36 @@ def ranges_combine(a: List[Int], b: List[Int], op: Int) -> List[Int]:
     return out^
 
 
-def _case_vec(t: List[Int]) -> SIMD[DType.int32, CASE_W]:
-    """A padded case table as one vector: lane reads are free in the
-    comptime interpreter, where every List access costs 35-70 us."""
-    return (
-        Pointer(to=t[0])
-        .unsafe_bitcast[Int64]()
-        .unsafe_load[width=CASE_W]()
-        .cast[DType.int32]()
-    )
+def _case_vec(t: StringSpan[_]) -> SIMD[DType.int32, CASE_W]:
+    """A case table (three planes of 6 bits per entry, see
+    tools/gen_case_tables.py) as one vector: a handful of whole-vector ops
+    in the comptime interpreter, which evaluates these for every program
+    that has a pattern at all, `(?iu)` or not."""
+    var p = t.unsafe_ptr()
+    var v = SIMD[DType.int32, CASE_W](0)
+    for plane in range(3):
+        var bits = Pointer(to=p[unsafe_offset=plane * CASE_W]).unsafe_load[
+            width=CASE_W
+        ]()
+        v = (v << 6) | (bits - CASE_CHAR0).cast[DType.int32]()
+    return v
 
 
-comptime _CPS = _case_vec(materialize[CASE_CPS]())
-comptime _ORBIT_OF = _case_vec(materialize[CASE_ORBIT_OF]())
-comptime _ORBIT_START = _case_vec(materialize[CASE_ORBIT_START]())
-comptime _ORBIT_MEMBERS = _case_vec(materialize[CASE_ORBIT_MEMBERS]())
+def _case_bytes(t: StringSpan[_], n: Int) -> String:
+    """The first `n` entries of a case table as little-endian Int32 bytes,
+    for the binary search the backreference walkers run on static data."""
+    var v = _case_vec(t)
+    var out = filled_string(n * 4, 0)
+    var p = out.unsafe_ptr_mut().unsafe_bitcast[Int32]()
+    for i in range(n):
+        p[unsafe_offset=i] = v[i]
+    return out^
+
+
+comptime _CPS = _case_vec(CASE_CPS)
+comptime _ORBIT_OF = _case_vec(CASE_ORBIT_OF)
+comptime _ORBIT_START = _case_vec(CASE_ORBIT_START)
+comptime _ORBIT_MEMBERS = _case_vec(CASE_ORBIT_MEMBERS)
 
 
 def _case_index(cps: SIMD[DType.int32, CASE_W], cp: Int, start: Int) -> Int:
@@ -795,12 +811,8 @@ def case_fold_ranges(ranges: List[Int]) -> List[Int]:
 
 # --- runtime: `(?iu)` backreferences ----------------------------------------
 
-comptime _LOWER_KEYS_S = table_bytes[DType.int32](
-    materialize[CASE_LOWER_KEYS](), CASE_NLOWER
-)
-comptime _LOWER_VALS_S = table_bytes[DType.int32](
-    materialize[CASE_LOWER_VALS](), CASE_NLOWER
-)
+comptime _LOWER_KEYS_S = _case_bytes(CASE_LOWER_KEYS, CASE_NLOWER)
+comptime _LOWER_VALS_S = _case_bytes(CASE_LOWER_VALS, CASE_NLOWER)
 
 
 def _simple_lower(cp: Int) -> Int:
