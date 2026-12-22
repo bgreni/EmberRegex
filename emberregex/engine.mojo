@@ -86,6 +86,7 @@ from .backtrack import (
 )
 from .dfa import LazyDFA
 from .lazy_lf import (
+    LLF_FRESH_TAG,
     LLF_ID_MASK,
     LLF_MATCH_TAG,
     LLF_ROW_BYTES,
@@ -1922,7 +1923,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             self._dfa_nfa = rebind_var[type_of(self._dfa_nfa)](None)
             self._dfa = rebind_var[type_of(self._dfa)](None)
         comptime if Self._use_lazy_lf:
-            var llf = LazyLF()
+            var llf = LazyLF(
+                track_fresh=Self._llf_start_from_walk and Self._is_unicode
+            )
             self._llf = rebind_var[type_of(self._llf)](llf^)
         else:
             self._llf = rebind_var[type_of(self._llf)](None)
@@ -2577,6 +2580,12 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 comptime if Self._llf_start_from_walk:
                     if (t & LLF_START_TAG) != 0:
                         tstart = q
+                    elif (t & LLF_FRESH_TAG) != 0:
+                        # Invalid UTF-8 only: the byte just read cut a
+                        # multi-byte character short and began the one
+                        # that is now live. The match starts on it, not
+                        # at the truncated bytes before it.
+                        tstart = q - 1
                 comptime if Self._use_scan_filter or Self._strategy.first_byte_useful:
                     if (t & LLF_START_TAG) != 0:
                         # Bare restart state: nothing live, so no match

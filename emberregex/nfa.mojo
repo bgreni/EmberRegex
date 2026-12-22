@@ -1805,10 +1805,14 @@ def single_class_repeat(pattern: String, flags: Int = 0) -> Bool:
     once, of a single character class, `.` or character (through
     non-capturing groups)? `(?u)\\p{L}{8,13}` is. Then every thread of a
     leftmost-first walk runs the same class automaton in step from a
-    codepoint boundary (valid UTF-8 — a `String`), so a byte that kills
-    the oldest live thread kills them all, and the oldest one's match
-    truncates the rest: the match starts where the walk last left its
-    bare restart state (`Regex._llf_start_from_walk`)."""
+    codepoint boundary, so a byte that kills the oldest live thread kills
+    them all, and the oldest one's match truncates the rest: the match
+    starts where the walk last left its bare restart state
+    (`Regex._llf_start_from_walk`). One case leaves no such state behind:
+    on invalid UTF-8 a truncated sequence can be cut short by the first
+    byte of a character the class takes, which kills the old threads and
+    starts a new one on the same transition. The lazy cache tags that
+    transition (`LLF_FRESH_TAG`) and the walk moves the start to it."""
     try:
         var ast = parse(pattern if flags == 0 else apply_flags(pattern, flags))
         var n = ast.root

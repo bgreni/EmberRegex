@@ -67,9 +67,15 @@ comptime LLF_DEAD: Int32 = -2
 # computed ahead from the input alone — the state chain is a bare load,
 # not a load after an add. The reverse cache's values are encoded the
 # same way, with ACCEPT in the MATCH bit.
+#
+# FRESH is set only for a cache that tracks it (`LazyLF.track_fresh`): the
+# byte ended every thread that was inside a multi-byte character and only
+# threads STARTED on this byte live on (see `f_step`). The largest row
+# offset is LLF_STATE_CAP * 256 classes * 4 = 2^24, well under the tags.
 comptime LLF_MATCH_TAG = 1 << 29
 comptime LLF_START_TAG = 1 << 28
-comptime LLF_ID_MASK = LLF_START_TAG - 1
+comptime LLF_FRESH_TAG = 1 << 27
+comptime LLF_ID_MASK = LLF_FRESH_TAG - 1
 # Bytes per transition entry: the forward values' row scale.
 comptime LLF_ROW_BYTES = 4
 
@@ -225,7 +231,17 @@ struct LazyLF(Copyable, Movable):
     var rev: _Cache
     var r_seed: Int
 
-    def __init__(out self):
+    # `Regex._llf_start_from_walk` in UTF-8 mode: tag the transitions on
+    # which a thread born on that very byte replaces every older one
+    # (LLF_FRESH_TAG). `mid_char[s]`: consuming state `s` takes only
+    # continuation bytes, i.e. a thread sitting in it is inside a
+    # multi-byte character.
+    var track_fresh: Bool
+    var mid_char: List[Bool]
+
+    def __init__(out self, track_fresh: Bool = False):
+        self.track_fresh = track_fresh
+        self.mid_char = List[Bool]()
         self.ready = False
         self.cls = List[UInt8](fill=0, length=256)
         self.ncls = 1
@@ -303,6 +319,20 @@ struct LazyLF(Copyable, Movable):
                 c += 1
             self.cls[b] = UInt8(c)
         self.ncls = c + 1
+        if self.track_fresh:
+            self.mid_char = List[Bool](fill=False, length=n)
+            for s in range(n):
+                if not nfa.states.unsafe_get(s).kind.is_consuming():
+                    continue
+                var takes_cont = False
+                var takes_other = False
+                for b in range(256):
+                    if _consumes(nfa, s, UInt8(b)):
+                        if (b & 0xC0) == 0x80:
+                            takes_cont = True
+                        else:
+                            takes_other = True
+                self.mid_char[s] = takes_cont and not takes_other
         self._f_build_start(nfa)
         self._r_build_seed(nfa)
 
@@ -412,6 +442,21 @@ struct LazyLF(Copyable, Movable):
         self.members.clear()
         var matched = False
         var o = self.fwd.off.unsafe_get(cur)
+        # A byte that is not a continuation byte, read while some thread
+        # is inside a multi-byte character: that thread dies (valid UTF-8
+        # never gets here), and so does every other older thread — they
+        # run the same class automaton in step — so whatever survives was
+        # started on this byte, from the restart closure. Only a
+        # truncated sequence directly followed by a character the class
+        # takes produces it.
+        var fresh = False
+        if self.track_fresh and (Int(b) & 0xC0) != 0x80:
+            for i in range(self.fwd.cnt.unsafe_get(cur)):
+                if self.mid_char.unsafe_get(
+                    Int(self.fwd.pool.unsafe_get(o + i))
+                ):
+                    fresh = True
+                    break
         for i in range(self.fwd.cnt.unsafe_get(cur)):
             var m = Int(self.fwd.pool.unsafe_get(o + i))
             if nfa.states.unsafe_get(m).kind == NFAStateKind.match:
@@ -456,6 +501,8 @@ struct LazyLF(Copyable, Movable):
             self.members = self.scratch.copy()
         var id = self.fwd.intern(self.members, restart, matched, self.ncls)
         var t = self._f_tag(id)
+        if fresh and len(self.members) > 0:
+            t |= LLF_FRESH_TAG
         self.fwd.trans.unsafe_get(src * self.ncls + col) = Int32(t)
         return t
 

@@ -107,5 +107,35 @@ def test_single_class_repeat_takes_its_start_from_the_walk() raises:
     assert_equal(sp[4][1], 175)
 
 
+def test_start_from_the_walk_skips_a_truncated_sequence() raises:
+    # The start-from-the-walk shortcut assumes the oldest thread's death
+    # empties the state. On invalid UTF-8 it does not: a lead byte cut
+    # short by the first byte of a character the class takes kills the
+    # old thread and starts a new one on the SAME transition, so the walk
+    # never passes through its bare restart state. The start used to stay
+    # at the truncated bytes — a `(?u)` match that began mid-garbage.
+    # Bytes: "β", a lone 0xCE, "γδ".
+    comptime G = Regex["(?u)[α-ω]{2,150}"]
+    assert_true(G._use_lazy_lf)
+    assert_true(G._llf_start_from_walk)
+    var re = G()
+    var raw: List[Byte] = [0xCE, 0xB2, 0xCE, 0xCE, 0xB3, 0xCE, 0xB4]
+    var input = String(StringSpan(unsafe_from_utf8=Span(raw)))
+    var m = re.search(input)
+    assert_true(m.matched)
+    assert_equal(m.start, 3)
+    assert_equal(m.end, 7)
+    var oracle = re._pike_search(input)
+    assert_equal(oracle.start, 3)
+    assert_equal(oracle.end, 7)
+    # Valid input is untouched: "αβ γδε" is two words.
+    var sp = re.spans("αβ γδε")
+    assert_equal(len(sp), 2)
+    assert_equal(sp[0][0], 0)
+    assert_equal(sp[0][1], 4)
+    assert_equal(sp[1][0], 5)
+    assert_equal(sp[1][1], 11)
+
+
 def main() raises:
     TestSuite.discover_tests[__functions_in_module()]().run()
