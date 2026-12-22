@@ -28,10 +28,16 @@ that.
 
 from emberregex import Regex
 from emberregex.backtrack import (
+    SBT_BUDGET,
     SBT_RUN_LITERAL,
     SBT_RUN_UNIFORM,
+    _SP_STRIDE,
+    _sbt_counted_shape,
+    _sbt_try_match,
     sbt_counted_shapes,
+    sbt_info_at,
     sbt_run_shapes,
+    sbt_state_plan,
 )
 from emberregex.engine import _sbt_run
 from emberregex.nfa import NFA
@@ -167,6 +173,55 @@ def test_long_fixed_runs_are_one_loop() raises:
         "class run",
         [good, good + good, "x" + good, String("x") + "0" * 31 + "y", hex],
     )
+
+
+def _state_outside_plan(nfa: NFA, cyclic: List[Bool], needs_guard: Bool) -> Int:
+    """The first state whose counted shape the plan does not hold (the
+    walker is never instantiated there on its own) but which would start
+    a counted chain if it were, or -1."""
+    var plan = sbt_state_plan(nfa, cyclic, needs_guard)
+    for s in range(len(nfa.states)):
+        var info = sbt_info_at(plan.unsafe_ptr().unsafe_offset(s * _SP_STRIDE))
+        if not info.cnt_known and _sbt_counted_shape(nfa, s).ok:
+            return s
+    return -1
+
+
+def _end_from_state_outside_plan[p: String](input: String) -> Int:
+    comptime R = Regex[p]
+    comptime K = _state_outside_plan(R.nfa, R._cyclic, R._sbt_plan.needs_guard)
+    comptime if K < 0:
+        return -2
+    else:
+        var slots = Array[Int, R._num_slots](fill=-1)
+        var budget = SBT_BUDGET
+        return _sbt_try_match[
+            pattern=R._pat,
+            state_idx=K,
+            num_slots=R._num_slots,
+            anchored_end=False,
+            memo_on=False,
+        ](input.as_bytes(), 0, slots, budget, 0)
+
+
+def test_walker_asks_directly_at_a_state_outside_the_plan() raises:
+    """The plan computes a counted shape only for the states the walker
+    can reach (and where a run needs to know); anywhere else the record
+    says "unknown" and the walker asks `_sbt_counted_shape` on the light
+    copy, loop filter included. Nothing instantiates the walker at such a
+    state on its own, so this does: the second required copy of each
+    chain, from which the rest is still a counted loop — `[a-z]{2,6}\\d`
+    and the lazy `a{1,4}?b`."""
+    assert_equal(_end_from_state_outside_plan["([a-z]{3,7})\\d"]("abc5"), 4)
+    assert_equal(_end_from_state_outside_plan["([a-z]{3,7})\\d"]("abcdef5"), 7)
+    assert_equal(_end_from_state_outside_plan["([a-z]{3,7})\\d"]("a5"), -1)
+    assert_equal(
+        _end_from_state_outside_plan["([a-z]{3,7})\\d"]("abcdefg5"), -1
+    )
+    assert_equal(_end_from_state_outside_plan["(a{2,5}?)b"]("aab"), 3)
+    assert_equal(_end_from_state_outside_plan["(a{2,5}?)b"]("aaaab"), 5)
+    assert_equal(_end_from_state_outside_plan["(a{2,5}?)b"]("b"), -1)
+    assert_equal(_end_from_state_outside_plan["(a{2,5}?)b"]("aaaaab"), -1)
 
 
 def test_shape_refuses_input_depth_recursion() raises:
