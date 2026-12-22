@@ -86,10 +86,18 @@ def test_checked_template_example() raises:
         R.check_template("\\g<lats>")
 
 
-def test_iter_example() raises:
-    # README "Find Iter": `iter`.
+def test_function_replacement_example() raises:
+    # README "Replace": a function; "Find Iter": `iter`.
     var re = Regex["(\\w+)@(\\w+)"]()
     var text = String("alice@home bob@work")
+
+    def shout(m: Regex["(\\w+)@(\\w+)"].Match) {imm text} -> String:
+        return m.group_str(text, 1).upper()
+
+    assert_equal(re.replace(text, shout), "ALICE BOB")
+    assert_equal(
+        re.replace("a@b cc@d", lambda m: String(m.end - m.start)), "3 4"
+    )
     var starts = List[Int]()
     for m in re.iter(text):
         starts.append(m.start)

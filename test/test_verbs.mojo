@@ -340,6 +340,50 @@ def test_iter() raises:
         assert_equal(m.span(), (8, 11))
 
 
+def test_replace_with_a_function() raises:
+    comptime R = Regex[SPAN]
+    var re = R()
+    var text = String("a@b c@d")
+
+    # CPython: re.subn(r"(\\w+)@(\\w+)", swap, "a@b c@d").
+    def swap(m: R.Match) {imm text} -> String:
+        return m.group_str(text, 2) + "@" + m.group_str(text, 1)
+
+    assert_equal(re.replace(text, swap), "b@a d@c")
+    assert_equal(re.replace(text, swap, 1), "b@a c@d")
+    assert_equal(re.replace(text, swap, pos=1), "a@b d@c")
+    var pair = re.subn(text.as_bytes(), swap)
+    assert_equal(pair[0], "b@a d@c")
+    assert_equal(pair[1], 2)
+    assert_equal(re.replace("none", swap), "none")
+
+    # Called once per match in order; the result is not a template.
+    var order = List[Int]()
+
+    def note(m: R.Match) {mut order} -> String:
+        order.append(m.start)
+        return "\\1"
+
+    assert_equal(re.replace(text, note), "\\1 \\1")
+    assert_equal(order, [0, 4])
+
+    # An error of the function's is the call's.
+    var calls = 0
+
+    def refuse(m: R.Match) raises {mut calls} -> String:
+        calls += 1
+        if calls == 2:
+            raise Error("no more")
+        return "x"
+
+    with assert_raises(contains="no more"):
+        _ = re.replace(text, refuse)
+    assert_equal(calls, 2)
+    # Empty matches, on another lane.
+    var empty = Regex[EMPTY]()
+    assert_equal(empty.replace("axb", lambda m: String(m.start)), "0a12b3")
+
+
 def test_window_clamping() raises:
     # Offsets out of range clamp to the input, but a start beyond the cut
     # is not moved back to it: Python's compile("").search("abc", 2, 1) is

@@ -133,6 +133,20 @@ Selected fastest-first at compile time:
 | backtracker budget exhausted | Pike VM | `executor.mojo` |
 | backreference pattern (unbudgeted) whose walk exhausts the stack bound | heap-stack backtracker (`heapbt_match`) — the Pike VM has no BACKREF arm | `executor.mojo` |
 
+**The verbs are thin.** `match`, `match_prefix`, `is_match` and `search`
+each dispatch over the table above once; everything that walks from match
+to match (`finditer`, `findall`, `findall_groups`, `spans`, `count`,
+`split`, `replace` / `subn`) is a closure handed to `_each_match`, the one
+copy of the lanes' iteration loops, always inlined with its closure. An
+engine that gives up half-way leaves the rest of the input to the Pike VM.
+`iter()` (`MatchIter`) is the same loop turned inside out, one step per
+call; `replace` with a function runs on it. A window is the input cut at
+`endpos` plus a start position, so no engine knows about it: the start
+context comes from the byte before `pos`, `$` and `\b` from the cut end.
+The forms without a window are overloads of their own because two more
+arguments cost the smallest searches their inlining. Replacement templates
+are parsed in `template.mojo`.
+
 **The eager DFA is the interesting one.** Subset construction runs in the
 comptime interpreter over the comptime NFA; byte equivalence classes bound
 the per-state work; the transition table and per-state flag bytes

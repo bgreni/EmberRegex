@@ -202,6 +202,7 @@ def expected(rx, data, i, j):
         return ro.fold(["[" + ro.fnv(x) + "]" for x in res])
 
     out["L"] = out["I"]
+    out["F"] = ro.fnv(sub(its[:3], lambda m: b"\\1%d,%d" % m.spans[ng]))
     out["R"] = ro.fnv(sub(its, lambda m: b"<#>"))
     out["T"] = ro.fnv(sub(its, lambda m: b"<" + m.text(data, 0) + b"|" + m.text(data, ng) + b"|\\" + (m.text(data, ng) if ng else b"\\1") + b">"))
     out["X"] = ro.fnv(sub(its[:1], lambda m: b"\\<" + m.text(data) + b">"))
@@ -274,6 +275,12 @@ def run[p: StaticString](pid: Int, inputs: List[Inp], lo: Int):
             for m in re.iter(inp, i, j):
                 steps.append(m.copy())
             line += " L" + _all(steps)
+
+            def f(m: Regex[p].Match) -> String:
+                var sp = m.group_span(ng)
+                return String("\\1", sp[0], ",", sp[1])
+
+            line += " F" + _ck(re.replace(inp, f, 3, pos=i, endpos=j))
             line += " R" + _ck(re.replace(inp, "<#>", pos=i, endpos=j))
             line += " T" + _ck(re.replace(inp, String("<\\g<0>|\\g<") + String(ng) + ">|\\\\\\" + String(max(ng, 1)) + ">", pos=i, endpos=j))
             line += " X" + _ck(re.replace["\\\\<\\g<0>>"](inp, 1, pos=i, endpos=j))

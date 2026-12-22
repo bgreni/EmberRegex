@@ -249,8 +249,21 @@ unfinished reference, an octal escape (`\0`, `\101`: Python writes the
 character), a letter that is no escape in Python, a lone backslash at the
 end.
 
+In place of a template, `replace()` takes a function from the match to its
+replacement. It captures the input when it needs the text, and may raise:
+
+```mojo
+var text = String("alice@home bob@work")
+
+def shout(m: Regex["(\\w+)@(\\w+)"].Match) {imm text} -> String:
+    return m.group_str(text, 1).upper()
+
+re.replace(text, shout)                              # "ALICE BOB"
+re.replace("a@b cc@d", lambda m: String(m.end - m.start))   # "3 4"
+```
+
 A third argument limits the number of replacements, and `subn()` also
-returns how many there were:
+returns how many there were (both take every form of replacement):
 
 ```mojo
 var commas = Regex[","]()

@@ -4927,6 +4927,129 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             return (string_of(input), 0)
         return (output^, n)
 
+    def replace[
+        E: AnyType, //, F: def(Self.Match) raises E -> String
+    ](
+        mut self,
+        input: String,
+        f: F,
+        count: Int = 0,
+        *,
+        pos: Int = 0,
+        endpos: Int = Int.max,
+    ) raises E -> String:
+        """Replaces each match with what `f` returns for it.
+
+        Python's `sub` with a function: `f` is called once per match, left to
+        right, and its result goes in as it is, no template. It captures
+        the input when it needs the text, as in
+
+            def swap(m: R.Match) {imm s} -> String:
+                return m.group_str(s, 2) + m.group_str(s, 1)
+
+        An `f` that raises ends the replacement, and the call raises its
+        error; with one that does not, neither does the call."""
+        var output = String()
+        var n = self._replace_call(
+            output, input.as_bytes(), f, count, pos, endpos
+        )
+        if n == 0:
+            return input
+        return output^
+
+    def replace[
+        origin: ImmOrigin, E: AnyType, //, F: def(Self.Match) raises E -> String
+    ](
+        mut self,
+        input: Span[Byte, origin],
+        f: F,
+        count: Int = 0,
+        *,
+        pos: Int = 0,
+        endpos: Int = Int.max,
+    ) raises E -> String:
+        """`replace` with a function, over a byte span."""
+        var output = String()
+        var n = self._replace_call(output, input, f, count, pos, endpos)
+        if n == 0:
+            return string_of(input)
+        return output^
+
+    def subn[
+        E: AnyType, //, F: def(Self.Match) raises E -> String
+    ](
+        mut self,
+        input: String,
+        f: F,
+        count: Int = 0,
+        *,
+        pos: Int = 0,
+        endpos: Int = Int.max,
+    ) raises E -> Tuple[String, Int]:
+        """`replace` with a function, and how many matches it replaced."""
+        var output = String()
+        var n = self._replace_call(
+            output, input.as_bytes(), f, count, pos, endpos
+        )
+        if n == 0:
+            return (input, 0)
+        return (output^, n)
+
+    def subn[
+        origin: ImmOrigin, E: AnyType, //, F: def(Self.Match) raises E -> String
+    ](
+        mut self,
+        input: Span[Byte, origin],
+        f: F,
+        count: Int = 0,
+        *,
+        pos: Int = 0,
+        endpos: Int = Int.max,
+    ) raises E -> Tuple[String, Int]:
+        """`subn` with a function, over a byte span."""
+        var output = String()
+        var n = self._replace_call(output, input, f, count, pos, endpos)
+        if n == 0:
+            return (string_of(input), 0)
+        return (output^, n)
+
+    def _replace_call[
+        origin: ImmOrigin,
+        E: AnyType,
+        //,
+        F: def(Self.Match) raises E -> String,
+    ](
+        mut self,
+        mut output: String,
+        input: Span[Byte, origin],
+        f: F,
+        limit: Int,
+        pos: Int,
+        endpos: Int,
+    ) raises E -> Int:
+        """`_replace_each` for a function of the caller's. It steps a
+        `MatchIter` instead: `f` may raise anything, which must not meet
+        the lanes' own `EngineGaveUp` handlers."""
+        if limit < 0:
+            return 0
+        var prev_end = 0
+        var left = limit
+        var matches = self._iter_in(input, pos, endpos)
+        while True:
+            var m = matches._advance()
+            if not m.matched:
+                break
+            if m.start > prev_end:
+                output += StringSpan(unsafe_from_utf8=input[prev_end : m.start])
+            prev_end = m.end
+            output += f(m)
+            left -= 1
+            if left == 0:
+                break
+        if left != limit and prev_end < len(input):
+            output += StringSpan(unsafe_from_utf8=input[prev_end:])
+        return limit - left
+
     @always_inline
     def _replace_static[
         origin: ImmOrigin, //, template: String
@@ -5513,6 +5636,10 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     # table replace() templates resolve `\\g<name>` with — inside the
     # method that needs it: a program that never asks for a name
     # elaborates none of this and carries no table.
+
+    comptime Match = MatchResult[Self._num_slots]
+    """What the verbs return for one match. The type a callback of
+    `replace` takes: `def f(m: Regex[p].Match) -> String`."""
 
     comptime group_count = Self._group_count
     """Number of capture groups in the pattern, named or not (Python's
