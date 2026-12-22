@@ -664,27 +664,32 @@ struct RegexSet[
     ](self, input: Span[Byte, origin], var spans: List[SetSpan]) -> List[
         SetSpan
     ]:
-        """Drop candidate reports the exact engine cannot reproduce.
+        """Drop candidate reports the exact engine cannot reproduce, and
+        move the survivors' starts to the exact pattern's.
 
         Only ids whose pattern was widened are checked; everything else
         passes straight through, and when no pattern was widened the whole
-        pass compiles away.
+        pass compiles away. A widened id's candidate start is the
+        SUPERSET's leftmost start, which can lie left of the real one, so
+        the span carries the start `confirm_span` found instead.
         """
         comptime if not Self._needs_confirm:
             return spans^
         else:
             var out = List[SetSpan](capacity=len(spans))
             for sp in spans:
+                var start = sp.start
                 var keep = True
                 comptime for k in range(len(Self._confirm_ids)):
                     comptime cid = Self._confirm_ids[k]
                     comptime cpat = Self.patterns[cid]
                     if sp.id == cid:
-                        keep = confirm_span[pattern=cpat](
+                        start = confirm_span[pattern=cpat](
                             input, sp.start, sp.end
                         )
+                        keep = start >= 0
                 if keep:
-                    out.append(sp)
+                    out.append(SetSpan(sp.id, start, sp.end))
             return out^
 
     def _scan_raw[

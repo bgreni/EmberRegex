@@ -140,15 +140,23 @@ def prefilter_ast(mut ast: AST, mut needs_confirm: Bool) -> Bool:
 @always_inline
 def confirm_span[
     origin: Origin, //, pattern: String
-](input: Span[Byte, origin], leftmost: Int, end: Int) -> Bool:
-    """Does the EXACT pattern have a match ending exactly at `end`?
+](input: Span[Byte, origin], leftmost: Int, end: Int) -> Int:
+    """The LEFTMOST start of a match of the EXACT pattern ending exactly
+    at `end`, or -1 when it has none.
 
-    Tries every start in `[leftmost, end]` on the specialized
+    Tries every start in `[leftmost, end]`, in order, on the specialized
     backtracker, which is the engine that actually implements
     backreferences and lookaround. `anchored_end` makes MATCH accept only
     at the end of the slice, so a match is found iff it ends exactly at
     `end` — it cannot be checked after the fact, because a leftmost-first
     engine may prefer a shorter alternative.
+
+    The start is returned rather than a yes/no because the superset's
+    leftmost start is only a lower bound on the real one: `(\\w+)\\1`
+    widens to `\\w+\\w+`, whose match ending at 5 in "aabab" starts at 0
+    while the real one ("abab") starts at 1. `scan_som`, `scan_spans` and
+    `min_length` all read the start, so the candidate's has to be replaced
+    by the confirmed one.
 
     `leftmost` comes from the superset's start-of-match, and no real
     match can start before it (the real match IS a superset match), so
@@ -169,10 +177,11 @@ def confirm_span[
       alternative was to keep the candidate — a superset report that a
       long enough input (`(x|y)(?:ab|c)+\\1` over 100k iterations) turned
       into a false positive.
-    - **lookaround only** — on budget exhaustion the candidate is KEPT.
-      That degrades to the superset — extra reports, never missing ones —
-      which is the safe direction for a pathological backtracking pattern
-      that has a linear engine's worth of alternatives elsewhere.
+    - **lookaround only** — on budget exhaustion the candidate is KEPT,
+      with the superset's start (`leftmost`). That degrades to the
+      superset — extra reports, never missing ones — which is the safe
+      direction for a pathological backtracking pattern that has a linear
+      engine's worth of alternatives elsewhere.
     """
     # The EXACT (un-widened) NFA of the pattern, re-derived through the
     # memoized comptime call the backtracker's own instantiations use, so
@@ -226,10 +235,10 @@ def confirm_span[
                     input, s, slots, end
                 )
             else:
-                return True  # pathological: fall back to superset semantics
+                return lo  # pathological: fall back to superset semantics
         if r >= 0:
-            return True
-    return False
+            return s
+    return -1
 
 
 @no_inline

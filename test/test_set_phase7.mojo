@@ -280,6 +280,15 @@ def test_confirm_carries_start_of_match() raises:
     assert_equal(len(spans), 2)
     assert_true(spans[0] == SetSpan(0, 0, 2), "first span")
     assert_true(spans[1] == SetSpan(0, 6, 8), "second span")
+    # The start is the EXACT pattern's, not the widened superset's.
+    # `(a+)\1` scans as `a+a+`, whose match ending at 3 in "aaa" starts at
+    # 0; the real one ending there is "aa" at 1 (three a's are not a
+    # doubled string). scan_som used to report (0, 0, 3).
+    var db2 = RegexSet[["(a+)\\1"]]()
+    var doubled = db2.scan_som("aaa")
+    assert_equal(len(doubled), 2)
+    assert_true(doubled[0] == SetSpan(0, 0, 2), "aa at 0")
+    assert_true(doubled[1] == SetSpan(0, 1, 3), "aa at 1, not aaa at 0")
 
 
 def test_no_confirm_costs_nothing() raises:
