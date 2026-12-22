@@ -187,8 +187,14 @@ def _bit_walk(
                         )
                     case .eol_multiline:
                         stack.append(nfa.states[s].out1 * 4 + (flags | _F_ML))
-                    case .word_boundary | .not_word_boundary | .none:
-                        # Word boundaries never reach here (can_use_dfa gates
+                    case (
+                        .word_boundary
+                        | .not_word_boundary
+                        | .bol_crlf
+                        | .eol_crlf
+                        | .none
+                    ):
+                        # These never reach here (can_use_dfa gates
                         # the lane); stay defensive.
                         out.ok = False
                         return out^

@@ -28,7 +28,7 @@ shared-pool engines and are scoped for the prefilter+confirm path
 
 from .ast import AST, ASTNodeKind, AnchorKind
 from .set_approx import approx_nfa, splice_nfa
-from .set_prefilter import prefilter_ast
+from .set_prefilter import prefilter_ast, widened_constructs
 from .set_semantics import EXT_EDIT_DISTANCE, EXT_HAMMING_DISTANCE, ext_of
 from .nfa import NFA, NFAState, NFAStateKind, _build_fragment, build_nfa
 from .parser import parse
@@ -65,6 +65,28 @@ def _widen_unsupported(mut ast: AST, pat_idx: Int, mut widened: Bool) raises:
             + ": backreference to a group that cannot be resolved (a"
             " forward reference?) — cannot build a sound prefilter"
         )
+
+
+def _empty_buffer_error(
+    patterns: List[String], i: Int, widened: Bool
+) raises -> Error:
+    """Pattern `i` matches the empty buffer. When its automaton is the
+    widened one, that can be the whole reason (`(?mR)^` and `(?=a)` have
+    nothing left), so the message names what was left out."""
+    if not widened:
+        return Error(
+            "pattern "
+            + String(i)
+            + " matches the empty buffer (set allow_empty to permit)"
+        )
+    return Error(
+        "pattern "
+        + String(i)
+        + " matches the empty buffer without its "
+        + widened_constructs(_parse_pattern(patterns, i))
+        + ", which the set engines leave out and check afterwards (set"
+        " allow_empty to permit)"
+    )
 
 
 def matches_empty_buffer(nfa: NFA, start: Int) -> Bool:
@@ -218,7 +240,8 @@ def build_union_subset_nfa(
                     "pattern "
                     + String(i)
                     + ": approximate matching is not supported for a"
-                    " pattern with lookaround or backreferences"
+                    " pattern with "
+                    + widened_constructs(_parse_pattern(patterns, i))
                 )
             var base = build_nfa(ast^, flags)
             var k = edit if edit > 0 else hamming
@@ -260,12 +283,7 @@ def build_union_subset_nfa(
             if not allow_empty:
                 _grow_seen(seen, len(nfa.states))
                 if _matches_empty(nfa, spliced, seen, seen_mark):
-                    raise Error(
-                        "pattern "
-                        + String(i)
-                        + " matches the empty buffer (set allow_empty to"
-                        " permit)"
-                    )
+                    raise _empty_buffer_error(patterns, i, widened)
             starts.append(spliced)
             continue
 
@@ -292,11 +310,7 @@ def build_union_subset_nfa(
         if not allow_empty:
             _grow_seen(seen, len(nfa.states))
             if _matches_empty(nfa, frag_start, seen, seen_mark):
-                raise Error(
-                    "pattern "
-                    + String(i)
-                    + " matches the empty buffer (set allow_empty to permit)"
-                )
+                raise _empty_buffer_error(patterns, i, widened)
         starts.append(frag_start)
 
     # Per-pattern fragment entries, indexed by report id (sparse ids from a

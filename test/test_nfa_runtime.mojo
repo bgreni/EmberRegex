@@ -35,6 +35,7 @@ from emberregex.backtrack import (
     sbt_save_once_bytes,
     sbt_state_plan,
 )
+from emberregex.executor import _bt_check_anchor
 from emberregex.fallback import SbtFallback
 from emberregex.nfa import (
     NFA,
@@ -46,6 +47,7 @@ from emberregex.nfa import (
     split_cycle_flags,
 )
 from emberregex.nfa_light import nfa_pack, nfa_unpack_from
+from emberregex.onepass import build_onepass
 from emberregex.optimize import (
     LiteralAlt,
     _state_bytes,
@@ -210,6 +212,83 @@ def test_leading_anchor_detection() raises:
     assert_true(wb.has_word_boundary)
     assert_true(wb.can_use_dfa)
     assert_false(bol.has_word_boundary)
+
+
+def test_crlf_mode_lowering() raises:
+    # `(?mR)`: `^` and `$` are kinds of their own, which no table models:
+    # `can_use_dfa` is off, and the one-pass builder, which does not ask
+    # it, refuses them by kind.
+    var line = _nfa("(?mR)^(a)$")
+    assert_equal(line.start_anchor, AnchorKind.bol_crlf)
+    assert_equal(line.states[len(line.states) - 2].anchor_type, .eol_crlf)
+    assert_false(line.can_use_dfa)
+    for p in ["(?mR)^(?:(a)|b)*", "(?mR)(?:(a)|b)*$"]:
+        assert_false(build_onepass(_nfa(p), True).valid, p)
+        assert_true(build_onepass(_nfa(p.replace("R", "")), True).valid, p)
+    # Without `(?m)` they are the ends of the input as always, and so are
+    # `\A` and `\z` with it; a scope can switch either flag.
+    for p in ["(?R)^a$", "(?mR)\\Aa\\z", "(?mR)(?-m:^a$)", "(?R)a|^b$"]:
+        var nfa = _nfa(p)
+        assert_true(nfa.can_use_dfa, p)
+        for i in range(len(nfa.states)):
+            var at = nfa.states[i].anchor_type
+            assert_true(at != .bol_crlf and at != .eol_crlf, p)
+    assert_false(_nfa("(?m)a(?R:$)").can_use_dfa)
+    assert_true(_nfa("(?mR)a(?-R:$)").can_use_dfa)
+
+    # `.` is a class without the two bytes, so it stays on every lane.
+    def dot(p: String, takes_lf: Bool, takes_cr: Bool) raises:
+        var nfa = _nfa(p)
+        assert_true(nfa.can_use_dfa, p)
+        var hit = SIMD[DType.uint8, 32](0)
+        for i in range(len(nfa.states)):
+            hit |= _state_bytes(nfa, i)
+        assert_equal((hit[1] >> 2) & 1 == 1, takes_lf, p)
+        assert_equal((hit[1] >> 5) & 1 == 1, takes_cr, p)
+        assert_equal(hit[1] & 0x18, 0x18, p)
+
+    dot("(?R).", False, False)
+    dot("(?Ru).", False, False)
+    dot("(?R)\\N", False, False)
+    dot("(?Rs)\\N", False, False)
+    dot("(?Rs).", True, True)
+    dot("(?R)(?-R:.)", False, True)
+    dot("(*ANYCRLF)(*LF).", False, True)
+
+
+def test_crlf_line_anchors_at_every_position() raises:
+    # Against the lines themselves, split at `\r\n`, `\n` and `\r`: `^`
+    # holds where a line starts and `$` where one ends, nowhere else. (The
+    # same answers as Rust's regex crate over all these strings.)
+    var alphabet: List[Byte] = [97, 13, 10]
+    var size = 1
+    for n in range(7):
+        for code in range(size):
+            var s = List[Byte]()
+            var c = code
+            for _ in range(n):
+                s.append(alphabet[c % 3])
+                c //= 3
+            var starts = List[Bool](fill=False, length=n + 1)
+            var ends = List[Bool](fill=False, length=n + 1)
+            starts[0] = True
+            var i = 0
+            while i < n:
+                if s[i] == 97:
+                    i += 1
+                    continue
+                ends[i] = True
+                i += 2 if s[i] == 13 and i + 1 < n and s[i + 1] == 10 else 1
+                starts[i] = True
+            ends[n] = True
+            for p in range(n + 1):
+                assert_equal(
+                    _bt_check_anchor(.bol_crlf, Span(s), n, p), starts[p]
+                )
+                assert_equal(
+                    _bt_check_anchor(.eol_crlf, Span(s), n, p), ends[p]
+                )
+        size *= 3
 
 
 # --- Quantifiers -------------------------------------------------------------
@@ -1085,6 +1164,7 @@ def test_light_copy_round_trips_every_field() raises:
     var patterns: List[String] = [
         "abc",
         "(?m)^[a-z]+\\d*?$",
+        "(?mR)^[a-z]+\\d*?$",
         "\\bfoo\\B(?:x|yz){2,4}",
         "(a)(b+)?\\1",
         "(?i)(k)\\1",

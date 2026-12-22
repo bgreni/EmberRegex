@@ -130,6 +130,38 @@ def test_group_opened_before_multiline_bol_keeps_its_start() raises:
     assert_equal(R._strategy.post_leading_anchor_start, -1)
 
 
+def _span_list[p: String](s: String) raises -> String:
+    var re = Regex[p]()
+    var out = String()
+    for m in re.spans(s):
+        out += String(m[0], "-", m[1], " ")
+    return out^
+
+
+def test_crlf_lines() raises:
+    # (?R): `\r\n`, `\n` and `\r` each end a line, and nothing holds
+    # between the two bytes of a `\r\n`. No table models the anchors, so
+    # the pattern runs on the backtracker.
+    comptime P = "(?mR)^[a-z]*$"
+    comptime R = Regex[P]
+    assert_equal(R._strategy.start_anchor, AnchorKind.bol_crlf)
+    assert_false(R._strategy.use_dfa)
+    assert_true("start anchor: (?mR)^\n" in R.explain())
+    var re = R()
+    assert_equal(_span_list[P]("foo\r\nfo\nf\rfoo"), "0-3 5-7 8-9 10-13 ")
+    assert_equal(_span_list[P]("\r\n\n\r"), "0-0 2-2 3-3 4-4 ")
+    assert_equal(_span_list[P]("1a\r\nb2\rc"), "7-8 ")
+    assert_equal(re.search("-\ra").start, 2)
+    assert_false(re.search("a-\r\n-").matched)
+
+
+def test_crlf_dot_keeps_the_dfa_lane() raises:
+    comptime R = Regex["(?R)a.*b"]
+    assert_true(R._use_lf_dfa)
+    var re = R()
+    assert_equal(re.search("a\rb a-b\nb").span(), (4, 7))
+
+
 def test_half_anchored_alternation_dfa_search() raises:
     # No capture group: takes the DFA lane and its anchor fast paths.
     var re = Regex["^a|b"]()

@@ -10,7 +10,9 @@ from std.math import max, min
 from .constants import (
     CHAR_A_LOWER,
     CHAR_A_UPPER,
+    CHAR_CR,
     CHAR_LPAREN,
+    CHAR_NEWLINE,
     CHAR_RPAREN,
     CHAR_STAR,
     CHAR_Z_LOWER,
@@ -261,6 +263,8 @@ struct NFA(Copyable):
     - MULTILINE: BOL/EOL anchor states use BOL_MULTILINE/EOL_MULTILINE kinds
     - IGNORECASE: LITERAL → CHARSET with both cases; BACKREF states carry icase field
     - DOTALL: DOT → CHARSET matching everything including newline
+    - CRLF: DOT → CHARSET without `\\r` and `\\n`; with MULTILINE, `^` and
+      `$` are the BOL_CRLF / EOL_CRLF kinds
     """
 
     var states: List[NFAState]
@@ -1085,11 +1089,19 @@ def _build_fragment(
                     cp.append(0)
                     cp.append(0x09)
                     cp.append(0x0B)
+                    if flags.crlf():
+                        cp.append(0x0C)
+                        cp.append(0x0E)
                     cp.append(0x10FFFF)
                 return _utf8_class_fragment(nfa, cp)
-            if flags.dotall():
+            if flags.dotall() or flags.crlf():
                 var cs = CharSet()
-                cs.add_range(0, 0x10FFFF)
+                if flags.dotall():
+                    cs.add_range(0, 0x10FFFF)
+                else:
+                    cs.add_range(UInt32(CHAR_NEWLINE), UInt32(CHAR_NEWLINE))
+                    cs.add_range(UInt32(CHAR_CR), UInt32(CHAR_CR))
+                    cs.negate()
                 cs.build_bitmap()
                 var cs_idx = len(nfa.charsets)
                 nfa.charsets.append(cs^)
@@ -1228,12 +1240,18 @@ def _build_fragment(
             var anchor_type: AnchorKind
             match node.anchor_type:
                 case .bol:
-                    if flags.multiline():
+                    if flags.multiline() and flags.crlf():
+                        anchor_type = AnchorKind.bol_crlf
+                        nfa.can_use_dfa = False
+                    elif flags.multiline():
                         anchor_type = AnchorKind.bol_multiline
                     else:
                         anchor_type = AnchorKind.bol
                 case .eol:
-                    if flags.multiline():
+                    if flags.multiline() and flags.crlf():
+                        anchor_type = AnchorKind.eol_crlf
+                        nfa.can_use_dfa = False
+                    elif flags.multiline():
                         anchor_type = AnchorKind.eol_multiline
                     else:
                         anchor_type = AnchorKind.eol
@@ -1564,7 +1582,10 @@ def _atomic_first_bytes(
                     case .eol_multiline:
                         at_end = True
                         bits[1] = bits[1] | 0x04
-                    case .bol | .bol_multiline | .none:
+                    case .eol_crlf:
+                        at_end = True
+                        bits[1] = bits[1] | 0x24  # \n and \r
+                    case .bol | .bol_multiline | .bol_crlf | .none:
                         stack[unsafe_offset=top] = st.out1
                         top += 1
                     case .word_boundary | .not_word_boundary:
@@ -2437,7 +2458,7 @@ def _add_case_folding(mut cs: CharSet):
 
 def apply_flags(pattern: String, flag_bits: Int) -> String:
     """`pattern` with `flags` spelled as one leading inline group
-    (`(?imsxuV1)`), placed after any leading `(*UTF8)` verbs — the parser
+    (`(?imsxuRV1)`), placed after any leading `(*UTF8)` verbs — the parser
     only accepts those first (see `Parser._consume_verbs`). UCP has no
     inline letter: it is spelled as its verb, first."""
     var flags = RegexFlags(flag_bits)
@@ -2452,6 +2473,8 @@ def apply_flags(pattern: String, flag_bits: Int) -> String:
         letters += "x"
     if flags.unicode():
         letters += "u"
+    if flags.crlf():
+        letters += "R"
     if flags.version1():
         letters += "V1"
     var b = pattern.as_bytes()

@@ -412,10 +412,13 @@ def test_invalid_distance_options_raise() raises:
     # A pattern the union builder widens (its lookaround dropped, its
     # backreference expanded) would pass as supported, and the exact
     # confirm would then reject every match that used an edit.
-    for p in ["fo(?=bar)", "(?<!a)foo", "(ab)c\\1"]:
-        with assert_raises(contains="lookaround or backreferences"):
+    for p, why in zip(
+        ["fo(?=bar)", "(?<!a)foo", "(ab)c\\1", "(?mR)^foo$"],
+        ["lookaround", "lookaround", "backreferences", "$ in CRLF mode"],
+    ):
+        with assert_raises(contains=why):
             _ = build_union_nfa([p], False, edit(1))
-        with assert_raises(contains="lookaround or backreferences"):
+        with assert_raises(contains=why):
             _ = build_union_nfa([p], False, hamming(1))
     with assert_raises():  # word boundaries are refused
         _ = build_union_nfa(["\\bcat\\b"], False, edit(1))

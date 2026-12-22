@@ -502,7 +502,13 @@ def _epsilon_closure(
                     case .eol | .eol_multiline:
                         # EOL anchors: keep in state set for runtime resolution
                         out.append(s)
-                    case .word_boundary | .not_word_boundary | .none:
+                    case (
+                        .word_boundary
+                        | .not_word_boundary
+                        | .bol_crlf
+                        | .eol_crlf
+                        | .none
+                    ):
                         # Word anchors are not modelled by the LazyDFA;
                         # engine selection keeps word-anchor patterns off it
                         # (they need the eager tables, which carry the

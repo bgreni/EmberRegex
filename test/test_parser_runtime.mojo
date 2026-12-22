@@ -982,7 +982,11 @@ def test_parse_unsupported_constructs_are_named() raises:
     )
     assert_equal(_err("a\\X"), at(1, "\\X (extended grapheme cluster)"))
     # Recursion and subroutine calls, quoted as written.
-    assert_equal(_err("\\((?:[^()]|(?R))*\\)"), at(11, "(?R) (recursion)"))
+    var recursion = (
+        "RegexError at position 11: (?R) (recursion) is not supported; for"
+        " CRLF mode put (?R) at the start of the pattern or use (?R:...)"
+    )
+    assert_equal(_err("\\((?:[^()]|(?R))*\\)"), recursion)
     assert_equal(_err("(a|b)(?1)"), at(5, "(?1) (subroutine call)"))
     assert_equal(_err("(a)(?-1)"), at(3, "(?-1) (subroutine call)"))
     assert_equal(_err("(?+1)(a)"), at(0, "(?+1) (subroutine call)"))
@@ -997,12 +1001,12 @@ def test_parse_unsupported_constructs_are_named() raises:
         _err("a(*PRUNE:x)b"), at(1, "(*PRUNE:x) (a PCRE backtracking verb)")
     )
     assert_equal(
-        _err("(*ANYCRLF)a$"),
+        _err("(*CRLF)a$"),
         at(
             0,
             (
-                "(*ANYCRLF) (a PCRE verb; only a leading (*UTF8), (*UTF) or"
-                " (*UCP) is read)"
+                "(*CRLF) (a PCRE newline convention; (*ANYCRLF) ends lines at"
+                " \\r\\n, \\r and \\n, and (*LF), the default, at \\n)"
             ),
         ),
     )
@@ -1398,8 +1402,25 @@ def test_parse_verbs() raises:
         _err("(*FOO)a"),
         (
             "RegexError at position 0: (*FOO) (a PCRE verb; only a leading"
-            " (*UTF8), (*UTF) or (*UCP) is read) is not supported"
+            " (*UTF8), (*UTF), (*UCP), (*ANYCRLF) or (*LF) is read) is not"
+            " supported"
         ),
+    )
+    # CRLF mode: (?R) at the head, alone or with other letters, and PCRE's
+    # verb. The last of (*ANYCRLF) and (*LF) counts, as in PCRE.
+    assert_equal(parse("(?R)a").flags.value, RegexFlags.CRLF)
+    assert_equal(
+        parse("(?x)(?mR)a").flags.value,
+        RegexFlags.CRLF | RegexFlags.MULTILINE | RegexFlags.VERBOSE,
+    )
+    assert_equal(parse("(*ANYCRLF)a").flags.value, RegexFlags.CRLF)
+    assert_equal(parse("(*LF)(*ANYCRLF)a").flags.value, RegexFlags.CRLF)
+    assert_equal(parse("(*ANYCRLF)(*LF)a").flags.value, 0)
+    assert_equal(parse("(?R)(?-R)a").flags.value, 0)
+    assert_equal(parse("a(?R:b)(?-R:c)(?Ri:d)").flags.value, 0)
+    assert_equal(
+        _err("a(*ANYCRLF)"),
+        "RegexError at position 1: (*ANYCRLF) must come first in the pattern",
     )
     # An unclosed verb is left to the grammar: a group starting with '*'.
     assert_equal(

@@ -154,6 +154,13 @@ def test_explicit_flags_param() raises:
         apply_flags("[a--b]", RegexFlags.VERSION1 | RegexFlags.IGNORECASE),
         "(?iV1)[a--b]",
     )
+    assert_equal(
+        apply_flags(
+            "[a--b]",
+            RegexFlags.CRLF | RegexFlags.VERSION1 | RegexFlags.MULTILINE,
+        ),
+        "(?mRV1)[a--b]",
+    )
     # UCP has no inline letter: it travels as its verb, before everything.
     assert_equal(
         apply_flags("\\d", RegexFlags.UCP | RegexFlags.UNICODE),

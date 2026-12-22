@@ -382,6 +382,7 @@ re4.match("a\nb").matched  # True
 | `RegexFlags.IGNORECASE` | `(?i)` | case-insensitive matching (ASCII; with `(?u)`, Unicode case — see below) |
 | `RegexFlags.MULTILINE` | `(?m)` | `^` and `$` also match at `\n` boundaries |
 | `RegexFlags.DOTALL` | `(?s)` | `.` also matches `\n` |
+| `RegexFlags.CRLF` | `(?R)`, `(*ANYCRLF)` | CRLF mode (Rust): lines end at `\r\n`, `\n` or a lone `\r` for `.`, `(?m)^` and `(?m)$` (see below) |
 | `RegexFlags.VERBOSE` | `(?x)` | whitespace and `#` comments in the pattern are ignored |
 | `RegexFlags.UNICODE` | `(?u)`, `(*UTF8)` | UTF-8 mode: `.` and classes match one codepoint (see below) |
 | — | `(?U)` | ungreedy mode (PCRE, Rust): quantifiers are lazy and a trailing `?` makes them greedy — `(?U)<.+>` is `<.+?>` |
@@ -393,6 +394,34 @@ Bare inline flag groups like `(?i)` must appear **before any pattern
 content** (Python's rule — `a(?i)b` is a compile error). To apply flags
 to part of a pattern, use a scoped group: `a(?i:b)` or `(?-i:...)`;
 `(?U:...)` and `(?-U:...)` scope ungreedy mode the same way.
+
+#### CRLF mode: `(?R)`
+
+By default a line ends at `\n` and nowhere else, so on text with Windows
+line ends `(?m)^\w+$` finds nothing: the `\r` is in the way. In CRLF mode
+— Rust's `(?R)`, spelled `(*ANYCRLF)` in PCRE — `\r\n`, `\n` and a lone
+`\r` each end a line:
+
+```mojo
+var lines = Regex["(?mR)^\\w+$"]()
+lines.findall("one\r\ntwo\nthree\r\n")   # ["one", "two", "three"]
+```
+
+- `.` and `\N` take neither `\r` nor `\n` (`(?s).` still takes both).
+- With `(?m)`, `$` holds before a line end and `^` after one, never
+  between the two bytes of a `\r\n`. Without `(?m)` they are the ends of
+  the input as always; `\A` and `\z` never change.
+- The answers are those of Rust's `regex` crate. PCRE differs in two
+  corners: its `(?m)$` also holds between `\r` and `\n`, and its `(?m)^`
+  not at the very end of the input after a line end.
+- `(?R:...)` and `(?-R:...)` scope it; `(*LF)` at the head is the default.
+  A bare `(?R)` after pattern content means recursion in PCRE and is a
+  compile error.
+
+`.` costs what it always does. `^` and `$` under `(?mR)` do not: no DFA
+table models them, so the pattern runs on the backtracker, and `^` tries
+every position of the input rather than hopping from line to line. On
+input with `\n` line ends only, use `(?m)`.
 
 ## Capture Groups
 
@@ -485,7 +514,7 @@ print(Regex["(\\d+)-(\\d+)"].explain())
 | `match fallback`, `search fallback` | the engine a verb continues on when the first gives up: `Pike VM`, `heap-stack backtracker` (patterns with a backreference or an atomic group), or `none` |
 | `prefilter` | how the search verbs find candidate starts, comma-separated: `literal prefix ".."`, `Teddy prefix`, `inner literal ".."`, `reverse-inner literal ".."`, `pivot byte`, `line starts`, `literal window ".."`, `word starts`, `first-byte set`, or `none` |
 | `required byte` | a byte every match contains (an input without it fails at once), or `none` |
-| `start anchor` | `^`, `(?m)^` or `none` |
+| `start anchor` | `^`, `(?m)^`, `(?mR)^` or `none` |
 | `dfa states` | sizes of the classic, leftmost-first and reverse tables; `-` for one the pattern does not build |
 
 The keys, their order and the value names are stable, so a test can pin a
@@ -522,7 +551,7 @@ participate. For groups by name see Named Groups above.
 
 | Syntax | Description |
 | --- | --- |
-| `.` | Any character except newline (unless DOTALL) |
+| `.` | Any character except newline (unless DOTALL); in CRLF mode except `\r` and `\n` |
 | `\d`, `\D` | Digit `[0-9]` / non-digit (Unicode `Nd` under `(*UCP)`) |
 | `\w`, `\W` | Word character `[a-zA-Z0-9_]` / non-word (Unicode letters, numbers and `_` under `(*UCP)`) |
 | `\s`, `\S` | Whitespace `[ \t\n\r\f\v]` / non-whitespace (Unicode whitespace under `(*UCP)`) |
@@ -739,7 +768,7 @@ backreference to an empty capture is another: `(x?)(?:\1(y?))+?\2z` on
 
 | Syntax | Description |
 | --- | --- |
-| `^` | Start of string (or line with MULTILINE) |
+| `^` | Start of string (or line with MULTILINE; what ends a line, see CRLF mode) |
 | `$` | End of string (or line with MULTILINE) |
 | `\A` | Start of string — never promoted by MULTILINE |
 | `\z`, `\Z` | End of string — never promoted by MULTILINE (`\Z` is Python's, not PCRE's before-trailing-newline) |
@@ -802,10 +831,10 @@ is not supported`), rather than a generic syntax error:
 | Syntax | What it is |
 | --- | --- |
 | `(?(?=...)yes\|no)` | Conditional on an assertion (PCRE, Perl) |
-| `(?R)`, `(?1)`, `(?-1)`, `(?&name)`, `(?P>name)` | Recursion and subroutine calls (PCRE) |
+| `(?R)`, `(?1)`, `(?-1)`, `(?&name)`, `(?P>name)` | Recursion and subroutine calls (PCRE). At the head of a pattern `(?R)` is CRLF mode |
 | `(?\|...)` | Branch reset group (PCRE) |
 | `\K`, `\G`, `\X` | Match-start reset, previous-match anchor, grapheme cluster (PCRE) |
-| `(*SKIP)`, `(*FAIL)`, `(*COMMIT)`, … | Backtracking verbs, and every leading verb except `(*UTF8)` / `(*UTF)` (PCRE) |
+| `(*SKIP)`, `(*FAIL)`, `(*COMMIT)`, … | Backtracking verbs, and every leading verb except `(*UTF8)` / `(*UTF)`, `(*UCP)`, `(*ANYCRLF)` and `(*LF)` (PCRE) |
 
 ### Differences from Python `re`
 
@@ -909,7 +938,8 @@ Also `scan_vectored(chunks)`, `reset()`, and copying to fork a stream.
 For sets containing `$` (or `(?m)$`) a match ending exactly at a chunk
 boundary is held until the next `scan()` or `close()` — a stream's total
 output only equals block mode's after `close()`. Sets with word
-boundaries, backreferences, lookaround, or a pattern that can match the
+boundaries, backreferences, lookaround, atomic groups, the line anchors of
+CRLF mode, or a pattern that can match the
 empty string are refused at compile time (streaming cannot run the
 exact-confirm pass that block mode applies, and its automaton has no
 state for a match that consumes nothing).
@@ -938,8 +968,8 @@ available too: `RegexSet[...].info[0]().min_width`.
 
 A pattern with an `edit_distance` or a `hamming_distance` matches everything
 within that many single-byte edits (or substitutions) of one of its matches.
-Neither can be combined with `\b`, `\B`, lookaround or a backreference in the
-same pattern: that is a compile error.
+Neither can be combined with `\b`, `\B`, lookaround, a backreference, an atomic
+group or a line anchor in CRLF mode in the same pattern: that is a compile error.
 
 ### Backreferences and lookaround
 
@@ -954,6 +984,11 @@ budget is finished on the Pike VM — neither ever reports a superset):
 var db = RegexSet[["(\\w)\\1", "foo(?=bar)"]]()
 db.scan("aa ab foobar")   # (0,2) (0,9) (1,9) — "aa", "oo", "foo"; "ab" is not reported
 ```
+
+`(?mR)^` and `(?mR)$` (CRLF mode) take the same road: `(?mR)^foo$` scans for
+`foo` and confirms each one. A pattern with nothing beside such constructs
+— `(?mR)^$` — widens to one that matches everywhere, and is refused with
+the pattern that matches the empty string.
 
 ## Performance
 

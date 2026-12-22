@@ -23,9 +23,10 @@ be worse than one that refuses):
 
 - sets whose patterns use word boundaries, which keep them off the
   automaton lanes entirely (`can_use_dfa`);
-- sets containing backreferences or lookaround: block mode confirms the
-  widened superset's candidates on the exact engine, and a stream has no
-  confirm pass, so it would report unconfirmed superset matches;
+- sets containing backreferences, lookaround, atomic groups or the
+  line anchors of CRLF mode: block mode confirms the widened superset's
+  candidates on the exact engine, and a stream has no confirm pass, so it
+  would report unconfirmed superset matches;
 - sets with a pattern that can match the empty string (`allow_empty`
   admits them to block mode only: the bit-parallel NFA has no position
   for a match that consumes nothing);
@@ -50,9 +51,11 @@ from .set_bitnfa import (
     bitnfa_stream_close,
     bitnfa_stream_open,
 )
+from .parser import parse
 from .set_engine import RegexSet
 from .set_nfa import build_union_subset_nfa, matches_empty_buffer
 from .set_pike import SetMatch
+from .set_prefilter import widened_constructs
 
 
 def _check_streamable(
@@ -72,16 +75,20 @@ def _check_streamable(
     if needs_confirm:
         var ids = String("")
         for k in range(len(confirm_ids)):
+            var id = confirm_ids[k]
             if k > 0:
-                ids += ", "
-            ids += String(confirm_ids[k])
+                ids += "; "
+            ids += "pattern " + String(id) + " uses "
+            try:
+                ids += widened_constructs(parse(patterns[id]))
+            except:
+                pass
         abort(
             String(
-                "SetStream: pattern(s) ",
+                "SetStream: ",
                 ids,
                 (
-                    " use backreferences, lookaround or atomic groups;"
-                    " streaming would report the unconfirmed widened superset."
+                    ". Streaming would report the unconfirmed widened superset."
                     " Use scan() in block mode, which confirms candidates"
                     " exactly."
                 ),

@@ -5853,6 +5853,8 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             letters += "x"
         comptime if Self.flags.unicode():
             letters += "u"
+        comptime if Self.flags.crlf():
+            letters += "R"
         out += "flags: " + (letters if letters.byte_length() > 0 else "none")
         out += "\n"
         comptime if Self._is_unicode:
@@ -6034,6 +6036,8 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             out += "start anchor: ^\n"
         elif Self._strategy.start_anchor == AnchorKind.bol_multiline:
             out += "start anchor: (?m)^\n"
+        elif Self._strategy.start_anchor == AnchorKind.bol_crlf:
+            out += "start anchor: (?mR)^\n"
         else:
             out += "start anchor: none\n"
 

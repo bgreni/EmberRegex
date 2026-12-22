@@ -75,6 +75,14 @@ enum AnchorKind(Writable):
     """`^` with MULTILINE: matches after a `\\n` too."""
     case eol_multiline
     """`$` with MULTILINE: matches before a `\\n` too."""
+    case bol_crlf
+    """`^` with MULTILINE and CRLF: at 0, after a `\\n`, and after a
+    `\\r` no `\\n` follows. `can_use_dfa` is off for the two `_crlf`
+    kinds: one byte of context on each side decides them, and the tables
+    carry one byte class on the left only."""
+    case eol_crlf
+    """`$` with MULTILINE and CRLF: at end of input, before a `\\r`, and
+    before a `\\n` that no `\\r` precedes."""
 
     def code(self) -> Int:
         """A dense integer for the kind (`none` is -1), for the passes that
@@ -94,9 +102,17 @@ enum AnchorKind(Writable):
                 return 4
             case .eol_multiline:
                 return 5
+            case .bol_crlf:
+                return 8
+            case .eol_crlf:
+                return 9
 
     def is_bol_kind(self) -> Bool:
-        """`bol` or `bol_multiline`: holds at position 0."""
+        """`bol` or `bol_multiline`: holds at 0, else only after a `\\n`.
+
+        (`bol_crlf` is not one: a search that hops
+        from newline to newline would miss the line after a lone `\\r`.)
+        """
         match self:
             case .bol | .bol_multiline:
                 return True
@@ -104,7 +120,10 @@ enum AnchorKind(Writable):
                 return False
 
     def is_eol_kind(self) -> Bool:
-        """`eol` or `eol_multiline`: holds at end of input."""
+        """`eol` or `eol_multiline`: at the end, else only before `\\n`.
+
+        (Not `eol_crlf`.)
+        """
         match self:
             case .eol | .eol_multiline:
                 return True

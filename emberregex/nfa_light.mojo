@@ -100,6 +100,10 @@ def _anchor_of_code(code: Int) -> AnchorKind:
             return .bol_multiline
         case 5:
             return .eol_multiline
+        case 8:
+            return .bol_crlf
+        case 9:
+            return .eol_crlf
         case _:
             abort(String("nfa_light: no AnchorKind has code ", code))
 

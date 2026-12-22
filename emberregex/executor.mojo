@@ -10,7 +10,13 @@ per-state heap allocations. SAVE states use in-place modification
 with restore-on-return to eliminate slot copying.
 """
 
-from .constants import CHAR_NEWLINE, ascii_to_lower, is_word_byte
+from .constants import (
+    CHAR_NEWLINE,
+    ascii_to_lower,
+    is_crlf_line_end,
+    is_crlf_line_start,
+    is_word_byte,
+)
 from .utf8 import backref_icase_unicode
 from .nfa import NFA, NFAStateKind
 from .ast import AnchorKind
@@ -1312,5 +1318,9 @@ def _bt_check_anchor[
             var left = pos > 0 and is_word_byte(input.unsafe_get(pos - 1))
             var right = pos < input_len and is_word_byte(input.unsafe_get(pos))
             return (left != right) == (anchor_type == AnchorKind.word_boundary)
+        case .bol_crlf:
+            return is_crlf_line_start(input, input_len, pos)
+        case .eol_crlf:
+            return is_crlf_line_end(input, input_len, pos)
         case .none:
             return False

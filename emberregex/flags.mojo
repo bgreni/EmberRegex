@@ -27,6 +27,13 @@ struct RegexFlags(ImplicitlyCopyable, Movable):
     \\s`) instead of the ASCII ones. `\\b` and `\\B` are refused
     under it: every engine tests them against ASCII word characters."""
 
+    comptime CRLF = 128
+    """(?R) or (*ANYCRLF) - Rust's CRLF mode: `\\r\\n`, a lone `\\r` and a
+    lone `\\n` are each one line end. `.` matches neither byte, and with
+    (?m) `^` and `$` hold at such a line end but never between the
+    `\\r` and the `\\n`. Without (?m) `^` and `$` are the ends of the
+    input, as always."""
+
     var value: Int
 
     def __init__(out self, value: Int = 0):
@@ -64,3 +71,6 @@ struct RegexFlags(ImplicitlyCopyable, Movable):
 
     def ucp(self) -> Bool:
         return self.has(Self.UCP)
+
+    def crlf(self) -> Bool:
+        return self.has(Self.CRLF)

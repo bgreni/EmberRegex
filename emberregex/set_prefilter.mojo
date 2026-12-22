@@ -28,6 +28,9 @@ The widening rules, and why each is a superset:
   case when the reference itself ignores case; and it drops the group's
   anchors, which held where the text was captured. A reference inside its
   own group stands for any run of what the group's leaves match.
+- **A line anchor in CRLF mode** (`(?mR)^`, `(?mR)$`) is decided by the
+  bytes on both sides, which no set automaton keeps. Zero-width and
+  purely restrictive, so it is deleted like a lookaround.
 - **An atomic group** `(?>X)`, possessive quantifiers included, only
   forbids going back into X: `(?:X)` admits more.
 - **A conditional** `(?(k)yes|no)` is regular, and in a pattern nothing
@@ -46,7 +49,7 @@ superset match rather than to the input.
 from std.collections import Array
 from std.math import max
 
-from .ast import AST, ASTNode, ASTNodeKind
+from .ast import AST, ASTNode, ASTNodeKind, AstAnchor
 from .charset import CharSet
 from .backtrack import (
     SBT_BUDGET,
@@ -366,6 +369,85 @@ struct _GroupTable(Movable):
             self._index(ast, node.children[i], inner)
 
 
+def _confirmed_anchor(anchor: AstAnchor, flags: RegexFlags) -> Int:
+    """Is this anchor under `flags` one the set automata cannot decide
+    (those `_build_fragment` turns `can_use_dfa` off for)? The flag that
+    makes it one, or 0."""
+    match anchor:
+        case .bol | .eol:
+            return RegexFlags.CRLF if flags.multiline() and flags.crlf() else 0
+        case .bos | .eos | .word_boundary | .not_word_boundary:
+            return 0
+
+
+def _confirmed_anchors_below(ast: AST, node_idx: Int, flags: RegexFlags) -> Int:
+    """`_confirmed_anchor` of the anchors at or below `node_idx`, or-ed."""
+    ref node = ast.nodes[node_idx]
+    var inner = flags
+    match node.kind:
+        case .anchor:
+            return _confirmed_anchor(node.anchor_type, flags)
+        case .scoped_flags:
+            inner = _scoped(flags, node.flags_val, node.charset_index)
+        case _:
+            pass
+    var causes = 0
+    for i in range(len(node.children)):
+        causes |= _confirmed_anchors_below(ast, node.children[i], inner)
+    return causes
+
+
+def _confirmed_anchors(ast: AST) -> Int:
+    """The same for the whole pattern. Reads the node pool once and walks
+    the tree only where a flag that makes such an anchor occurs."""
+    var bits = ast.flags.value
+    var anchors = False
+    for i in range(len(ast.nodes)):
+        match ast.nodes[i].kind:
+            case .anchor:
+                anchors = True
+            case .scoped_flags:
+                bits |= ast.nodes[i].flags_val
+            case _:
+                pass
+    if not anchors or bits & RegexFlags.CRLF == 0:
+        return 0
+    return _confirmed_anchors_below(ast, ast.root, ast.flags)
+
+
+def widened_constructs(ast: AST) -> String:
+    """What `prefilter_ast` would widen in `ast`, for a diagnostic."""
+    var look = False
+    var backref = False
+    var atomic = False
+    for i in range(len(ast.nodes)):
+        match ast.nodes[i].kind:
+            case .lookahead | .lookbehind:
+                look = True
+            case .backreference:
+                backref = True
+            case .atomic:
+                atomic = True
+            case _:
+                pass
+    var names = List[String]()
+    if look:
+        names.append("lookaround")
+    if backref:
+        names.append("backreferences")
+    if atomic:
+        names.append("atomic groups")
+    var causes = _confirmed_anchors(ast)
+    if causes & RegexFlags.CRLF != 0:
+        names.append("^ or $ in CRLF mode ((?mR), (*ANYCRLF))")
+    var out = String()
+    for i in range(len(names)):
+        if i > 0:
+            out += " and " if i == len(names) - 1 else ", "
+        out += names[i]
+    return out^
+
+
 def _widen(
     mut ast: AST, node_idx: Int, flags: RegexFlags, mut groups: _GroupTable
 ) -> Bool:
@@ -424,7 +506,14 @@ def _widen(
             return False
     if g > 0:
         groups.state[g] = _GroupTable.DONE
-    if kind == ASTNodeKind.lookahead or kind == ASTNodeKind.lookbehind:
+    if (
+        kind == ASTNodeKind.lookahead
+        or kind == ASTNodeKind.lookbehind
+        or (
+            kind == ASTNodeKind.anchor
+            and _confirmed_anchor(ast.nodes[node_idx].anchor_type, flags) != 0
+        )
+    ):
         # Zero-width and purely restrictive: dropping it widens. An empty
         # CONCAT is what the NFA builder turns into epsilon. Its groups
         # stay in `groups`: `(?=(a))\\1` repeats what one captured.
@@ -459,7 +548,7 @@ def prefilter_ast(mut ast: AST, mut needs_confirm: Bool) -> Bool:
                 break
             case _:
                 pass
-    if not found:
+    if not found and _confirmed_anchors(ast) == 0:
         return True
     needs_confirm = True
     var groups = _GroupTable(ast)

@@ -11,7 +11,13 @@ from emberregex import SetFlags, SetMatch, SetSpan, RegexSet
 from emberregex.set_nfa import build_union_nfa
 from emberregex.set_pike import set_pike_scan
 from emberregex.set_semantics import expression_info
-from std.testing import assert_equal, assert_false, assert_true, TestSuite
+from std.testing import (
+    assert_equal,
+    assert_false,
+    assert_raises,
+    assert_true,
+    TestSuite,
+)
 
 
 def assert_reports(
@@ -355,6 +361,31 @@ def test_lookbehind() raises:
         [SetMatch(0, 3), SetMatch(0, 9), SetMatch(1, 15)],
         "(?<=ab|c)e, (?<!a|bc)d",
     )
+
+
+def test_crlf_line_anchors() raises:
+    # No set automaton models `^` and `$` in CRLF mode, so they are left
+    # out and confirmed. `.` is a plain class there: no confirm.
+    comptime P: List[String] = ["(?mR)^fo+$", "(?R)b.c", "(?mR)(?-R:$)x|o\\r$"]
+    comptime S = RegexSet[P]
+    comptime ids = S._confirm_ids
+    assert_equal(materialize[ids](), [0, 2])
+    var db = S()
+    assert_reports(
+        db.scan("foo\r\nfo\rfooo-\nfoo b\rcb-c"),
+        [SetMatch(0, 3), SetMatch(0, 7), SetMatch(1, 24)],
+        "crlf anchors",
+    )
+    # A pattern of such anchors alone has nothing left to scan for, and
+    # one of lookaround alone neither: the error names what was left out.
+    with assert_raises(
+        contains="without its ^ or $ in CRLF mode ((?mR), (*ANYCRLF)), which"
+    ):
+        _ = build_union_nfa(["a", "(?mR)^$"])
+    with assert_raises(contains="pattern 0 matches the empty buffer (set"):
+        _ = build_union_nfa(["(?m)^$"])
+    with assert_raises(contains="without its lookaround and atomic groups,"):
+        _ = build_union_nfa(["(?=a)(?>a|)"])
 
 
 def test_reference_inside_its_own_group() raises:

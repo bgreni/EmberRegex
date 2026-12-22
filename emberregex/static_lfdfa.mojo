@@ -194,8 +194,10 @@ def _lf_closure(
                                     top += 1
                             case .drop:
                                 pass
-                    case .none:
-                        pass  # not an anchor kind: contributes nothing
+                    case .bol_crlf | .eol_crlf | .none:
+                        # Not an anchor kind, or one that `can_use_dfa`
+                        # keeps off the tables: contributes nothing.
+                        pass
             case .match:
                 pool.append(s)
                 count += 1

@@ -8,6 +8,7 @@ compared with the answer derived from all pairs (tools/set_oracle.py has
 the argument why nothing less will do).
 
     python3 tools/set_fuzz.py SEED [NSETS] [--pkg DIR] [--release] [--core N]
+                              [--kinds crlf,look]
 
 `--pkg` is a directory holding `emberregex.mojoc` (default: the source
 tree). 24 sets take 3-4 minutes, nearly all of it compilation. The exit
@@ -17,7 +18,7 @@ What a set is made of:
 
 - members by KIND: `ref` (backreferences, by number and by name, some
   under `(?i:)`), `look` (lookahead, lookbehind), `anch` (`^`, `$`, scoped
-  and global `(?m)`), `name` (named groups), `edit` (edit or Hamming
+  and global `(?m)`), `crlf` (the same and `.` in CRLF mode, `(?R)`), `name` (named groups), `edit` (edit or Hamming
   distance 1-2), `v1` (`(?V1)` set operations), `utf` (`(?u)`), `ucp`
   (`(*UTF8)(*UCP)`), `plain`;
 - fillers that steer it to a LANE: the lanes are a comptime function of
@@ -30,7 +31,7 @@ The reference is CPython's `re` (bytes, or str for the UTF-8 kinds), the
 `regex` module for `v1` (left out when it is not installed), and for
 `edit` a simulation of the layered-edit definition over a pattern this
 script generates as a tree. `$` outside (?m) is rewritten to end of input,
-the library's reading. Not covered: a reference inside its own group
+the library's reading, and CRLF mode, which CPython lacks, into assertions. Not covered: a reference inside its own group
 (CPython rejects it), invalid UTF-8, combinations, SetStream.
 """
 
@@ -51,7 +52,7 @@ except ImportError:
 
 warnings.simplefilter("ignore")
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-KINDS = ["ref", "ref", "look", "look", "anch", "name", "edit", "utf", "plain"]
+KINDS = ["ref", "ref", "look", "look", "anch", "crlf", "name", "edit", "utf", "plain"]
 LANES = ["rose", "rose+mdfa", "rose+bit", "rose+pike", "mdfa", "bit", "pike",
          "literal", "ac", "free", "free", "free"]
 NO_EXT = [-1] * 5
@@ -60,26 +61,50 @@ NO_EXT = [-1] * 5
 # --- Members -----------------------------------------------------------------
 
 
-def strict_eol(p):
-    """`p` with every `$` outside (?m) spelled as end of input."""
-    out, i, multi = [], 0, [p.startswith("(?m)")]
+# `^` and `$` under (?mR), as assertions CPython has. Rust's regex crate
+# (1.13) gives the same answers, checked over every string of up to five of
+# "a", "\r" and "\n".
+CRLF_START = r"(?:(?<=\n)|(?<=\r)(?!\n)|\A)"
+CRLF_END = r"(?:\Z|(?=\r)|(?<!\r)(?=\n))"
+
+
+def spelled(p):
+    """`p` as CPython has to read it: every `$` outside (?m) is the end of
+    input, and `(?R)` is spelled out in `^`, `$` and `.`."""
+    out, i, scopes = [], 0, [set()]
     while i < len(p):
         step = 1
         text = p[i]
+        put = None
         if text == "\\":
             step = 2
         elif text == "[":
             step = p.index("]", i + 2) + 1 - i
         elif text == "(":
-            if re.match(r"\(\?[imu]\)", p[i:]):
-                step = 4
+            m = re.match(r"\(\?([a-zA-Z]*)(?:-([a-zA-Z]+))?([:)])", p[i:])
+            if m:
+                step = m.end()
+                now = (scopes[-1] | set(m[1])) - set(m[2] or "")
+                if m[3] == ")":
+                    scopes[-1] = now
+                else:
+                    scopes.append(now)
+                on = m[1].replace("R", "")
+                put = "(?%s%s" % (on, m[3]) if on or m[3] == ":" else ""
             else:
-                multi.append(p.startswith("(?m:", i) or multi[-1])
+                scopes.append(scopes[-1])
         elif text == ")":
-            multi.pop()
-        out.append(p[i:i + step])
-        if text == "$" and not multi[-1]:
-            out[-1] = r"(?![\s\S])"
+            scopes.pop()
+        elif text == "$":
+            if "m" not in scopes[-1]:
+                put = r"(?![\s\S])"
+            elif "R" in scopes[-1]:
+                put = CRLF_END
+        elif text == "^" and {"m", "R"} <= scopes[-1]:
+            put = CRLF_START
+        elif text == "." and "R" in scopes[-1] and "s" not in scopes[-1]:
+            put = r"[^\r\n]"
+        out.append(p[i:i + step] if put is None else put)
         i += step
     return "".join(out)
 
@@ -128,6 +153,9 @@ class Grammar:
                          "[a\\n]", "\\s"])
         if self.kind == "anch" and r < 0.74:
             return pick(["^", "$", "(?m:^)", "(?m:$)", "\\A"])
+        if self.kind == "crlf" and r < 0.78:
+            return pick(["^", "$", "^", "$", "(?-R:^)", "(?-m:$)", "\\r",
+                         "\\r\\n", "\\A", "."])
         if depth > 2 or r >= 0.9:
             return pick("abc")
         if r < 0.82:
@@ -137,7 +165,7 @@ class Grammar:
     def item(self, depth):
         a = self.atom(depth)
         zero_width = a in ("^", "$", "\\A") or a.startswith(
-            ("(?m:", "(?=", "(?!", "(?<"))
+            ("(?m:", "(?-", "(?=", "(?!", "(?<"))
         if zero_width or self.rng.random() < 0.68:
             return a
         return a + self.rng.choice(
@@ -152,7 +180,8 @@ class Grammar:
         return "|".join(self.concat(depth) for _ in range(n))
 
 
-MARKS = {"ref": r"\\\d|\?P=", "look": r"\(\?<?[=!]", "anch": r"[\^$]|\\A"}
+MARKS = {"ref": r"\\\d|\?P=", "look": r"\(\?<?[=!]", "anch": r"[\^$]|\\A",
+         "crlf": r"[\^$]"}
 
 
 def grammar_pattern(rng, kind):
@@ -163,10 +192,13 @@ def grammar_pattern(rng, kind):
         if kind == "anch" and rng.random() < 0.5:
             p = rng.choice(["^", "(?m)", "(?m)^"]) + (
                 "(?:%s)" % p if "|" in p else p)
+        elif kind == "crlf":
+            p = rng.choice(["(?mR)", "(?mR)", "(?mR)^", "(?R)"]) + (
+                "(?:%s)" % p if "|" in p else p)
         elif rng.random() < 0.1:
             p = "(?i)" + p
         try:
-            re.compile(strict_eol(p).encode())
+            re.compile(spelled(p).encode())
         except re.error:
             continue
         return p
@@ -303,7 +335,7 @@ def matcher(module, pattern, text):
 
 
 def plain(pattern, kind="filler"):
-    return Member(kind, pattern, matcher(re, strict_eol(pattern), False))
+    return Member(kind, pattern, matcher(re, spelled(pattern), False))
 
 
 def member(rng, kind):
@@ -358,7 +390,7 @@ FILLERS = {
 
 class Case:
     def __init__(self, rng, lane):
-        kinds = KINDS + (["v1"] if regex else [])
+        kinds = KINDS + (["v1"] if regex and "plain" in KINDS else [])
         members = [member(rng, rng.choice(kinds))
                    for _ in range(rng.choice([1, 2, 2, 3]))]
         if rng.random() < 0.06:
@@ -401,6 +433,8 @@ class Case:
             letters += ["é", "é"]
         if "pike" in lane:
             letters.append(" ")
+        if "crlf" in {m.kind for m in self.members}:
+            letters += ["\r", "\r", "\r\n"]
         if rng.random() < 0.3:
             letters += ["A", "B"]
         words = []
@@ -504,6 +538,7 @@ def main() raises:
 
 def mojo_str(s):
     s = s.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+    s = s.replace("\r", "\\r")
     return '"' + s + '"'
 
 
@@ -534,7 +569,10 @@ def main():
     ap.add_argument("--pkg", default=ROOT)
     ap.add_argument("--release", action="store_true")
     ap.add_argument("--core")
+    ap.add_argument("--kinds", help="draw the members from these kinds only")
     args = ap.parse_args()
+    if args.kinds:
+        KINDS[:] = args.kinds.split(",")
     rng = random.Random(args.seed)
     cases = [Case(rng, LANES[n % len(LANES)]) for n in range(args.nsets)]
 

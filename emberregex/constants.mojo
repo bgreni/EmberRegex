@@ -85,6 +85,33 @@ def is_word_byte(ch: Byte) -> Bool:
 
 
 @always_inline
+def is_crlf_line_start(input: Span[Byte, _], input_len: Int, pos: Int) -> Bool:
+    """`AnchorKind.bol_crlf` at `pos`: the start of the input, or behind a
+    line end that is over: a `\\n`, or a `\\r` no `\\n` follows."""
+    if pos == 0:
+        return True
+    var left = input.unsafe_get(pos - 1)
+    return left == CHAR_NEWLINE or (
+        left == CHAR_CR
+        and (pos == input_len or input.unsafe_get(pos) != CHAR_NEWLINE)
+    )
+
+
+@always_inline
+def is_crlf_line_end(input: Span[Byte, _], input_len: Int, pos: Int) -> Bool:
+    """`AnchorKind.eol_crlf` at `pos`: the end of the input, or in front of
+    a line end: a `\\r`, or a `\\n` that is not the second half of a
+    `\\r\\n`."""
+    if pos == input_len:
+        return True
+    var right = input.unsafe_get(pos)
+    return right == CHAR_CR or (
+        right == CHAR_NEWLINE
+        and (pos == 0 or input.unsafe_get(pos - 1) != CHAR_CR)
+    )
+
+
+@always_inline
 def ascii_to_lower[dt: DType, //](ch: Scalar[dt]) -> Scalar[dt]:
     """ASCII `A-Z` to `a-z`; every other value (bytes or codepoints) is
     returned unchanged."""

@@ -388,8 +388,10 @@ def _flat_closure(
                                     top += 1
                             case .drop:
                                 pass
-                    case .none:
-                        pass  # not an anchor kind: contributes nothing
+                    case .bol_crlf | .eol_crlf | .none:
+                        # Not an anchor kind, or one that `can_use_dfa`
+                        # keeps off the tables: contributes nothing.
+                        pass
             case _:
                 # CHAR, CHARSET, ANY, MATCH, and non-DFA kinds
                 _bs_set(bits, s)
@@ -457,7 +459,7 @@ def _closure_pool(
                     ):
                         # EOL kinds and word anchors: pending self members.
                         _bs_set(clo[s], s)
-                    case .none:
+                    case .bol_crlf | .eol_crlf | .none:
                         # An ANCHOR state without a kind contributes NOTHING,
                         # exactly as `_flat_closure`'s `.none` arm does. The
                         # NFA builder never emits one, so this is unreachable

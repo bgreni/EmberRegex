@@ -511,6 +511,7 @@ struct Parser[origin: Origin](Movable):
             or ch == CHAR_A_LOWER
             or ch == CHAR_U_UPPER
             or ch == CHAR_V_UPPER
+            or ch == CHAR_R_UPPER
         )
 
     def _at_quote_mark(self) -> Bool:
@@ -730,11 +731,14 @@ struct Parser[origin: Origin](Movable):
             return self.ast.add_node(ASTNode.literal(UInt32(ch)))
 
     def _consume_verbs(mut self) raises:
-        """Consume the leading `(*UTF8)` and `(*UCP)` verbs.
+        """Consume the leading `(*UTF8)`, `(*UCP)`, `(*ANYCRLF)` and
+        `(*LF)` verbs.
 
         PCRE and Hyperscan spell UTF-8 mode this way; `(?u)` is the same
         switch in this library's inline-flag syntax. `(*UCP)` has no
         inline letter (as in PCRE): it sets `RegexFlags.UCP`.
+        `(*ANYCRLF)` is `(?R)`; `(*LF)` is the default, and undoes an
+        `(*ANYCRLF)` before it (PCRE takes the last one).
         """
         while (
             self.pos + 2 < len(self.pattern)
@@ -762,12 +766,29 @@ struct Parser[origin: Origin](Movable):
                     self.inline_flags.value | RegexFlags.UCP
                 )
                 self.pos = close + 1
+            elif name == "ANYCRLF" or name == "LF":
+                self.inline_flags = RegexFlags(
+                    (self.inline_flags.value & ~RegexFlags.CRLF)
+                    | (RegexFlags.CRLF if name == "ANYCRLF" else 0)
+                )
+                self.pos = close + 1
+            elif (
+                name == "CR" or name == "CRLF" or name == "ANY" or name == "NUL"
+            ):
+                raise _unsupported(
+                    "(*" + name + ")",
+                    (
+                        "a PCRE newline convention; (*ANYCRLF) ends lines at"
+                        " \\r\\n, \\r and \\n, and (*LF), the default, at \\n"
+                    ),
+                    self.pos,
+                )
             else:
                 raise _unsupported(
                     "(*" + name + ")",
                     (
-                        "a PCRE verb; only a leading (*UTF8), (*UTF) or (*UCP)"
-                        " is read"
+                        "a PCRE verb; only a leading (*UTF8), (*UTF), (*UCP),"
+                        " (*ANYCRLF) or (*LF) is read"
                     ),
                     self.pos,
                 )
@@ -792,7 +813,13 @@ struct Parser[origin: Origin](Movable):
                 var verb = StringSpan(
                     unsafe_from_utf8=self.pattern[self.pos + 1 : close]
                 )
-                if verb == "UTF8" or verb == "UTF" or verb == "UCP":
+                if (
+                    verb == "UTF8"
+                    or verb == "UTF"
+                    or verb == "UCP"
+                    or verb == "ANYCRLF"
+                    or verb == "LF"
+                ):
                     raise _regex_error(
                         "(*"
                         + String(verb)
@@ -832,9 +859,17 @@ struct Parser[origin: Origin](Movable):
                 raise _unsupported(
                     "(?|...)", "branch reset group", self.pos - 2
                 )
+            if modifier == CHAR_R_UPPER and was_content_seen:
+                # At the head `(?R)` is a flag group (Rust's CRLF mode);
+                # there it cannot be meant as recursion, which would not
+                # end. `(?R:...)` and `(?Ri:...)` are flags anywhere.
+                if (
+                    self.pos + 1 < len(self.pattern)
+                    and self.pattern.unsafe_get(self.pos + 1) == CHAR_RPAREN
+                ):
+                    raise self._call_error()
             if (
-                modifier == CHAR_R_UPPER
-                or modifier == CHAR_AMPERSAND
+                modifier == CHAR_AMPERSAND
                 or Self._is_digit(modifier)
                 or (
                     (modifier == CHAR_PLUS or modifier == CHAR_MINUS)
@@ -1089,14 +1124,14 @@ struct Parser[origin: Origin](Movable):
         var text = String(unsafe_from_utf8=self.pattern[self.pos - 2 : close])
         if close < len(self.pattern):
             text += ")"
-        return _unsupported(
-            text,
-            (
-                "recursion" if self.pattern.unsafe_get(self.pos)
-                == CHAR_R_UPPER else "subroutine call"
-            ),
-            self.pos - 2,
-        )
+        if self.pattern.unsafe_get(self.pos) == CHAR_R_UPPER:
+            return _regex_error(
+                text
+                + " (recursion) is not supported; for CRLF mode put (?R) at"
+                " the start of the pattern or use (?R:...)",
+                self.pos - 2,
+            )
+        return _unsupported(text, "subroutine call", self.pos - 2)
 
     def _parse_one_flag(mut self) -> Int:
         """Consume one flag and return its bitmask, 0 if not a flag, or -1
@@ -1118,6 +1153,9 @@ struct Parser[origin: Origin](Movable):
         elif ch == CHAR_U_LOWER:
             self.pos += 1
             return RegexFlags.UNICODE
+        elif ch == CHAR_R_UPPER:
+            self.pos += 1
+            return RegexFlags.CRLF
         elif ch == CHAR_V_UPPER and self.pos + 1 < len(self.pattern):
             # V0 / V1: the `regex` module's class-syntax version.
             var digit = self.pattern.unsafe_get(self.pos + 1)
@@ -1129,7 +1167,7 @@ struct Parser[origin: Origin](Movable):
     def _parse_inline_flags(
         mut self,
     ) raises -> Tuple[RegexFlags, RegexFlags]:
-        """Parse inline flag chars (i, m, s, x, u, a, U) with optional
+        """Parse inline flag chars (i, m, s, x, u, R, a, U) with optional
         removal via '-'.
 
         Returns (add_flags, remove_flags) for the flags that have a bit.
@@ -1414,9 +1452,10 @@ struct Parser[origin: Origin](Movable):
             )
 
         # \N: any character but a newline, whatever (?s) says (PCRE,
-        # Perl) — the class [^\n]. `\N{3}` is that three times; any other
-        # `\N{...}` would be a character by name (Python, Perl) or by
-        # U+ number (PCRE), which this parser does not have.
+        # Perl) — the class [^\n], or [^\r\n] in CRLF mode. `\N{3}` is
+        # that three times; any other `\N{...}` would be a character by
+        # name (Python, Perl) or by U+ number (PCRE), which this parser
+        # does not have.
         if ch == CHAR_N_UPPER:
             if not self._at_end() and self._peek() == CHAR_LBRACE:
                 var brace = self.pos
@@ -1433,6 +1472,8 @@ struct Parser[origin: Origin](Movable):
                     )
             var ncs = CharSet()
             ncs.add_range(UInt32(CHAR_NEWLINE), UInt32(CHAR_NEWLINE))
+            if self.inline_flags.crlf():
+                ncs.add_range(UInt32(CHAR_CR), UInt32(CHAR_CR))
             ncs.negate()
             var nidx = self.ast.add_charset(ncs^)
             return self.ast.add_node(ASTNode.char_class(nidx))

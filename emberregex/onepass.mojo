@@ -331,6 +331,10 @@ def build_onepass(nfa: NFA, enabled: Bool) -> OnePass:
                         pass
                     case .word_boundary | .not_word_boundary:
                         pass
+                    case .bol_crlf | .eol_crlf:
+                        # Decided by a byte on either side; a state's
+                        # context is the one on the left.
+                        return result^
             case .char | .charset | .any | .split | .save | .match:
                 pass
     var has_wb = _nfa_has_word_anchor(nfa)
@@ -495,7 +499,7 @@ def build_onepass(nfa: NFA, enabled: Bool) -> OnePass:
                                 need2 |= Int(OP_NEED_NONWORD)
                             elif not if_word and not if_nonword:
                                 live = False
-                        case .none:
+                        case .bol_crlf | .eol_crlf | .none:
                             live = False
                     # Contradictory conditions are dead paths.
                     if (
