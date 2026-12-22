@@ -77,6 +77,24 @@ mojo -I /path/to/emberregex your_file.mojo
 
 `Regex[pattern, flags]` takes the pattern as a compile-time string literal and optional [`RegexFlags`](#flags). All parsing and NFA construction happen during compilation.
 
+### Input: `String` or bytes
+
+Every verb takes its input as a `String` or as a `Span[Byte]`, so a slice
+of a file or a network buffer is searched where it lies, without a copy.
+A `List[Byte]` converts to a span by itself. All offsets are byte offsets
+into the span:
+
+```mojo
+var re = Regex["\\d+"]()
+var buf: List[Byte] = [0x61, 0x34, 0x32, 0xFF]     # a42\xff
+print(re.search(buf).span())                       # (1, 3)
+print(re.findall("abc 42 7".as_bytes()[4:]))       # ["42", "7"]
+```
+
+`findall`, `replace` and `split` build `String`s, so what they cut out of
+the input must be valid UTF-8. For arbitrary bytes use `finditer()` or
+`spans()`, which return offsets only.
+
 ### Matching
 
 `match()` tests whether the **entire** input matches the pattern:

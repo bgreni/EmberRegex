@@ -496,7 +496,7 @@ def test_miss_is_dfa_fast() raises:
         var t0 = perf_counter_ns()
         var a = re.search(input)
         var t1 = perf_counter_ns()
-        var b = re._search_impl(input)
+        var b = re._search_impl(input.as_bytes(), 0)
         var t2 = perf_counter_ns()
         assert_false(a.matched or b.matched)
         t_span = min(t_span, t1 - t0)

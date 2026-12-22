@@ -219,6 +219,14 @@ struct LazyDFA(Copyable, Movable):
     def full_match(
         mut self, nfa: NFA, input: String
     ) raises EngineGaveUp -> Bool:
+        """`full_match` over `input`'s bytes."""
+        return self.full_match(nfa, input.as_bytes())
+
+    def full_match[
+        origin: Origin, //
+    ](
+        mut self, nfa: NFA, input: Span[Byte, origin]
+    ) raises EngineGaveUp -> Bool:
         """Full match using lazy DFA. Returns True if entire input matches.
 
         Raises `EngineGaveUp.dfa_state_cap` when the state cache is thrashing; callers
@@ -227,7 +235,7 @@ struct LazyDFA(Copyable, Movable):
         self._ensure_init(nfa)
         var current = self._init_start  # full_match starts at pos 0
         var ptr = Pointer(input.unsafe_ptr())
-        var length = input.byte_length()
+        var length = len(input)
         self._begin_run(0)
 
         for i in range(length):

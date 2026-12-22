@@ -39,6 +39,14 @@ def test_backref_lookaround_example() raises:
     assert_true(r[2] == SetMatch(1, 9), "foo before bar")
 
 
+def test_byte_input_example() raises:
+    # README "Input: `String` or bytes".
+    var re = Regex["\\d+"]()
+    var buf: List[Byte] = [0x61, 0x34, 0x32, 0xFF]
+    assert_equal(re.search(buf).span(), (1, 3))
+    assert_equal(re.findall("abc 42 7".as_bytes()[4:]), ["42", "7"])
+
+
 def test_named_groups_example() raises:
     # README "Named Groups": groups read by name through the Regex.
     var re = Regex["(?P<proto>https?)://(?P<host>[^/]+)"]()

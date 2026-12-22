@@ -2183,22 +2183,24 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     # MatchStrategy's docstring.
 
     @always_inline
-    def _dfa_full_match(mut self, input: String) raises EngineGaveUp -> Bool:
+    def _dfa_full_match[
+        origin: Origin, //
+    ](mut self, input: Span[Byte, origin]) raises EngineGaveUp -> Bool:
         comptime if Self._strategy.use_teddy:
-            return teddy_full_match[alt=Self._lit_alt_rt](input.as_bytes())
+            return teddy_full_match[alt=Self._lit_alt_rt](input)
         elif Self._strategy.use_sheng:
             return sheng_full_match[
                 d=Self._edfa,
                 cap=Self._SHENG_CAP,
                 masks=Self._SHENG_MASKS,
                 flags=Self._EDFA_FLAGS,
-            ](input.as_bytes())
+            ](input)
         elif Self._strategy.use_eager_dfa:
             return edfa_full_match[
                 d=Self._edfa,
                 table=Self._EDFA_TABLE,
                 flags=Self._EDFA_FLAGS,
-            ](input.as_bytes())
+            ](input)
         else:
             ref dfa_nfa = rebind[NFA](self._dfa_nfa)
             ref dfa = rebind[LazyDFA](self._dfa)
@@ -3259,6 +3261,18 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         and usually fails within a few bytes, so an O(n) scan of the whole
         input for a required byte only adds work.
         """
+        return self._match_in(input.as_bytes())
+
+    def match[
+        origin: Origin, //
+    ](mut self, input: Span[Byte, origin]) -> MatchResult[Self._num_slots]:
+        """`match` over a byte span."""
+        return self._match_in(input)
+
+    @always_inline
+    def _match_in[
+        origin: Origin, //
+    ](mut self, input: Span[Byte, origin]) -> MatchResult[Self._num_slots]:
         # Suffix fast-fail: match() must consume the entire input, so when
         # the pattern has a guaranteed literal suffix the input must end
         # with it — an O(suffix) check that short-circuits misses that
@@ -3266,21 +3280,17 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         # with no `x`).
         comptime suffix_n = len(Self._match_suffix)
         comptime if suffix_n > 0:
-            var suffix_bytes = input.as_bytes()
-            var suffix_input_len = len(suffix_bytes)
+            var suffix_input_len = len(input)
             if suffix_input_len < suffix_n:
                 return MatchResult[Self._num_slots].no_match()
             comptime for i in range(suffix_n):
                 comptime sb = Self._match_suffix[i]
-                if (
-                    suffix_bytes.unsafe_get(suffix_input_len - suffix_n + i)
-                    != sb
-                ):
+                if input.unsafe_get(suffix_input_len - suffix_n + i) != sb:
                     return MatchResult[Self._num_slots].no_match()
         comptime if Self._strategy.use_sandwich_match:
             comptime prefix_len = Self._strategy.prefix_len
             comptime suffix_len = Self._strategy.sandwich_suffix_len
-            var input_len = input.byte_length()
+            var input_len = len(input)
             if input_len < prefix_len + suffix_len:
                 return MatchResult[Self._num_slots].no_match()
             var ptr = Pointer(input.unsafe_ptr())
@@ -3295,7 +3305,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             return Self._span_result(0, input_len)
         elif Self._strategy.use_simd_literal:
             var lit = self._simd_lit
-            if input.byte_length() == Self._strategy.prefix_len:
+            if len(input) == Self._strategy.prefix_len:
                 var chunk = Pointer(input.unsafe_ptr()).unsafe_load[
                     width=Self._strategy.prefix_len
                 ]()
@@ -3305,7 +3315,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         elif Self._strategy.use_dfa:
             try:
                 if self._dfa_full_match(input):
-                    return Self._span_result(0, input.byte_length())
+                    return Self._span_result(0, len(input))
                 return MatchResult[Self._num_slots].no_match()
             except EngineGaveUp:
                 # Only the lazy DFA can raise here (`dfa_state_cap`): for
@@ -3328,9 +3338,8 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             # One-pass capture pattern: one forward table walk writes the
             # slots; a dead walk is a definitive no-match (no budget, no
             # fallback engine).
-            var bytes = input.as_bytes()
             var slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
-            var end = self._onepass_walk(bytes, 0, len(bytes), slots)
+            var end = self._onepass_walk(input, 0, len(input), slots)
             if end >= 0:
                 return MatchResult[Self._num_slots](
                     matched=True, start=0, end=end, slots=slots^
@@ -3346,8 +3355,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             # elaborated only for patterns that actually reach the
             # backtracker (lookaround, backrefs, general shapes).
             comptime if Self._match_dfa_precheck:
-                if input.byte_length() >= MATCH_PRECHECK_MIN:
-                    var ib = input.as_bytes()
+                if len(input) >= MATCH_PRECHECK_MIN:
                     comptime if Self._rdfa.valid:
                         # Both ends: a short forward probe (a dead walk is
                         # final whatever follows), then the reverse DFA
@@ -3359,7 +3367,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                             d=Self._edfa,
                             table=Self._EDFA_TABLE,
                             flags=Self._EDFA_FLAGS,
-                        ](ib[:MATCH_PRECHECK_HEAD], 0)
+                        ](input[:MATCH_PRECHECK_HEAD], 0)
                         if head[1] < MATCH_PRECHECK_HEAD:
                             return MatchResult[Self._num_slots].no_match()
                         if (
@@ -3367,7 +3375,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                                 d=Self._rdfa,
                                 table=Self._RDFA_TABLE,
                                 flags=Self._RDFA_FLAGS,
-                            ](ib, len(ib), 0)
+                            ](input, len(input), 0)
                             != 0
                         ):
                             return MatchResult[Self._num_slots].no_match()
@@ -3376,7 +3384,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                             d=Self._edfa,
                             table=Self._EDFA_TABLE,
                             flags=Self._EDFA_FLAGS,
-                        ](ib):
+                        ](input):
                             return MatchResult[Self._num_slots].no_match()
             try:
                 var sbt_memo = List[UInt64]()
@@ -3384,9 +3392,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 # anchored_end: MATCH only accepts at end of input, so
                 # alternatives that prefer a shorter match (e.g. `(a|ab)`
                 # on "ab") can't mask a valid full match.
-                var end = self._bt[anchored_end=True](
-                    input.as_bytes(), 0, slots, sbt_memo
-                )
+                var end = self._bt[anchored_end=True](input, 0, slots, sbt_memo)
                 # One result either way: a failed walk returns -1 and
                 # leaves every slot at -1, which IS `no_match()`. Choosing
                 # between `slots` and a constant array here made the
@@ -3420,13 +3426,28 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         pos)`: the rest of the input is still context — lookbehind and
         `\\b` see the bytes before `pos` — while `^` without (?m) still
         only matches at the real start)."""
-        var start_pos = min(max(pos, 0), input.byte_length())
-        if self._required_byte_absent(input):
+        return self._search_in(input.as_bytes(), pos)
+
+    def search[
+        origin: Origin, //
+    ](mut self, input: Span[Byte, origin], pos: Int = 0) -> MatchResult[
+        Self._num_slots
+    ]:
+        """`search` over a byte span."""
+        return self._search_in(input, pos)
+
+    @always_inline
+    def _search_in[
+        origin: Origin, //
+    ](mut self, input: Span[Byte, origin], pos: Int) -> MatchResult[
+        Self._num_slots
+    ]:
+        var start_pos = min(max(pos, 0), len(input))
+        if self._required_byte_absent(input, start_pos):
             return MatchResult[Self._num_slots].no_match()
         comptime if Self._strategy.use_simd_literal:
             var lit = self._simd_lit
-            var input_bytes = input.as_bytes()
-            var at = self._lit_find(input_bytes, lit, start_pos)
+            var at = self._lit_find(input, lit, start_pos)
             if at < 0:
                 return MatchResult[Self._num_slots].no_match()
             return Self._span_result(at, at + Self._strategy.prefix_len)
@@ -3451,7 +3472,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                     off_b=Self._IL_PROBES[1],
                     alt=Self._IL_PROBES[2],
                 ](
-                    input.as_bytes(),
+                    input,
                     start_pos + Self._inner_lit.min_offset,
                 )
                 if lit_hint < 0:
@@ -3464,7 +3485,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             var walk = _LFWalk(Pointer(to=pike))
             var slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
             var rng = self._lf_next_match(
-                input.as_bytes(),
+                input,
                 start_pos,
                 walk,
                 slots,
@@ -3477,8 +3498,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 matched=True, start=rng[0], end=rng[1], slots=slots^
             )
         elif Self._strategy.use_teddy or Self._use_lazy_dfa:
-            var input_bytes = input.as_bytes()
-            var input_len = input.byte_length()
+            var input_len = len(input)
             try:
                 # BOL anchor: matches can only start at position 0, so one
                 # anchored attempt replaces the whole scan (mirrors the
@@ -3486,10 +3506,10 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 comptime if Self._strategy.start_anchor == AnchorKind.bol:
                     if start_pos > 0:
                         return MatchResult[Self._num_slots].no_match()
-                    var match_end = self._dfa_match_at(input_bytes, 0)
+                    var match_end = self._dfa_match_at(input, 0)
                     if match_end >= 0:
                         return Self._span_result(
-                            0, self._lf_end_at(input_bytes, 0, match_end)
+                            0, self._lf_end_at(input, 0, match_end)
                         )
                     return MatchResult[Self._num_slots].no_match()
 
@@ -3498,13 +3518,13 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 elif Self._strategy.start_anchor == AnchorKind.bol_multiline:
                     var pos = start_pos
                     while pos <= input_len:
-                        var match_end = self._dfa_match_at(input_bytes, pos)
+                        var match_end = self._dfa_match_at(input, pos)
                         if match_end >= 0:
                             return Self._span_result(
                                 pos,
-                                self._lf_end_at(input_bytes, pos, match_end),
+                                self._lf_end_at(input, pos, match_end),
                             )
-                        var nl = simd_find_byte(input_bytes, CHAR_NEWLINE, pos)
+                        var nl = simd_find_byte(input, CHAR_NEWLINE, pos)
                         if nl < 0:
                             break
                         pos = nl + 1
@@ -3514,30 +3534,22 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                     var pos = start_pos
                     while pos <= input_len:
                         comptime if Self._use_scan_filter:
-                            pos = self._scan_candidate(
-                                input_bytes, input_len, pos
-                            )
+                            pos = self._scan_candidate(input, input_len, pos)
                             if pos < 0:
                                 return MatchResult[Self._num_slots].no_match()
-                            var match_end = self._dfa_match_at(input_bytes, pos)
+                            var match_end = self._dfa_match_at(input, pos)
                             if match_end >= 0:
                                 return Self._span_result(
                                     pos,
-                                    self._lf_end_at(
-                                        input_bytes, pos, match_end
-                                    ),
+                                    self._lf_end_at(input, pos, match_end),
                                 )
-                            pos = _scan_bump[Self._is_unicode](input_bytes, pos)
+                            pos = _scan_bump[Self._is_unicode](input, pos)
                         else:
-                            var range = self._dfa_search_forward(
-                                input_bytes, pos
-                            )
+                            var range = self._dfa_search_forward(input, pos)
                             if range[0] >= 0:
                                 return Self._span_result(
                                     range[0],
-                                    self._lf_end_at(
-                                        input_bytes, range[0], range[1]
-                                    ),
+                                    self._lf_end_at(input, range[0], range[1]),
                                 )
                             return MatchResult[Self._num_slots].no_match()
                     return MatchResult[Self._num_slots].no_match()
@@ -3563,11 +3575,12 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 else:
                     return self._pike_search(input, start_pos)
 
-    def _search_impl(
-        mut self, input: String, start_pos: Int = 0
+    def _search_impl[
+        origin: Origin, //
+    ](
+        mut self, input: Span[Byte, origin], start_pos: Int
     ) raises EngineGaveUp -> MatchResult[Self._num_slots]:
-        var input_bytes = input.as_bytes()
-        var input_len = input.byte_length()
+        var input_len = len(input)
 
         # BOL anchor: only try position 0
         comptime if Self._strategy.start_anchor == AnchorKind.bol:
@@ -3577,7 +3590,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             # other two branches own theirs.
             var sbt_memo = List[UInt64]()
             var slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
-            var end = self._bt(input_bytes, 0, slots, sbt_memo)
+            var end = self._bt(input, 0, slots, sbt_memo)
             if end >= 0:
                 return MatchResult[Self._num_slots](
                     matched=True,
@@ -3589,11 +3602,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
 
         else:
             comptime if Self._strategy.start_anchor == AnchorKind.bol_multiline:
-                return self._search_bol_multiline(
-                    input_bytes, input_len, start_pos
-                )
+                return self._search_bol_multiline(input, input_len, start_pos)
             else:
-                return self._search_general(input_bytes, input_len, start_pos)
+                return self._search_general(input, input_len, start_pos)
 
     def _search_general[
         origin: Origin, //
@@ -3689,15 +3700,30 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
 
         No per-match String allocation: slice lazily via span() /
         group_str(). findall() is a wrapper over this."""
-        if self._required_byte_absent(input):
+        return self._finditer_in(input.as_bytes())
+
+    def finditer[
+        origin: Origin, //
+    ](mut self, input: Span[Byte, origin]) -> List[
+        MatchResult[Self._num_slots]
+    ]:
+        """`finditer` over a byte span."""
+        return self._finditer_in(input)
+
+    @always_inline
+    def _finditer_in[
+        origin: Origin, //
+    ](mut self, input: Span[Byte, origin]) -> List[
+        MatchResult[Self._num_slots]
+    ]:
+        if self._required_byte_absent(input, 0):
             return List[MatchResult[Self._num_slots]]()
         comptime if Self._strategy.use_simd_literal:
             var lit = self._simd_lit
             var results = List[MatchResult[Self._num_slots]]()
-            var input_bytes = input.as_bytes()
             var pos = 0
             while True:
-                pos = self._lit_find(input_bytes, lit, pos)
+                pos = self._lit_find(input, lit, pos)
                 if pos < 0:
                     break
                 results.append(
@@ -3707,15 +3733,14 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             return results^
         elif Self._use_lf_lane:
             var results = List[MatchResult[Self._num_slots]]()
-            var input_bytes = input.as_bytes()
-            var input_len = input.byte_length()
+            var input_len = len(input)
             var pos = 0
             var pike = _SpanPike[Self._num_slots, Self._span_lane]()
             var walk = _LFWalk(Pointer(to=pike))
             while pos <= input_len:
                 var slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
                 var rng = self._lf_next_match(
-                    input_bytes, pos, walk, slots, fill=True
+                    input, pos, walk, slots, fill=True
                 )
                 if rng[0] < 0:
                     break
@@ -3729,48 +3754,42 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 if rng[1] > rng[0]:
                     pos = rng[1]
                 else:
-                    pos = _scan_bump[Self._is_unicode](input_bytes, rng[0])
+                    pos = _scan_bump[Self._is_unicode](input, rng[0])
             return results^
         elif Self._strategy.use_teddy or Self._use_lazy_dfa:
             var results = List[MatchResult[Self._num_slots]]()
-            var input_bytes = input.as_bytes()
-            var input_len = input.byte_length()
+            var input_len = len(input)
             var pos = 0
 
             try:
                 # BOL: only position 0
                 comptime if Self._strategy.start_anchor == AnchorKind.bol:
-                    var match_end = self._dfa_match_at(input_bytes, 0)
+                    var match_end = self._dfa_match_at(input, 0)
                     if match_end >= 0:
-                        var end = self._lf_end_at(input_bytes, 0, match_end)
+                        var end = self._lf_end_at(input, 0, match_end)
                         results.append(Self._span_result(0, end))
                     return results^
 
                 # BOL_MULTILINE: skip to BOL positions via SIMD newline scan
                 elif Self._strategy.start_anchor == AnchorKind.bol_multiline:
                     while pos <= input_len:
-                        var match_end = self._dfa_match_at(input_bytes, pos)
+                        var match_end = self._dfa_match_at(input, pos)
                         if match_end >= 0:
-                            match_end = self._lf_end_at(
-                                input_bytes, pos, match_end
-                            )
+                            match_end = self._lf_end_at(input, pos, match_end)
                             results.append(Self._span_result(pos, match_end))
                             if match_end > pos:
                                 pos = match_end
                             else:
-                                pos = _scan_bump[Self._is_unicode](
-                                    input_bytes, pos
-                                )
+                                pos = _scan_bump[Self._is_unicode](input, pos)
                             # If the match ended right after a newline, pos
                             # is already a BOL — don't skip past it.
                             if (
                                 pos <= input_len
-                                and input_bytes.unsafe_get(pos - 1)
-                                == CHAR_NEWLINE
+                                and input.unsafe_get(pos - 1) == CHAR_NEWLINE
                             ):
                                 continue
                         # Skip to next BOL position
-                        var nl = simd_find_byte(input_bytes, CHAR_NEWLINE, pos)
+                        var nl = simd_find_byte(input, CHAR_NEWLINE, pos)
                         if nl < 0:
                             break
                         pos = nl + 1
@@ -3783,15 +3802,13 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 else:
                     while pos <= input_len:
                         comptime if Self._use_scan_filter:
-                            pos = self._scan_candidate(
-                                input_bytes, input_len, pos
-                            )
+                            pos = self._scan_candidate(input, input_len, pos)
                             if pos < 0:
                                 break
-                            var match_end = self._dfa_match_at(input_bytes, pos)
+                            var match_end = self._dfa_match_at(input, pos)
                             if match_end >= 0:
                                 match_end = self._lf_end_at(
-                                    input_bytes, pos, match_end
+                                    input, pos, match_end
                                 )
                                 results.append(
                                     Self._span_result(pos, match_end)
@@ -3800,27 +3817,21 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                                     pos = match_end
                                 else:
                                     pos = _scan_bump[Self._is_unicode](
-                                        input_bytes, pos
+                                        input, pos
                                     )
                                 continue
-                            pos = _scan_bump[Self._is_unicode](input_bytes, pos)
+                            pos = _scan_bump[Self._is_unicode](input, pos)
                         else:
-                            var range = self._dfa_search_forward(
-                                input_bytes, pos
-                            )
+                            var range = self._dfa_search_forward(input, pos)
                             if range[0] < 0:
                                 break
                             var start = range[0]
-                            var end = self._lf_end_at(
-                                input_bytes, start, range[1]
-                            )
+                            var end = self._lf_end_at(input, start, range[1])
                             results.append(Self._span_result(start, end))
                             if end > start:
                                 pos = end
                             else:
-                                pos = _scan_bump[Self._is_unicode](
-                                    input_bytes, start
-                                )
+                                pos = _scan_bump[Self._is_unicode](input, start)
                     return results^
             except EngineGaveUp:
                 # See match(): only the lazy DFA can raise here.
@@ -3848,19 +3859,30 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         lane the slots are never computed (the span confirm is the whole
         cost of a capture pattern's match there); elsewhere the engine
         produces them anyway and they are dropped."""
+        return self._spans_in(input.as_bytes())
+
+    def spans[
+        origin: Origin, //
+    ](mut self, input: Span[Byte, origin]) -> List[Tuple[Int, Int]]:
+        """`spans` over a byte span."""
+        return self._spans_in(input)
+
+    @always_inline
+    def _spans_in[
+        origin: Origin, //
+    ](mut self, input: Span[Byte, origin]) -> List[Tuple[Int, Int]]:
         var out = List[Tuple[Int, Int]]()
         comptime if Self._use_lf_lane:
-            if self._required_byte_absent(input):
+            if self._required_byte_absent(input, 0):
                 return out^
-            var input_bytes = input.as_bytes()
-            var input_len = input.byte_length()
+            var input_len = len(input)
             var pos = 0
             var pike = _SpanPike[Self._num_slots, Self._span_lane]()
             var walk = _LFWalk(Pointer(to=pike))
             while pos <= input_len:
                 var slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
                 var rng = self._lf_next_match(
-                    input_bytes, pos, walk, slots, fill=False
+                    input, pos, walk, slots, fill=False
                 )
                 if rng[0] < 0:
                     break
@@ -3868,7 +3890,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 if rng[1] > rng[0]:
                     pos = rng[1]
                 else:
-                    pos = _scan_bump[Self._is_unicode](input_bytes, rng[0])
+                    pos = _scan_bump[Self._is_unicode](input, rng[0])
             return out^
         else:
             for m in self.finditer(input):
@@ -3887,89 +3909,89 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         wrapper over it: materializing the intermediate MatchResult list
         measured 1.3-1.9x on findall-heavy rows. Keep the iteration
         structure of the two in sync."""
-        if self._required_byte_absent(input):
+        return self._findall_in(input.as_bytes())
+
+    def findall[
+        origin: Origin, //
+    ](mut self, input: Span[Byte, origin]) -> List[String]:
+        """`findall` over a byte span."""
+        return self._findall_in(input)
+
+    @always_inline
+    def _findall_in[
+        origin: Origin, //
+    ](mut self, input: Span[Byte, origin]) -> List[String]:
+        if self._required_byte_absent(input, 0):
             return List[String]()
         comptime if Self._strategy.use_simd_literal:
             var lit = self._simd_lit
             var results = List[String]()
-            var input_bytes = input.as_bytes()
             var pos = 0
             while True:
-                pos = self._lit_find(input_bytes, lit, pos)
+                pos = self._lit_find(input, lit, pos)
                 if pos < 0:
                     break
                 results.append(
-                    string_of(
-                        input_bytes[pos : pos + Self._strategy.prefix_len]
-                    )
+                    string_of(input[pos : pos + Self._strategy.prefix_len])
                 )
                 pos += Self._strategy.prefix_len
             return results^
         elif Self._use_lf_lane:
             var results = List[String]()
-            var input_bytes = input.as_bytes()
-            var input_len = input.byte_length()
+            var input_len = len(input)
             var pos = 0
             var pike = _SpanPike[Self._num_slots, Self._span_lane]()
             var walk = _LFWalk(Pointer(to=pike))
             while pos <= input_len:
                 var slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
                 var rng = self._lf_next_match(
-                    input_bytes, pos, walk, slots, fill=True
+                    input, pos, walk, slots, fill=True
                 )
                 if rng[0] < 0:
                     break
                 comptime if Self._use_dfa_span:
                     self._findall_append(results, input, rng[0], rng[1], slots)
                 else:
-                    results.append(string_of(input_bytes[rng[0] : rng[1]]))
+                    results.append(string_of(input[rng[0] : rng[1]]))
                 if rng[1] > rng[0]:
                     pos = rng[1]
                 else:
-                    pos = _scan_bump[Self._is_unicode](input_bytes, rng[0])
+                    pos = _scan_bump[Self._is_unicode](input, rng[0])
             return results^
         elif Self._strategy.use_teddy or Self._use_lazy_dfa:
             var results = List[String]()
-            var input_bytes = input.as_bytes()
-            var input_len = input.byte_length()
+            var input_len = len(input)
             var pos = 0
 
             try:
                 # BOL: only position 0
                 comptime if Self._strategy.start_anchor == AnchorKind.bol:
-                    var match_end = self._dfa_match_at(input_bytes, 0)
+                    var match_end = self._dfa_match_at(input, 0)
                     if match_end >= 0:
-                        var end = self._lf_end_at(input_bytes, 0, match_end)
-                        results.append(string_of(input_bytes[0:end]))
+                        var end = self._lf_end_at(input, 0, match_end)
+                        results.append(string_of(input[0:end]))
                     return results^
 
                 # BOL_MULTILINE: skip to BOL positions via SIMD newline scan
                 elif Self._strategy.start_anchor == AnchorKind.bol_multiline:
                     while pos <= input_len:
-                        var match_end = self._dfa_match_at(input_bytes, pos)
+                        var match_end = self._dfa_match_at(input, pos)
                         if match_end >= 0:
-                            match_end = self._lf_end_at(
-                                input_bytes, pos, match_end
-                            )
-                            results.append(
-                                string_of(input_bytes[pos:match_end])
-                            )
+                            match_end = self._lf_end_at(input, pos, match_end)
+                            results.append(string_of(input[pos:match_end]))
                             if match_end > pos:
                                 pos = match_end
                             else:
-                                pos = _scan_bump[Self._is_unicode](
-                                    input_bytes, pos
-                                )
+                                pos = _scan_bump[Self._is_unicode](input, pos)
                             # If the match ended right after a newline, pos
                             # is already a BOL — don't skip past it.
                             if (
                                 pos <= input_len
-                                and input_bytes.unsafe_get(pos - 1)
-                                == CHAR_NEWLINE
+                                and input.unsafe_get(pos - 1) == CHAR_NEWLINE
                             ):
                                 continue
                         # Skip to next BOL position
-                        var nl = simd_find_byte(input_bytes, CHAR_NEWLINE, pos)
+                        var nl = simd_find_byte(input, CHAR_NEWLINE, pos)
                         if nl < 0:
                             break
                         pos = nl + 1
@@ -3982,44 +4004,34 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 else:
                     while pos <= input_len:
                         comptime if Self._use_scan_filter:
-                            pos = self._scan_candidate(
-                                input_bytes, input_len, pos
-                            )
+                            pos = self._scan_candidate(input, input_len, pos)
                             if pos < 0:
                                 break
-                            var match_end = self._dfa_match_at(input_bytes, pos)
+                            var match_end = self._dfa_match_at(input, pos)
                             if match_end >= 0:
                                 match_end = self._lf_end_at(
-                                    input_bytes, pos, match_end
+                                    input, pos, match_end
                                 )
-                                results.append(
-                                    string_of(input_bytes[pos:match_end])
-                                )
+                                results.append(string_of(input[pos:match_end]))
                                 if match_end > pos:
                                     pos = match_end
                                 else:
                                     pos = _scan_bump[Self._is_unicode](
-                                        input_bytes, pos
+                                        input, pos
                                     )
                                 continue
-                            pos = _scan_bump[Self._is_unicode](input_bytes, pos)
+                            pos = _scan_bump[Self._is_unicode](input, pos)
                         else:
-                            var range = self._dfa_search_forward(
-                                input_bytes, pos
-                            )
+                            var range = self._dfa_search_forward(input, pos)
                             if range[0] < 0:
                                 break
                             var start = range[0]
-                            var end = self._lf_end_at(
-                                input_bytes, start, range[1]
-                            )
-                            results.append(string_of(input_bytes[start:end]))
+                            var end = self._lf_end_at(input, start, range[1])
+                            results.append(string_of(input[start:end]))
                             if end > start:
                                 pos = end
                             else:
-                                pos = _scan_bump[Self._is_unicode](
-                                    input_bytes, start
-                                )
+                                pos = _scan_bump[Self._is_unicode](input, start)
                     return results^
             except EngineGaveUp:
                 # See match(): only the lazy DFA can raise here.
@@ -4041,20 +4053,19 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 else:
                     return self._pike_findall(input)
 
-    def _findall_impl(
-        mut self, input: String
-    ) raises EngineGaveUp -> List[String]:
+    def _findall_impl[
+        origin: Origin, //
+    ](mut self, input: Span[Byte, origin]) raises EngineGaveUp -> List[String]:
         """findall() implementation for the backtracker path."""
         # One (state, pos) memo for this whole walk — see _sbt_run.
         var sbt_memo = List[UInt64]()
         var results = List[String]()
-        var input_bytes = input.as_bytes()
-        var input_len = input.byte_length()
+        var input_len = len(input)
 
         # BOL anchor: only position 0
         comptime if Self._strategy.start_anchor == AnchorKind.bol:
             var slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
-            var end = self._bt(input_bytes, 0, slots, sbt_memo)
+            var end = self._bt(input, 0, slots, sbt_memo)
             if end >= 0:
                 self._findall_append(results, input, 0, end, slots)
             return results^
@@ -4065,22 +4076,22 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 var pos = 0
                 while pos <= input_len:
                     var slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
-                    var end = self._bt(input_bytes, pos, slots, sbt_memo)
+                    var end = self._bt(input, pos, slots, sbt_memo)
                     if end >= 0:
                         self._findall_append(results, input, pos, end, slots)
                         if end > pos:
                             pos = end
                         else:
-                            pos = _scan_bump[Self._is_unicode](input_bytes, pos)
+                            pos = _scan_bump[Self._is_unicode](input, pos)
                         # If the match ended right after a newline, pos is
                         # already a BOL — don't skip past it.
                         if (
                             pos <= input_len
-                            and input_bytes.unsafe_get(pos - 1) == CHAR_NEWLINE
+                            and input.unsafe_get(pos - 1) == CHAR_NEWLINE
                         ):
                             continue
                     # Skip to next BOL position
-                    var nl = simd_find_byte(input_bytes, CHAR_NEWLINE, pos)
+                    var nl = simd_find_byte(input, CHAR_NEWLINE, pos)
                     if nl < 0:
                         break
                     pos = nl + 1
@@ -4089,26 +4100,28 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             else:
                 var pos = 0
                 while pos <= input_len:
-                    pos = self._bt_candidate(input_bytes, input_len, pos)
+                    pos = self._bt_candidate(input, input_len, pos)
                     if pos < 0:
                         break
                     var slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
-                    var end = self._bt(input_bytes, pos, slots, sbt_memo)
+                    var end = self._bt(input, pos, slots, sbt_memo)
                     if end < 0:
-                        pos = self._bt_fail_next(input_bytes, pos)
+                        pos = self._bt_fail_next(input, pos)
                         continue
                     self._findall_append(results, input, pos, end, slots)
                     if end > pos:
                         pos = end
                     else:
-                        pos = _scan_bump[Self._is_unicode](input_bytes, pos)
+                        pos = _scan_bump[Self._is_unicode](input, pos)
                 return results^
 
     @always_inline
-    def _findall_append(
+    def _findall_append[
+        origin: Origin, //
+    ](
         self,
         mut results: List[String],
-        input: String,
+        input: Span[Byte, origin],
         pos: Int,
         end: Int,
         slots: Array[Int, Self._num_slots],
@@ -4117,16 +4130,21 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         without groups; with groups, group 1's text, and "" when group 1
         did not participate in this match (Python: `re.findall("(a)|b",
         "ab")` is `["a", ""]`)."""
-        var input_bytes = input.as_bytes()
         comptime if Self._num_slots >= 2:
             if slots[0] >= 0 and slots[1] >= 0:
-                results.append(string_of(input_bytes[slots[0] : slots[1]]))
+                results.append(string_of(input[slots[0] : slots[1]]))
             else:
                 results.append(String())
         else:
-            results.append(string_of(input_bytes[pos:end]))
+            results.append(string_of(input[pos:end]))
 
     def _pike_findall(self, input: String) -> List[String]:
+        """`_pike_findall` for a String (the tests call it with literals)."""
+        return self._pike_findall(input.as_bytes())
+
+    def _pike_findall[
+        origin: Origin, //
+    ](self, input: Span[Byte, origin]) -> List[String]:
         """PikeVM fallback for findall when backtracker exhausts budget."""
         var nfa = materialize[Self.nfa]()
         var num_states = len(nfa.states)
@@ -4135,12 +4153,11 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         # One input for the whole loop: lookahead tables last it.
         bufs.look.keep = True
         var results = List[String]()
-        var input_bytes = input.as_bytes()
-        var input_len = input.byte_length()
+        var input_len = len(input)
         var pos = 0
         while pos <= input_len:
             var result = vm._execute_with_bufs(
-                input_bytes, pos, bufs, unanchored=True
+                input, pos, bufs, unanchored=True
             )
             if not result.matched:
                 # Unanchored: a miss covers every start >= pos.
@@ -4151,24 +4168,25 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             if result.end > result.start:
                 pos = result.end
             else:
-                pos = _scan_bump[Self._is_unicode](input_bytes, result.end)
+                pos = _scan_bump[Self._is_unicode](input, result.end)
         return results^
 
-    def _finditer_impl(
-        mut self, input: String
-    ) raises EngineGaveUp -> List[MatchResult[Self._num_slots]]:
+    def _finditer_impl[
+        origin: Origin, //
+    ](mut self, input: Span[Byte, origin]) raises EngineGaveUp -> List[
+        MatchResult[Self._num_slots]
+    ]:
         """finditer() implementation for the backtracker path (carries the
         real capture slots per match)."""
         # One (state, pos) memo for this whole walk — see _sbt_run.
         var sbt_memo = List[UInt64]()
         var results = List[MatchResult[Self._num_slots]]()
-        var input_bytes = input.as_bytes()
-        var input_len = input.byte_length()
+        var input_len = len(input)
 
         # BOL anchor: only position 0
         comptime if Self._strategy.start_anchor == AnchorKind.bol:
             var slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
-            var end = self._bt(input_bytes, 0, slots, sbt_memo)
+            var end = self._bt(input, 0, slots, sbt_memo)
             if end >= 0:
                 results.append(
                     MatchResult[Self._num_slots](
@@ -4183,7 +4201,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 var pos = 0
                 while pos <= input_len:
                     var slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
-                    var end = self._bt(input_bytes, pos, slots, sbt_memo)
+                    var end = self._bt(input, pos, slots, sbt_memo)
                     if end >= 0:
                         results.append(
                             MatchResult[Self._num_slots](
@@ -4193,16 +4211,16 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                         if end > pos:
                             pos = end
                         else:
-                            pos = _scan_bump[Self._is_unicode](input_bytes, pos)
+                            pos = _scan_bump[Self._is_unicode](input, pos)
                         # If the match ended right after a newline, pos is
                         # already a BOL — don't skip past it.
                         if (
                             pos <= input_len
-                            and input_bytes.unsafe_get(pos - 1) == CHAR_NEWLINE
+                            and input.unsafe_get(pos - 1) == CHAR_NEWLINE
                         ):
                             continue
                     # Skip to next BOL position
-                    var nl = simd_find_byte(input_bytes, CHAR_NEWLINE, pos)
+                    var nl = simd_find_byte(input, CHAR_NEWLINE, pos)
                     if nl < 0:
                         break
                     pos = nl + 1
@@ -4211,13 +4229,13 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             else:
                 var pos = 0
                 while pos <= input_len:
-                    pos = self._bt_candidate(input_bytes, input_len, pos)
+                    pos = self._bt_candidate(input, input_len, pos)
                     if pos < 0:
                         break
                     var slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
-                    var end = self._bt(input_bytes, pos, slots, sbt_memo)
+                    var end = self._bt(input, pos, slots, sbt_memo)
                     if end < 0:
-                        pos = self._bt_fail_next(input_bytes, pos)
+                        pos = self._bt_fail_next(input, pos)
                         continue
                     results.append(
                         MatchResult[Self._num_slots](
@@ -4227,7 +4245,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                     if end > pos:
                         pos = end
                     else:
-                        pos = _scan_bump[Self._is_unicode](input_bytes, pos)
+                        pos = _scan_bump[Self._is_unicode](input, pos)
                 return results^
 
     def replace(mut self, input: String, replacement: String) -> String:
@@ -4238,26 +4256,38 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         """
         # The same fast-fail the other search verbs open with: a byte
         # every match contains is missing, so there is nothing to replace.
-        if self._required_byte_absent(input):
+        # In the shells, because only this one can hand back the caller's
+        # String without a copy.
+        if self._required_byte_absent(input.as_bytes(), 0):
             return input
+        return self._replace_in(input.as_bytes(), replacement)
 
+    def replace[
+        origin: Origin, //
+    ](mut self, input: Span[Byte, origin], replacement: String) -> String:
+        """`replace` over a byte span."""
+        if self._required_byte_absent(input, 0):
+            return string_of(input)
+        return self._replace_in(input, replacement)
+
+    @always_inline
+    def _replace_in[
+        origin: Origin, //
+    ](mut self, input: Span[Byte, origin], replacement: String) -> String:
         comptime if Self._strategy.use_simd_literal:
             var lit = self._simd_lit
             var output = String()
-            var input_bytes = input.as_bytes()
-            var input_len = len(input_bytes)
+            var input_len = len(input)
             var literal_replacement = (
                 simd_find_byte(replacement.as_bytes(), CHAR_BACKSLASH, 0) < 0
             )
             var prev_end = 0
             while prev_end < input_len:
-                var pos = self._lit_find(input_bytes, lit, prev_end)
+                var pos = self._lit_find(input, lit, prev_end)
                 if pos < 0:
                     break
                 if pos > prev_end:
-                    output += StringSpan(
-                        unsafe_from_utf8=input_bytes[prev_end:pos]
-                    )
+                    output += StringSpan(unsafe_from_utf8=input[prev_end:pos])
                 if literal_replacement:
                     output += replacement
                 else:
@@ -4265,13 +4295,11 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                         pos, pos + Self._strategy.prefix_len
                     )
                     output += self._expand_replacement(
-                        input_bytes, match_result, replacement
+                        input, match_result, replacement
                     )
                 prev_end = pos + Self._strategy.prefix_len
             if prev_end < input_len:
-                output += StringSpan(
-                    unsafe_from_utf8=input_bytes[prev_end:input_len]
-                )
+                output += StringSpan(unsafe_from_utf8=input[prev_end:input_len])
             return output^
         elif Self._use_lf_lane:
             return self._replace_lf(input, replacement)
@@ -4284,7 +4312,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                     return self._pike_replace(input, replacement)
                 else:
                     assert False, "eager DFA walker raised"
-                    return input
+                    return string_of(input)
         else:
             try:
                 return self._replace_impl(input, replacement)
@@ -4293,18 +4321,19 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 # the Pike VM is not elaborated into its binary.
                 comptime if Self._has_backref:
                     assert False, "backref lane raised"
-                    return input
+                    return string_of(input)
                 else:
                     return self._pike_replace(input, replacement)
 
-    def _replace_lf(mut self, input: String, replacement: String) -> String:
+    def _replace_lf[
+        origin: Origin, //
+    ](mut self, input: Span[Byte, origin], replacement: String) -> String:
         """replace() on the leftmost-first lane: the same loop as
         _replace_dfa over _lf_next_match spans, and nothing can raise.
         On the capture lane the slots are filled only when the
         replacement has backreferences to expand."""
         var output = String()
-        var input_bytes = input.as_bytes()
-        var input_len = input.byte_length()
+        var input_len = len(input)
         var literal_replacement = (
             simd_find_byte(replacement.as_bytes(), CHAR_BACKSLASH, 0) < 0
         )
@@ -4315,16 +4344,14 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         while pos <= input_len:
             var slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
             var rng = self._lf_next_match(
-                input_bytes, pos, walk, slots, fill=not literal_replacement
+                input, pos, walk, slots, fill=not literal_replacement
             )
             if rng[0] < 0:
                 break
             var start = rng[0]
             var end = rng[1]
             if start > prev_end:
-                output += StringSpan(
-                    unsafe_from_utf8=input_bytes[prev_end:start]
-                )
+                output += StringSpan(unsafe_from_utf8=input[prev_end:start])
             if literal_replacement:
                 output += replacement
             else:
@@ -4332,7 +4359,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                     matched=True, start=start, end=end, slots=slots^
                 )
                 output += self._expand_replacement(
-                    input_bytes, match_result, replacement
+                    input, match_result, replacement
                 )
             if end > start:
                 prev_end = end
@@ -4341,15 +4368,15 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 # Empty match: keep the byte at start in the next segment
                 # (mirrors _replace_impl).
                 prev_end = start
-                pos = _scan_bump[Self._is_unicode](input_bytes, start)
+                pos = _scan_bump[Self._is_unicode](input, start)
         if prev_end < input_len:
-            output += StringSpan(
-                unsafe_from_utf8=input_bytes[prev_end:input_len]
-            )
+            output += StringSpan(unsafe_from_utf8=input[prev_end:input_len])
         return output^
 
-    def _replace_dfa(
-        mut self, input: String, replacement: String
+    def _replace_dfa[
+        origin: Origin, //
+    ](
+        mut self, input: Span[Byte, origin], replacement: String
     ) raises EngineGaveUp -> String:
         """replace() implementation for the Teddy / LazyDFA lane (the
         leftmost-first lane has _replace_lf), mirroring the split() DFA
@@ -4357,8 +4384,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         search_forward otherwise. Anchored patterns resolve through the
         DFA's start-state contexts."""
         var output = String()
-        var input_bytes = input.as_bytes()
-        var input_len = input.byte_length()
+        var input_len = len(input)
         # Replacements without backslashes need no per-match backreference
         # expansion (which allocates an intermediate String per match).
         var literal_replacement = (
@@ -4370,31 +4396,29 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             var start: Int
             var dfa_end: Int
             comptime if Self._use_scan_filter:
-                pos = self._scan_candidate(input_bytes, input_len, pos)
+                pos = self._scan_candidate(input, input_len, pos)
                 if pos < 0:
                     break
                 start = pos
-                dfa_end = self._dfa_match_at(input_bytes, pos)
+                dfa_end = self._dfa_match_at(input, pos)
                 if dfa_end < 0:
-                    pos = _scan_bump[Self._is_unicode](input_bytes, pos)
+                    pos = _scan_bump[Self._is_unicode](input, pos)
                     continue
             else:
-                var rng = self._dfa_search_forward(input_bytes, pos)
+                var rng = self._dfa_search_forward(input, pos)
                 if rng[0] < 0:
                     break
                 start = rng[0]
                 dfa_end = rng[1]
-            var end = self._lf_end_at(input_bytes, start, dfa_end)
+            var end = self._lf_end_at(input, start, dfa_end)
             if start > prev_end:
-                output += StringSpan(
-                    unsafe_from_utf8=input_bytes[prev_end:start]
-                )
+                output += StringSpan(unsafe_from_utf8=input[prev_end:start])
             if literal_replacement:
                 output += replacement
             else:
                 var match_result = Self._span_result(start, end)
                 output += self._expand_replacement(
-                    input_bytes, match_result, replacement
+                    input, match_result, replacement
                 )
             if end > start:
                 prev_end = end
@@ -4403,22 +4427,21 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 # Empty match: keep the byte at start in the next segment
                 # (mirrors _replace_impl).
                 prev_end = start
-                pos = _scan_bump[Self._is_unicode](input_bytes, start)
+                pos = _scan_bump[Self._is_unicode](input, start)
         if prev_end < input_len:
-            output += StringSpan(
-                unsafe_from_utf8=input_bytes[prev_end:input_len]
-            )
+            output += StringSpan(unsafe_from_utf8=input[prev_end:input_len])
         return output^
 
-    def _replace_impl(
-        mut self, input: String, replacement: String
+    def _replace_impl[
+        origin: Origin, //
+    ](
+        mut self, input: Span[Byte, origin], replacement: String
     ) raises EngineGaveUp -> String:
         """replace() implementation for the backtracker path."""
         # One (state, pos) memo for this whole walk — see _sbt_run.
         var sbt_memo = List[UInt64]()
         var output = String()
-        var input_bytes = input.as_bytes()
-        var input_len = input.byte_length()
+        var input_len = len(input)
         # Replacements without backslashes need no per-match backreference
         # expansion (which allocates an intermediate String per match).
         var literal_replacement = (
@@ -4427,17 +4450,17 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         var prev_end = 0
         var pos = 0
         while pos <= input_len:
-            pos = self._bt_candidate(input_bytes, input_len, pos)
+            pos = self._bt_candidate(input, input_len, pos)
             if pos < 0:
                 break
             var slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
-            var end = self._bt(input_bytes, pos, slots, sbt_memo)
+            var end = self._bt(input, pos, slots, sbt_memo)
             if end < 0:
-                pos = self._bt_fail_next(input_bytes, pos)
+                pos = self._bt_fail_next(input, pos)
                 continue
             # Add text before match
             if pos > prev_end:
-                output += StringSpan(unsafe_from_utf8=input_bytes[prev_end:pos])
+                output += StringSpan(unsafe_from_utf8=input[prev_end:pos])
             if literal_replacement:
                 output += replacement
             else:
@@ -4449,7 +4472,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                     slots=slots^,
                 )
                 output += self._expand_replacement(
-                    input_bytes, match_result, replacement
+                    input, match_result, replacement
                 )
             if end > pos:
                 prev_end = end
@@ -4459,25 +4482,34 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 # belongs to the next inter-match segment (Python re.sub:
                 # sub('a?', '-', 'xyz') == '-x-y-z-').
                 prev_end = pos
-                pos = _scan_bump[Self._is_unicode](input_bytes, pos)
+                pos = _scan_bump[Self._is_unicode](input, pos)
         # Remaining text
         if prev_end < input_len:
-            output += StringSpan(
-                unsafe_from_utf8=input_bytes[prev_end:input_len]
-            )
+            output += StringSpan(unsafe_from_utf8=input[prev_end:input_len])
         return output^
 
     def split(mut self, input: String) -> List[String]:
         """Split input by matches of the pattern."""
-        if self._required_byte_absent(input):
+        if self._required_byte_absent(input.as_bytes(), 0):
             # No match anywhere (see replace()): one part, the input.
-            var whole = List[String]()
-            whole.append(input)
-            return whole^
+            return [input]
+        return self._split_in(input.as_bytes())
+
+    def split[
+        origin: Origin, //
+    ](mut self, input: Span[Byte, origin]) -> List[String]:
+        """`split` over a byte span."""
+        if self._required_byte_absent(input, 0):
+            return [string_of(input)]
+        return self._split_in(input)
+
+    @always_inline
+    def _split_in[
+        origin: Origin, //
+    ](mut self, input: Span[Byte, origin]) -> List[String]:
         comptime if Self._use_lf_lane:
             var parts = List[String]()
-            var input_bytes = input.as_bytes()
-            var input_len = input.byte_length()
+            var input_len = len(input)
             var pos = 0
             var prev_end = 0
             var pike = _SpanPike[Self._num_slots, Self._span_lane]()
@@ -4486,13 +4518,13 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 # split() never reports groups: the span alone.
                 var slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
                 var rng = self._lf_next_match(
-                    input_bytes, pos, walk, slots, fill=False
+                    input, pos, walk, slots, fill=False
                 )
                 if rng[0] < 0:
                     break
                 var start = rng[0]
                 var end = rng[1]
-                parts.append(string_of(input_bytes[prev_end:start]))
+                parts.append(string_of(input[prev_end:start]))
                 if end > start:
                     prev_end = end
                     pos = end
@@ -4500,28 +4532,25 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                     # Empty match: the byte at start still belongs to the
                     # next segment (Python re.split keeps it).
                     prev_end = start
-                    pos = _scan_bump[Self._is_unicode](input_bytes, start)
+                    pos = _scan_bump[Self._is_unicode](input, start)
             if prev_end <= input_len:
-                parts.append(string_of(input_bytes[prev_end:input_len]))
+                parts.append(string_of(input[prev_end:input_len]))
             return parts^
         elif Self._strategy.use_teddy or Self._use_lazy_dfa:
             var parts = List[String]()
-            var input_bytes = input.as_bytes()
-            var input_len = input.byte_length()
+            var input_len = len(input)
             var pos = 0
             var prev_end = 0
             try:
                 while pos <= input_len:
                     comptime if Self._use_scan_filter:
-                        pos = self._scan_candidate(input_bytes, input_len, pos)
+                        pos = self._scan_candidate(input, input_len, pos)
                         if pos < 0:
                             break
-                        var match_end = self._dfa_match_at(input_bytes, pos)
+                        var match_end = self._dfa_match_at(input, pos)
                         if match_end >= 0:
-                            match_end = self._lf_end_at(
-                                input_bytes, pos, match_end
-                            )
-                            parts.append(string_of(input_bytes[prev_end:pos]))
+                            match_end = self._lf_end_at(input, pos, match_end)
+                            parts.append(string_of(input[prev_end:pos]))
                             if match_end > pos:
                                 prev_end = match_end
                                 pos = match_end
@@ -4529,18 +4558,16 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                                 # Unreachable with a literal prefix (matches
                                 # are never empty); keep the invariant anyway.
                                 prev_end = pos
-                                pos = _scan_bump[Self._is_unicode](
-                                    input_bytes, pos
-                                )
+                                pos = _scan_bump[Self._is_unicode](input, pos)
                             continue
-                        pos = _scan_bump[Self._is_unicode](input_bytes, pos)
+                        pos = _scan_bump[Self._is_unicode](input, pos)
                     else:
-                        var range = self._dfa_search_forward(input_bytes, pos)
+                        var range = self._dfa_search_forward(input, pos)
                         if range[0] < 0:
                             break
                         var start = range[0]
-                        var end = self._lf_end_at(input_bytes, start, range[1])
-                        parts.append(string_of(input_bytes[prev_end:start]))
+                        var end = self._lf_end_at(input, start, range[1])
+                        parts.append(string_of(input[prev_end:start]))
                         if end > start:
                             prev_end = end
                             pos = end
@@ -4548,9 +4575,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                             # Empty match: the byte at start still belongs to
                             # the next segment (Python re.split keeps it).
                             prev_end = start
-                            pos = _scan_bump[Self._is_unicode](
-                                input_bytes, start
-                            )
+                            pos = _scan_bump[Self._is_unicode](input, start)
             except EngineGaveUp:
                 # See match(): only the lazy DFA can raise here.
                 comptime if Self._use_lazy_dfa:
@@ -4559,7 +4584,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                     assert False, "eager DFA walker raised"
                     return List[String]()
             if prev_end <= input_len:
-                parts.append(string_of(input_bytes[prev_end:input_len]))
+                parts.append(string_of(input[prev_end:input_len]))
             return parts^
         else:
             # `else`, not a trailing fallthrough (see match()).
@@ -4570,31 +4595,30 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 # the Pike VM is not elaborated into its binary.
                 comptime if Self._has_backref:
                     assert False, "backref lane raised"
-                    return [input]
+                    return [string_of(input)]
                 else:
                     return self._pike_split(input)
 
-    def _split_impl(
-        mut self, input: String
-    ) raises EngineGaveUp -> List[String]:
+    def _split_impl[
+        origin: Origin, //
+    ](mut self, input: Span[Byte, origin]) raises EngineGaveUp -> List[String]:
         """split() implementation for the backtracker path."""
         # One (state, pos) memo for this whole walk — see _sbt_run.
         var sbt_memo = List[UInt64]()
         var parts = List[String]()
-        var input_bytes = input.as_bytes()
-        var input_len = input.byte_length()
+        var input_len = len(input)
         var pos = 0
         var prev_end = 0
         while pos <= input_len:
-            pos = self._bt_candidate(input_bytes, input_len, pos)
+            pos = self._bt_candidate(input, input_len, pos)
             if pos < 0:
                 break
             var slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
-            var end = self._bt(input_bytes, pos, slots, sbt_memo)
+            var end = self._bt(input, pos, slots, sbt_memo)
             if end < 0:
-                pos = self._bt_fail_next(input_bytes, pos)
+                pos = self._bt_fail_next(input, pos)
                 continue
-            parts.append(string_of(input_bytes[prev_end:pos]))
+            parts.append(string_of(input[prev_end:pos]))
             if end > pos:
                 prev_end = end
                 pos = end
@@ -4602,10 +4626,10 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 # Empty match: the byte at pos still belongs to the next
                 # segment (Python re.split keeps it).
                 prev_end = pos
-                pos = _scan_bump[Self._is_unicode](input_bytes, pos)
+                pos = _scan_bump[Self._is_unicode](input, pos)
         # Remaining text
         if prev_end <= input_len:
-            parts.append(string_of(input_bytes[prev_end:input_len]))
+            parts.append(string_of(input[prev_end:input_len]))
         return parts^
 
     @always_inline
@@ -4704,10 +4728,13 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             ](input, start)
 
     @always_inline
-    def _required_byte_absent(self, input: String) -> Bool:
+    def _required_byte_absent[
+        origin: Origin, //
+    ](self, input: Span[Byte, origin], start: Int) -> Bool:
         """Required-byte fast-fail for the unanchored verbs (see
         `_compute_strategy`): True when a byte every match contains is
-        missing from `input`. Always False, at comptime, without one."""
+        missing from `input` at or after `start`, where the match is
+        looked for. Always False, at comptime, without one."""
         comptime if Self._strategy.required_byte >= 0:
             comptime lits_full = extract_required_literals(
                 Self.nfa, Self._strategy.required_byte
@@ -4728,14 +4755,14 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 # miss twice), nor where that memmem runs anyway.
                 return (
                     teddy_search_forward[alt=lits, want_end=False](
-                        input.as_bytes(), 0
+                        input, start
                     )[0]
                     < 0
                 )
             else:
                 return (
                     simd_find_byte(
-                        input.as_bytes(), UInt8(Self._strategy.required_byte), 0
+                        input, UInt8(Self._strategy.required_byte), start
                     )
                     < 0
                 )
@@ -5470,30 +5497,46 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             return dfa_end
 
     def _pike_match(self, input: String) -> MatchResult[Self._num_slots]:
+        """`_pike_match` for a String (the tests call it with literals)."""
+        return self._pike_match(input.as_bytes())
+
+    def _pike_match[
+        origin: Origin, //
+    ](self, input: Span[Byte, origin]) -> MatchResult[Self._num_slots]:
         """PikeVM fallback for match when backtracker exhausts budget."""
         var nfa = materialize[Self.nfa]()
         var num_states = len(nfa.states)
         var vm = PikeVM[Self._num_slots](nfa^)
         var bufs = _VMBuffers(num_states, Self._num_slots)
-        return vm.full_match_with_bufs(input, bufs)
+        return vm._execute_with_bufs(input, 0, bufs, full=True)
 
     def _pike_search(
         self, input: String, start_pos: Int = 0
     ) -> MatchResult[Self._num_slots]:
+        """`_pike_search` for a String (the tests call it with literals)."""
+        return self._pike_search(input.as_bytes(), start_pos)
+
+    def _pike_search[
+        origin: Origin, //
+    ](self, input: Span[Byte, origin], start_pos: Int = 0) -> MatchResult[
+        Self._num_slots
+    ]:
         """PikeVM fallback for search when backtracker exhausts budget."""
         var nfa = materialize[Self.nfa]()
         var num_states = len(nfa.states)
         var vm = PikeVM[Self._num_slots](nfa^)
         var bufs = _VMBuffers(num_states, Self._num_slots)
-        if start_pos == 0:
-            return vm.search_with_bufs(input, bufs)
-        return vm._execute_with_bufs(
-            input.as_bytes(), start_pos, bufs, unanchored=True
-        )
+        return vm._execute_with_bufs(input, start_pos, bufs, unanchored=True)
 
     def _pike_finditer(
         self, input: String
     ) -> List[MatchResult[Self._num_slots]]:
+        """`_pike_finditer` for a String (the tests call it with literals)."""
+        return self._pike_finditer(input.as_bytes())
+
+    def _pike_finditer[
+        origin: Origin, //
+    ](self, input: Span[Byte, origin]) -> List[MatchResult[Self._num_slots]]:
         """PikeVM fallback for finditer when backtracker exhausts budget."""
         var nfa = materialize[Self.nfa]()
         var num_states = len(nfa.states)
@@ -5502,12 +5545,11 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         # One input for the whole loop: lookahead tables last it.
         bufs.look.keep = True
         var results = List[MatchResult[Self._num_slots]]()
-        var input_bytes = input.as_bytes()
-        var input_len = input.byte_length()
+        var input_len = len(input)
         var pos = 0
         while pos <= input_len:
             var result = vm._execute_with_bufs(
-                input_bytes, pos, bufs, unanchored=True
+                input, pos, bufs, unanchored=True
             )
             if not result.matched:
                 # Unanchored: a miss covers every start >= pos.
@@ -5518,10 +5560,16 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             if end > start:
                 pos = end
             else:
-                pos = _scan_bump[Self._is_unicode](input_bytes, end)
+                pos = _scan_bump[Self._is_unicode](input, end)
         return results^
 
     def _pike_replace(self, input: String, replacement: String) -> String:
+        """`_pike_replace` for a String (the tests call it with literals)."""
+        return self._pike_replace(input.as_bytes(), replacement)
+
+    def _pike_replace[
+        origin: Origin, //
+    ](self, input: Span[Byte, origin], replacement: String) -> String:
         """PikeVM fallback for replace when backtracker exhausts budget."""
         var nfa = materialize[Self.nfa]()
         var num_states = len(nfa.states)
@@ -5530,35 +5578,38 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         # One input for the whole loop: lookahead tables last it.
         bufs.look.keep = True
         var output = String()
-        var input_bytes = input.as_bytes()
-        var input_len = input.byte_length()
+        var input_len = len(input)
         var pos = 0
         var prev_end = 0
         while pos <= input_len:
             var result = vm._execute_with_bufs(
-                input_bytes, pos, bufs, unanchored=True
+                input, pos, bufs, unanchored=True
             )
             if not result.matched:
                 break
             if result.start > prev_end:
                 output += StringSpan(
-                    unsafe_from_utf8=input_bytes[prev_end : result.start]
+                    unsafe_from_utf8=input[prev_end : result.start]
                 )
-            output += self._expand_replacement(input_bytes, result, replacement)
+            output += self._expand_replacement(input, result, replacement)
             prev_end = result.end
             if result.end > result.start:
                 pos = result.end
             else:
                 # Empty match: keep the byte at result.start in the next
                 # segment (mirrors _replace_impl).
-                pos = _scan_bump[Self._is_unicode](input_bytes, result.end)
+                pos = _scan_bump[Self._is_unicode](input, result.end)
         if prev_end < input_len:
-            output += StringSpan(
-                unsafe_from_utf8=input_bytes[prev_end:input_len]
-            )
+            output += StringSpan(unsafe_from_utf8=input[prev_end:input_len])
         return output^
 
     def _pike_split(self, input: String) -> List[String]:
+        """`_pike_split` for a String (the tests call it with literals)."""
+        return self._pike_split(input.as_bytes())
+
+    def _pike_split[
+        origin: Origin, //
+    ](self, input: Span[Byte, origin]) -> List[String]:
         """PikeVM fallback for split when backtracker exhausts budget."""
         var nfa = materialize[Self.nfa]()
         var num_states = len(nfa.states)
@@ -5567,24 +5618,23 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         # One input for the whole loop: lookahead tables last it.
         bufs.look.keep = True
         var parts = List[String]()
-        var input_bytes = input.as_bytes()
-        var input_len = input.byte_length()
+        var input_len = len(input)
         var pos = 0
         var prev_end = 0
         while pos <= input_len:
             var result = vm._execute_with_bufs(
-                input_bytes, pos, bufs, unanchored=True
+                input, pos, bufs, unanchored=True
             )
             if not result.matched:
                 break
-            parts.append(string_of(input_bytes[prev_end : result.start]))
+            parts.append(string_of(input[prev_end : result.start]))
             prev_end = result.end
             if result.end > result.start:
                 pos = result.end
             else:
                 # Empty match: keep the byte at result.start in the next
                 # segment.
-                pos = _scan_bump[Self._is_unicode](input_bytes, result.end)
+                pos = _scan_bump[Self._is_unicode](input, result.end)
         if prev_end <= input_len:
-            parts.append(string_of(input_bytes[prev_end:input_len]))
+            parts.append(string_of(input[prev_end:input_len]))
         return parts^
