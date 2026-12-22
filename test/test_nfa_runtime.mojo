@@ -436,16 +436,44 @@ def test_nullable_loop_bodies_are_split_by_consumed() raises:
     _assert_state(look, 8, NFAStateKind.char, 10, -1)
     assert_false(_has_epsilon_cycle(look))
 
-    # A backreference in the body (its width is not known here): one
-    # copy, the star as `(body+)?` — SPLIT 6 enters, SPLIT 5 loops — and
-    # the empty cycle through the backreference stays for the engines'
-    # own guards.
-    var opaque = _nfa("(a)(?:\\1?)*")
-    assert_equal(len(opaque.states), 8)
-    _assert_state(opaque, 6, NFAStateKind.split, 4, 7)
-    _assert_state(opaque, 5, NFAStateKind.split, 4, 7)
-    _assert_state(opaque, 3, NFAStateKind.backref, 5, -1)
-    assert_true(_has_epsilon_cycle(opaque))
+    # A backreference in the body: its width is known at run time only, so
+    # the clone's BACKREF 5 has a join (7) behind it that leads back to
+    # the loop SPLIT 8 after a non-empty match and to the EXIT 9 after an
+    # empty one. The has-consumed half's BACKREF 3 needs none.
+    var ref_ = _nfa("(a)(?:\\1?)*")
+    assert_equal(len(ref_.states), 10)
+    _assert_state(ref_, 8, NFAStateKind.split, 6, 9)
+    _assert_state(ref_, 6, NFAStateKind.split, 5, 9)
+    _assert_state(ref_, 5, NFAStateKind.backref, 7, -1)
+    assert_true(ref_.states[5].negated)
+    _assert_state(ref_, 7, NFAStateKind.split, 8, 9)
+    assert_true(ref_.states[7].negated)
+    _assert_state(ref_, 3, NFAStateKind.backref, 8, -1)
+    assert_false(ref_.states[3].negated)
+
+    # Nested: cloning an inner loop never puts a second join in front of
+    # the one its BACKREF has. Every join's own edges lead elsewhere.
+    var nested = _nfa("(a?)(?:(?:(?:\\1)*)*)*")
+    var joins = 0
+    for i in range(len(nested.states)):
+        ref st = nested.states[i]
+        if st.kind == NFAStateKind.backref and st.negated:
+            joins += 1
+            assert_true(nested.states[st.out1].negated)
+            ref join = nested.states[st.out1]
+            assert_false(
+                nested.states[join.out1].kind == NFAStateKind.split
+                and nested.states[join.out1].negated
+            )
+            assert_false(
+                nested.states[join.out2].kind == NFAStateKind.split
+                and nested.states[join.out2].negated
+            )
+    assert_true(joins >= 3)
+
+    # A reference to a group that cannot be empty is not nullable: the
+    # plain one-SPLIT loop.
+    assert_equal(len(_nfa("(a)\\1+").states), 6)
 
 
 # --- IGNORECASE --------------------------------------------------------------

@@ -979,12 +979,12 @@ def _heapbt_core[
     the recursive engine's order exactly — every frame pushed inside a
     subtree sits above the frame that resumes after it.
 
-    Epsilon cycles (`(a*)*`, an empty loop iteration) would recurse
-    forever in the specialized walk, which is why that walk concedes them
-    to the Pike VM. Here a SPLIT re-entered at the position it is already
-    active at on the current path fails that path: an empty iteration
-    does not repeat — the ECMAScript rule, and what the Pike VM's
-    per-position state dedup yields.
+    The builder emits no cycle that can be walked without consuming: an
+    empty iteration leaves its loop (`_wrap_nullable_loop`), so this walk
+    and the specialized one need no rule of their own and agree. A SPLIT
+    re-entered at the position it is already active at on the current
+    path still fails that path, so that an NFA built by hand with an
+    empty cycle ends too.
 
     Lookaround sub-matches recurse natively once per nesting level of the
     PATTERN (each level with its own frame list), never per input byte.
@@ -1136,12 +1136,19 @@ def _heapbt_core[
                     if gs < 0 or ge < 0:
                         break
                     var n = ge - gs
+                    # Past a join (`NFAState.join_state`) the way on
+                    # depends on whether the reference consumed anything;
+                    # an empty group is an empty match under every flag.
+                    var next = state.out1
+                    if state.negated:
+                        ref join = nfa.states.unsafe_get(next)
+                        next = join.out1 if n > 0 else join.out2
                     if state.icase_unicode:
                         var bend = backref_icase_unicode(input, gs, ge, pos)
                         if bend < 0:
                             break
                         pos = bend
-                        s = state.out1
+                        s = next
                         continue
                     if pos + n > input_len:
                         break
@@ -1163,7 +1170,7 @@ def _heapbt_core[
                     if not same:
                         break
                     pos += n
-                    s = state.out1
+                    s = next
     return -1
 
 

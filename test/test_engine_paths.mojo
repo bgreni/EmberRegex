@@ -51,10 +51,8 @@ def _hbt[
 
 def test_heapbt_consuming_kinds() raises:
     # ANY refuses a newline, CHARSET tests membership, and an empty loop
-    # iteration re-entering its SPLIT at the same position fails that
-    # path instead of looping. Only a loop body with a backreference
-    # still has such a cycle (`_wrap_nullable_loop` keeps one copy of
-    # it); `\1` here is the empty group.
+    # iteration leaves its loop, with a backreference in the body too
+    # (`\1` here is the empty group).
     var s0 = Array[Int, 0](fill=-1)
     assert_equal(_hbt[0]("a.c", "abc", s0), 3)
     assert_equal(_hbt[0]("a.c", "a\nc", s0), -1)

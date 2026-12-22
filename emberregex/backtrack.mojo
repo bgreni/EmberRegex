@@ -1171,7 +1171,9 @@ def _sbt_depth_plan_list(nfa: NFA, cyclic: List[Bool]) -> SbtDepthPlan:
                 # Iterative: the body is never called, only the exit.
                 c0[i] = s.out2 if s.greedy else s.out1
             else:
-                gsplit[i] = True
+                # A join is never entered, so it holds no stack check:
+                # an edge of the state in front of it, not a cut point.
+                gsplit[i] = not s.negated
                 c0[i] = s.out1
                 c1[i] = s.out2
             continue
@@ -1282,7 +1284,7 @@ def _sbt_depth_plan_ptr(nfa: NFA, cyclic: List[Bool]) -> SbtDepthPlan:
                 # Iterative: the body is never called, only the exit.
                 c0[unsafe_offset=i] = s.out2 if s.greedy else s.out1
             else:
-                gsplit[unsafe_offset=i] = True
+                gsplit[unsafe_offset=i] = not s.negated  # not a join
                 c0[unsafe_offset=i] = s.out1
                 c1[unsafe_offset=i] = s.out2
             continue
@@ -4007,18 +4009,54 @@ def _sbt_walk[
                             pos + i
                         ):
                             return -1
-            return _sbt_walk[
-                pattern=pattern,
-                state_idx=state.out1,
-                num_slots=num_slots,
-                anchored_end=anchored_end,
-                memo_on=memo_on,
-            ](
-                input,
-                pos + ref_len,
-                slots_addr,
-                budget,
-                memo_addr,
-                stack_floor,
-                end_at,
-            )
+            comptime if state.negated:
+                # A join behind the reference: which way on depends on
+                # whether it consumed anything (`NFAState.join_state`).
+                comptime join = _SbtSt[pattern, state.out1].info
+                if ref_len == 0:
+                    return _sbt_walk[
+                        pattern=pattern,
+                        state_idx=join.out2,
+                        num_slots=num_slots,
+                        anchored_end=anchored_end,
+                        memo_on=memo_on,
+                    ](
+                        input,
+                        pos,
+                        slots_addr,
+                        budget,
+                        memo_addr,
+                        stack_floor,
+                        end_at,
+                    )
+                return _sbt_walk[
+                    pattern=pattern,
+                    state_idx=join.out1,
+                    num_slots=num_slots,
+                    anchored_end=anchored_end,
+                    memo_on=memo_on,
+                ](
+                    input,
+                    pos + ref_len,
+                    slots_addr,
+                    budget,
+                    memo_addr,
+                    stack_floor,
+                    end_at,
+                )
+            else:
+                return _sbt_walk[
+                    pattern=pattern,
+                    state_idx=state.out1,
+                    num_slots=num_slots,
+                    anchored_end=anchored_end,
+                    memo_on=memo_on,
+                ](
+                    input,
+                    pos + ref_len,
+                    slots_addr,
+                    budget,
+                    memo_addr,
+                    stack_floor,
+                    end_at,
+                )

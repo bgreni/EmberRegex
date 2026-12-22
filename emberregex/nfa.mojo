@@ -104,7 +104,10 @@ struct NFAState(Copyable, Movable):
     var save_slot: Int  # For SAVE states: slot index
     var anchor_type: AnchorKind  # For ANCHOR states (`.none` otherwise)
     var sub_start: Int  # For LOOKAHEAD/LOOKBEHIND: sub-pattern start
-    var negated: Bool  # For LOOKAHEAD/LOOKBEHIND: positive vs negative
+    var negated: Bool
+    """For LOOKAHEAD/LOOKBEHIND: positive vs negative. For a SPLIT: it is a
+    join (`join_state`). For a BACKREF: its `out1` is a join, to be
+    resolved by whether the reference consumed a byte."""
     var lookbehind_len: Int  # For LOOKBEHIND: fixed length to look back
     var backref_group: Int
     """For BACKREF: group index (1-based). For the closing SAVE of a group
@@ -153,6 +156,18 @@ struct NFAState(Copyable, Movable):
         s.out1 = out1
         s.out2 = out2
         s.greedy = greedy
+        return s^
+
+    @staticmethod
+    def join_state(consumed: Int, empty: Int) -> NFAState:
+        """A two-way exit of a state whose width is only known at run time:
+        `out1` is where the walk goes on after it consumed something,
+        `out2` after it matched empty (`_split_by_consumed`). A walker
+        that runs the state in front of it picks the edge itself and
+        never lands on the join; every analysis sees an ordinary SPLIT,
+        which admits both edges and is therefore a sound superset."""
+        var s = NFAState.split_state(consumed, empty)
+        s.negated = True
         return s^
 
     @staticmethod
@@ -1362,46 +1377,46 @@ def _build_loop(
     return _wrap_loop(nfa, body^, greedy, at_least_one)
 
 
-def _ast_nullable(ast: AST, node_idx: Int) -> Bool:
-    """Can the node match without consuming anything? Conservative on a
-    backreference (its group may have captured the empty string): a False
-    here must be a proof, a True only sends the loop through
-    `_wrap_nullable_loop`, which accepts the same strings."""
+def _ast_nullable(ast: AST, node_idx: Int, depth: Int = 0) -> Bool:
+    """Can the node match without consuming anything? A False here must be
+    a proof, a True only sends the loop through `_wrap_nullable_loop`,
+    which accepts the same strings. A backreference repeats a capture of
+    its group, so it is nullable when the group is; `depth` counts the
+    references followed, and past the cap the answer is True."""
     ref node = ast.nodes[node_idx]
     match node.kind:
         case .literal | .dot | .char_class:
             return False
         case .concat:
             for i in range(len(node.children)):
-                if not _ast_nullable(ast, node.children[i]):
+                if not _ast_nullable(ast, node.children[i], depth):
                     return False
             return True
         case .alternation:
             for i in range(len(node.children)):
-                if _ast_nullable(ast, node.children[i]):
+                if _ast_nullable(ast, node.children[i], depth):
                     return True
             return False
         case .quantifier:
             if node.quantifier_min == 0:
                 return True
-            return _ast_nullable(ast, node.children[0])
+            return _ast_nullable(ast, node.children[0], depth)
         case .group | .scoped_flags:
-            return _ast_nullable(ast, node.children[0])
-        case .anchor | .lookahead | .lookbehind | .backreference:
+            return _ast_nullable(ast, node.children[0], depth)
+        case .anchor | .lookahead | .lookbehind:
             return True
-
-
-def _block_is_opaque(nfa: NFA, t0: Int, t1: Int) -> Bool:
-    """Does the state block `[t0, t1)` hold a backreference?
-    `_split_by_consumed` cannot take such a body: a backreference's
-    width is not known when the NFA is built, so "has this iteration
-    consumed a byte" is not a property of the state. (A lookaround is
-    zero-width whatever its sub-pattern reads; `_split_by_consumed`
-    leaves the sub-automaton alone, see `_lookaround_sub_states`.)"""
-    for i in range(t0, t1):
-        if nfa.states[i].kind == NFAStateKind.backref:
+        case .backreference:
+            if depth >= 8:
+                return True
+            for i in range(len(ast.nodes)):
+                if (
+                    ast.nodes[i].kind == ASTNodeKind.group
+                    and ast.nodes[i].group_index == node.group_index
+                ):
+                    return _ast_nullable(
+                        ast, ast.nodes[i].children[0], depth + 1
+                    )
             return True
-    return False
 
 
 def _lookaround_sub_states(nfa: NFA, t0: Int, t1: Int) -> List[Bool]:
@@ -1452,7 +1467,15 @@ def _split_by_consumed(
     The consuming states of a lookaround's sub-automaton are not part of
     the iteration: what an assertion reads is not consumed. They keep
     their edges inside the clone, so each half tests its assertions on a
-    sub-automaton of its own."""
+    sub-automaton of its own.
+
+    A backreference is the one state whose width the NFA cannot know: it
+    repeats a capture, which may be empty. In the clone it gets a join
+    (`NFAState.join_state`) behind it, and the walk leaves by the edge
+    that says what the reference did. A join already in the block — an
+    inner loop's — keeps its place: its has-consumed edge hands over to
+    the first copy like a consuming state's, and there is never a second
+    join in front of it."""
     var c0 = len(nfa.states)
     var first = _clone_copy(nfa, body, t0, t1)
     var c1 = len(nfa.states)
@@ -1465,17 +1488,38 @@ def _split_by_consumed(
     for i in range(c0, c1):
         if len(in_sub) > 0 and in_sub[i - c0]:
             continue
-        if nfa.states[i].kind.is_consuming():
-            var o = nfa.states[i].out1
-            if o >= c0 and o < c1:
-                nfa.states[i].out1 = o - delta
+        var o = nfa.states[i].out1
+        var inside = o >= c0 and o < c1
+        match nfa.states[i].kind:
+            case .char | .charset | .any:
+                if inside:
+                    nfa.states[i].out1 = o - delta
+            case .split if nfa.states[i].negated:
+                if inside:
+                    nfa.states[i].out1 = o - delta
+            case .backref if not nfa.states[i].negated:
+                var join = nfa.add_state(
+                    NFAState.join_state(o - delta if inside else -1, o)
+                )
+                nfa.states[i].out1 = join
+                nfa.states[i].negated = True
+            case _:
+                pass
     for k in range(len(first.outs)):
         var o = first.outs[k]
-        if nfa.states[o].kind.is_consuming():
-            # Consumed its byte and reached the end of the body.
-            consumed.add_out(o, first.out_slots[k])
-        else:
-            empty.add_out(o, first.out_slots[k])
+        var slot = first.out_slots[k]
+        match nfa.states[o].kind:
+            case .char | .charset | .any:
+                # Consumed its byte and reached the end of the body.
+                consumed.add_out(o, slot)
+            case .backref:
+                # The end of the body behind a join of its own (above).
+                consumed.add_out(nfa.states[o].out1, 1)
+                empty.add_out(nfa.states[o].out1, 2)
+            case .split if nfa.states[o].negated and slot == 1:
+                consumed.add_out(o, slot)
+            case _:
+                empty.add_out(o, slot)
     return consumed^
 
 
@@ -1509,17 +1553,8 @@ def _wrap_nullable_loop(
     the priority the body gave it, and no engine needs an empty-loop
     rule. `body+` is one plain copy (the required iteration, which may be
     empty and still goes on) in front of that star. The language is
-    unchanged either way.
-
-    An opaque body (`_block_is_opaque`) keeps one copy: the star becomes
-    `(body+)?`, RE2's lowering, which gets the first iteration's order
-    right; the plus is the plain loop."""
+    unchanged either way."""
     var t1 = len(nfa.states)
-    if _block_is_opaque(nfa, t0, t1):
-        var plus = _wrap_loop(nfa, body^, greedy, at_least_one=True)
-        if at_least_one:
-            return plus^
-        return _wrap_question(nfa, plus^, greedy)
 
     var empty = NFAFragment(-1)
     var consumed: NFAFragment
@@ -1776,8 +1811,6 @@ def _build_repetition(
             var b0 = len(nfa.states)
             var body = _rep_copy(nfa, ast, child_idx, flags, tmpl, t0, t1)
             var entry = body.start
-            if by_consumed and k == 0:
-                by_consumed = not _block_is_opaque(nfa, b0, len(nfa.states))
             if by_consumed and k < optional_count - 1:
                 var empty = NFAFragment(-1)
                 var consumed = _split_by_consumed(

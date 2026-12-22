@@ -44,8 +44,7 @@ What the oracle deliberately mirrors instead of flagging (README,
 "Differences from Python re"): `$` without (?m) is end of input (Python's
 `\Z`); after an empty match the iteration verbs resume one position on
 (Python retries a non-empty match at the same position); `findall`
-returns group 1 alone when there are several; `\B` on the empty string;
-a nullable loop body that holds a backreference (tagged `+nl`, compared on spans only unless `--strict`).
+returns group 1 alone when there are several; `\B` on the empty string.
 
 Inputs are bytes: ASCII, valid UTF-8, and raw bytes that are not UTF-8
 at all, from empty to 70 KB, with the pattern's own samples placed at
@@ -342,50 +341,6 @@ def wrap_cap(ctx, sub):
         return Node("grp", sub, "cap", idx)
     # wrapping around existing groups would break open-paren order; stay non-capturing
     return Node("grp", sub, "non")
-
-
-def nullable(n):
-    k = n.k
-    if k == "raw":
-        return False
-    if k in ("lit", "set"):
-        return False
-    if k == "cat":
-        return all(nullable(x) for x in n.a)
-    if k == "alt":
-        return any(nullable(x) for x in n.a)
-    if k == "rep":
-        return n.b == 0 or nullable(n.a)
-    if k == "grp":
-        return nullable(n.a)
-    return True
-
-
-def has_opaque(n):
-    k = n.k
-    if k == "ref":
-        return True
-    if k in ("cat", "alt"):
-        return any(has_opaque(x) for x in n.a)
-    if k in ("rep", "grp", "look"):
-        return has_opaque(n.a)
-    return False
-
-
-def has_nullable_loop(n):
-    """A repetition (loop or counted) of a nullable body holding a
-    backreference: the one shape where the library keeps
-    RE2's empty-iteration behaviour and group spans may differ."""
-    k = n.k
-    if k in ("cat", "alt"):
-        return any(has_nullable_loop(x) for x in n.a)
-    if k == "rep":
-        if (n.c is None or n.c > 1) and nullable(n.a) and has_opaque(n.a):
-            return True
-        return has_nullable_loop(n.a)
-    if k in ("grp", "look"):
-        return has_nullable_loop(n.a)
-    return False
 
 
 def collect_groups(n):
@@ -1423,6 +1378,10 @@ LOOKCATA = [
 
 # Hand-picked crossings of round-3 fixes with the runtime series.
 MISC = [
+    # A loop body that repeats an empty capture.
+    ("(x?)(?:\\1(y?))+?\\2z", ["yz", "xxyyz", "z", "xyz"], "xyz"),
+    ("(z)(?:(?=(y))|\\1)+?\\2", ["zzzy", "zy", "z" * 40000 + "y"], "zyx"),
+    ("(x?)(?:\\1(?:(?=(y))|z))+?\\2", ["zy", "xzxy", "zzy"], "xyz"),
     ("(?:[^\\s\\S]|a)b", ["ab", "b", "aab", "xab"], "ab x"),
     ("([^\\w\\W])|b", ["b", "ab", "", "bb"], "ab "),
     ("(a|[^\\s\\S])+c", ["aac", "c", "ac", "aab"], "abc"),
@@ -2106,7 +2065,7 @@ def generate(seed, npat, outdir, profname, pike, pikelook, huge, m_inputs, allby
             in_lines.append("%d %d %d %s" % (pid, j, 1 if ascii_ok else 0, data.hex()))
             exp_lines.append("%d %d %s" % (pid, j, line))
         no_pike = ctx.has_backref or (ctx.has_look and not pikelook)
-        pats.append((pid, t + ("+nl" if has_nullable_loop(node) else ""), libpat, body_py, flags, ctx.ngroups, no_pike))
+        pats.append((pid, t, libpat, body_py, flags, ctx.ngroups, no_pike))
 
     with open(os.path.join(outdir, "batch.in"), "w") as f:
         f.write("\n".join(in_lines) + "\n")
@@ -2206,18 +2165,11 @@ def _fields(s):
     return out
 
 
-def _strip_groups(s):
-    return re.sub(r";-?\d+,-?\d+", "", s)
-
-
-def compare(outdir, show=3, strict=False):
+def compare(outdir, show=3):
     """Print every (pattern, input, verb) where the library disagrees with
     Python, then where its lanes disagree with its Pike VM. Returns the
-    number of patterns with a disagreement.
-
-    A pattern tagged `+nl` (a nullable loop body holding a
-    backreference — the documented RE2-captures exception) is compared
-    on spans only unless `strict`."""
+    number of patterns with a disagreement. Inputs on which Python itself
+    ran out of time are counted, not compared."""
     pats = {}
     for ln in open(os.path.join(outdir, "patterns.txt")):
         f = ln.rstrip("\n").split("\t")
@@ -2247,24 +2199,21 @@ def compare(outdir, show=3, strict=False):
             print("junk line:", ln[:200])
     bad = {}
     missing = 0
+    timeouts = 0
     for k in sorted(exp):
         if k not in got:
             missing += 1
             bad.setdefault(k[0], []).append((k[1], "MISSING", "", ""))
             continue
-        if exp[k] == "T" or got[k] == exp[k]:
+        if exp[k] == "T":
+            timeouts += 1
+            continue
+        if got[k] == exp[k]:
             continue
         e = _fields(exp[k])
         g = _fields(got[k])
-        nl = pats[k[0]][1].endswith("+nl") and not strict
         for v in e:
             if e[v] != g.get(v):
-                if nl and v in "MSQI" and _strip_groups(e[v]) == _strip_groups(g.get(v) or ""):
-                    continue
-                if nl and v in "AT":
-                    continue
-                if nl and v == "I" and e[v].startswith("#") and e.get("N") == g.get("N"):
-                    continue
                 bad.setdefault(k[0], []).append((k[1], v, e[v], g.get(v)))
     pk_bad = {}
     for k in sorted(pike):
@@ -2274,7 +2223,7 @@ def compare(outdir, show=3, strict=False):
             for v in e:
                 if e[v] != g.get(v):
                     pk_bad.setdefault(k[0], []).append((k[1], v, e[v], g.get(v)))
-    print("compared", len(exp), "missing", missing, "bad patterns", len(bad), "pike-disagree patterns", len(pk_bad))
+    print("compared", len(exp) - timeouts, "python-timeouts", timeouts, "missing", missing, "bad patterns", len(bad), "pike-disagree patterns", len(pk_bad))
 
     def data_of(pid, j):
         d = inp.get((pid, j), b"")
@@ -2329,7 +2278,6 @@ def main():
     run_args(p)
     def cmp_args(p):
         p.add_argument("--show", type=int, default=3, help="disagreeing inputs printed per pattern")
-        p.add_argument("--strict", action="store_true", help="compare group spans of `+nl` patterns too")
 
     p = sub.add_parser("cmp", help="compare a batch's output with the oracle")
     p.add_argument("outdir")
@@ -2351,7 +2299,7 @@ def main():
         if not build_and_run(a.outdir, a.pkg, a.release, a.core, a.timeout):
             return 2
     if a.cmd in ("cmp", "fuzz"):
-        return 1 if compare(a.outdir, a.show, a.strict) else 0
+        return 1 if compare(a.outdir, a.show) else 0
     return 0
 
 

@@ -731,10 +731,9 @@ PCRE / Perl): an optional iteration that matches empty ends the
 repetition. `(a*)*` on `aa` reports group 1 as that final empty
 iteration, `(2, 2)`, and `(|a)*` searched in `a` matches the empty string
 at 0. A lookaround in the body is one more way to match empty:
-`((?<=a)|a)*` on `aa` matches `a` and reports group 1 as `(1, 1)`. The
-one exception is a repeated body that contains a backreference, where an
-empty iteration is dropped instead (RE2's behaviour) and a group inside
-it may keep an earlier iteration's span.
+`((?<=a)|a)*` on `aa` matches `a` and reports group 1 as `(1, 1)`. A
+backreference to an empty capture is another: `(x?)(?:\1(y?))+?\2z` on
+`yz` matches with group 2 as `(0, 1)`.
 
 ### Anchors and Assertions
 
@@ -803,7 +802,6 @@ places where it deliberately does not:
 | `split()` returns only the pieces between matches, unless `keep_groups=True` | always inserts every capture group's text |
 | A group that did not participate reads `""` from `group_str()` and `groupdict()`; `group_matched()` tells it from an empty capture | `None` |
 | A mistake in a `replace()` template — a reference to a group the pattern does not have included — is copied as written; `replace[template]` and `check_template()` reject it. `\n` stays a backslash and an `n`, and there are no octal escapes | an exception; `\n` is a newline, `\0` and `\101` are characters |
-| A repeated group whose body holds a backreference and can match empty keeps RE2's captures (see Quantifiers) | an empty iteration ends the repetition |
 | `^*a` and a backreference inside the group it names (`(?:(a\|b\1)c)+`) compile; the reference means the group's last completed capture, as in PCRE and Perl; a brace with nothing to repeat is text (`{2}`, `x\|{2}`, as in PCRE) | all are errors |
 | Possessive quantifiers, atomic groups and conditionals are compile errors (see Not supported) | supported |
 

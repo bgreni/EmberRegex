@@ -117,6 +117,41 @@ def test_guard_trips_and_is_not_luck() raises:
     assert_true(budget2 > -1000)
 
 
+def test_empty_iterations_end_a_backreference_loop() raises:
+    """A loop whose body repeats an empty capture ends after one empty
+    iteration, on both walks. The specialized one used to recurse on that
+    cycle until the stack guard handed the attempt to the heap walk,
+    whose own rule gave other answers: the first pattern on 'z' * 40000 +
+    'y' did not match, on 3000 `z`s it did."""
+    comptime P = "(z)(?:(?=(y))|\\1)+?\\2"
+    comptime R = Regex[P]
+    assert_true(R._has_backref)
+    var re = R()
+    for n in [3000, 40000]:
+        var text = String("z") * n + "y"
+        var r = re.match(text)
+        assert_true(r.matched)
+        assert_equal(r.slots[2], n)
+        assert_equal(r.slots[3], n + 1)
+
+    # With the guard off (floor 0) the walk comes back by itself, where it
+    # overflowed the stack: `\\1+` on an empty group is two calls deep.
+    comptime Q = Regex["(x?)\\1+y"]
+    var miss = String(" y")
+    var slots = materialize[Array[Int, Q._num_slots](fill=-1)]()
+    var budget = 1000
+    var got = _sbt_try_match[
+        pattern=Q.pattern, state_idx=Q._start, num_slots=Q._num_slots
+    ](miss.as_bytes(), 0, slots, budget, 0, 0, -1)
+    assert_equal(got, -1)
+    assert_true(budget > 900)
+    var re2 = Q()
+    var r2 = re2.search("  xxy")
+    assert_equal(r2.start, 2)
+    assert_equal(r2.end, 5)
+    assert_equal(r2.slots[1], 3)
+
+
 def test_guard_does_not_fire_when_it_should_not() raises:
     """A walk that fits inside SBT_STACK_BUDGET keeps its answer."""
     comptime P = "((?:ab)+)c"
