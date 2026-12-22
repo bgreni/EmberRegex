@@ -1390,96 +1390,134 @@ def _lower_atomics(mut nfa: NFA):
     `a++` alone is `a+` there. A set asks for every end, where it is not.)
 
     A CUT with a join stays: dropping it would make the join a choice."""
+    # Everything through raw pointers: a property class brings ~1000 states
+    # and a walk per SPLIT (see CLAUDE.md, comptime cost rules). A walk
+    # expands a state once, pops one entry and pushes at most two.
     var n = len(nfa.states)
     var sp = nfa.states.unsafe_ptr()
-    var stamp_l = List[Int](length=n, fill=-1)
-    var stack = List[Int]()
-    var drop = List[Bool](length=n, fill=False)
+    var stamp_l = List[Int](unsafe_uninit_length=n + 1)
+    var stack_l = List[Int](unsafe_uninit_length=2 * n + 2)
+    var body_l = List[Int](unsafe_uninit_length=n + 1)
+    var drop_l = List[Bool](unsafe_uninit_length=n + 1)
+    var drop = drop_l.unsafe_ptr()
+    for i in range(n):
+        stamp_l.unsafe_ptr()[unsafe_offset=i] = -1
+        drop[unsafe_offset=i] = False
     var left = False
     var mark = 0  # one per walk below
     for a in range(n):
-        if sp[unsafe_offset=a].kind != NFAStateKind.atomic:
-            continue
+        match sp[unsafe_offset=a].kind:
+            case .atomic:
+                pass
+            case _:
+                continue
         var cut = sp[unsafe_offset=a].sub_start
         var keep = sp[unsafe_offset=cut].negated
         # The body's states, short of its CUT.
-        var body = List[Int]()
         var stamp = stamp_l.unsafe_ptr()
-        stack.append(sp[unsafe_offset=a].out1)
-        while len(stack) > 0:
-            var s = stack.pop()
+        var stack = stack_l.unsafe_ptr()
+        var body = body_l.unsafe_ptr()
+        var nb = 0
+        stack[unsafe_offset=0] = sp[unsafe_offset=a].out1
+        var top = 1
+        while top > 0:
+            top -= 1
+            var s = stack[unsafe_offset=top]
             if s < 0 or s == cut or stamp[unsafe_offset=s] == mark:
                 continue
             stamp[unsafe_offset=s] = mark
-            body.append(s)
-            stack.append(sp[unsafe_offset=s].out1)
-            stack.append(sp[unsafe_offset=s].out2)
+            body[unsafe_offset=nb] = s
+            nb += 1
+            stack[unsafe_offset=top] = sp[unsafe_offset=s].out1
+            stack[unsafe_offset=top + 1] = sp[unsafe_offset=s].out2
+            top += 2
         mark += 1
-        for s in body:
+        for k in range(nb):
             if keep:
                 break
+            var s = body_l.unsafe_ptr()[unsafe_offset=k]
             ref st = sp[unsafe_offset=s]
-            if st.kind != NFAStateKind.split or st.out2 < 0 or st.out1 < 0:
+            match st.kind:
+                case .split:
+                    pass
+                case _:
+                    continue
+            if st.out2 < 0 or st.out1 < 0:
                 continue
             if st.negated or st.backref_group >= 0:
                 # A join and a conditional are not choices.
                 continue
-            var h = _atomic_first_bytes(nfa, st.out1, False, stamp_l, mark)
-            var l = _atomic_first_bytes(nfa, st.out2, True, stamp_l, mark + 1)
+            var h = _atomic_first_bytes(
+                nfa, st.out1, False, stamp_l, mark, stack_l
+            )
+            var l = _atomic_first_bytes(
+                nfa, st.out2, True, stamp_l, mark + 1, stack_l
+            )
             mark += 2
             keep = not (h[0] and l[0]) or (h[1] & l[1]).reduce_or() != 0
-        drop[a] = not keep
-        drop[cut] = not keep
+        drop[unsafe_offset=a] = not keep
+        drop[unsafe_offset=cut] = not keep
         left = left or keep
     if left:
         nfa.can_use_dfa = False
 
     # Splice the dropped states out and close the gaps. They come right
     # after their body, so what stays is the plain pattern's NFA.
-    var new_id = List[Int](length=n, fill=-1)
+    var id_l = List[Int](unsafe_uninit_length=n + 1)
+    var new_id = id_l.unsafe_ptr()
     var kept = 0
     for i in range(n):
-        if not drop[i]:
-            new_id[i] = kept
+        new_id[unsafe_offset=i] = kept
+        if not drop[unsafe_offset=i]:
             kept += 1
     if kept == n:
         return
 
-    def moved(t: Int) {ref} -> Int:
+    def moved(t: Int) {var} -> Int:
         var s = t
-        while s >= 0 and drop[s]:
-            s = nfa.states[s].out1
-        return new_id[s] if s >= 0 else -1
+        while s >= 0 and drop[unsafe_offset=s]:
+            s = sp[unsafe_offset=s].out1
+        return new_id[unsafe_offset=s] if s >= 0 else -1
 
     var out = List[NFAState](capacity=kept)
     for i in range(n):
-        if drop[i]:
+        if drop[unsafe_offset=i]:
             continue
-        var st = nfa.states[i].copy()
+        var st = sp[unsafe_offset=i].copy()
         st.out1 = moved(st.out1)
         st.out2 = moved(st.out2)
         st.sub_start = moved(st.sub_start)
         out.append(st^)
-    nfa.start = moved(nfa.start)
+    var start = moved(nfa.start)
+    nfa.start = start
     nfa.states = out^
 
 
 def _atomic_first_bytes(
-    nfa: NFA, start: Int, past_cut: Bool, mut stamp_l: List[Int], mark: Int
+    nfa: NFA,
+    start: Int,
+    past_cut: Bool,
+    mut stamp_l: List[Int],
+    mark: Int,
+    mut stack_l: List[Int],
 ) -> Tuple[Bool, SIMD[DType.uint8, BITMAP_WIDTH]]:
     """For `_lower_atomics`: the bytes the arm at `start` can consume
     first, and whether it must consume one before it can reach anything
     else that matters: MATCH, a lookaround, a backreference, and, unless
     `past_cut`, the end of an atomic group. `stamp_l` is the visited list,
-    `mark` this call's mark."""
+    `mark` this call's mark, `stack_l` a buffer."""
     var none = (False, SIMD[DType.uint8, BITMAP_WIDTH](0xFF))
     var n = len(nfa.states)
     var sp = nfa.states.unsafe_ptr()
     var stamp = stamp_l.unsafe_ptr()
     var bits = SIMD[DType.uint8, BITMAP_WIDTH](0)
-    var stack: List[Int] = [start]
-    while len(stack) > 0:
-        var s = stack.pop()
+    var cp = nfa.charsets.unsafe_ptr()
+    var stack = stack_l.unsafe_ptr()
+    stack[unsafe_offset=0] = start
+    var top = 1
+    while top > 0:
+        top -= 1
+        var s = stack[unsafe_offset=top]
         if s < 0 or s >= n:
             return none
         if stamp[unsafe_offset=s] == mark:
@@ -1493,22 +1531,26 @@ def _atomic_first_bytes(
                     return none
                 bits[c >> 3] = bits[c >> 3] | (UInt8(1) << UInt8(c & 7))
             case .charset:
-                ref cs = nfa.charsets[st.charset_index]
+                ref cs = cp[unsafe_offset=st.charset_index]
                 bits |= ~cs.bitmap if cs.negated else cs.bitmap
             case .any:
                 var m = SIMD[DType.uint8, BITMAP_WIDTH](0xFF)
                 m[1] = 0xFB  # all but \\n (10)
                 bits |= m
             case .split:
-                stack.append(st.out1)
+                stack[unsafe_offset=top] = st.out1
+                top += 1
                 if st.out2 >= 0:
-                    stack.append(st.out2)
+                    stack[unsafe_offset=top] = st.out2
+                    top += 1
             case .save | .atomic:
-                stack.append(st.out1)
+                stack[unsafe_offset=top] = st.out1
+                top += 1
             case .cut:
                 if not past_cut:
                     return none
-                stack.append(st.out1)
+                stack[unsafe_offset=top] = st.out1
+                top += 1
             case .anchor:
                 match st.anchor_type:
                     case .eol:
@@ -1516,9 +1558,11 @@ def _atomic_first_bytes(
                     case .eol_multiline:
                         bits[1] = bits[1] | 0x04
                     case .bol | .bol_multiline | .none:
-                        stack.append(st.out1)
+                        stack[unsafe_offset=top] = st.out1
+                        top += 1
                     case .word_boundary | .not_word_boundary:
-                        stack.append(st.out1)
+                        stack[unsafe_offset=top] = st.out1
+                        top += 1
             case .match | .lookahead | .lookbehind | .backref:
                 return none
     return (True, bits)
