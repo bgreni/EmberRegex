@@ -81,6 +81,47 @@ def clear_first_lane(bits: UInt64) -> UInt64:
     return bits & ~(lane_field << base)
 
 
+@always_inline
+def any_zero_lane[W: Int, //](v: SIMD[DType.uint8, W]) -> Bool:
+    """Is some lane of `v` zero? The miss test of a byte scan, where `v`
+    is `chunk ^ target` (or the lane-wise min of several): a zero lane is
+    a hit.
+
+    NEON keeps the min-reduce: one `uminv`, which measured faster there
+    than a compare feeding a mask. Every other target compares and
+    or-reduces the mask instead (`vptestnmb` + `kortest` with AVX-512,
+    `pcmpeqb` + `pmovmskb` below it), because `SIMD.reduce_min()` is only
+    cheap where the backend folds it back into one instruction. Since
+    Mojo 1.3 it is a rotate-and-min tree over the FULL vector (1.1 halved
+    the vector at each level): AArch64 still turns that into `uminv`, x86
+    emits it as written — six cross-lane shuffles per test at 64 lanes
+    (`vshufi64x2` twice, `valignq`, `valignd`, `vpermw`, `vpermb`), all on
+    the one port that shuffles a zmm register. Measured on the 2 KB email
+    search row, whose pivot scan runs 12 such tests: 103 -> 79 ns per
+    search in the same code layout (Mojo 1.1 built the row at 90).
+    `reduce_max()` has the same shape.
+    """
+    comptime if CompilationTarget.has_neon():
+        return v.reduce_min() == 0
+    else:
+        return v.eq(0).reduce_or()
+
+
+@always_inline
+def any_nonzero_lane[W: Int, //](v: SIMD[DType.uint8, W]) -> Bool:
+    """Is some lane of `v` non-zero? `any_zero_lane`'s counterpart for a
+    candidate vector, split by target for the same reason: on x86
+    `reduce_max()` is the same six-shuffle rotate tree, where a compare
+    and an or-reduce is one mask test + `kortest`. Measured on the set
+    Teddy skip loop (one test per four chunks, `set_teddy8_sparse_16k`):
+    753 -> 672 ns per 16 KB scan in every code layout tried (Mojo 1.1
+    built it at 724). NEON keeps `reduce_max()`."""
+    comptime if CompilationTarget.has_neon():
+        return v.reduce_max() != 0
+    else:
+        return v.ne(0).reduce_or()
+
+
 def simd_find_byte[
     origin: Origin, //
 ](input: Span[Byte, origin], byte_val: UInt8, start: Int,) -> Int:
@@ -97,14 +138,15 @@ def simd_find_byte[
 
     var target = SIMD[DType.uint8, W](byte_val)
 
-    # SIMD scan W bytes at a time. The miss check (xor + min-reduce) is
-    # deliberately separate from the hit-index extraction: it measures
-    # faster than deriving both from one movemask on NEON, and the
-    # extraction then runs at most once per call. One chunk first (a
-    # near hit pays nothing extra), then four per miss test, memchr-style.
+    # SIMD scan W bytes at a time. The miss check (xor + `any_zero_lane`,
+    # a min-reduce on NEON) is deliberately separate from the hit-index
+    # extraction: it measures faster than deriving both from one movemask
+    # on NEON, and the extraction then runs at most once per call. One
+    # chunk first (a near hit pays nothing extra), then four per miss
+    # test, memchr-style.
     if i + W <= length:
         var chunk = ptr.unsafe_offset(i).unsafe_load[width=W]()
-        if (chunk ^ target).reduce_min() == 0:
+        if any_zero_lane(chunk ^ target):
             return i + first_lane_index(lane_bits(chunk.eq(target)))
         i += W
     while i + 4 * W <= length:
@@ -112,12 +154,12 @@ def simd_find_byte[
         var x1 = ptr.unsafe_offset(i + W).unsafe_load[width=W]() ^ target
         var x2 = ptr.unsafe_offset(i + 2 * W).unsafe_load[width=W]() ^ target
         var x3 = ptr.unsafe_offset(i + 3 * W).unsafe_load[width=W]() ^ target
-        if min(min(x0, x1), min(x2, x3)).reduce_min() == 0:
+        if any_zero_lane(min(min(x0, x1), min(x2, x3))):
             break
         i += 4 * W
     while i + W <= length:
         var chunk = ptr.unsafe_offset(i).unsafe_load[width=W]()
-        if (chunk ^ target).reduce_min() == 0:
+        if any_zero_lane(chunk ^ target):
             var bits = lane_bits(chunk.eq(target))
             return i + first_lane_index(bits)
         i += W

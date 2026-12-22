@@ -32,7 +32,12 @@ from .set_pike import (
     sort_reports,
 )
 from .simd_kernels import NIBBLE_TABLE_SIZE, nibble_lookup
-from .simd_scan import clear_first_lane, first_lane_index, lane_bits
+from .simd_scan import (
+    any_nonzero_lane,
+    clear_first_lane,
+    first_lane_index,
+    lane_bits,
+)
 from .teddy import _lit_at
 
 comptime _NibbleTable = SIMD[DType.uint8, NIBBLE_TABLE_SIZE]
@@ -397,10 +402,11 @@ def _teddy_skip[
     # chunks for nothing (measured ~5% at an 80-byte hit spacing).
     if pos + W <= n:
         cand = _teddy_cand[k, masks](ptr.unsafe_load[width=W](pos), p0, p1)
-        if cand.reduce_max() != 0:
+        if any_nonzero_lane(cand):
             return pos
         pos += W
-    # Four chunks per any-test: one horizontal max per 4W bytes.
+    # Four chunks per any-test: one horizontal any-lane test per 4W bytes
+    # (`any_nonzero_lane`, not `reduce_max()` — see there).
     while pos + 4 * W <= n:
         var c0 = _teddy_cand[k, masks](ptr.unsafe_load[width=W](pos), p0, p1)
         var a0 = p0
@@ -418,18 +424,18 @@ def _teddy_skip[
         var c3 = _teddy_cand[k, masks](
             ptr.unsafe_load[width=W](pos + 3 * W), p0, p1
         )
-        if ((c0 | c1) | (c2 | c3)).reduce_max() != 0:
-            if c0.reduce_max() != 0:
+        if any_nonzero_lane((c0 | c1) | (c2 | c3)):
+            if any_nonzero_lane(c0):
                 cand = c0
                 p0 = a0
                 p1 = a1
                 return pos
-            if c1.reduce_max() != 0:
+            if any_nonzero_lane(c1):
                 cand = c1
                 p0 = b0
                 p1 = b1
                 return pos + W
-            if c2.reduce_max() != 0:
+            if any_nonzero_lane(c2):
                 cand = c2
                 p0 = d0
                 p1 = d1
@@ -439,7 +445,7 @@ def _teddy_skip[
         pos += 4 * W
     while pos + W <= n:
         cand = _teddy_cand[k, masks](ptr.unsafe_load[width=W](pos), p0, p1)
-        if cand.reduce_max() != 0:
+        if any_nonzero_lane(cand):
             return pos
         pos += W
     return pos

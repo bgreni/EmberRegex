@@ -776,20 +776,36 @@ def rdfa_find_start[
             cur = d.seed_other
     var pos = end
     var best = -1
+    # With no position-0 / look-behind flag to resolve, the walk's two
+    # stops — position 0 and `floor` — both just return `best`, so they
+    # are ONE compare against the higher of the two. Left as two tests,
+    # LLVM (as of Mojo 1.3; 1.1 kept two branches) folds them into
+    # `sete; setle; or; jne` with `setle` writing the low byte of the
+    # register that holds `f`: through that merge the exit branch depends
+    # on the flag load, and so on the table-load chain the walk is bound
+    # by. Measured on the 22-byte walk of the 2 KB email search row: 79 ns
+    # per search in three code layouts and 101 ns in the fourth, against
+    # 75-76 ns in all four with the single compare (and with the two
+    # branches restored by hand in the slow layout's assembly).
+    comptime plain_stop = not (d.any_bol0 or d.any_wb or d.any_bolnl)
     while True:
         var f = flg.unsafe_get(cur)
         comptime if d.accel.any():
             pos = _rdfa_accel_skip[d=d](input, cur, pos, floor)
         if (f & RDFA_NORM) != 0:
             best = pos
-        if pos == 0:
-            comptime if d.any_bol0:
-                if (f & RDFA_BOL0) != 0:
-                    best = 0
-            comptime if d.any_wb:
-                if (f & RDFA_WB_LEFT_NONWORD) != 0:
-                    best = 0  # out of input is non-word
-            return best
+        comptime if plain_stop:
+            if pos <= max(floor, 0):
+                return best
+        else:
+            if pos == 0:
+                comptime if d.any_bol0:
+                    if (f & RDFA_BOL0) != 0:
+                        best = 0
+                comptime if d.any_wb:
+                    if (f & RDFA_WB_LEFT_NONWORD) != 0:
+                        best = 0  # out of input is non-word
+                return best
         var b = input.unsafe_get(pos - 1)
         comptime if d.any_bolnl:
             if (f & RDFA_BOLNL) != 0 and b == CHAR_NEWLINE:
@@ -798,8 +814,9 @@ def rdfa_find_start[
             if (f & (RDFA_WB_LEFT_WORD | RDFA_WB_LEFT_NONWORD)) != 0:
                 if ((f & RDFA_WB_LEFT_WORD) != 0) == is_word_byte(b):
                     best = pos
-        if pos <= floor:
-            return best
+        comptime if not plain_stop:
+            if pos <= floor:
+                return best
         var nxt = Int(tbl[unsafe_offset=cur * 256 + Int(b)])
         if nxt < 0:
             return best
