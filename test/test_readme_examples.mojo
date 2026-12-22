@@ -55,6 +55,25 @@ def test_match_prefix_example() raises:
     assert_equal(re.match_prefix("x123", 1).span(), (1, 4))
 
 
+def test_limits_and_groups_examples() raises:
+    # README "Find All", "Replace" and "Split": limits and groups.
+    var kv = Regex["(\\w+)=(\\w+)"]()
+    var pairs = kv.findall_groups("a=1 b=2")
+    assert_equal(len(pairs), 2)
+    assert_equal(pairs[0], ["a", "1"])
+    assert_equal(pairs[1], ["b", "2"])
+    var commas = Regex[","]()
+    assert_equal(commas.replace("a,b,c,d", ";", 2), "a;b;c,d")
+    var r = commas.subn("a,b,c", ";")
+    assert_equal(r[0], "a;b;c")
+    assert_equal(r[1], 2)
+    var op = Regex["\\s*([-+*/])\\s*"]()
+    assert_equal(op.split("a + b*c", 1), ["a", "b*c"])
+    assert_equal(
+        op.split("a + b*c", keep_groups=True), ["a", "+", "b", "*", "c"]
+    )
+
+
 def test_window_example() raises:
     # README "Searching part of the input: `pos` and `endpos`".
     var re = Regex["\\d+"]()

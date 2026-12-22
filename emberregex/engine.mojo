@@ -4229,6 +4229,69 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         self._each_in[windowed](input, pos, endpos, True, add)
         return results^
 
+    def findall_groups(
+        mut self, input: String, pos: Int = 0, endpos: Int = Int.max
+    ) -> List[List[String]]:
+        """The text of every capture group of every match: one inner list
+        per match with groups 1..N in order, "" for a group that did not
+        participate — what Python's `findall` returns as tuples for a
+        pattern with several groups. A pattern without groups gives the
+        whole match as the only entry."""
+        return self._findall_groups_in(input.as_bytes(), pos, endpos)
+
+    def findall_groups[
+        origin: Origin, //
+    ](
+        mut self,
+        input: Span[Byte, origin],
+        pos: Int = 0,
+        endpos: Int = Int.max,
+    ) -> List[List[String]]:
+        """`findall_groups` over a byte span."""
+        return self._findall_groups_in(
+            Span[Byte, ImmOrigin(origin)](input), pos, endpos
+        )
+
+    @always_inline
+    def _findall_groups_in[
+        origin: ImmOrigin, //
+    ](mut self, input: Span[Byte, origin], pos: Int, endpos: Int) -> List[
+        List[String]
+    ]:
+        var results = List[List[String]]()
+
+        @always_inline
+        def add(
+            start: Int, end: Int, var slots: Array[Int, Self._num_slots]
+        ) {mut results, var input} -> Bool:
+            var row = List[String](capacity=max(1, Self._group_count))
+            comptime if Self._group_count == 0:
+                row.append(string_of(input[start:end]))
+            for g in range(Self._group_count):
+                row.append(Self._group_text(input, slots, g))
+            results.append(row^)
+            return True
+
+        self._each_in[True](input, pos, endpos, True, add)
+        return results^
+
+    @staticmethod
+    @always_inline
+    def _group_text[
+        origin: Origin, //
+    ](
+        input: Span[Byte, origin],
+        slots: Array[Int, Self._num_slots],
+        g: Int,
+    ) -> String:
+        """Text of the capture group in slot pair `g` (group `g + 1`), ""
+        when it did not participate."""
+        var s = slots[2 * g]
+        var e = slots[2 * g + 1]
+        if s < 0 or e < 0:
+            return String()
+        return string_of(input[s:e])
+
     @staticmethod
     @always_inline
     def _findall_append[
@@ -4245,15 +4308,16 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         did not participate in this match (Python: `re.findall("(a)|b",
         "ab")` is `["a", ""]`)."""
         comptime if Self._num_slots >= 2:
-            if slots[0] >= 0 and slots[1] >= 0:
-                results.append(string_of(input[slots[0] : slots[1]]))
-            else:
-                results.append(String())
+            results.append(Self._group_text(input, slots, 0))
         else:
             results.append(string_of(input[pos:end]))
 
-    def replace(mut self, input: String, replacement: String) -> String:
-        """Replace all non-overlapping matches with replacement string.
+    def replace(
+        mut self, input: String, replacement: String, count: Int = 0
+    ) -> String:
+        """Replace the non-overlapping matches with replacement string:
+        the first `count` of them, or all when `count` is 0 (none when it
+        is negative, as in Python).
 
         The template references groups as `\\1`-`\\9`, `\\g<N>` or
         `\\g<name>` (see `_expand_replacement`).
@@ -4261,7 +4325,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         var output = String()
         if (
             self._replace_in[False](
-                output, input.as_bytes(), replacement, 0, Int.max
+                output, input.as_bytes(), replacement, count, 0, Int.max
             )
             == 0
         ):
@@ -4271,12 +4335,19 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
 
     def replace[
         origin: Origin, //
-    ](mut self, input: Span[Byte, origin], replacement: String) -> String:
+    ](
+        mut self, input: Span[Byte, origin], replacement: String, count: Int = 0
+    ) -> String:
         """`replace` over a byte span (valid UTF-8: the result is a
         `String`)."""
         var output = String()
         var bytes = Span[Byte, ImmOrigin(origin)](input)
-        if self._replace_in[False](output, bytes, replacement, 0, Int.max) == 0:
+        if (
+            self._replace_in[False](
+                output, bytes, replacement, count, 0, Int.max
+            )
+            == 0
+        ):
             return string_of(input)
         return output^
 
@@ -4284,6 +4355,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         mut self,
         input: String,
         replacement: String,
+        count: Int = 0,
         *,
         pos: Int,
         endpos: Int = Int.max,
@@ -4293,7 +4365,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         var output = String()
         if (
             self._replace_in[True](
-                output, input.as_bytes(), replacement, pos, endpos
+                output, input.as_bytes(), replacement, count, pos, endpos
             )
             == 0
         ):
@@ -4307,6 +4379,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         mut self,
         input: Span[Byte, origin],
         replacement: String,
+        count: Int = 0,
         *,
         pos: Int,
         endpos: Int = Int.max,
@@ -4315,9 +4388,54 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         `String`)."""
         var output = String()
         var bytes = Span[Byte, ImmOrigin(origin)](input)
-        if self._replace_in[True](output, bytes, replacement, pos, endpos) == 0:
+        if (
+            self._replace_in[True](
+                output, bytes, replacement, count, pos, endpos
+            )
+            == 0
+        ):
             return string_of(input)
         return output^
+
+    def subn(
+        mut self,
+        input: String,
+        replacement: String,
+        count: Int = 0,
+        *,
+        pos: Int = 0,
+        endpos: Int = Int.max,
+    ) -> Tuple[String, Int]:
+        """`replace`, and how many matches it replaced (Python's
+        `subn`)."""
+        var output = String()
+        var n = self._replace_in[True](
+            output, input.as_bytes(), replacement, count, pos, endpos
+        )
+        if n == 0:
+            return (input, 0)
+        return (output^, n)
+
+    def subn[
+        origin: Origin, //
+    ](
+        mut self,
+        input: Span[Byte, origin],
+        replacement: String,
+        count: Int = 0,
+        *,
+        pos: Int = 0,
+        endpos: Int = Int.max,
+    ) -> Tuple[String, Int]:
+        """`subn` over a byte span."""
+        var output = String()
+        var bytes = Span[Byte, ImmOrigin(origin)](input)
+        var n = self._replace_in[True](
+            output, bytes, replacement, count, pos, endpos
+        )
+        if n == 0:
+            return (string_of(input), 0)
+        return (output^, n)
 
     @always_inline
     def _replace_in[
@@ -4327,11 +4445,15 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         mut output: String,
         input: Span[Byte, origin],
         replacement: String,
+        limit: Int,
         pos: Int,
         endpos: Int,
     ) -> Int:
-        """Appends `input` with every match replaced to `output` and
-        returns how many there were; 0 leaves `output` untouched."""
+        """Appends `input` with its first `limit` matches replaced (0: all
+        of them) to `output` and returns how many were; 0 leaves `output`
+        untouched."""
+        if limit < 0:
+            return 0
         # Replacements without backslashes need no per-match expansion
         # (which allocates an intermediate String per match), and no
         # capture slots.
@@ -4339,7 +4461,8 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             simd_find_byte(replacement.as_bytes(), CHAR_BACKSLASH, 0) < 0
         )
         var prev_end = 0
-        var count = 0
+        # Counts down to the last match allowed; from 0 it never gets there.
+        var left = limit
 
         @always_inline
         def add(
@@ -4347,7 +4470,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         ) {
             mut output,
             mut prev_end,
-            mut count,
+            mut left,
             var input,
             imm replacement,
             var literal_replacement,
@@ -4368,45 +4491,80 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             # belongs to the text up to the next match (Python re.sub:
             # sub('a?', '-', 'xyz') == '-x-y-z-').
             prev_end = end
-            count += 1
-            return True
+            left -= 1
+            return left != 0
 
         self._each_in[windowed](
             input, pos, endpos, not literal_replacement, add
         )
-        if count > 0 and prev_end < len(input):
+        if left != limit and prev_end < len(input):
             output += StringSpan(unsafe_from_utf8=input[prev_end:])
-        return count
+        return limit - left
 
-    def split(mut self, input: String) -> List[String]:
-        """Split input by matches of the pattern."""
+    def split(
+        mut self,
+        input: String,
+        maxsplit: Int = 0,
+        *,
+        keep_groups: Bool = False,
+    ) -> List[String]:
+        """Split input by matches of the pattern: at the first `maxsplit`
+        of them, or at all when it is 0 (at none when it is negative, as
+        in Python).
+
+        `keep_groups=True` also returns the text of every capture group
+        between the pieces, as Python always does; a group that did not
+        participate is "" (Python: None)."""
         var parts = List[String]()
-        if self._split_in[False](parts, input.as_bytes(), 0, Int.max) == 0:
+        if (
+            self._split_in[False](
+                parts, input.as_bytes(), maxsplit, keep_groups, 0, Int.max
+            )
+            == 0
+        ):
             # No match anywhere: one part, the input itself (no copy).
             parts.append(input)
         return parts^
 
     def split[
         origin: Origin, //
-    ](mut self, input: Span[Byte, origin]) -> List[String]:
+    ](
+        mut self,
+        input: Span[Byte, origin],
+        maxsplit: Int = 0,
+        *,
+        keep_groups: Bool = False,
+    ) -> List[String]:
         """`split` over a byte span."""
         var parts = List[String]()
         var bytes = Span[Byte, ImmOrigin(origin)](input)
-        if self._split_in[False](parts, bytes, 0, Int.max) == 0:
+        if (
+            self._split_in[False](
+                parts, bytes, maxsplit, keep_groups, 0, Int.max
+            )
+            == 0
+        ):
             parts.append(string_of(input))
         return parts^
 
     def split(
         mut self,
         input: String,
+        maxsplit: Int = 0,
         *,
+        keep_groups: Bool = False,
         pos: Int,
         endpos: Int = Int.max,
     ) -> List[String]:
         """`split` in a window (see `search`): the pieces of
         `input[pos:endpos]`."""
         var parts = List[String]()
-        if self._split_in[True](parts, input.as_bytes(), pos, endpos) == 0:
+        if (
+            self._split_in[True](
+                parts, input.as_bytes(), maxsplit, keep_groups, pos, endpos
+            )
+            == 0
+        ):
             parts.append(
                 string_of(_window_bytes(input.as_bytes(), pos, endpos))
             )
@@ -4417,14 +4575,21 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     ](
         mut self,
         input: Span[Byte, origin],
+        maxsplit: Int = 0,
         *,
+        keep_groups: Bool = False,
         pos: Int,
         endpos: Int = Int.max,
     ) -> List[String]:
         """`split` in a window of a byte span."""
         var parts = List[String]()
         var bytes = Span[Byte, ImmOrigin(origin)](input)
-        if self._split_in[True](parts, bytes, pos, endpos) == 0:
+        if (
+            self._split_in[True](
+                parts, bytes, maxsplit, keep_groups, pos, endpos
+            )
+            == 0
+        ):
             parts.append(string_of(_window_bytes(bytes, pos, endpos)))
         return parts^
 
@@ -4435,11 +4600,15 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         mut self,
         mut parts: List[String],
         whole: Span[Byte, origin],
+        limit: Int,
+        keep_groups: Bool,
         pos: Int,
         endpos: Int,
     ) -> Int:
         """Appends the pieces of the window between matches to `parts` and
-        returns how many matches there were; 0 appends nothing."""
+        returns how many matches it split at; 0 appends nothing."""
+        if limit < 0:
+            return 0
         var input = whole
         var prev_end = 0
         comptime if windowed:
@@ -4447,24 +4616,34 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             input = whole[: w[1]]
             prev_end = w[0]
         var start = prev_end
-        var count = 0
+        var left = limit
 
         @always_inline
         def add(
             start: Int, end: Int, var slots: Array[Int, Self._num_slots]
-        ) {mut parts, mut prev_end, mut count, var input} -> Bool:
+        ) {
+            mut parts,
+            mut prev_end,
+            mut left,
+            var input,
+            var keep_groups,
+        } -> Bool:
             parts.append(string_of(input[prev_end:start]))
+            comptime if Self._group_count > 0:
+                if keep_groups:
+                    for g in range(Self._group_count):
+                        parts.append(Self._group_text(input, slots, g))
             # An empty match: the byte at `start` still belongs to the
             # next piece (Python re.split keeps it).
             prev_end = end
-            count += 1
-            return True
+            left -= 1
+            return left != 0
 
-        # split() never reports groups: the spans alone.
-        self._each_match(input, start, False, add)
-        if count > 0:
+        # Without groups to report the spans are enough.
+        self._each_match(input, start, keep_groups, add)
+        if left != limit:
             parts.append(string_of(input[prev_end:]))
-        return count
+        return limit - left
 
     @always_inline
     def _scan_candidate[

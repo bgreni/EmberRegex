@@ -202,6 +202,10 @@ def expected(rx, data, i, j):
     out["R"] = ro.fnv(sub(its, lambda m: b"<#>"))
     out["T"] = ro.fnv(sub(its, lambda m: b"<" + m.text(data, 0) + b"|" + m.text(data, ng) + b">"))
     out["P"] = split(its, False)
+    out["U"] = "%d:%s" % (len(its[:2]), ro.fnv(sub(its[:2], lambda m: b"-")))
+    out["V"] = split(its[:1], True)
+    out["W"] = split(its, True)
+    out["G"] = ro.fold(["[" + "|".join(ro.fnv(m.text(data, g)) for g in (range(1, ng + 1) if ng else [0])) + "]" for m in its])
     return out
 
 
@@ -264,6 +268,18 @@ def run[p: StaticString](pid: Int, inputs: List[Inp], lo: Int):
             line += " R" + _ck(re.replace(inp, "<#>", pos=i, endpos=j))
             line += " T" + _ck(re.replace(inp, String("<\\g<0>|\\g<") + String(ng) + ">>", pos=i, endpos=j))
             line += " P" + _pieces(re.split(inp, pos=i, endpos=j))
+            var two = re.subn(inp, "-", 2, pos=i, endpos=j)
+            line += " U" + String(two[1]) + ":" + _ck(two[0])
+            line += " V" + _pieces(re.split(inp, 1, keep_groups=True, pos=i, endpos=j))
+            line += " W" + _pieces(re.split(inp, keep_groups=True, pos=i, endpos=j))
+            var rows = re.findall_groups(inp, i, j)
+            items.clear()
+            for x in range(len(rows)):
+                var row = String()
+                for g in range(len(rows[x])):
+                    row += ("|" if g > 0 else "") + _ck(rows[x][g])
+                items.append("[" + row + "]")
+            line += " G" + _fold(items)
             print(line)
 PIKE_BLOCK
 '''

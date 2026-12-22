@@ -151,6 +151,15 @@ var parts = re3.findall("ab")
 # parts: ["a", ""]
 ```
 
+`findall_groups()` returns every group of every match, where Python's
+`findall` would return tuples:
+
+```mojo
+var kv = Regex["(\\w+)=(\\w+)"]()
+var pairs = kv.findall_groups("a=1 b=2")
+# pairs: [["a", "1"], ["b", "2"]]
+```
+
 ### Find Iter
 
 `finditer()` returns all non-overlapping matches as `MatchResult` values
@@ -193,6 +202,15 @@ var result2 = re2.replace("Jane Doe", "\\g<last>, \\g<first>")
 # result2: "Doe, Jane"
 ```
 
+A third argument limits the number of replacements, and `subn()` also
+returns how many there were:
+
+```mojo
+var commas = Regex[","]()
+commas.replace("a,b,c,d", ";", 2)        # "a;b;c,d"
+var r = commas.subn("a,b,c", ";")        # r[0] = "a;b;c", r[1] = 2
+```
+
 ### Split
 
 `split()` divides the input at each match of the pattern:
@@ -202,6 +220,18 @@ var re = Regex["[,;\\s]+"]()
 var parts = re.split("one, two; three   four")
 # parts: ["one", "two", "three", "four"]
 ```
+
+A second argument limits the number of splits. `keep_groups=True` also
+returns the text of the capture groups between the pieces, which Python
+always does:
+
+```mojo
+var op = Regex["\\s*([-+*/])\\s*"]()
+op.split("a + b*c", 1)                   # ["a", "b*c"]
+op.split("a + b*c", keep_groups=True)    # ["a", "+", "b", "*", "c"]
+```
+
+For both limits 0 means no limit, and a negative one means none at all.
 
 ### Searching part of the input: `pos` and `endpos`
 
@@ -227,9 +257,9 @@ var first = Regex["^b"]()
 first.search("ab", 1).matched                    # False
 ```
 
-`match`, `match_prefix`, `search`, `finditer`, `findall` and `spans` take
-the two positionally, `replace` and `split` by keyword. Give `pos` whenever you
-give `endpos`: `search(input, 0, endpos)`. `replace` keeps the
+`replace`, `subn` and `split` take the two by keyword, every other verb
+also positionally. Give `pos` whenever you give `endpos`:
+`search(input, 0, endpos)`. `replace` keeps the
 text outside the window as it is; `split` returns the pieces of
 `input[pos:endpos]`. Offsets out of range are clamped, and `pos > endpos`
 matches nothing. All reported offsets count from the start of the input.
@@ -709,8 +739,8 @@ places where it deliberately does not:
 | `match()` must consume the whole input; `match_prefix()` anchors only the start | `re.fullmatch`; `re.match` |
 | `$` (without `(?m)`) matches only at the very end of the input: `^a$` does not match `"a\n"` | `$` also matches before a final newline |
 | After an empty match at `p`, iteration (`finditer`, `findall`, `spans`, `replace`, `split`) resumes at `p + 1`: `a*?` over `"a"` gives `(0, 0)`, `(1, 1)` | retries at `p` for a non-empty match first: `(0, 0)`, `(0, 1)`, `(1, 1)` |
-| `findall()` on a pattern with several groups returns group 1's text only | a tuple of all the groups per match |
-| `split()` returns only the pieces between matches | also inserts every capture group's text |
+| `findall()` on a pattern with several groups returns group 1's text only; `findall_groups()` returns them all | a tuple of all the groups per match |
+| `split()` returns only the pieces between matches, unless `keep_groups=True` | always inserts every capture group's text |
 | A group that did not participate reads `""` from `group_str()` and `groupdict()`; `group_matched()` tells it from an empty capture | `None` |
 | `replace()` templates know `\1`-`\9`, `\g<N>`, `\g<name>` and `\\`; anything else — a reference to a group the pattern does not have included — is copied as written (`\n` stays a backslash and an `n`, `\10` is group 1 then `0`) and no template raises | processes string escapes, reads `\10` as group 10, and raises on a bad reference |
 | A repeated group whose body holds a backreference and can match empty keeps RE2's captures (see Quantifiers) | an empty iteration ends the repetition |

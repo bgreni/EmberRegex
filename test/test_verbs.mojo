@@ -16,6 +16,7 @@ comptime LF = "a|ab|[0-9]+"
 comptime LATER = "abc[de]|b"
 comptime SPAN = "(\\w+)@(\\w+)"
 comptime BT = "(?<=a)b|b(?=c)"
+comptime ALT = "(,)|(;)(?=c)"
 comptime BACKREF = "(\\w)\\1"
 # match() lanes and pre-checks of their own.
 comptime ONEPASS = "(?:(x)|y)+"
@@ -35,6 +36,7 @@ def test_lane_pins() raises:
     assert_true(Regex[LATER]._use_lf_dfa)
     assert_true(Regex[SPAN]._use_dfa_span)
     assert_false(Regex[BT]._use_lf_lane or Regex[BT]._strategy.use_dfa)
+    assert_false(Regex[ALT]._use_lf_lane)
     assert_true(Regex[BACKREF]._has_backref)
     assert_true(Regex[ONEPASS]._use_onepass)
     assert_true(Regex[SANDWICH]._strategy.use_sandwich_match)
@@ -223,6 +225,74 @@ def test_match_prefix() raises:
     assert_equal(m.span(), (1, 4))
     assert_equal(m.group_str("ab@cd ef", 1), "b")
     assert_equal(m.group_str("ab@cd ef", 2), "c")
+
+
+def test_replace_count_and_subn() raises:
+    # CPython's sub / subn. An empty match counts against the limit too.
+    var lit = Regex[LIT]()
+    assert_equal(lit.replace("ababab", "-", 2), "--ab")
+    assert_equal(lit.replace("ababab", "-", 0), "---")
+    assert_equal(lit.replace("ababab", "-", -1), "ababab")
+    assert_equal(lit.replace("ababab", "-", 1, pos=1), "ab-ab")
+    var one = lit.subn("ababab", "-", 1)
+    assert_equal(one[0], "-abab")
+    assert_equal(one[1], 1)
+    var none = lit.subn("xyz", "-")
+    assert_equal(none[0], "xyz")
+    assert_equal(none[1], 0)
+    var empty = Regex[EMPTY]()
+    var two = empty.subn("abc".as_bytes(), "-", 2)
+    assert_equal(two[0], "-a-bc")
+    assert_equal(two[1], 2)
+    assert_equal(empty.subn("bxxc", "-")[0], "-b--c-")
+    var bt = Regex[BT]()
+    assert_equal(bt.replace("ab ab ab", "-", 2), "a- a- ab")
+
+
+def test_split_limit_and_groups() raises:
+    # CPython's split(maxsplit), with its group texts on request ("" where
+    # Python has None).
+    var lit = Regex[LIT]()
+    assert_equal(lit.split("1ab2ab3", 1), ["1", "2ab3"])
+    assert_equal(lit.split("1ab2ab3", -1), ["1ab2ab3"])
+    assert_equal(lit.split("1ab2", keep_groups=True), ["1", "2"])
+    var empty = Regex[EMPTY]()
+    assert_equal(empty.split("abc", 2), ["", "a", "bc"])
+    # Groups off (the default) and on, on the DFA span lane, whose slots
+    # exist only when asked for...
+    var span = Regex[SPAN]()
+    assert_equal(span.split("1 a@b 2"), ["1 ", " 2"])
+    assert_equal(
+        span.split("1 a@b 2 c@d", keep_groups=True),
+        ["1 ", "a", "b", " 2 ", "c", "d", ""],
+    )
+    # ... and on the backtracker, with a group that did not participate.
+    var alt = Regex[ALT]()
+    assert_equal(
+        alt.split("a,bb;c", keep_groups=True),
+        ["a", ",", "", "bb", "", ";", "c"],
+    )
+    assert_equal(
+        alt.split("a,bb;c", 1, keep_groups=True), ["a", ",", "", "bb;c"]
+    )
+
+
+def test_findall_groups() raises:
+    # Python: [("a", "b"), ("c", "d")]; [(",", ""), ("", ";")]; ["ab"].
+    var span = Regex[SPAN]()
+    var rows = span.findall_groups("a@b c@d")
+    assert_equal(len(rows), 2)
+    assert_equal(rows[0], ["a", "b"])
+    assert_equal(rows[1], ["c", "d"])
+    var alt = Regex[ALT]()
+    rows = alt.findall_groups("a,b;c".as_bytes())
+    assert_equal(len(rows), 2)
+    assert_equal(rows[0], [",", ""])
+    assert_equal(rows[1], ["", ";"])
+    var lit = Regex[LIT]()
+    rows = lit.findall_groups("xab", 1)
+    assert_equal(len(rows), 1)
+    assert_equal(rows[0], ["ab"])
 
 
 def test_window_clamping() raises:
