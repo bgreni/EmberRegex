@@ -413,6 +413,59 @@ def test_lookbehind_containing_backref() raises:
     assert_false(re.search("b11az").matched)
 
 
+def test_lookbehind_variable_width() raises:
+    # The body may start any of its widths back, the longest first (Perl
+    # 5.38 gives these spans and groups; Python and PCRE2 10.42 reject the
+    # patterns).
+    var re = Regex["(?<=(a|ba|cba))d"]()
+    var m = re.search("cbad")
+    assert_true(m.matched)
+    assert_equal(m.start, 3)
+    assert_equal(m.group_span(1)[0], 0)
+    assert_equal(m.group_span(1)[1], 3)
+    assert_equal(re.search("xad").group_span(1)[0], 1)
+    assert_false(re.search("bd").matched)
+
+    # A negative one holds only when NO width matches; near the start
+    # only the widths that fit are tried.
+    var neg = Regex["(?<!a|bc)d"]()
+    assert_true(neg.match("d").matched)
+    assert_true(neg.search("cd").matched)
+    assert_false(neg.search("ad").matched)
+    assert_false(neg.search("bcd").matched)
+
+    # UTF-8 mode: widths in bytes, so 2 for é; a stray continuation byte
+    # before the `d` is not one.
+    var uni = Regex["(?u)(?<=\u00e9|bc|)d(?<=\u00e9d|bcd)"]()
+    assert_equal(uni.search("\u00e9d").start, 2)
+    assert_equal(uni.search("abcd").start, 3)
+    assert_false(uni.search("\u00e8d").matched)
+
+
+def test_variable_lookbehind_on_the_pike_vm() raises:
+    # Runtime NFAs, driven directly. The body is pinned to end where the
+    # assertion stands: from the longest start its first match may end
+    # short (`a` of `a|ab`), which must not count as a failure.
+    @always_inline
+    def pike(p: String, s: String) raises -> Int:
+        var nfa = _build_static_nfa(p)
+        var n = len(nfa.states)
+        var vm = PikeVM[4](nfa^)
+        var bufs = _VMBuffers(n, 4)
+        return vm.search_with_bufs(s, bufs).end
+
+    assert_equal(pike("(?<=a|ab)c", "abc"), 3)
+    assert_equal(pike("(?<!a|ab)c", "abc"), -1)
+    # A byte-mode arm may start inside a character of the other arm.
+    assert_equal(pike("(?<=(?u:\u00e9)|[\\xa9])x", "\u00e9x"), 3)
+    # A body walk that gives up is decided by the pinned simulation, and
+    # giving up is never "did not match" for a negative assertion.
+    var a12 = String("a") * 12
+    assert_equal(pike("(?<!(?:a|a){10,12}x)c", a12 + "yc"), 14)
+    assert_equal(pike("(?<!(?:a|a){10,12}x)c", a12 + "xc"), -1)
+    assert_equal(pike("(?<=(?:a|a){10,12}x)c", a12 + "xc"), 14)
+
+
 def test_lookbehind_with_zero_repetition() raises:
     # {0} contributes width 0 whatever its body's width is.
     # Python: (?<=a(b?c){0}d)X on 'ZXadXYZ' -> (4,5), group 1 unset.

@@ -89,6 +89,10 @@ def test_heapbt_lookaround() raises:
     assert_equal(_hbt[0]("(?<=x)a", "a", s0), -1)
     assert_equal(_hbt[0]("(?<!x)a", "xa", s0, start=1), -1)
     assert_equal(_hbt[0]("(?<!x)a", "ya", s0, start=1), 2)
+    # A reference to a group of variable width inside the body.
+    var s2 = Array[Int, 2](fill=-1)
+    assert_equal(_hbt[2]("(a|bc)..(?<=\\1)x", "bcbcx", s2), 5)
+    assert_equal(_hbt[2]("(a|bc)..(?<=\\1)x", "ababx", s2), -1)
     # A scoped (?u:...) body looks back over its bytes, not its characters.
     assert_equal(_hbt[0]("(?<=(?u:\u00e9))x", "\u00e9x", s0, start=2), 3)
     assert_equal(_hbt[0]("(?<!(?u:\u00e9))x", "\u00e9x", s0, start=2), -1)

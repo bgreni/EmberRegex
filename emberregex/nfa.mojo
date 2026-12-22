@@ -110,7 +110,8 @@ struct NFAState(Copyable, Movable):
     """For LOOKAHEAD/LOOKBEHIND: positive vs negative. For a SPLIT: it is a
     join (`join_state`). For a BACKREF: its `out1` is a join, to be
     resolved by whether the reference consumed a byte."""
-    var lookbehind_len: Int  # For LOOKBEHIND: fixed length to look back
+    var lookbehind_len: Int  # For LOOKBEHIND: fewest bytes to look back
+    var lookbehind_max: Int  # For LOOKBEHIND: most bytes to look back
     var backref_group: Int
     """For BACKREF: group index (1-based). For the closing SAVE of a group
     that a backreference inside it reads: the hidden slot holding the
@@ -131,6 +132,7 @@ struct NFAState(Copyable, Movable):
         self.sub_start = -1
         self.negated = False
         self.lookbehind_len = -1
+        self.lookbehind_max = -1
         self.backref_group = -1
         self.icase = False
         self.icase_unicode = False
@@ -197,12 +199,13 @@ struct NFAState(Copyable, Movable):
 
     @staticmethod
     def lookbehind_state(
-        sub_start: Int, negated: Bool, length: Int
+        sub_start: Int, negated: Bool, length: Int, longest: Int
     ) -> NFAState:
         var s = NFAState(NFAStateKind.lookbehind)
         s.sub_start = sub_start
         s.negated = negated
         s.lookbehind_len = length
+        s.lookbehind_max = longest
         return s^
 
     @staticmethod
@@ -1254,20 +1257,24 @@ def _build_fragment(
 
         case .lookbehind:
             nfa.can_use_dfa = False
-            if flags.unicode():
-                # Lookbehind needs a fixed BYTE width, and a codepoint class
-                # spans 1..4 bytes. Refusing beats guessing.
-                raise Error("Lookbehind is not supported in UTF-8 mode")
             var child_idx = node.children[0]
             var width = _ast_width(nfa, ast, child_idx, flags)
-            if width.lo != width.hi:
-                raise Error("Lookbehind requires a fixed-length pattern")
+            if width.lo != width.hi and (
+                width.hi < 0 or width.hi > LOOKBEHIND_MAX_BYTES
+            ):
+                # Every length between the two is tried at every position
+                # the assertion is asked at.
+                raise Error(
+                    "Lookbehind requires a bounded-length pattern (at most "
+                    + String(LOOKBEHIND_MAX_BYTES)
+                    + " bytes)"
+                )
             var sub_frag = _build_fragment(nfa, ast, child_idx, flags)
             var sub_match = nfa.add_state(NFAState.match_state())
             nfa.patch(sub_frag, sub_match)
             var lb_idx = nfa.add_state(
                 NFAState.lookbehind_state(
-                    sub_frag.start, node.negated, width.lo
+                    sub_frag.start, node.negated, width.lo, width.hi
                 )
             )
             var frag = NFAFragment(lb_idx)
@@ -1302,6 +1309,11 @@ struct AstWidth(Copyable, Movable):
 # Widths past this are not told apart: `lo` stops here and `hi` becomes
 # unbounded, so nested counts cannot overflow.
 comptime _WIDTH_CAP = 1 << 20
+
+
+# Longest text a lookbehind of variable width may look back over: 255
+# characters of four bytes. (A body of one fixed width has no limit.)
+comptime LOOKBEHIND_MAX_BYTES = 1020
 
 
 def _width_of(lo: Int, hi: Int) -> AstWidth:

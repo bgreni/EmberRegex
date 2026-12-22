@@ -1691,8 +1691,8 @@ def _sbt_slots_alive[n: Int](a: Array[Int, n]):
 # walker variant of a state (`anchored_end`, `memo_on`) shares them.
 # ---------------------------------------------------------------------------
 
-# Record layout: 22 `Int32` cells, then six 32-byte sets.
-comptime _SP_CELLS = 22
+# Record layout: 23 `Int32` cells, then six 32-byte sets.
+comptime _SP_CELLS = 23
 comptime _SP_SETS = 6
 comptime _SP_STRIDE = 4 * _SP_CELLS + 32 * _SP_SETS
 # log2 of the segment tree's fan-out.
@@ -1720,6 +1720,7 @@ comptime _SPC_RUN_LEN = 18
 comptime _SPC_RUN_EXIT = 19
 comptime _SPC_RUN_KIND = 20
 comptime _SPC_RUN_OFF = 21
+comptime _SPC_LB_MAX = 22
 
 # A straight run of at least this many consuming states is matched by one
 # loop instead of one instantiation per state (see the run branch of
@@ -1787,6 +1788,7 @@ struct SbtInfo(Copyable, Movable):
     var sub_start: Int
     var negated: Bool
     var lookbehind_len: Int
+    var lookbehind_max: Int
     var backref_group: Int
     var icase: Bool
     var icase_unicode: Bool
@@ -2400,6 +2402,7 @@ def sbt_state_plan(nfa: NFA, cyclic: List[Bool], needs_guard: Bool) -> String:
         cells[unsafe_offset=c0 + _SPC_ANCHOR] = Int32(st.anchor_type.code())
         cells[unsafe_offset=c0 + _SPC_SUB_START] = Int32(st.sub_start)
         cells[unsafe_offset=c0 + _SPC_LB_LEN] = Int32(st.lookbehind_len)
+        cells[unsafe_offset=c0 + _SPC_LB_MAX] = Int32(st.lookbehind_max)
         cells[unsafe_offset=c0 + _SPC_BACKREF] = Int32(st.backref_group)
         if st.greedy:
             flags |= _SPF_GREEDY
@@ -2585,6 +2588,7 @@ def sbt_info_at[origin: Origin, //](p: Pointer[Byte, origin]) -> SbtInfo:
         sub_start=Int(cells[unsafe_offset=_SPC_SUB_START]),
         negated=(flags & _SPF_NEGATED) != 0,
         lookbehind_len=Int(cells[unsafe_offset=_SPC_LB_LEN]),
+        lookbehind_max=Int(cells[unsafe_offset=_SPC_LB_MAX]),
         backref_group=Int(cells[unsafe_offset=_SPC_BACKREF]),
         icase=(flags & _SPF_ICASE) != 0,
         icase_unicode=(flags & _SPF_ICASE_UNICODE) != 0,
@@ -3909,7 +3913,7 @@ def _sbt_walk[
                     memo_on=memo_on,
                 ](input, pos, sub_addr, budget, memo_addr, stack_floor, end_at)
                 matched = sub_result >= 0
-            else:
+            elif state.lookbehind_len == state.lookbehind_max:
                 comptime lb_len = state.lookbehind_len
                 if pos >= lb_len:
                     var sub_result = _sbt_walk[
@@ -3928,6 +3932,40 @@ def _sbt_walk[
                         end_at,
                     )
                     matched = sub_result >= 0 and sub_result == pos
+            else:
+                # Several widths: each start in turn, the longest first
+                # (Perl's order; it decides the captures only), with the
+                # body pinned to end here, because its first match may
+                # end elsewhere. A failed start leaves the copy as it was.
+                var sub_pos = max(pos - state.lookbehind_max, 0)
+                comptime body = _SbtSt[pattern, state.sub_start].info
+                comptime if body.lb_prunable:
+                    # The byte before us is not one the body can end with:
+                    # only an empty body is left to try.
+                    if pos > 0 and not _sbt_arm_admits[ne=body.lb_ne, ep=False](
+                        input, pos, pos - 1
+                    ):
+                        sub_pos = pos
+                while sub_pos <= pos - state.lookbehind_len and budget >= 0:
+                    var sub_result = _sbt_walk[
+                        pattern=pattern,
+                        state_idx=state.sub_start,
+                        num_slots=num_slots,
+                        anchored_end=True,
+                        memo_on=memo_on,
+                    ](
+                        input,
+                        sub_pos,
+                        sub_addr,
+                        budget,
+                        memo_addr,
+                        stack_floor,
+                        pos,
+                    )
+                    if sub_result >= 0:
+                        matched = True
+                        break
+                    sub_pos += 1
             comptime if state.negated:
                 _sbt_slots_alive[num_slots](sub_slots)
                 if not matched:

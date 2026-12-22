@@ -739,35 +739,71 @@ def test_lookbehind_fixed_width_by_node_kind() raises:
     assert_true(nested.states[2].negated)
 
 
-def test_lookbehind_rejects_variable_width() raises:
-    # Each pattern takes a different variable-width exit of `_ast_width`.
-    var variable: List[String] = [
-        "(?<=a+)b",  # unbounded quantifier
-        "(?<=a{2,3})b",  # bounded but not fixed
-        "(?<=ab+)c",  # CONCAT with a variable child
-        "(?<=a+|b)c",  # ALTERNATION whose first arm is variable
-        "(?<=a|bc)d",  # ALTERNATION arms of different widths
-        "(?<=(?:a+){2})b",  # fixed count of a variable body
-        "(?<=(a\\1))b",  # self-referential group: the backref hop cap
-        "(?<=(?u:.))b",  # a code point is 1 to 4 bytes
-        "(?<=(?iu:k))b",  # `k` also matches the 3-byte Kelvin sign
+def test_lookbehind_variable_width_interval() raises:
+    # (min, max) of `_ast_width`, in bytes. The engines try every width
+    # between the two, so a wide interval is slow, never wrong.
+    def widths(p: String) raises -> Tuple[Int, Int]:
+        var nfa = _nfa(p)
+        for i in range(len(nfa.states)):
+            if nfa.states[i].kind == NFAStateKind.lookbehind:
+                return (
+                    nfa.states[i].lookbehind_len,
+                    nfa.states[i].lookbehind_max,
+                )
+        return (-1, -1)
+
+    var rows: List[Tuple[String, Int, Int]] = [
+        ("(?<=a{2,3})b", 2, 3),
+        ("(?<=a|bc)d", 1, 2),
+        ("(?<=^|,)a", 0, 1),
+        ("(?<=(?:ab?){2,3}c?)d", 2, 7),
+        # A zero-width body, however often it repeats.
+        ("(?<=(?:^)*a)b", 1, 1),
+        ("(?<=(?:a+){0}b)c", 1, 1),
+        # A reference is as wide as its group.
+        ("(a|bcd)(?<=\\1)x", 1, 3),
+        # Code points: `.`, a class by its ends, `k` with its case orbit
+        # (the Kelvin sign), a scope inside a byte-mode body.
+        ("(?u)(?<=.)b", 1, 4),
+        ("(?u)(?<=[a\u00e9])b", 1, 2),
+        ("(?iu)(?<=k)b", 1, 3),
+        ("(?<=(?u:\u00e9)|.)b", 1, 2),
+        ("(?<=a{0,1020})b", 0, 1020),
+        # One fixed width has no cap.
+        ("(?<=a{1500})b", 1500, 1500),
     ]
-    for p in variable:
-        with assert_raises(contains="fixed-length"):
+    for r in rows:
+        var w = widths(r[0])
+        assert_equal(w[0], r[1], r[0])
+        assert_equal(w[1], r[2], r[0])
+
+
+def test_lookbehind_rejects_unbounded_width() raises:
+    # Each pattern takes a different unbounded exit of `_ast_width`.
+    var unbounded: List[String] = [
+        "(?<=a+)b",  # unbounded quantifier
+        "(?<=ab+)c",  # CONCAT with an unbounded child
+        "(?<=a+|b)c",  # ALTERNATION whose first arm is unbounded
+        "(?<=(?:a+){2})b",  # fixed count of an unbounded body
+        "(?<=(a\\1))b",  # self-referential group: the backref hop cap
+        "(?iu)(a)(?<=\\1)b",  # case variants differ in length
+        "(?<=a{0,1021})b",  # past LOOKBEHIND_MAX_BYTES
+        "(?u)(?<=.{0,256})b",
+        "(?<=(?:a{0,2000}){2000})b",  # past the width counter
+    ]
+    for p in unbounded:
+        with assert_raises(contains="Lookbehind requires a bounded-length"):
             _ = _nfa(p)
-    # A codepoint class spans 1..4 bytes, so UTF-8 mode refuses outright.
-    with assert_raises(contains="UTF-8"):
-        _ = _nfa("(?u)(?<=a)b")
 
 
-def test_lookbehind_backref_without_group_is_variable_width() raises:
+def test_lookbehind_backref_without_group_is_unbounded() raises:
     # The parser rejects `\1` before group 1 exists; a hand-built AST can
     # still ask, and the width walk answers -1 rather than indexing past
     # the group list.
     var ast = AST()
     var br = ast.add_node(ASTNode.backreference(1))
     ast.root = ast.add_node(ASTNode.lookbehind(br, False))
-    with assert_raises(contains="fixed-length"):
+    with assert_raises(contains="bounded-length"):
         _ = build_nfa(ast^)
 
 
@@ -898,6 +934,7 @@ def _assert_same_nfa(a: NFA, b: NFA, what: String) raises:
         assert_equal(x.sub_start, y.sub_start, what)
         assert_equal(x.negated, y.negated, what)
         assert_equal(x.lookbehind_len, y.lookbehind_len, what)
+        assert_equal(x.lookbehind_max, y.lookbehind_max, what)
         assert_equal(x.backref_group, y.backref_group, what)
         assert_equal(x.icase, y.icase, what)
         assert_equal(x.icase_unicode, y.icase_unicode, what)
@@ -927,7 +964,7 @@ def test_light_copy_round_trips_every_field() raises:
         "(?i)(k)\\1",
         "(?iu)(\\w)\\1",
         "(?:(a|b\\1)c)+",
-        "(?<=ab)c(?!d)(?=e)(?<!fg)",
+        "(?<=ab)c(?!d)(?=e)(?<!f|gh)",
         "[^a-c\\n]+",
         "(?u)(\\p{Lu})(\\p{Ll}+)",
         "(?s).*x",
@@ -1144,6 +1181,7 @@ def _check_state_plan(
         assert_equal(info.sub_start, st.sub_start, what)
         assert_equal(info.negated, st.negated, what)
         assert_equal(info.lookbehind_len, st.lookbehind_len, what)
+        assert_equal(info.lookbehind_max, st.lookbehind_max, what)
         assert_equal(info.backref_group, st.backref_group, what)
         assert_equal(info.icase, st.icase, what)
         assert_equal(info.icase_unicode, st.icase_unicode, what)

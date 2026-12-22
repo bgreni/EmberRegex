@@ -45,7 +45,7 @@ from .static_bytes import table_bytes
 from std.os import abort
 
 comptime _HEADER_CELLS = 14
-comptime _STATE_CELLS = 15
+comptime _STATE_CELLS = 16
 # negated, bitmap_valid, range count, then the bitmap one byte per cell.
 comptime _CHARSET_FIXED_CELLS = 3 + BITMAP_WIDTH
 
@@ -157,6 +157,7 @@ def nfa_pack(nfa: NFA) -> String:
         p[unsafe_offset=at + 12] = Int(st.icase)
         p[unsafe_offset=at + 13] = Int(st.icase_unicode)
         p[unsafe_offset=at + 14] = st.report_id
+        p[unsafe_offset=at + 15] = st.lookbehind_max
         at += _STATE_CELLS
     for i in range(nc):
         ref cs = cp[unsafe_offset=i]
@@ -221,6 +222,7 @@ def nfa_unpack_from[origin: Origin, //](p: Pointer[Int64, origin]) -> NFA:
         st.icase = p[unsafe_offset=i + 12] != 0
         st.icase_unicode = p[unsafe_offset=i + 13] != 0
         st.report_id = Int(p[unsafe_offset=i + 14])
+        st.lookbehind_max = Int(p[unsafe_offset=i + 15])
         nfa.states.append(st^)
         i += _STATE_CELLS
     nfa.charsets.reserve(nc)

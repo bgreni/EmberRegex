@@ -700,7 +700,7 @@ with a Unicode `\w` would match differently from both Python and PCRE,
 which is worse than refusing. Without `(*UCP)` `\b` is the ASCII
 boundary it always was.
 
-Three caveats worth knowing:
+Two caveats worth knowing:
 
 - **Without `(*UCP)`, `\d`, `\w`, `\s` and `\b` stay ASCII**, even
   under `(?u)`. Write `\p{Nd}`, `[\p{L}\p{N}_]` or `\p{Space}` for one
@@ -710,8 +710,6 @@ Three caveats worth knowing:
   of that construction happens at compile time, and a `\p{L}` pattern
   still costs tens of seconds. Prefer the narrowest property that says
   what you mean (`\p{Nd}` over `\p{L}` where it fits).
-- **Lookbehind is refused in UTF-8 mode.** It needs a fixed byte width,
-  and a codepoint class spans 1-4 bytes.
 
 ### Quantifiers
 
@@ -747,8 +745,18 @@ backreference to an empty capture is another: `(x?)(?:\1(y?))+?\2z` on
 | `\B` | Non-word boundary |
 | `(?=...)` | Positive lookahead |
 | `(?!...)` | Negative lookahead |
-| `(?<=...)` | Positive lookbehind (fixed-length only) |
-| `(?<!...)` | Negative lookbehind (fixed-length only) |
+| `(?<=...)` | Positive lookbehind |
+| `(?<!...)` | Negative lookbehind |
+
+A lookbehind body may match text of different lengths, as long as the
+longest is bounded: `(?<=\$|USD )\d+`, `(?<=^|,)a`, `(?<!a{1,3})b`, and in
+UTF-8 mode `(?u)(?<=é|[a-z])x`. `(?<=a+)b` is a compile error, and so is
+a variable body that can be longer than 1020 bytes (255 four-byte
+characters; a body of one fixed length has no limit). Every length is
+tried at every position the assertion is asked at, the longest first, as
+in Perl; the order only decides the captures (`(?<=(a|ba))c` on `bac`
+sets group 1 to `ba`). Under `(?iu)` a backreference inside a lookbehind
+counts as unbounded, because case variants differ in length.
 
 ### Groups and Backreferences
 
@@ -800,6 +808,7 @@ places where it deliberately does not:
 | After an empty match at `p`, iteration (`finditer`, `findall`, `spans`, `replace`, `split`) resumes at `p + 1`: `a*?` over `"a"` gives `(0, 0)`, `(1, 1)` | retries at `p` for a non-empty match first: `(0, 0)`, `(0, 1)`, `(1, 1)` |
 | `findall()` on a pattern with several groups returns group 1's text only; `findall_groups()` returns them all | a tuple of all the groups per match |
 | `split()` returns only the pieces between matches, unless `keep_groups=True` | always inserts every capture group's text |
+| A lookbehind may have a variable, bounded length (see Anchors and Assertions) | every lookbehind needs one fixed length |
 | A group that did not participate reads `""` from `group_str()` and `groupdict()`; `group_matched()` tells it from an empty capture | `None` |
 | A mistake in a `replace()` template — a reference to a group the pattern does not have included — is copied as written; `replace[template]` and `check_template()` reject it. `\n` stays a backslash and an `n`, and there are no octal escapes | an exception; `\n` is a newline, `\0` and `\101` are characters |
 | `^*a` and a backreference inside the group it names (`(?:(a\|b\1)c)+`) compile; the reference means the group's last completed capture, as in PCRE and Perl; a brace with nothing to repeat is text (`{2}`, `x\|{2}`, as in PCRE) | all are errors |

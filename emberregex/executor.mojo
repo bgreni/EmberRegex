@@ -492,10 +492,20 @@ struct PikeVM[num_slots: Int](Copyable):
                         var matched = False
                         var sub_slots = slots.copy()
                         var is_ahead = kind == NFAStateKind.lookahead
-                        var sub_pos = (
-                            pos if is_ahead else pos - state.lookbehind_len
-                        )
-                        if sub_pos >= 0:
+                        # Where the body may start: here for a lookahead,
+                        # every width back for a lookbehind, the longest
+                        # first (Perl's order; it decides the captures
+                        # only). A body of several widths is pinned to
+                        # end here: its first match may end elsewhere.
+                        var sub_pos = pos
+                        var last_pos = pos
+                        var pin = -1
+                        if not is_ahead:
+                            last_pos = pos - state.lookbehind_len
+                            sub_pos = max(pos - state.lookbehind_max, 0)
+                            if state.lookbehind_max != state.lookbehind_len:
+                                pin = pos
+                        while sub_pos <= last_pos and not matched:
                             # A state whose walk already gave up in this
                             # run skips it: the walk would spend its
                             # allowance again at every position.
@@ -507,6 +517,7 @@ struct PikeVM[num_slots: Int](Copyable):
                                     state.sub_start,
                                     sub_pos,
                                     sub_slots,
+                                    pin,
                                 )
                                 if sub_end == HBT_GAVE_UP:
                                     look.state = state_idx
@@ -546,6 +557,7 @@ struct PikeVM[num_slots: Int](Copyable):
                             matched = (
                                 sub_end >= 0 if is_ahead else sub_end == pos
                             )
+                            sub_pos += 1
                         if matched == state.negated:
                             break
                         if matched:
@@ -847,10 +859,12 @@ def _bt_try_match[
     state_idx: Int,
     pos: Int,
     mut slots: List[Int],
+    end_at: Int = -1,
 ) -> Int:
     """The backtracking sub-match the Pike VM runs for a lookaround body:
     the heap-stack walk (`_heapbt_core`) over the thread's slot row,
-    unanchored, MATCH accepting anywhere. Returns the match end, -1, or
+    anchored at `pos`, MATCH accepting anywhere, or only at `end_at` when
+    that is not -1. Returns the match end, -1, or
     `HBT_GAVE_UP` when the walk spent `hbt_look_steps` without an answer
     — the caller then decides the body with `PikeVM._look_pike`, and
     `slots` hold whatever the abandoned walk last wrote.
@@ -861,9 +875,17 @@ def _bt_try_match[
     the cap (`(?:ab)+c` over 6000 iterations). `slots` is a Pike thread's
     row: the capture slots plus the trailing start slot, which no state
     ever indexes, so passing the whole row is harmless."""
-    var steps = hbt_look_steps(len(input) - pos)
+    var steps = hbt_look_steps((end_at if end_at >= 0 else len(input)) - pos)
     return _heapbt_core(
-        nfa, input, state_idx, pos, Int(slots.unsafe_ptr()), len(slots), steps
+        nfa,
+        input,
+        state_idx,
+        pos,
+        Int(slots.unsafe_ptr()),
+        len(slots),
+        steps,
+        anchored_end=end_at >= 0,
+        end_at=end_at,
     )
 
 
@@ -1100,10 +1122,18 @@ def _heapbt_core[
                         sub.append(sl[unsafe_offset=i])
                     var matched = False
                     var is_ahead = kind == NFAStateKind.lookahead
-                    var sub_pos = (
-                        pos if is_ahead else pos - state.lookbehind_len
-                    )
-                    if sub_pos >= 0:
+                    # A lookbehind body starts any of its widths back, the
+                    # longest first, and with several widths it is pinned
+                    # to end here (see `PikeVM._add_state`).
+                    var sub_pos = pos
+                    var last_pos = pos
+                    var pin = -1
+                    if not is_ahead:
+                        last_pos = pos - state.lookbehind_len
+                        sub_pos = max(pos - state.lookbehind_max, 0)
+                        if state.lookbehind_max != state.lookbehind_len:
+                            pin = pos
+                    while sub_pos <= last_pos and not matched:
                         var sub_end = _heapbt_core(
                             nfa,
                             input,
@@ -1112,10 +1142,13 @@ def _heapbt_core[
                             Int(sub.unsafe_ptr()),
                             num_slots,
                             steps,
+                            anchored_end=pin >= 0,
+                            end_at=pin,
                         )
                         if sub_end == HBT_GAVE_UP:
                             return HBT_GAVE_UP
                         matched = sub_end >= 0 if is_ahead else sub_end == pos
+                        sub_pos += 1
                     if matched == state.negated:
                         break
                     if matched:

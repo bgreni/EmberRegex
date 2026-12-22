@@ -348,6 +348,13 @@ def test_lookbehind() raises:
     )
     # The byte before the window is still there to look at.
     assert_reports(db.scan("ab xb", 1), [SetMatch(0, 2)], "(?<=a)b+ from 1")
+    # Alternatives of different widths, dropped and confirmed the same way.
+    var db2 = RegexSet[["(?<=ab|c)e", "(?<!a|bc)d"]]()
+    assert_reports(
+        db2.scan("abe be ce ad cd"),
+        [SetMatch(0, 3), SetMatch(0, 9), SetMatch(1, 15)],
+        "(?<=ab|c)e, (?<!a|bc)d",
+    )
 
 
 def test_confirm_mixes_with_plain_patterns() raises:

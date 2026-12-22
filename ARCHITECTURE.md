@@ -109,8 +109,13 @@ vs 17.0 here, disagreeing on 24 ranges of `\p{L}` alone. The generator
 cross-checks each major category against the union of its subcategories.
 
 Big classes still cost real compile time (tens of seconds for `\p{L}`),
-because all the automaton construction is comptime work. Lookbehind is refused in UTF-8
-mode: it needs a fixed byte width and a codepoint class spans 1-4.
+because all the automaton construction is comptime work.
+
+A lookbehind body has a width interval in bytes (`_ast_width`: `.` is 1-4
+under `(?u)`), stored on its state as `lookbehind_len` / `lookbehind_max`.
+When the two are equal the body runs once, that far back. Otherwise the
+backtrackers and the Pike VM try every start in the interval, the longest
+first, with the body pinned to end where the assertion stands.
 
 ---
 
