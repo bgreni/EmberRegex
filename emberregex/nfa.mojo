@@ -26,6 +26,7 @@ from .utf8 import (
     case_orbit,
     negate_ranges,
     normalize_ranges,
+    utf8_encoded_len,
     utf8_seq_table,
 )
 from .flags import RegexFlags
@@ -937,6 +938,46 @@ def _utf8_trie_fragment(
     return frag^
 
 
+def _class_codepoints(ucs: CharSet, flags: RegexFlags) -> List[Int]:
+    """The code points a bracket or shorthand class matches in UTF-8 mode
+    under `flags`, as flat (lo, hi) pairs."""
+    # Fold the positive ranges, then negate: Python's `(?i)[^...]`
+    # rejects every orbit member of every listed character.
+    var cp_ranges = List[Int]()
+    if flags.ignorecase() and len(ucs.plain) > 0:
+        # What a shorthand escape contributed is not folded:
+        # `\\w` is the ASCII word SET, as it is for `\\b`, so
+        # `(?iu)\\w` does not gain ſ and the Kelvin sign through
+        # `s` and `k` — and `[\\W]`, which holds those two, does
+        # not gain `s` and `k` through them (it matched "skis").
+        # Python folds the characters and ranges a class lists,
+        # never a category.
+        var plain_ranges = List[Int]()
+        var span = 0
+        for i in range(len(ucs.ranges)):
+            while span < len(ucs.plain) and i >= ucs.plain[span + 1]:
+                span += 2
+            var r = ucs.ranges[i]
+            if span < len(ucs.plain) and i >= ucs.plain[span]:
+                plain_ranges.append(Int(r.lo))
+                plain_ranges.append(Int(r.hi))
+            else:
+                cp_ranges.append(Int(r.lo))
+                cp_ranges.append(Int(r.hi))
+        cp_ranges = case_fold_ranges(cp_ranges)
+        cp_ranges.extend(plain_ranges^)
+        cp_ranges = normalize_ranges(cp_ranges)
+    else:
+        for r in ucs.ranges:
+            cp_ranges.append(Int(r.lo))
+            cp_ranges.append(Int(r.hi))
+        if flags.ignorecase():
+            cp_ranges = case_fold_ranges(cp_ranges)
+    if ucs.negated:
+        cp_ranges = negate_ranges(cp_ranges)
+    return cp_ranges^
+
+
 def _build_fragment(
     mut nfa: NFA, ast: AST, node_idx: Int, flags: RegexFlags
 ) raises -> NFAFragment:
@@ -1018,42 +1059,9 @@ def _build_fragment(
             return frag^
 
         case .char_class if flags.unicode():
-            # Fold the positive ranges, then negate: Python's `(?i)[^...]`
-            # rejects every orbit member of every listed character.
-            ref ucs = nfa.charsets[node.charset_index]
-            var cp_ranges = List[Int]()
-            if flags.ignorecase() and len(ucs.plain) > 0:
-                # What a shorthand escape contributed is not folded:
-                # `\\w` is the ASCII word SET, as it is for `\\b`, so
-                # `(?iu)\\w` does not gain ſ and the Kelvin sign through
-                # `s` and `k` — and `[\\W]`, which holds those two, does
-                # not gain `s` and `k` through them (it matched "skis").
-                # Python folds the characters and ranges a class lists,
-                # never a category.
-                var plain_ranges = List[Int]()
-                var span = 0
-                for i in range(len(ucs.ranges)):
-                    while span < len(ucs.plain) and i >= ucs.plain[span + 1]:
-                        span += 2
-                    var r = ucs.ranges[i]
-                    if span < len(ucs.plain) and i >= ucs.plain[span]:
-                        plain_ranges.append(Int(r.lo))
-                        plain_ranges.append(Int(r.hi))
-                    else:
-                        cp_ranges.append(Int(r.lo))
-                        cp_ranges.append(Int(r.hi))
-                cp_ranges = case_fold_ranges(cp_ranges)
-                cp_ranges.extend(plain_ranges^)
-                cp_ranges = normalize_ranges(cp_ranges)
-            else:
-                for r in ucs.ranges:
-                    cp_ranges.append(Int(r.lo))
-                    cp_ranges.append(Int(r.hi))
-                if flags.ignorecase():
-                    cp_ranges = case_fold_ranges(cp_ranges)
-            if ucs.negated:
-                cp_ranges = negate_ranges(cp_ranges)
-            return _utf8_class_fragment(nfa, cp_ranges)
+            return _utf8_class_fragment(
+                nfa, _class_codepoints(nfa.charsets[node.charset_index], flags)
+            )
 
         case .char_class:
             # Case-fold at the use site with the effective (possibly scoped)
@@ -1247,15 +1255,15 @@ def _build_fragment(
                 # spans 1..4 bytes. Refusing beats guessing.
                 raise Error("Lookbehind is not supported in UTF-8 mode")
             var child_idx = node.children[0]
-            var fixed_len = _compute_fixed_length(ast, child_idx)
-            if fixed_len < 0:
+            var width = _ast_width(nfa, ast, child_idx, flags)
+            if width.lo != width.hi:
                 raise Error("Lookbehind requires a fixed-length pattern")
             var sub_frag = _build_fragment(nfa, ast, child_idx, flags)
             var sub_match = nfa.add_state(NFAState.match_state())
             nfa.patch(sub_frag, sub_match)
             var lb_idx = nfa.add_state(
                 NFAState.lookbehind_state(
-                    sub_frag.start, node.negated, fixed_len
+                    sub_frag.start, node.negated, width.lo
                 )
             )
             var frag = NFAFragment(lb_idx)
@@ -1278,84 +1286,153 @@ def _build_fragment(
             return _build_fragment(nfa, ast, node.children[0], scoped_flags)
 
 
-def _compute_fixed_length(
-    ast: AST, node_idx: Int, depth: Int = 0
-) raises -> Int:
-    """Compute the fixed match length of a pattern, or -1 if variable-length.
+@fieldwise_init
+struct AstWidth(Copyable, Movable):
+    """How many BYTES a pattern node can match: at least `lo`, at most
+    `hi`, or `hi == -1` when nothing bounds it."""
 
-    `depth` counts BACKREFERENCE hops (a backref's width is its group's
-    width) so self-referential groups terminate at -1 instead of
-    recursing forever."""
+    var lo: Int
+    var hi: Int
+
+
+# Widths past this are not told apart: `lo` stops here and `hi` becomes
+# unbounded, so nested counts cannot overflow.
+comptime _WIDTH_CAP = 1 << 20
+
+
+def _width_of(lo: Int, hi: Int) -> AstWidth:
+    return AstWidth(
+        min(lo, _WIDTH_CAP), -1 if hi < 0 or hi > _WIDTH_CAP else hi
+    )
+
+
+def _find_group_flags(
+    ast: AST, node_idx: Int, flags: RegexFlags, group_index: Int
+) -> Tuple[Int, RegexFlags]:
+    """The GROUP node numbered `group_index` under `node_idx`, with the
+    flags in force inside it, or -1."""
+    ref node = ast.nodes[node_idx]
+    var inner = flags
+    match node.kind:
+        case .group if node.group_index == group_index:
+            return (node_idx, flags)
+        case .scoped_flags:
+            inner = RegexFlags(
+                (flags.value | node.flags_val) & ~node.charset_index
+            )
+        case _:
+            pass
+    for i in range(len(node.children)):
+        var r = _find_group_flags(ast, node.children[i], inner, group_index)
+        if r[0] >= 0:
+            return r
+    return (-1, flags)
+
+
+def _ast_width(
+    nfa: NFA, ast: AST, node_idx: Int, flags: RegexFlags, depth: Int = 0
+) raises -> AstWidth:
+    """The byte width of what a node matches under `flags`, the flags in
+    force AT the node: in UTF-8 mode a literal, `.` or class is as wide as
+    its encodings, whether the mode is the pattern's or a `(?u:...)`
+    around the node. The interval may be wider than the truth, never
+    narrower. `nfa` owns the class pool (`build_nfa` moves it there).
+
+    `depth` counts BACKREFERENCE hops (a reference is as wide as its
+    group, under the group's own flags), so a self-referential group ends
+    unbounded instead of recursing forever."""
     ref node = ast.nodes[node_idx]
 
     match node.kind:
         case .literal:
-            return 1
+            var cp = Int(node.char_value)
+            if not flags.unicode() and cp <= 255:
+                return AstWidth(1, 1)
+            var lo = utf8_encoded_len(cp)
+            var hi = lo
+            if flags.unicode() and flags.ignorecase():
+                for m in case_orbit(cp):
+                    lo = min(lo, utf8_encoded_len(m))
+                    hi = max(hi, utf8_encoded_len(m))
+            return AstWidth(lo, hi)
         case .dot:
-            return 1
+            return AstWidth(1, 4) if flags.unicode() else AstWidth(1, 1)
         case .char_class:
-            return 1
+            if not flags.unicode():
+                return AstWidth(1, 1)
+            var r = normalize_ranges(
+                _class_codepoints(nfa.charsets[node.charset_index], flags)
+            )
+            if len(r) == 0:
+                return AstWidth(1, 1)  # matches nothing
+            return AstWidth(
+                utf8_encoded_len(r[0]), utf8_encoded_len(r[len(r) - 1])
+            )
         case .concat:
-            var total = 0
+            var lo = 0
+            var hi = 0
             for i in range(len(node.children)):
-                var child_len = _compute_fixed_length(
-                    ast, node.children[i], depth
-                )
-                if child_len < 0:
-                    return -1
-                total += child_len
-            return total
+                var c = _ast_width(nfa, ast, node.children[i], flags, depth)
+                lo += c.lo
+                hi = -1 if hi < 0 or c.hi < 0 else hi + c.hi
+            return _width_of(lo, hi)
         case .alternation:
             # Always >= 2 arms from the parser; `_build_fragment` indexes the
             # last child of the same node, so a childless one cannot be built
             # either way.
-            var first_len = _compute_fixed_length(ast, node.children[0], depth)
-            if first_len < 0:
-                return -1
+            var w = _ast_width(nfa, ast, node.children[0], flags, depth)
             for i in range(1, len(node.children)):
-                var alt_len = _compute_fixed_length(
-                    ast, node.children[i], depth
-                )
-                if alt_len != first_len:
-                    return -1
-            return first_len
+                var c = _ast_width(nfa, ast, node.children[i], flags, depth)
+                w.lo = min(w.lo, c.lo)
+                w.hi = -1 if w.hi < 0 or c.hi < 0 else max(w.hi, c.hi)
+            return w^
         case .quantifier:
-            if node.quantifier_min == 0 and node.quantifier_max == 0:
+            if node.quantifier_max == 0:
                 # {0} contributes nothing whatever its body's width is.
-                return 0
-            if node.quantifier_min == node.quantifier_max:
-                var child_len = _compute_fixed_length(
-                    ast, node.children[0], depth
-                )
-                if child_len < 0:
-                    return -1
-                return child_len * node.quantifier_min
-            return -1
+                return AstWidth(0, 0)
+            var c = _ast_width(nfa, ast, node.children[0], flags, depth)
+            var hi: Int
+            if c.hi == 0:
+                hi = 0  # however often a zero-width body repeats
+            elif c.hi < 0 or node.quantifier_max < 0:
+                hi = -1
+            else:
+                hi = c.hi * node.quantifier_max
+            return _width_of(c.lo * node.quantifier_min, hi)
         case .group:
-            return _compute_fixed_length(ast, node.children[0], depth)
+            return _ast_width(nfa, ast, node.children[0], flags, depth)
         case .anchor:
-            return 0
+            return AstWidth(0, 0)
         case .lookahead | .lookbehind:
             # Nested assertions are zero-width (Python agrees:
             # (?<=\d{3}(?!999))foo is a fixed-width lookbehind).
-            return 0
+            return AstWidth(0, 0)
         case .scoped_flags:
-            return _compute_fixed_length(ast, node.children[0], depth)
+            return _ast_width(
+                nfa,
+                ast,
+                node.children[0],
+                RegexFlags(
+                    (flags.value | node.flags_val) & ~node.charset_index
+                ),
+                depth,
+            )
         case .backreference:
-            # A backref is as wide as its group's fixed width (Python
-            # accepts ([ab])...(?<=\1)z). Cap the hop depth so a
-            # self-referential group resolves to -1, not infinite recursion.
-            if depth >= 8:
-                return -1
-            for i in range(len(ast.nodes)):
-                if (
-                    ast.nodes[i].kind == ASTNodeKind.group
-                    and ast.nodes[i].group_index == node.group_index
-                ):
-                    return _compute_fixed_length(
-                        ast, ast.nodes[i].children[0], depth + 1
-                    )
-            return -1
+            # As wide as its group (Python accepts ([ab])...(?<=\1)z),
+            # except under (?iu): a code point's case variants differ in
+            # length, so the text need not be as long as the capture.
+            if depth >= 8 or (flags.unicode() and flags.ignorecase()):
+                return AstWidth(0, -1)
+            if ast.root < 0:
+                return AstWidth(0, -1)
+            var g = _find_group_flags(
+                ast, ast.root, ast.flags, node.group_index
+            )
+            if g[0] < 0:
+                return AstWidth(0, -1)
+            return _ast_width(
+                nfa, ast, ast.nodes[g[0]].children[0], g[1], depth + 1
+            )
 
 
 def _build_loop(

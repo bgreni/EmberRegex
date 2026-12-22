@@ -708,7 +708,7 @@ def test_lookbehind_state_fields() raises:
 
 
 def test_lookbehind_fixed_width_by_node_kind() raises:
-    # `_compute_fixed_length`, one AST node kind per body.
+    # `_ast_width`, one AST node kind per body.
     assert_equal(_lookbehind_len(_nfa("(?<=.)x")), 1)
     assert_equal(_lookbehind_len(_nfa("(?<=[ab])x")), 1)
     assert_equal(_lookbehind_len(_nfa("(?<=a|b)x")), 1)
@@ -720,6 +720,13 @@ def test_lookbehind_fixed_width_by_node_kind() raises:
     assert_equal(_lookbehind_len(_nfa("(?<=(?i:ab))x")), 2)
     # A backref is as wide as its group.
     assert_equal(_lookbehind_len(_nfa("(ab)(?<=\\1)x")), 2)
+    # Bytes, under the flags in force at the node: a scoped `(?u:...)`
+    # counted its characters as one byte each, so `(?<=(?u:\u00e9))x` looked
+    # one byte back and never matched, and its negation always did.
+    assert_equal(_lookbehind_len(_nfa("(?<=(?u:\u00e9))x")), 2)
+    assert_equal(_lookbehind_len(_nfa("(?<=a(?u:[\u00e0-\u00ff]))x")), 3)
+    assert_equal(_lookbehind_len(_nfa("(?<=(?u:\u20ac){2})x")), 6)
+    assert_equal(_lookbehind_len(_nfa("(?u:(\u00e9))(?<=\\1)x")), 2)
     # A nested lookbehind is zero-width inside the outer one: the outer
     # state (5) is width 1, the inner (2) width 1 and negated.
     var nested = _nfa("(?<=(?<!a)b)c")
@@ -733,7 +740,7 @@ def test_lookbehind_fixed_width_by_node_kind() raises:
 
 
 def test_lookbehind_rejects_variable_width() raises:
-    # Each pattern takes a different `-1` exit of `_compute_fixed_length`.
+    # Each pattern takes a different variable-width exit of `_ast_width`.
     var variable: List[String] = [
         "(?<=a+)b",  # unbounded quantifier
         "(?<=a{2,3})b",  # bounded but not fixed
@@ -742,6 +749,8 @@ def test_lookbehind_rejects_variable_width() raises:
         "(?<=a|bc)d",  # ALTERNATION arms of different widths
         "(?<=(?:a+){2})b",  # fixed count of a variable body
         "(?<=(a\\1))b",  # self-referential group: the backref hop cap
+        "(?<=(?u:.))b",  # a code point is 1 to 4 bytes
+        "(?<=(?iu:k))b",  # `k` also matches the 3-byte Kelvin sign
     ]
     for p in variable:
         with assert_raises(contains="fixed-length"):

@@ -89,6 +89,9 @@ def test_heapbt_lookaround() raises:
     assert_equal(_hbt[0]("(?<=x)a", "a", s0), -1)
     assert_equal(_hbt[0]("(?<!x)a", "xa", s0, start=1), -1)
     assert_equal(_hbt[0]("(?<!x)a", "ya", s0, start=1), 2)
+    # A scoped (?u:...) body looks back over its bytes, not its characters.
+    assert_equal(_hbt[0]("(?<=(?u:\u00e9))x", "\u00e9x", s0, start=2), 3)
+    assert_equal(_hbt[0]("(?<!(?u:\u00e9))x", "\u00e9x", s0, start=2), -1)
 
 
 def test_heapbt_kept_lookaround_captures_are_snapshotted() raises:
