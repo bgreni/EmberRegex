@@ -368,6 +368,13 @@ loops at 35-70 us per element op, spread over every lane. Rules:
   `MODULAR_CACHE_DIR`) lists CPU seconds per comptime callee and per
   call site, with cache hits.
 
+## Non-goals
+
+- **Runtime-compiled patterns will never be added** (owner decision,
+  2026-12-22): no `Regex` or `RegexSet` built from a string known only at
+  run time, no `DynRegex`. Every pattern is a comptime parameter. Do not
+  propose or build it.
+
 ## Investigating code behaviour
 
 Instead of writing a million temp files that I need to accept access to each time. Just use playground.mojo as code scratch pad when you want to investigate the behavior of something.
