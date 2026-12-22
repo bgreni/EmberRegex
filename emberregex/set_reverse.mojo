@@ -199,12 +199,27 @@ def _start_id_map(nfa: NFA) -> List[Int]:
     """Comptime: NFA state -> the pattern id whose fragment entry it is,
     -1 elsewhere. One id per state suffices: the union builders
     (`build_union_subset_nfa`, `splice_nfa`) give every pattern a fresh
-    entry state."""
+    entry state.
+
+    An entry that is itself a BOL-kind anchor (`^b+`, `(?m:^x)`) is left
+    out. The reverse closure keeps a BOL anchor in the set UNRESOLVED, so
+    its presence says only that the rest of the pattern matches from
+    here, not that the pattern may start here: that is `_bol_start_ids`'s
+    answer, in the `bol0` / `bolnl` slices. Counting it in `norm` as well
+    made every position the body matches from a start — `(?m:^[b\\n]+)`
+    on "xb\\nb" reported the match ending at 4 as starting at 1, in the
+    middle of a line."""
     var m = List[Int](fill=-1, length=len(nfa.states))
     for i in range(len(nfa.pattern_starts)):
         var st = nfa.pattern_starts[i]
-        if st >= 0:
-            m[st] = i
+        if st < 0:
+            continue
+        if (
+            nfa.states[st].kind == NFAStateKind.anchor
+            and nfa.states[st].anchor_type.is_bol_kind()
+        ):
+            continue
+        m[st] = i
     return m^
 
 

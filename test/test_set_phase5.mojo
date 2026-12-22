@@ -162,6 +162,25 @@ def test_som_bol_anchors() raises:
     assert_spans(db.scan_som("xcd"), List[SetSpan](), "(?m)^ mid-line")
 
 
+def test_som_entry_is_a_pending_bol_anchor() raises:
+    # A pattern whose fragment ENTRY is the BOL anchor state itself (no
+    # leading flag group in front of it). The reverse closure keeps that
+    # anchor in the set unresolved, and the `norm` slice used to count it
+    # as a start: every position the body matched from became one, so the
+    # match ending at 4 was reported from 1 — mid-line — instead of 3.
+    # (A plain `^` hid this: its real start, 0, is always further left.)
+    comptime S = RegexSet[["(?m:^[b\\n]+)"]]
+    comptime use_rdfa = S._use_rdfa
+    assert_true(use_rdfa)
+    var db = RegexSet[["(?m:^[b\\n]+)"]]()
+    assert_spans(db.scan_som("xb\nb"), [SetSpan(0, 3, 4)], "line start only")
+    # The same slice answers scan_spans' "is there an empty match right
+    # after this span": `^b*` has one at 0 only.
+    var star = RegexSet[["^b*"], True]()
+    assert_spans(star.scan_spans("bb"), [SetSpan(0, 0, 2)], "no empty at 2")
+    assert_spans(star.scan_spans("ab"), [SetSpan(0, 0, 0)], "empty at 0")
+
+
 def test_som_eol_anchors() raises:
     # EOL resolves during the reverse closure (the byte just consumed IS
     # input[p]), so these need no slice.
