@@ -4314,7 +4314,12 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         Self._strategy.first_byte_useful is True.
         """
         comptime fb = stops_from_bitmap(Self._first_byte_bitmap)
-        comptime if len(fb) <= 3:
+        comptime if len(fb) == 0:
+            # No byte can start a match — the pattern leads with a class
+            # that holds nothing (`[^\\s\\S]`). Only the end position is
+            # left for the caller to try.
+            return input_len
+        elif len(fb) <= 3:
             # A set of one to three bytes: direct compares (memchr2/3),
             # four vectors per iteration, instead of nibble shuffles.
             comptime t = SIMD[DType.uint8, 4](

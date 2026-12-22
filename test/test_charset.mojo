@@ -27,6 +27,29 @@ def test_charset_negated_multiple_ranges() raises:
     assert_false(re.match("ABC").matched)
 
 
+def test_charset_empty_class_never_matches() raises:
+    # `[^\\s\\S]` holds no byte, so the pattern's first-byte set is empty.
+    # The backtracker lanes' candidate scan (`_next_candidate_pos`) read
+    # element 0 of that empty set at comptime and the pattern did not
+    # compile at all; the pins are the conditions that route there.
+    comptime S = Regex["[^\\s\\S]"]
+    assert_true(S._strategy.first_byte_useful)
+    assert_false(S._use_lf_lane)
+    assert_false(S._use_scan_filter)
+    assert_false(S._use_bt_window)
+    assert_false(S._use_word_start)
+    var re = S()
+    assert_false(re.match("a").matched)
+    assert_false(re.match("").matched)
+    assert_false(re.search("a b\n").matched)
+    assert_equal(len(re.finditer("a b\n")), 0)
+    assert_equal(len(re.findall("a b\n")), 0)
+    assert_equal(re.replace("a b\n", "-"), "a b\n")
+    var parts = re.split("a b\n")
+    assert_equal(len(parts), 1)
+    assert_equal(parts[0], "a b\n")
+
+
 def test_charset_hyphen_first() raises:
     var re = Regex["[-abc]+"]()
     assert_true(re.match("-ab").matched)
