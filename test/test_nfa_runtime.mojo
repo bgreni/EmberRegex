@@ -23,6 +23,7 @@ from emberregex.nfa import (
     build_nfa,
     split_cycle_flags,
 )
+from emberregex.nfa_light import nfa_pack, nfa_unpack_from
 from emberregex.optimize import extract_required_byte, extract_required_literals
 from emberregex.parser import parse
 from std.testing import (
@@ -665,6 +666,89 @@ def test_required_literals_from_the_required_byte() raises:
     assert_false(
         extract_required_literals(one, extract_required_byte(one)).valid
     )
+
+
+# --- The light copy (nfa_light.mojo) ----------------------------------------
+
+
+def _assert_same_nfa(a: NFA, b: NFA, what: String) raises:
+    """Every field of the two NFAs, state by state and charset by
+    charset: the backtracker's comptime helpers read the copy in place of
+    the original, so "equal" has to mean all of it."""
+    assert_equal(len(a.states), len(b.states), what)
+    assert_equal(len(a.charsets), len(b.charsets), what)
+    assert_equal(a.start, b.start, what)
+    assert_equal(a.group_count, b.group_count, what)
+    assert_equal(a.has_lazy, b.has_lazy, what)
+    assert_equal(a.can_use_dfa, b.can_use_dfa, what)
+    assert_equal(a.has_word_boundary, b.has_word_boundary, what)
+    assert_equal(a.is_unicode, b.is_unicode, what)
+    assert_equal(a.start_anchor, b.start_anchor, what)
+    assert_equal(a.start_after_leading_anchor, b.start_after_leading_anchor)
+    assert_equal(a.confirm_ids, b.confirm_ids, what)
+    assert_equal(a.pattern_starts, b.pattern_starts, what)
+    assert_equal(a.pattern_unicode, b.pattern_unicode, what)
+    for i in range(len(a.states)):
+        ref x = a.states[i]
+        ref y = b.states[i]
+        assert_equal(x.kind, y.kind, what)
+        assert_equal(x.char_value, y.char_value, what)
+        assert_equal(x.charset_index, y.charset_index, what)
+        assert_equal(x.out1, y.out1, what)
+        assert_equal(x.out2, y.out2, what)
+        assert_equal(x.greedy, y.greedy, what)
+        assert_equal(x.save_slot, y.save_slot, what)
+        assert_equal(x.anchor_type, y.anchor_type, what)
+        assert_equal(x.sub_start, y.sub_start, what)
+        assert_equal(x.negated, y.negated, what)
+        assert_equal(x.lookbehind_len, y.lookbehind_len, what)
+        assert_equal(x.backref_group, y.backref_group, what)
+        assert_equal(x.icase, y.icase, what)
+        assert_equal(x.icase_unicode, y.icase_unicode, what)
+        assert_equal(x.report_id, y.report_id, what)
+    for i in range(len(a.charsets)):
+        ref x = a.charsets[i]
+        ref y = b.charsets[i]
+        assert_equal(x.negated, y.negated, what)
+        assert_equal(x.bitmap_valid, y.bitmap_valid, what)
+        assert_true((x.bitmap ^ y.bitmap).reduce_or() == 0, what)
+        assert_equal(len(x.ranges), len(y.ranges), what)
+        for r in range(len(x.ranges)):
+            assert_equal(x.ranges[r].lo, y.ranges[r].lo, what)
+            assert_equal(x.ranges[r].hi, y.ranges[r].hi, what)
+
+
+def test_light_copy_round_trips_every_field() raises:
+    # One pattern per field family: literals and classes, both anchors
+    # families, lazy and greedy loops, captures, lookaround with a width,
+    # case-folded backreferences (ASCII and Unicode), a negated class, and
+    # a property class whose charsets carry hundreds of ranges.
+    var patterns: List[String] = [
+        "abc",
+        "(?m)^[a-z]+\\d*?$",
+        "\\bfoo\\B(?:x|yz){2,4}",
+        "(a)(b+)?\\1",
+        "(?i)(k)\\1",
+        "(?iu)(\\w)\\1",
+        "(?<=ab)c(?!d)(?=e)(?<!fg)",
+        "[^a-c\\n]+",
+        "(?u)(\\p{Lu})(\\p{Ll}+)",
+        "(?s).*x",
+    ]
+    for p in patterns:
+        var nfa = _nfa(p)
+        var cells = nfa_pack(nfa)
+        var back = nfa_unpack_from(cells.unsafe_ptr().unsafe_bitcast[Int64]())
+        _assert_same_nfa(nfa, back, p)
+    # The union-NFA id lists are empty for every single pattern; give them
+    # contents so their cells are exercised too.
+    var nfa = _nfa("a|b")
+    nfa.confirm_ids = [3, 5, 8]
+    nfa.pattern_starts = [0, 7]
+    nfa.pattern_unicode = [True, False, True]
+    var cells = nfa_pack(nfa)
+    var back = nfa_unpack_from(cells.unsafe_ptr().unsafe_bitcast[Int64]())
+    _assert_same_nfa(nfa, back, "id lists")
 
 
 def main() raises:

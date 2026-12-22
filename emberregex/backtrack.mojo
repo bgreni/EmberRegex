@@ -54,6 +54,7 @@ from .nfa import (
 from .charset import BITMAP_WIDTH
 from .ast import AnchorKind
 from .optimize import _state_bytes, first_byte_bitmap_of, loop_body_bitmap
+from .nfa_light import nfa_pack, nfa_unpack
 from .static_bytes import static_bytes
 from .simd_kernels import (
     HAS_FAST_BYTE_SHUFFLE,
@@ -529,6 +530,44 @@ struct SbtLastBytes(Copyable, Movable):
 
 # NFAs past this many states skip the last-byte analysis (no pruning).
 comptime SBT_LAST_BYTES_MAX_STATES = 2048
+
+# Bytes per state in the packed form: `prunable`, `ep`, then `ne`.
+comptime _LB_STRIDE = 34
+
+
+def sbt_last_bytes_pack(lb: SbtLastBytes) -> String:
+    """Comptime: `lb` as `_LB_STRIDE` bytes per state, the form
+    `static_bytes` turns into a literal.
+
+    `_sbt_try_match` reads three of these per general SPLIT, and a
+    decl-level read of a List costs as much as the heap of the evaluation
+    that produced it (see nfa_light.mojo): 34-65 ms each from the
+    `SbtLastBytes` lists on a `\\p{..}` pattern. A literal has no heap
+    behind it."""
+    var n = len(lb.ep)
+    var out = String(unsafe_uninit_length=n * _LB_STRIDE)
+    var p = out.unsafe_ptr_mut()
+    for s in range(n):
+        var base = s * _LB_STRIDE
+        Pointer(to=p[unsafe_offset=base]).unsafe_store(UInt8(lb.prunable[s]))
+        Pointer(to=p[unsafe_offset=base + 1]).unsafe_store(UInt8(lb.ep[s]))
+        Pointer(to=p[unsafe_offset=base + 2]).unsafe_store(lb.ne[s])
+    return out^
+
+
+def _lb_prunable(lb: StringLiteral, s: Int) -> Bool:
+    """Comptime: `SbtLastBytes.prunable[s]` from the packed form."""
+    return lb.ptr()[unsafe_offset=s * _LB_STRIDE] != 0
+
+
+def _lb_ep(lb: StringLiteral, s: Int) -> Bool:
+    """Comptime: `SbtLastBytes.ep[s]` from the packed form."""
+    return lb.ptr()[unsafe_offset=s * _LB_STRIDE + 1] != 0
+
+
+def _lb_ne(lb: StringLiteral, s: Int) -> SIMD[DType.uint8, 32]:
+    """Comptime: `SbtLastBytes.ne[s]` from the packed form."""
+    return lb.ptr().unsafe_offset(s * _LB_STRIDE + 2).unsafe_load[width=32]()
 
 
 def sbt_last_bytes(nfa: NFA) -> SbtLastBytes:
@@ -1430,7 +1469,10 @@ def _sbt_giveback[
 
     Trivial exits — MATCH directly, or ANCHOR(EOL/EOL_MULTILINE) → MATCH
     — are folded in, skipping the recursive call on the success path."""
-    comptime nfa = _build_static_nfa(pattern)
+    # The light copy, as in `_sbt_try_match`: the two reads below are
+    # interpreter calls that take the NFA.
+    comptime nfa_full = _build_static_nfa(pattern)
+    comptime nfa = nfa_unpack(static_bytes[nfa_pack(nfa_full)]())
     comptime exit_is_match = _exit_is_match(nfa, exit_idx)
     comptime exit_is_eol_then_match = _exit_is_eol_then_match(nfa, exit_idx)
     var input_len = len(input)
@@ -1598,7 +1640,13 @@ def _sbt_try_match[
     # The NFA rides behind the pattern string: this is the same memoized
     # comptime call as `Regex.nfa` (one evaluation per pattern), and the
     # instantiation's symbol name carries the pattern, not a printed NFA.
-    comptime nfa = _build_static_nfa(pattern)
+    comptime nfa_full = _build_static_nfa(pattern)
+    # Everything this function READS per state comes from a light copy
+    # of it (nfa_light.mojo): a decl-level read of the original costs as
+    # much as the heap of the evaluation that built it — 107 ms per
+    # `nfa.states[i]` for a `\\p{..}` pattern, against 0.1 ms here. Each
+    # of the three steps is a memoized apply: one round trip per pattern.
+    comptime nfa = nfa_unpack(static_bytes[nfa_pack(nfa_full)]())
     budget -= 1
     if budget < 0:
         return -1
@@ -1613,8 +1661,10 @@ def _sbt_try_match[
     # Decl-level applies on the memoized NFA: the same cache entries
     # `Regex._cyclic` / `Regex._sbt_plan` filled, so neither pass
     # re-runs per state instantiation (see `sbt_depth_plan`).
-    comptime CYC = split_cycle_flags(nfa)
-    comptime PLAN = sbt_depth_plan(nfa, CYC)
+    # They take the ORIGINAL: those entries are keyed on it, a cache hit
+    # is free, and re-running either pass on the copy would not be.
+    comptime CYC = split_cycle_flags(nfa_full)
+    comptime PLAN = sbt_depth_plan(nfa_full, CYC)
     comptime GUARD = PLAN.needs_guard
     # Where the check goes. General SPLITs are a feedback vertex set
     # of the call graph for every shape seen so far, so the check
@@ -2028,20 +2078,22 @@ def _sbt_try_match[
                 # Pinned end: an arm that cannot consume the byte before the
                 # end last is dead (see `sbt_last_bytes`).
                 comptime if anchored_end:
-                    comptime LB = sbt_last_bytes(nfa)
-                    comptime p1 = LB.prunable[out1] if out1 >= 0 else False
-                    comptime p2 = LB.prunable[out2] if out2 >= 0 else False
+                    comptime LB = static_bytes[
+                        sbt_last_bytes_pack(sbt_last_bytes(nfa))
+                    ]()
+                    comptime p1 = _lb_prunable(LB, out1) if out1 >= 0 else False
+                    comptime p2 = _lb_prunable(LB, out2) if out2 >= 0 else False
                     comptime if p1 or p2:
                         var e = end_at if end_at >= 0 else len(input)
                         var ok1 = True
                         var ok2 = True
                         comptime if p1:
                             ok1 = _sbt_arm_admits[
-                                ne=LB.ne[out1], ep=LB.ep[out1]
+                                ne=_lb_ne(LB, out1), ep=_lb_ep(LB, out1)
                             ](input, e, pos)
                         comptime if p2:
                             ok2 = _sbt_arm_admits[
-                                ne=LB.ne[out2], ep=LB.ep[out2]
+                                ne=_lb_ne(LB, out2), ep=_lb_ep(LB, out2)
                             ](input, e, pos)
                         if not ok1:
                             if not ok2:

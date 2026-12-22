@@ -224,6 +224,24 @@ loops at 35-70 us per element op, spread over every lane. Rules:
   `comptime` SIMD values (`PROBE_RANKS`), never a List rebuilt per call and
   never a List-carrying alias referenced inside a loop (each reference
   re-internalizes its memory).
+- **A decl-level read of a comptime value costs as much as the heap of
+  the evaluation that PRODUCED it**, not the size of the value.
+  `comptime st = nfa.states[i]` is an interpreter call that takes the
+  List as an operand, and with it everything its producing evaluation
+  touched: 0.11 ms from a freshly built 462-state list, 5 ms from an
+  ASCII pattern's NFA, 107 ms from a `\p{..}` pattern's (whose build walks
+  the Unicode tables) — and a copy made by a function that takes the NFA
+  inherits the cost. Only a pointer-free value cuts the chain. So anything
+  read once per `_sbt_try_match` instantiation goes through a string
+  literal: the NFA through `nfa_unpack(static_bytes[nfa_pack(nfa)]())`
+  (nfa_light.mojo — a field-for-field copy, round-tripped by
+  `test_nfa_runtime`), `sbt_last_bytes` through `sbt_last_bytes_pack` and
+  the `_lb_*` readers. On `(?u)(\p{Lu})(\p{Ll}+)` that took interpreter
+  time from 220 s to 20 s. Cache hits are free, so whole-NFA analyses that
+  are already memoized on the original (`split_cycle_flags`,
+  `sbt_depth_plan`) keep taking the original. `mojo build
+  --elaboration-stats --timing-json` lists the cost per call SITE (the
+  `calls` array): look there before guessing which read is the slow one.
 - **Materialize the comptime NFA for runtime fallbacks**
   (`materialize[Self.nfa]()`): re-parsing `Self.pattern` at runtime
   elaborated the parser + NFA builder + Unicode tables (2.8 s, ~100k IR
