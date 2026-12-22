@@ -44,7 +44,7 @@ is built once per distinct behaviour rather than once per class.
 Continuation closures are memoized per target state in one flat pool.
 """
 
-from std.bit import count_leading_zeros, count_trailing_zeros
+from std.bit import count_leading_zeros
 from std.math import iota
 
 from .ast import AnchorKind
@@ -58,14 +58,19 @@ from .static_dfa import (
     EDFA_STATE_CAP,
     EagerDFA,
     _BIT64,
+    _HT_CAP,
+    _HTab,
     _StateBits,
     _WB_PREV_SALT,
     _bs_set,
+    _cells_fill,
+    _class_bounds,
     _FlatNFA,
     _class_ranges,
     _eol_ok_bits,
-    _lane_word,
     _edfa_finish,
+    _ht_slot,
+    _row_cells,
     _nfa_has_word_anchor,
     _wb_anchor_flags,
     _wb_holds,
@@ -130,31 +135,49 @@ def _lf_closure(
     """
     var n = len(kinds)
     var visited = _StateBits(0)
-    var stack: List[Int] = [seed]
+    # Pointer views and a List-as-buffer stack, as in `_flat_closure`.
+    var kinds_p = kinds.unsafe_ptr()
+    var out1_p = out1s.unsafe_ptr()
+    var out2_p = out2s.unsafe_ptr()
+    var anchors_p = anchors.unsafe_ptr()
+    var stack = List[Int](fill=seed, length=4)
+    var sp = stack.unsafe_ptr()
+    var top = 1
+    var cap = 4
     var count = 0
-    while len(stack) > 0:
-        var s = stack.pop()
+    while top > 0:
+        top -= 1
+        var s = sp[unsafe_offset=top]
         if s < 0 or s >= n:
             continue
         if (visited[s >> 6] >> UInt64(s & 63)) & 1 != 0:
             continue
         _bs_set(visited, s)
-        var kind = kinds.unsafe_get(s)
+        if top + 2 > cap:
+            stack.append(0)
+            stack.append(0)
+            sp = stack.unsafe_ptr()
+            cap += 2
+        var kind = kinds_p[unsafe_offset=s]
         match kind:
             case .split:
-                stack.append(out2s.unsafe_get(s))
-                stack.append(out1s.unsafe_get(s))
+                sp[unsafe_offset=top] = out2_p[unsafe_offset=s]
+                sp[unsafe_offset=top + 1] = out1_p[unsafe_offset=s]
+                top += 2
             case .save:
-                stack.append(out1s.unsafe_get(s))
+                sp[unsafe_offset=top] = out1_p[unsafe_offset=s]
+                top += 1
             case .anchor:
-                var at = anchors.unsafe_get(s)
+                var at = anchors_p[unsafe_offset=s]
                 match at:
                     case .bol:
                         if at_start:
-                            stack.append(out1s.unsafe_get(s))
+                            sp[unsafe_offset=top] = out1_p[unsafe_offset=s]
+                            top += 1
                     case .bol_multiline:
                         if at_start or after_newline:
-                            stack.append(out1s.unsafe_get(s))
+                            sp[unsafe_offset=top] = out1_p[unsafe_offset=s]
+                            top += 1
                     case .eol | .eol_multiline:
                         pool.append(s)
                         count += 1
@@ -165,7 +188,10 @@ def _lf_closure(
                                 count += 1
                             case .resolve:
                                 if _wb_holds(at, prev_word, next_word):
-                                    stack.append(out1s.unsafe_get(s))
+                                    sp[unsafe_offset=top] = out1_p[
+                                        unsafe_offset=s
+                                    ]
+                                    top += 1
                             case .drop:
                                 pass
                     case .none:
@@ -379,7 +405,12 @@ def build_lf_dfa(nfa: NFA, enabled: Bool) -> EagerDFA:
     # --- State store: the thread-derived list per state with the markers
     # in its last lanes, order-sensitive hashes in lanes, flags, and the
     # scalars the expansion needs again. ---
+    # Interned states are found through `htab` (static_dfa `_HTab`) and
+    # read through `st_p`, re-taken after each append.
     var st_list = List[_LFList]()
+    var htab = _HTab(0)
+    var nst = 0
+    var st_p = st_list.unsafe_ptr()
     var st_len = List[Int]()
     var st_restart = List[Bool]()
     var st_tail = List[Int]()
@@ -463,22 +494,25 @@ def build_lf_dfa(nfa: NFA, enabled: Bool) -> EagerDFA:
         if prev:
             acc_h ^= _WB_PREV_SALT
         var found = -1
-        var eqm = hashv.eq(SIMD[DType.uint64, 256](acc_h))
-        comptime for j in range(4):
-            if found < 0:
-                var word = _lane_word(eqm.slice[64, offset=64 * j]())
-                while word != 0:
-                    var cand = 64 * j + Int(count_trailing_zeros(word))
-                    word &= word - 1
-                    if cand >= len(st_list):
-                        break
-                    if ((st_list.unsafe_get(cand) ^ acc).reduce_or()) == 0:
-                        found = cand
-                        break
+        var hs = _ht_slot(acc_h)
+        while True:
+            var e = Int(htab[hs])
+            if e == 0:
+                break
+            if (
+                hashv[e - 1] == acc_h
+                and ((st_p[unsafe_offset=e - 1] ^ acc).reduce_or()) == 0
+            ):
+                found = e - 1
+                break
+            hs = (hs + 1) & (_HT_CAP - 1)
         if found < 0:
-            found = len(st_list)
+            found = nst
             hashv[found] = acc_h
+            htab[hs] = Int16(found + 1)
             st_list.append(acc)
+            st_p = st_list.unsafe_ptr()
+            nst += 1
             st_len.append(cnt)
             st_restart.append(new_restart)
             st_tail.append(0)
@@ -488,12 +522,47 @@ def build_lf_dfa(nfa: NFA, enabled: Bool) -> EagerDFA:
         starts.append(found)
 
     # --- Main loop. ---
+    # Per-state scratch lives in Lists allocated once (no `fill=`: every
+    # entry is written before it is read) and is read and written through
+    # raw pointers, like the flat views: in the comptime interpreter a
+    # pointer access is ~0.5 us where `unsafe_get` is ~26, `list[i] = x`
+    # ~47, and a lane write into a 256- or 512-lane vector 12-18.
     var rows = List[SIMD[DType.int32, 256]]()
+    var bounds = _class_bounds(flat.reps)
+    var bounds_p = bounds.unsafe_ptr()
+    var out1_p = out1s.unsafe_ptr()
+    var cm_p = cls_mask.unsafe_ptr()
+    var cslo_p = cslot_o.unsafe_ptr()
+    var csln_p = cslot_n.unsafe_ptr()
+    # Per list position: consuming index (or -1) and the memoized closure
+    # slots for both contexts.
+    var sc_cidx = List[Int](unsafe_uninit_length=LF_LIST_CAP)
+    var sc_slot_o = List[Int](unsafe_uninit_length=LF_LIST_CAP)
+    var sc_slot_n = List[Int](unsafe_uninit_length=LF_LIST_CAP)
+    var cidx_p = sc_cidx.unsafe_ptr()
+    var slo_p = sc_slot_o.unsafe_ptr()
+    var sln_p = sc_slot_n.unsafe_ptr()
+    # Per class group: key, word class, representative class, target; and
+    # per class its group (-1: not expanded in this variant).
+    var sc_gkeys = List[UInt64](unsafe_uninit_length=257)
+    var sc_gword = List[Int](unsafe_uninit_length=257)
+    var sc_grep = List[Int](unsafe_uninit_length=257)
+    var sc_gfound = List[Int](unsafe_uninit_length=257)
+    var sc_cls_group = List[Int](unsafe_uninit_length=256)
+    var gkeys_p = sc_gkeys.unsafe_ptr()
+    var gword_p = sc_gword.unsafe_ptr()
+    var grep_p = sc_grep.unsafe_ptr()
+    var gfound_p = sc_gfound.unsafe_ptr()
+    var clsg_p = sc_cls_group.unsafe_ptr()
+    # The successor list under construction, as cells of one `_LFList`.
+    var acc_buf = List[_LFList](fill=_LFList(-1), length=1)
+    var acc_p = acc_buf.unsafe_ptr()
+    var acc_cells = acc_p.unsafe_bitcast[Int16]()
     var cur = 0
-    while cur < len(st_list):
-        if len(st_list) > EDFA_STATE_CAP:
+    while cur < nst:
+        if nst > EDFA_STATE_CAP:
             return result^
-        var lv0 = st_list.unsafe_get(cur)
+        var lv0 = st_p[unsafe_offset=cur]
         var llen0 = st_len.unsafe_get(cur)
         var lrestart = st_restart.unsafe_get(cur)
         var ltail = st_tail.unsafe_get(cur)
@@ -530,7 +599,8 @@ def build_lf_dfa(nfa: NFA, enabled: Bool) -> EagerDFA:
                     break
         var nvariants = 2 if has_pending else 1
 
-        var row = SIMD[DType.int32, 256](-1)
+        rows.append(SIMD[DType.int32, 256](-1))
+        var row = _row_cells(rows.unsafe_ptr()).unsafe_offset(cur * 256)
         for variant in range(nvariants):
             var variant_word = variant == 0  # word classes first
             var lv = lv0
@@ -601,10 +671,7 @@ def build_lf_dfa(nfa: NFA, enabled: Bool) -> EagerDFA:
             # member count fits the word; past _LF_SIG_BITS the words are
             # renumbered to dense ids (still an exact grouping key) and
             # acceptance falls back to the class-mask List.
-            var cidx = SIMD[DType.int16, LF_LIST_CAP](-1)
             var cpos = SIMD[DType.int16, 64](-1)  # consuming index -> position
-            var slot_o = SIMD[DType.int32, LF_LIST_CAP](-1)
-            var slot_n = SIMD[DType.int32, LF_LIST_CAP](-1)
             var grp0 = SIMD[DType.uint64, 64](0)
             var grp1 = SIMD[DType.uint64, 64](0)
             var grp2 = SIMD[DType.uint64, 64](0)
@@ -619,6 +686,9 @@ def build_lf_dfa(nfa: NFA, enabled: Bool) -> EagerDFA:
             var fast = not has_pending
             for i in range(llen):
                 var s = Int(lv[i])
+                cidx_p[unsafe_offset=i] = -1
+                slo_p[unsafe_offset=i] = -1
+                sln_p[unsafe_offset=i] = -1
                 if (consuming_bits[s >> 6] >> UInt64(s & 63)) & 1 == 0:
                     if (
                         first_eol_nl_pos == llen
@@ -626,9 +696,9 @@ def build_lf_dfa(nfa: NFA, enabled: Bool) -> EagerDFA:
                     ):
                         first_eol_nl_pos = i
                     continue
-                var t = out1s.unsafe_get(s)
+                var t = out1_p[unsafe_offset=s]
                 if t >= 0:
-                    var so = cslot_o.unsafe_get(t)
+                    var so = cslo_p[unsafe_offset=t]
                     if so < 0:
                         so = _lf_memo_closure(
                             kinds,
@@ -641,10 +711,10 @@ def build_lf_dfa(nfa: NFA, enabled: Bool) -> EagerDFA:
                             clo_vec,
                             clo_off,
                         )
-                        cslot_o[t] = so
-                    slot_o[i] = Int32(so)
+                        cslo_p[unsafe_offset=t] = so
+                    slo_p[unsafe_offset=i] = so
                     if has_bol_ml:
-                        var sn = cslot_n.unsafe_get(t)
+                        var sn = csln_p[unsafe_offset=t]
                         if sn < 0:
                             sn = _lf_memo_closure(
                                 kinds,
@@ -657,13 +727,13 @@ def build_lf_dfa(nfa: NFA, enabled: Bool) -> EagerDFA:
                                 clo_vec,
                                 clo_off,
                             )
-                            cslot_n[t] = sn
-                        slot_n[i] = Int32(sn)
-                cidx[i] = Int16(ncons)
+                            csln_p[unsafe_offset=t] = sn
+                        sln_p[unsafe_offset=i] = sn
+                cidx_p[unsafe_offset=i] = ncons
                 if ncons < 64:
                     cpos[ncons] = Int16(i)
                 ncons += 1
-                var cm = cls_mask.unsafe_get(s)
+                var cm = cm_p[unsafe_offset=s]
                 grp0 = (grp0 << 1) | (
                     (SIMD[DType.uint64, 64](cm[0]) & _BIT64) >> _IOTA64
                 )
@@ -724,12 +794,9 @@ def build_lf_dfa(nfa: NFA, enabled: Bool) -> EagerDFA:
             # otherwise land word and non-word bytes in ONE target state
             # with ONE look-behind class, and the transition that creates
             # the pending anchor (`.\b.`) needs a class per byte class.
-            var gkeys = SIMD[DType.uint64, 256](0)
-            var gword = SIMD[DType.int8, 256](0)  # word class per group
-            var grep = SIMD[DType.int32, 256](-1)  # representative class
             var ngroups = 0
-            var cls_group = SIMD[DType.int32, 256](-1)
             for ci in range(nclasses):
+                clsg_p[unsafe_offset=ci] = -1
                 if ci == nl_class:
                     continue
                 var cw = (word_cls[ci >> 6] >> UInt64(ci & 63)) & 1 != 0
@@ -746,30 +813,34 @@ def build_lf_dfa(nfa: NFA, enabled: Bool) -> EagerDFA:
                     key = grp2[l]
                 else:
                     key = grp3[l]
-                var cwi = Int8(1) if (has_wb and cw) else Int8(0)
+                var cwi = 1 if (has_wb and cw) else 0
                 var g = -1
                 for j in range(ngroups):
-                    if gkeys[j] == key and gword[j] == cwi:
+                    if (
+                        gkeys_p[unsafe_offset=j] == key
+                        and gword_p[unsafe_offset=j] == cwi
+                    ):
                         g = j
                         break
                 if g < 0:
                     g = ngroups
-                    gkeys[g] = key
-                    gword[g] = cwi
-                    grep[g] = Int32(ci)
+                    gkeys_p[unsafe_offset=g] = key
+                    gword_p[unsafe_offset=g] = cwi
+                    grep_p[unsafe_offset=g] = ci
                     ngroups += 1
-                cls_group[ci] = Int32(g)
+                clsg_p[unsafe_offset=ci] = g
             if (
                 nl_class >= 0
                 and nl_class < nclasses
                 and (not has_pending or not variant_word)
             ):
-                grep[ngroups] = Int32(nl_class)
-                cls_group[nl_class] = Int32(ngroups)
+                grep_p[unsafe_offset=ngroups] = nl_class
+                clsg_p[unsafe_offset=nl_class] = ngroups
                 ngroups += 1
 
             for g in range(ngroups):
-                var rc = Int(grep[g])
+                gfound_p[unsafe_offset=g] = -1  # dead until a target is set
+                var rc = grep_p[unsafe_offset=g]
                 var after_nl = rc == nl_class
                 var rcw = rc >> 6
                 var rcb = UInt64(rc & 63)
@@ -782,7 +853,7 @@ def build_lf_dfa(nfa: NFA, enabled: Bool) -> EagerDFA:
                     sig = grp2[rc & 63]
                 else:
                     sig = grp3[rc & 63]
-                var acc = _LFList(-1)
+                acc_p[unsafe_offset=0] = _LFList(-1)
                 var acc_bits = _StateBits(0)
                 var acc_len = 0
                 var acc_h = UInt64(0)
@@ -814,9 +885,9 @@ def build_lf_dfa(nfa: NFA, enabled: Bool) -> EagerDFA:
                         i = step
                         step += 1
                         var s = Int(lv[i])
-                        var k = Int(cidx[i])
+                        var k = cidx_p[unsafe_offset=i]
                         if k >= 0:
-                            var cm = cls_mask.unsafe_get(s)
+                            var cm = cm_p[unsafe_offset=s]
                             if (cm[rcw] >> rcb) & 1 == 0:
                                 i = -1
                         else:
@@ -844,14 +915,14 @@ def build_lf_dfa(nfa: NFA, enabled: Bool) -> EagerDFA:
                         continue
                     var slot: Int
                     if after_nl and has_bol_ml:
-                        slot = Int(slot_n[i])
+                        slot = sln_p[unsafe_offset=i]
                     else:
-                        slot = Int(slot_o[i])
+                        slot = slo_p[unsafe_offset=i]
                     if slot < 0:
                         continue
                     if i < thread_len:
                         from_thread = True
-                    var cv = clo_vec.unsafe_get(slot)
+                    var cv = clo_vec.unsafe_ptr()[unsafe_offset=slot]
                     var cnt = Int(cv[_LF_CLO_W - 1])
                     var in_lanes = cnt <= _LF_CLO_ELEMS
                     var off = 0
@@ -869,7 +940,7 @@ def build_lf_dfa(nfa: NFA, enabled: Bool) -> EagerDFA:
                             overflow = True
                             break
                         _bs_set(acc_bits, x)
-                        acc[acc_len] = Int16(x)
+                        acc_cells[unsafe_offset=acc_len] = Int16(x)
                         acc_h += UInt64(x + 1) * _lf_salt(acc_len)
                         acc_len += 1
                         if (match_bits[x >> 6] >> UInt64(x & 63)) & 1 != 0:
@@ -916,7 +987,7 @@ def build_lf_dfa(nfa: NFA, enabled: Bool) -> EagerDFA:
                 if acc_wb or tail_wb:
                     prev = (word_cls[rc >> 6] >> UInt64(rc & 63)) & 1 != 0
                     for i in range(acc_len):
-                        var x = Int(acc[i])
+                        var x = Int(acc_cells[unsafe_offset=i])
                         if (wb_bits[x >> 6] >> UInt64(x & 63)) & 1 != 0:
                             acc_fl |= _wb_anchor_flags(
                                 kinds,
@@ -945,9 +1016,12 @@ def build_lf_dfa(nfa: NFA, enabled: Bool) -> EagerDFA:
                                 eol_nl_ok,
                             )
                     acc_fl = _wb_normalize(acc_fl)
-                acc[_LF_TAIL_LANE] = Int16(tail)
-                acc[_LF_RESTART_LANE] = 1 if new_restart else 0
-                acc[_LF_PREV_LANE] = 1 if prev else 0
+                acc_cells[unsafe_offset=_LF_TAIL_LANE] = Int16(tail)
+                acc_cells[
+                    unsafe_offset=_LF_RESTART_LANE
+                ] = 1 if new_restart else 0
+                acc_cells[unsafe_offset=_LF_PREV_LANE] = 1 if prev else 0
+                var acc = acc_p[unsafe_offset=0]
                 if tail == 1:
                     acc_h ^= _LF_TAIL_SALT_O
                 elif tail == 2:
@@ -957,26 +1031,27 @@ def build_lf_dfa(nfa: NFA, enabled: Bool) -> EagerDFA:
                 if prev:
                     acc_h ^= _WB_PREV_SALT
                 var found = -1
-                var eqm = hashv.eq(SIMD[DType.uint64, 256](acc_h))
-                comptime for j in range(4):
-                    if found < 0:
-                        var word = _lane_word(eqm.slice[64, offset=64 * j]())
-                        while word != 0:
-                            var cand = 64 * j + Int(count_trailing_zeros(word))
-                            word &= word - 1
-                            if cand >= len(st_list):
-                                break
-                            if (
-                                (st_list.unsafe_get(cand) ^ acc).reduce_or()
-                            ) == 0:
-                                found = cand
-                                break
+                var hs = _ht_slot(acc_h)
+                while True:
+                    var e = Int(htab[hs])
+                    if e == 0:
+                        break
+                    if (
+                        hashv[e - 1] == acc_h
+                        and ((st_p[unsafe_offset=e - 1] ^ acc).reduce_or()) == 0
+                    ):
+                        found = e - 1
+                        break
+                    hs = (hs + 1) & (_HT_CAP - 1)
                 if found < 0:
-                    if len(st_list) >= EDFA_STATE_CAP + 1:
+                    if nst >= EDFA_STATE_CAP + 1:
                         return result^  # state blowup: stay invalid
-                    found = len(st_list)
+                    found = nst
                     hashv[found] = acc_h
+                    htab[hs] = Int16(found + 1)
                     st_list.append(acc)
+                    st_p = st_list.unsafe_ptr()
+                    nst += 1
                     st_len.append(acc_len)
                     st_restart.append(new_restart)
                     st_tail.append(tail)
@@ -987,17 +1062,27 @@ def build_lf_dfa(nfa: NFA, enabled: Bool) -> EagerDFA:
                     st_selfloop[cur] = True
                     if from_thread or acc_len == 0:
                         st_genuine[cur] = True
-                for ci in range(nclasses):
-                    if Int(cls_group[ci]) != g:
-                        continue
-                    for b in range(Int(rep_lo[ci]), Int(rep_hi[ci]) + 1):
-                        row[b] = Int32(found)
-        rows.append(row)
+                gfound_p[unsafe_offset=g] = found
+            # One pass over the classes writes the variant's targets: each
+            # class to its group's, dead groups left at -1.
+            for ci in range(nclasses):
+                var g = clsg_p[unsafe_offset=ci]
+                if g < 0:
+                    continue
+                var found = gfound_p[unsafe_offset=g]
+                if found < 0:
+                    continue
+                _cells_fill(
+                    row,
+                    bounds_p[unsafe_offset=ci],
+                    bounds_p[unsafe_offset=ci + 1] - 1,
+                    Int32(found),
+                )
         cur += 1
-        if len(st_list) > EDFA_STATE_CAP:
+        if nst > EDFA_STATE_CAP:
             return result^
 
-    for s in range(len(st_list)):
+    for s in range(nst):
         if st_selfloop[s] and not st_genuine[s]:
             flags[s] |= Int(EDFA_NO_ACCEL)
 

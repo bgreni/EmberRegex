@@ -368,18 +368,30 @@ def _rev_flat_closure(
     var n = len(kinds)
     var bits = _StateBits(0)
     var visited = _StateBits(0)
+    # Pointer views and a List-as-buffer stack (`sp[0..top)` live), as in
+    # static_dfa's `_flat_closure`: a pointer access is ~0.5 us in the
+    # comptime interpreter, `unsafe_get` ~26, a List pop ~46.
+    var kinds_p = kinds.unsafe_ptr()
+    var anchors_p = anchors.unsafe_ptr()
+    var pdata_p = pred_data.unsafe_ptr()
+    var poff_p = pred_off.unsafe_ptr()
+    var plen_p = pred_len.unsafe_ptr()
     var stack = seeds.copy()
-    while len(stack) > 0:
-        var s = stack.pop()
+    var sp = stack.unsafe_ptr()
+    var top = len(stack)
+    var cap = top
+    while top > 0:
+        top -= 1
+        var s = sp[unsafe_offset=top]
         if s < 0 or s >= n:
             continue
         if (visited[s >> 6] >> UInt64(s & 63)) & 1 != 0:
             continue
         _bs_set(visited, s)
         _bs_set(bits, s)
-        var kind = kinds.unsafe_get(s)
+        var kind = kinds_p[unsafe_offset=s]
         if kind == NFAStateKind.anchor:
-            var sat = anchors.unsafe_get(s)
+            var sat = anchors_p[unsafe_offset=s]
             match sat:
                 case .bol | .bol_multiline:
                     continue  # kept, not walked past
@@ -398,25 +410,32 @@ def _rev_flat_closure(
                             pass
                 case _:
                     pass
-        var off = pred_off.unsafe_get(s)
-        for k in range(pred_len.unsafe_get(s)):
-            var p = pred_data.unsafe_get(off + k)
-            var pk = kinds.unsafe_get(p)
+        var off = poff_p[unsafe_offset=s]
+        var np = plen_p[unsafe_offset=s]
+        while top + np > cap:
+            stack.append(0)
+            cap += 1
+            sp = stack.unsafe_ptr()
+        for k in range(np):
+            var p = pdata_p[unsafe_offset=off + k]
+            var pk = kinds_p[unsafe_offset=p]
+            var push = False
             match pk:
                 case .split | .save:
-                    stack.append(p)
+                    push = True
                 case .anchor:
-                    match anchors.unsafe_get(p):
+                    match anchors_p[unsafe_offset=p]:
                         case .eol:
-                            if at_end:
-                                stack.append(p)
+                            push = at_end
                         case .eol_multiline:
-                            if at_end or on_newline:
-                                stack.append(p)
+                            push = at_end or on_newline
                         case _:
-                            stack.append(p)
+                            push = True
                 case _:
                     pass
+            if push:
+                sp[unsafe_offset=top] = p
+                top += 1
     return bits
 
 

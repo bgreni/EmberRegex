@@ -24,7 +24,9 @@ widens is the table. AArch64 `tbl` takes a 1-4 register table operand
 HAS_WIDE_BYTE_SHUFFLE gates them and other targets stay at 16 entries.
 """
 
+from std.bit import count_trailing_zeros, pop_count
 from std.math import iota
+from std.memory import pack_bits
 from std.sys import simd_width_of
 from std.sys.info import CompilationTarget
 from std.sys.intrinsics import llvm_intrinsic
@@ -159,13 +161,22 @@ def _sheng_step[
 # --- Comptime mask builders -------------------------------------------------
 
 
+# These run in the comptime interpreter once per accelerated state of
+# every table — a `\\w+` self-loop hands them ~190 exit bytes — and there
+# a pointer read or write is ~0.5 us where `list[i]` is ~50, a `for b in
+# list` step about the same. So the byte lists are walked through raw
+# pointers and the 16-entry tables written through them.
+
+
 def shufti_encodable(stop_bytes: List[Int]) -> Bool:
     """Shufti is exact when the set's distinct high nibbles fit 8 buckets."""
-    var seen = List[Bool](fill=False, length=NIBBLE_TABLE_SIZE)
+    var seen = 0  # bit h: high nibble h occurs
     var count = 0
-    for b in stop_bytes:
-        if not seen[b >> 4]:
-            seen[b >> 4] = True
+    var sp = stop_bytes.unsafe_ptr()
+    for i in range(len(stop_bytes)):
+        var bit = 1 << (sp[unsafe_offset=i] >> 4)
+        if seen & bit == 0:
+            seen |= bit
             count += 1
     return count <= 8
 
@@ -180,13 +191,19 @@ def build_shufti_masks(
     """
     lo_tbl = List[Int](fill=0, length=NIBBLE_TABLE_SIZE)
     hi_tbl = List[Int](fill=0, length=NIBBLE_TABLE_SIZE)
+    var lo_p = lo_tbl.unsafe_ptr()
+    var hi_p = hi_tbl.unsafe_ptr()
+    var sp = stop_bytes.unsafe_ptr()
     var next_bucket = 0
-    for b in stop_bytes:
+    for i in range(len(stop_bytes)):
+        var b = sp[unsafe_offset=i]
         var hi = b >> 4
-        if hi_tbl[hi] == 0:
-            hi_tbl[hi] = 1 << next_bucket
+        var bucket = hi_p[unsafe_offset=hi]
+        if bucket == 0:
+            bucket = 1 << next_bucket
+            hi_p[unsafe_offset=hi] = bucket
             next_bucket += 1
-        lo_tbl[b & 0x0F] |= hi_tbl[hi]
+        lo_p[unsafe_offset=b & 0x0F] = lo_p[unsafe_offset=b & 0x0F] | bucket
 
 
 def build_truffle_masks(
@@ -195,21 +212,26 @@ def build_truffle_masks(
     """16x16 membership bitmap: t0 rows cover hi 0-7, t1 rows hi 8-15."""
     t0 = List[Int](fill=0, length=NIBBLE_TABLE_SIZE)
     t1 = List[Int](fill=0, length=NIBBLE_TABLE_SIZE)
-    for b in stop_bytes:
+    var p0 = t0.unsafe_ptr()
+    var p1 = t1.unsafe_ptr()
+    var sp = stop_bytes.unsafe_ptr()
+    for i in range(len(stop_bytes)):
+        var b = sp[unsafe_offset=i]
         var lo = b & 0x0F
         var hi = b >> 4
         if hi < 8:
-            t0[lo] |= 1 << hi
+            p0[unsafe_offset=lo] = p0[unsafe_offset=lo] | (1 << hi)
         else:
-            t1[lo] |= 1 << (hi - 8)
+            p1[unsafe_offset=lo] = p1[unsafe_offset=lo] | (1 << (hi - 8))
 
 
 def nibble_table_from(flat: List[Int], idx: Int) -> _NibbleTable:
     """Comptime: materialize table `idx` from a flat 16-entries-per-table
     list into a SIMD constant."""
     var t = _NibbleTable()
+    var fp = flat.unsafe_ptr()
     for i in range(NIBBLE_TABLE_SIZE):
-        t[i] = UInt8(flat[idx * NIBBLE_TABLE_SIZE + i])
+        t[i] = UInt8(fp[unsafe_offset=idx * NIBBLE_TABLE_SIZE + i])
     return t
 
 
@@ -248,17 +270,23 @@ def accel_exits(exit_lanes: SIMD[DType.bool, 256]) -> List[Int]:
     """Comptime: the exit bytes (set lanes) of a state that self-loops on
     the other bytes, or empty when it never exits or never self-loops —
     nothing to skip either way."""
-    var n = 0
-    for b in range(256):
-        if exit_lanes[b]:
-            n += 1
+    # The lanes as four mask words (one `pack_bits`): a lane read per
+    # byte, twice over, was ~2 ms per state in the comptime interpreter.
     var exits = List[Int]()
-    if n == 0 or n == 256:
+    var words = pack_bits[dtype=DType.uint64, width=4](exit_lanes)
+    var none = (words[0] | words[1] | words[2] | words[3]) == 0
+    var all = (words[0] & words[1] & words[2] & words[3]) == ~UInt64(0)
+    if none or all:
         return exits^
-    for b in range(256):
-        if exit_lanes[b]:
-            exits.append(b)
+    for j in range(4):
+        var w = words[j]
+        while w != 0:
+            exits.append(64 * j + Int(count_trailing_zeros(w)))
+            w &= w - 1
     return exits^
+
+
+comptime _BIT16 = SIMD[DType.uint16, 16](1) << iota[DType.uint16, 16]()
 
 
 struct AccelSet(Copyable, Movable):
@@ -300,6 +328,83 @@ struct AccelSet(Copyable, Movable):
             self.nib_states.append(s)
             self.nib_t0.extend(t0^)
             self.nib_t1.extend(t1^)
+
+    def add_lanes(mut self, s: Int, exit_lanes: SIMD[DType.bool, 256]):
+        """Comptime: `add(s, accel_exits(exit_lanes))` — the same entry,
+        tables included — computed from the lanes without the byte list.
+
+        The list form costs the comptime interpreter an append per exit
+        byte and two walks of the list, and the common accelerated state
+        is a class self-loop with ~200 exits (`\\w+`): ~10 ms per state,
+        on three tables per pattern, plus ~2 ms for every state that turns
+        out to have nothing to skip. Here the lanes become four mask words
+        in one `pack_bits`, a row of the 16x16 byte grid is 16 bits of one
+        of them, and each table is at most 16 select-and-ORs."""
+        var words = pack_bits[dtype=DType.uint64, width=4](exit_lanes)
+        var w0 = words[0]
+        var w1 = words[1]
+        var w2 = words[2]
+        var w3 = words[3]
+        if (w0 | w1 | w2 | w3) == 0 or (w0 & w1 & w2 & w3) == ~UInt64(0):
+            return  # never exits, or never self-loops: nothing to skip
+        var n = Int(
+            pop_count(w0) + pop_count(w1) + pop_count(w2) + pop_count(w3)
+        )
+        if n <= 2:
+            var e1 = -1
+            var e2 = -1
+            for j in range(4):
+                var w = words[j]
+                while w != 0:
+                    var b = 64 * j + Int(count_trailing_zeros(w))
+                    w &= w - 1
+                    if e1 < 0:
+                        e1 = b
+                    else:
+                        e2 = b
+            self.states.append(s)
+            self.exit1.append(e1)
+            self.exit2.append(e2)
+            return
+        comptime if not HAS_FAST_BYTE_SHUFFLE:
+            return
+        # Rows of the grid = high nibbles, 16 bits each (bit = low nibble).
+        # Shufti when at most 8 rows hold an exit (`shufti_encodable`), one
+        # bucket bit per row in ascending order — the order
+        # `build_shufti_masks` meets them in.
+        var nrows = 0
+        for hi in range(16):
+            if (words[hi >> 2] >> UInt64(16 * (hi & 3))) & 0xFFFF != 0:
+                nrows += 1
+        var shufti = nrows <= 8
+        var t0 = SIMD[DType.int32, 16](0)
+        var t1 = SIMD[DType.int32, 16](0)
+        var zero = SIMD[DType.int32, 16](0)
+        var next_bucket = 0
+        for hi in range(16):
+            var bits = (words[hi >> 2] >> UInt64(16 * (hi & 3))) & 0xFFFF
+            if bits == 0:
+                continue
+            var row = (SIMD[DType.uint16, 16](UInt16(bits)) & _BIT16).ne(0)
+            if shufti:
+                var bucket = Int32(1 << next_bucket)
+                next_bucket += 1
+                t0 = t0 | row.select(SIMD[DType.int32, 16](bucket), zero)
+                t1[hi] = bucket
+            elif hi < 8:
+                t0 = t0 | row.select(
+                    SIMD[DType.int32, 16](Int32(1 << hi)), zero
+                )
+            else:
+                t1 = t1 | row.select(
+                    SIMD[DType.int32, 16](Int32(1 << (hi - 8))), zero
+                )
+        self.nib_kind.append(AccelKind.shufti if shufti else AccelKind.truffle)
+        self.nib_states.append(s)
+        for i in range(NIBBLE_TABLE_SIZE):
+            self.nib_t0.append(Int(t0[i]))
+        for i in range(NIBBLE_TABLE_SIZE):
+            self.nib_t1.append(Int(t1[i]))
 
     def mask_word(self, word: Int) -> UInt64:
         """Comptime: bitmask of accelerated state ids in

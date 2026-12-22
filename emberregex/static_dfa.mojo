@@ -12,6 +12,7 @@ which keeps its own 4096-state cap and Pike VM fallback.
 """
 
 from std.bit import count_trailing_zeros, pop_count
+from std.memory import pack_bits
 from std.builtin.globals import global_constant
 from std.collections import Array
 from std.math import iota
@@ -30,7 +31,6 @@ from .simd_kernels import (
     _ShuffleIndex,
     _class_contains,
     _sheng_step,
-    accel_exits,
     build_class_masks,
     find_in_class,
     nibble_table_from,
@@ -180,10 +180,12 @@ def _nfa_has_word_anchor(nfa: NFA) -> Bool:
     """Comptime: any WORD_BOUNDARY / NOT_WORD_BOUNDARY state? Read off
     the states rather than `nfa.has_word_boundary` so every determinizer
     agrees with what it is actually given."""
+    var sp = nfa.states.unsafe_ptr()
     for i in range(len(nfa.states)):
-        if nfa.states[i].kind != NFAStateKind.anchor:
+        ref st = sp[unsafe_offset=i]
+        if st.kind != NFAStateKind.anchor:
             continue
-        if nfa.states[i].anchor_type.is_word_kind():
+        if st.anchor_type.is_word_kind():
             return True
     return False
 
@@ -222,6 +224,86 @@ def _bs_hash(b: _StateBits) -> UInt64:
     return (b * _BS_SALT).reduce_add()
 
 
+comptime _BS_SALT_K: UInt64 = 0x9E3779B97F4A7C15
+
+
+@always_inline
+def _bs_hash_w(b: _StateBits, nw: Int) -> UInt64:
+    """`_bs_hash(b)` for a set whose words past the first `nw` are zero —
+    `nw = _bs_words(n)` for a set of states of an `n`-state NFA — as a
+    scalar sum over those words. Same value; the vector form's
+    `reduce_add` alone costs ~210 us in the comptime interpreter (a
+    shuffle tree over 64 lanes), a word here ~6 us, and most NFAs fit one
+    or two words."""
+    var h = UInt64(0)
+    for l in range(nw):
+        h += b[l] * (UInt64(2 * l + 1) * _BS_SALT_K)
+    return h
+
+
+@always_inline
+def _bs_words(n: Int) -> Int:
+    """Words of a `_StateBits` an `n`-state NFA can set: the per-member
+    loops walk these instead of all 64 lanes."""
+    return (n + 63) >> 6
+
+
+# Open-addressing index over a determinizer's interned states, in lanes:
+# slot -> state id + 1 (0 = empty). The lookup it replaces compared the
+# new set's hash against every interned state's, ~8 us each in the comptime
+# interpreter — per (state, class), so quadratic in the DFA. `_HT_CAP` is
+# at least twice any state cap that uses it (EDFA_STATE_CAP + 2, 256 lanes
+# of hash vector), so probe runs stay short.
+comptime _HT_CAP = 512
+comptime _HTab = SIMD[DType.int16, _HT_CAP]
+
+
+@always_inline
+def _ht_slot(h: UInt64) -> Int:
+    """First probe slot for hash `h` (its top bits: the hashes here are
+    sums of multiplicative terms, whose low bits are the weak ones)."""
+    return Int(h >> 55)
+
+
+@always_inline
+def _cells_fill[
+    origin: MutOrigin, //
+](cells: Pointer[Int32, origin], lo: Int, hi: Int, v: Int32):
+    """`cells[lo..hi] = v`, for a byte class's span of a transition row
+    that lives in a List's memory (`_row_cells`).
+
+    Shaped by what the comptime interpreter charges: a pointer store is
+    ~2 us whether it writes one cell or a 64-lane splat, a lane write
+    into a 256-lane row ~12 us and a compare-and-select on one ~55. So a
+    row is written in place, wide spans by splat stores and the rest cell
+    by cell — a few us per class, where the per-byte lane writes this
+    replaces were 3 ms for a row with every byte live."""
+    var b = lo
+    if hi - lo >= 15:
+        var v64 = SIMD[DType.int32, 64](v)
+        while b + 63 <= hi:
+            cells.unsafe_offset(b).unsafe_store(v64)
+            b += 64
+        var v16 = SIMD[DType.int32, 16](v)
+        while b + 15 <= hi:
+            cells.unsafe_offset(b).unsafe_store(v16)
+            b += 16
+    while b <= hi:
+        cells[unsafe_offset=b] = v
+        b += 1
+
+
+@always_inline
+def _row_cells[
+    origin: MutOrigin, //
+](rows: Pointer[SIMD[DType.int32, 256], origin]) -> Pointer[Int32, origin]:
+    """The transition cells of a `List[SIMD[int32, 256]]` of rows, row
+    `s` at `s * 256`: a cell read or write is a ~0.5 us pointer access in
+    the comptime interpreter, where reading a row out of the List copies
+    1 KB (~30 us) and a lane write into it costs ~12."""
+    return rows.unsafe_bitcast[Int32]()
+
+
 def _flat_closure(
     kinds: List[NFAStateKind],
     out1s: List[Int],
@@ -252,30 +334,52 @@ def _flat_closure(
     var bits = _StateBits(0)
     var visited = _StateBits(0)
     var n = len(kinds)
-    var stack: List[Int] = [seed]
-    while len(stack) > 0:
-        var s = stack.pop()
+    # The flat views through raw pointers, and the DFS stack as a List
+    # used as a buffer (`sp[0..top)` live, grown two slots at a time — a
+    # state pushes at most two): in the comptime interpreter a pointer
+    # access is ~0.5 us where `unsafe_get` is ~26, a List pop ~46, an
+    # append ~16 and a one-element list literal ~110.
+    var kinds_p = kinds.unsafe_ptr()
+    var out1_p = out1s.unsafe_ptr()
+    var out2_p = out2s.unsafe_ptr()
+    var anchors_p = anchors.unsafe_ptr()
+    var stack = List[Int](fill=seed, length=4)
+    var sp = stack.unsafe_ptr()
+    var top = 1
+    var cap = 4
+    while top > 0:
+        top -= 1
+        var s = sp[unsafe_offset=top]
         if s < 0 or s >= n:
             continue
         if (visited[s >> 6] >> UInt64(s & 63)) & 1 != 0:
             continue
         _bs_set(visited, s)
-        var kind = kinds.unsafe_get(s)
+        if top + 2 > cap:
+            stack.append(0)
+            stack.append(0)
+            sp = stack.unsafe_ptr()
+            cap += 2
+        var kind = kinds_p[unsafe_offset=s]
         match kind:
             case .split:
-                stack.append(out1s.unsafe_get(s))
-                stack.append(out2s.unsafe_get(s))
+                sp[unsafe_offset=top] = out1_p[unsafe_offset=s]
+                sp[unsafe_offset=top + 1] = out2_p[unsafe_offset=s]
+                top += 2
             case .save:
-                stack.append(out1s.unsafe_get(s))
+                sp[unsafe_offset=top] = out1_p[unsafe_offset=s]
+                top += 1
             case .anchor:
-                var at = anchors.unsafe_get(s)
+                var at = anchors_p[unsafe_offset=s]
                 match at:
                     case .bol:
                         if at_start:
-                            stack.append(out1s.unsafe_get(s))
+                            sp[unsafe_offset=top] = out1_p[unsafe_offset=s]
+                            top += 1
                     case .bol_multiline:
                         if at_start or after_newline:
-                            stack.append(out1s.unsafe_get(s))
+                            sp[unsafe_offset=top] = out1_p[unsafe_offset=s]
+                            top += 1
                     case .eol | .eol_multiline:
                         _bs_set(bits, s)
                     case .word_boundary | .not_word_boundary:
@@ -284,7 +388,10 @@ def _flat_closure(
                                 _bs_set(bits, s)
                             case .resolve:
                                 if _wb_holds(at, prev_word, next_word):
-                                    stack.append(out1s.unsafe_get(s))
+                                    sp[unsafe_offset=top] = out1_p[
+                                        unsafe_offset=s
+                                    ]
+                                    top += 1
                             case .drop:
                                 pass
                     case .none:
@@ -443,10 +550,12 @@ def _word_anchor_bits(
 ) -> _StateBits:
     """Comptime: bitset of the WORD_BOUNDARY / NOT_WORD_BOUNDARY states."""
     var bits = _StateBits(0)
+    var kinds_p = kinds.unsafe_ptr()
+    var anchors_p = anchors.unsafe_ptr()
     for s in range(len(kinds)):
-        if kinds.unsafe_get(s) != NFAStateKind.anchor:
+        if kinds_p[unsafe_offset=s] != NFAStateKind.anchor:
             continue
-        if anchors.unsafe_get(s).is_word_kind():
+        if anchors_p[unsafe_offset=s].is_word_kind():
             _bs_set(bits, s)
     return bits
 
@@ -596,7 +705,13 @@ struct EagerDFA(Copyable, Movable):
         self.num_states = 1
         self.num_match_states = 0
         self.num_cond_states = 0
-        self.table = List[Int](fill=-1, length=256)
+        # The placeholder row as one vector store: `fill=` costs the
+        # comptime interpreter ~5 us per element, and every `Regex` builds
+        # several of these whether or not it has a DFA.
+        self.table = List[Int](unsafe_uninit_length=256)
+        self.table.unsafe_ptr().unsafe_bitcast[Int64]().unsafe_store(
+            SIMD[DType.int64, 256](-1)
+        )
         self.flags = List[Int](fill=0, length=1)
         self.start_at_0 = 0
         self.start_after_nl = 0
@@ -770,20 +885,26 @@ def _byte_classes(nfa: NFA, mut class_of: List[Int]) -> List[Int]:
         mark[0x60] = 1
         mark[0x61] = 1
         mark[0x7B] = 1
+    # States, charsets and ranges through raw pointers: a pointer read is
+    # ~0.5 us in the comptime interpreter where `list[i]` is ~50 (bounds
+    # check and all), and a property class brings ~2000 states here.
+    var sp = nfa.states.unsafe_ptr()
+    var cp = nfa.charsets.unsafe_ptr()
     for i in range(len(nfa.states)):
-        var kind = nfa.states[i].kind
-        match kind:
+        ref st = sp[unsafe_offset=i]
+        match st.kind:
             case .char:
-                var c = Int(nfa.states[i].char_value)
+                var c = Int(st.char_value)
                 if c < 256:
                     mark[c] = 1
                     if c + 1 < 256:
                         mark[c + 1] = 1
             case .charset:
-                var cs = nfa.states[i].charset_index
-                for r in range(len(nfa.charsets[cs].ranges)):
-                    var lo = Int(nfa.charsets[cs].ranges[r].lo)
-                    var hi = Int(nfa.charsets[cs].ranges[r].hi)
+                ref cs = cp[unsafe_offset=st.charset_index]
+                var rp = cs.ranges.unsafe_ptr()
+                for r in range(len(cs.ranges)):
+                    var lo = Int(rp[unsafe_offset=r].lo)
+                    var hi = Int(rp[unsafe_offset=r].hi)
                     if lo > hi or lo > 255:
                         continue
                     if hi > 255:
@@ -842,47 +963,72 @@ struct _FlatNFA:
         var nl_class = self.class_of[Int(CHAR_NEWLINE)]
         self.nclasses = nclasses
         self.nl_class = nl_class
-        self.kinds = List[NFAStateKind]()
-        self.out1s = List[Int]()
-        self.out2s = List[Int]()
-        self.anchors = List[AnchorKind]()
-        self.cls_mask = List[SIMD[DType.uint64, 4]]()
+        var n = len(nfa.states)
+        # Filled up front and written through pointers, like every read
+        # below: in the comptime interpreter a pointer access is ~0.5 us,
+        # an append ~16 and a `list[i]` ~50, and this constructor runs once
+        # per determinizer — three or four times per pattern.
+        self.kinds = List[NFAStateKind](fill=NFAStateKind.char, length=n)
+        self.out1s = List[Int](fill=-1, length=n)
+        self.out2s = List[Int](fill=-1, length=n)
+        self.anchors = List[AnchorKind](fill=AnchorKind.none, length=n)
+        self.cls_mask = List[SIMD[DType.uint64, 4]](
+            fill=SIMD[DType.uint64, 4](0), length=n
+        )
         self.consuming_bits = _StateBits(0)
         self.match_bits = _StateBits(0)
         self.eol_bits = _StateBits(0)
         self.has_bol_ml = False
-        var n = len(nfa.states)
+        var sp = nfa.states.unsafe_ptr()
+        var cp = nfa.charsets.unsafe_ptr()
+        var class_p = self.class_of.unsafe_ptr()
+        var kinds_p = self.kinds.unsafe_ptr()
+        var out1_p = self.out1s.unsafe_ptr()
+        var out2_p = self.out2s.unsafe_ptr()
+        var anchors_p = self.anchors.unsafe_ptr()
+        var cm_p = self.cls_mask.unsafe_ptr()
+        # Every class but '\n' (what ANY accepts), and every class at all
+        # (what a negated charset's complement is taken within).
+        var all_cls = SIMD[DType.uint64, 4](0)
+        for ci in range(nclasses):
+            all_cls[ci >> 6] = all_cls[ci >> 6] | (UInt64(1) << UInt64(ci & 63))
+        var any_cls = all_cls
+        any_cls[nl_class >> 6] = any_cls[nl_class >> 6] & ~(
+            UInt64(1) << UInt64(nl_class & 63)
+        )
+        # The consuming / MATCH / EOL sets, built a word at a time: a lane
+        # write of the 64-lane bitset per state costs ~5 us.
+        var cons_w = UInt64(0)
+        var match_w = UInt64(0)
+        var eol_w = UInt64(0)
         for i in range(n):
-            var kind = nfa.states[i].kind
-            self.kinds.append(kind)
-            self.out1s.append(nfa.states[i].out1)
-            self.out2s.append(nfa.states[i].out2)
-            var at = nfa.states[i].anchor_type
-            self.anchors.append(at)
-            var cm = SIMD[DType.uint64, 4](0)
+            ref st = sp[unsafe_offset=i]
+            var kind = st.kind
+            kinds_p[unsafe_offset=i] = kind
+            out1_p[unsafe_offset=i] = st.out1
+            out2_p[unsafe_offset=i] = st.out2
+            var at = st.anchor_type
+            anchors_p[unsafe_offset=i] = at
+            var bit = UInt64(1) << UInt64(i & 63)
             match kind:
                 case .char:
-                    var c = Int(nfa.states[i].char_value)
+                    var c = Int(st.char_value)
                     if c < 256:
-                        var ci = self.class_of[c]
-                        cm[ci >> 6] = cm[ci >> 6] | (
-                            UInt64(1) << UInt64(ci & 63)
-                        )
-                    _bs_set(self.consuming_bits, i)
+                        var ci = class_p[unsafe_offset=c]
+                        var cm = SIMD[DType.uint64, 4](0)
+                        cm[ci >> 6] = UInt64(1) << UInt64(ci & 63)
+                        cm_p[unsafe_offset=i] = cm
+                    cons_w |= bit
                 case .any:
-                    for ci in range(nclasses):
-                        cm[ci >> 6] = cm[ci >> 6] | (
-                            UInt64(1) << UInt64(ci & 63)
-                        )
-                    cm[nl_class >> 6] = cm[nl_class >> 6] & ~(
-                        UInt64(1) << UInt64(nl_class & 63)
-                    )
-                    _bs_set(self.consuming_bits, i)
+                    cm_p[unsafe_offset=i] = any_cls
+                    cons_w |= bit
                 case .charset:
-                    var cs = nfa.states[i].charset_index
-                    for r in range(len(nfa.charsets[cs].ranges)):
-                        var lo = Int(nfa.charsets[cs].ranges[r].lo)
-                        var hi = Int(nfa.charsets[cs].ranges[r].hi)
+                    ref cs = cp[unsafe_offset=st.charset_index]
+                    var rp = cs.ranges.unsafe_ptr()
+                    var cm = SIMD[DType.uint64, 4](0)
+                    for r in range(len(cs.ranges)):
+                        var lo = Int(rp[unsafe_offset=r].lo)
+                        var hi = Int(rp[unsafe_offset=r].hi)
                         if lo > hi or lo > 255:
                             continue
                         if hi > 255:
@@ -890,34 +1036,37 @@ struct _FlatNFA:
                         # _byte_classes marked lo and hi+1, so the classes of
                         # lo and hi bound exactly the classes inside [lo, hi].
                         for ci in range(
-                            self.class_of[lo], self.class_of[hi] + 1
+                            class_p[unsafe_offset=lo],
+                            class_p[unsafe_offset=hi] + 1,
                         ):
                             cm[ci >> 6] = cm[ci >> 6] | (
                                 UInt64(1) << UInt64(ci & 63)
                             )
-                    if nfa.charsets[cs].negated:
+                    if cs.negated:
                         # Classes are pure w.r.t. this charset, so negation is
                         # exact at class granularity.
-                        for w in range(4):
-                            cm[w] = ~cm[w]
-                        for ci in range(nclasses, 256):
-                            cm[ci >> 6] = cm[ci >> 6] & ~(
-                                UInt64(1) << UInt64(ci & 63)
-                            )
-                    _bs_set(self.consuming_bits, i)
+                        cm = ~cm & all_cls
+                    cm_p[unsafe_offset=i] = cm
+                    cons_w |= bit
                 case .match:
-                    _bs_set(self.match_bits, i)
+                    match_w |= bit
                 case .anchor:
                     match at:
                         case .eol | .eol_multiline:
-                            _bs_set(self.eol_bits, i)
+                            eol_w |= bit
                         case .bol_multiline:
                             self.has_bol_ml = True
                         case _:
                             pass
                 case _:
                     pass
-            self.cls_mask.append(cm)
+            if (i & 63) == 63 or i == n - 1:
+                self.consuming_bits[i >> 6] = cons_w
+                self.match_bits[i >> 6] = match_w
+                self.eol_bits[i >> 6] = eol_w
+                cons_w = 0
+                match_w = 0
+                eol_w = 0
 
 
 def _class_ranges(
@@ -933,6 +1082,26 @@ def _class_ranges(
         rep_hi[ci] = Int32(reps[ci + 1] - 1) if ci + 1 < nclasses else Int32(
             255
         )
+
+
+def _class_bounds(reps: List[Int]) -> List[Int]:
+    """Comptime: `reps` (the first byte of each class) plus a closing 256,
+    so class c is the byte interval `[b[c], b[c + 1] - 1]` and a loop over
+    the classes reads both ends through one pointer."""
+    var b = reps.copy()
+    b.append(256)
+    return b^
+
+
+def _class_bounds_of(
+    rep_lo: SIMD[DType.int32, 256], nclasses: Int
+) -> List[Int]:
+    """`_class_bounds` from the `_class_ranges` vectors."""
+    var b = List[Int](capacity=nclasses + 1)
+    for c in range(nclasses):
+        b.append(Int(rep_lo[c]))
+    b.append(256)
+    return b^
 
 
 def _word_classes(
@@ -1001,28 +1170,9 @@ def _bs_members(bits: _StateBits) -> List[Int]:
 # is returned unminimized rather than overrunning the lanes.
 comptime _MIN_CAP = 128
 
-# Byte classes transposed per pass over the transition rows. Trades lane
-# writes (cheap) against row reads (a 1 KB copy each) — see _minimize.
-comptime _COL_CHUNK = 8
-
 
 comptime _BIT64 = SIMD[DType.uint64, 64](1) << iota[DType.uint64, 64]()
 comptime _IOTA256 = iota[DType.int32, 256]()
-# Distinct odd multiplier per state lane, as in _BS_SALT.
-comptime _COL_SALT = (
-    2 * iota[DType.uint64, _MIN_CAP]() + 1
-) * 0x9E3779B97F4A7C15
-
-
-@always_inline
-def _col_hash(column: SIMD[DType.int32, _MIN_CAP]) -> UInt64:
-    return (column.cast[DType.uint64]() * _COL_SALT).reduce_add()
-
-
-@always_inline
-def _lane_word(m: SIMD[DType.bool, 64]) -> UInt64:
-    """Comptime: 64 boolean lanes packed into a word, lane i in bit i."""
-    return m.select(_BIT64, SIMD[DType.uint64, 64](0)).reduce_or()
 
 
 def _minimize(
@@ -1076,66 +1226,64 @@ def _minimize(
     # plus each class's image, which lets the refinement reject a
     # (splitter, class) pair without reading the column at all.
     #
-    # The transpose runs in chunks of _COL_CHUNK classes, so each row is
-    # read once per CHUNK rather than once per class: a `List[SIMD]`
-    # element read copies the whole 1 KB row (~150 us measured in the
-    # comptime interpreter) where a SIMD lane op is ~1.5 us, so the
-    # transpose belongs in lanes. On a 121-state x 130-class DFA that is
-    # 2057 row reads instead of 15730. The width is a measured optimum:
-    # a wider chunk saves reads but every lane write then copies a bigger
-    # buffer, and 32 lost half the win back (task B1 fix report).
+    # Shaped for the comptime interpreter, where a raw pointer access is
+    # ~0.5 us, a lane write into a 128-lane vector ~7 and a `reduce_add`
+    # ~200+: each cell is read straight out of the rows' memory and written
+    # straight into the column's (one scratch List, loaded back as a
+    # vector per class), and the column's hash and image accumulate in the
+    # same pass as scalars.
     var col = List[SIMD[DType.int32, _MIN_CAP]]()
     var colhash = SIMD[DType.uint64, 256](0)
     var img0 = SIMD[DType.uint64, 256](0)
     var img1 = SIMD[DType.uint64, 256](0)
-    var c0 = 0
-    while c0 < nclasses:
-        var c1 = c0 + _COL_CHUNK
-        if c1 > nclasses:
-            c1 = nclasses
-        var buf = SIMD[DType.int32, _COL_CHUNK * _MIN_CAP](-1)
+    var cells = rows.unsafe_ptr().unsafe_bitcast[Int32]()
+    var scratch = List[SIMD[DType.int32, _MIN_CAP]](
+        fill=SIMD[DType.int32, _MIN_CAP](-1), length=1
+    )
+    var scratch_p = scratch.unsafe_ptr().unsafe_bitcast[Int32]()
+    var col_p = col.unsafe_ptr()
+    var ncol = 0
+    for c in range(nclasses):
+        var b = Int(rep_lo[c])
+        var iw0 = UInt64(0)
+        var iw1 = UInt64(0)
+        var h = UInt64(0)
+        var salt = _BS_SALT_K
         for s in range(n):
-            ref row = rows[s]
-            for c in range(c0, c1):
-                buf[(c - c0) * _MIN_CAP + s] = row[Int(rep_lo[c])]
-        for c in range(c0, c1):
-            var column = SIMD[DType.int32, _MIN_CAP](-1)
-            var base = (c - c0) * _MIN_CAP
-            var iw0 = UInt64(0)
-            var iw1 = UInt64(0)
-            for s in range(n):
-                var t = Int(buf[base + s])
-                column[s] = Int32(t)
-                if t >= 0:
-                    if t < 64:
-                        iw0 |= UInt64(1) << UInt64(t)
-                    else:
-                        iw1 |= UInt64(1) << UInt64(t - 64)
-            # Keep only DISTINCT columns. `_byte_classes` is deliberately
-            # a refinement of the exact partition (non-adjacent intervals
-            # with identical behaviour stay separate classes), and equal
-            # columns are interchangeable as splitters — refining by one
-            # is refining by the other — so the refinement below should
-            # walk distinct columns, not classes. On the class-heavy
-            # shapes this is the whole cost: a 121-state x 130-class DFA
-            # has 3 distinct columns, i.e. 3 splitter passes per popped
-            # block instead of 130. Hash first (a lane read), confirm
-            # with an exact SIMD compare (the only List read).
-            var h = _col_hash(column)
-            var dup = False
-            for d in range(len(col)):
-                if colhash[d] != h:
-                    continue
-                if (col.unsafe_get(d) ^ column).reduce_or() == 0:
-                    dup = True
-                    break
-            if not dup:
-                var dc = len(col)
-                colhash[dc] = h
-                img0[dc] = iw0
-                img1[dc] = iw1
-                col.append(column)
-        c0 = c1
+            var t = Int(cells[unsafe_offset=s * 256 + b])
+            scratch_p[unsafe_offset=s] = Int32(t)
+            h += UInt64(t + 1) * salt
+            salt += 2 * _BS_SALT_K
+            if t >= 0:
+                if t < 64:
+                    iw0 |= UInt64(1) << UInt64(t)
+                else:
+                    iw1 |= UInt64(1) << UInt64(t - 64)
+        var column = scratch.unsafe_ptr()[unsafe_offset=0]
+        # Keep only DISTINCT columns. `_byte_classes` is deliberately
+        # a refinement of the exact partition (non-adjacent intervals
+        # with identical behaviour stay separate classes), and equal
+        # columns are interchangeable as splitters — refining by one
+        # is refining by the other — so the refinement below should
+        # walk distinct columns, not classes. On the class-heavy
+        # shapes this is the whole cost: a 121-state x 130-class DFA
+        # has 3 distinct columns, i.e. 3 splitter passes per popped
+        # block instead of 130. Hash first (a lane read), confirm
+        # with an exact SIMD compare.
+        var dup = False
+        for d in range(ncol):
+            if colhash[d] != h:
+                continue
+            if (col_p[unsafe_offset=d] ^ column).reduce_or() == 0:
+                dup = True
+                break
+        if not dup:
+            colhash[ncol] = h
+            img0[ncol] = iw0
+            img1[ncol] = iw1
+            col.append(column)
+            col_p = col.unsafe_ptr()
+            ncol += 1
 
     # Initial partition: one block per distinct flag byte.
     var blk0 = SIMD[DType.uint64, _MIN_CAP](0)
@@ -1199,18 +1347,22 @@ def _minimize(
             inwl1 &= ~(UInt64(1) << UInt64(a - 64))
         var a0 = blk0[a]
         var a1 = blk1[a]
-        for c in range(len(col)):
+        for c in range(ncol):
             if (img0[c] & a0) == 0 and (img1[c] & a1) == 0:
                 continue  # nothing steps into A on this class
             # X = the states stepping into A on class c, one lane each.
-            var t = col.unsafe_get(c)
+            var t = col_p[unsafe_offset=c]
             var live = t.ge(0)
             var sh = t.cast[DType.uint64]() & 63
             var m0 = ((SIMD[DType.uint64, _MIN_CAP](a0) >> sh) & 1).ne(0)
             var m1 = ((SIMD[DType.uint64, _MIN_CAP](a1) >> sh) & 1).ne(0)
             var inx = live & t.lt(64).select(m0, m1)
-            var x0 = _lane_word(inx.slice[64, offset=0]())
-            var x1 = _lane_word(inx.slice[64, offset=64]())
+            # One `pack_bits` for both words: slicing 64 boolean lanes
+            # out and OR-reducing them costs the comptime interpreter
+            # ~180 us per word.
+            var xw = pack_bits[dtype=DType.uint64, width=2](inx)
+            var x0 = xw[0]
+            var x1 = xw[1]
 
             # Blocks holding at least one X member. X is non-empty: the
             # image test above found a member of A among this column's
@@ -1290,19 +1442,26 @@ def _minimize(
     for s in range(n):
         remap[s] = newid[Int(block_of[s])]
 
-    var new_rows = List[SIMD[DType.int32, 256]]()
+    var new_rows = List[SIMD[DType.int32, 256]](
+        fill=SIMD[DType.int32, 256](-1), length=nnew
+    )
+    var new_cells = _row_cells(new_rows.unsafe_ptr())
     var new_flags = List[Int]()
+    var bounds = _class_bounds_of(rep_lo, nclasses)
+    var bounds_p = bounds.unsafe_ptr()
     for nb in range(nnew):
         var r = Int(repof[nb])
-        var row = rows.unsafe_get(r)
-        var row2 = SIMD[DType.int32, 256](-1)
         for c in range(nclasses):
-            var t = Int(row[Int(rep_lo[c])])
+            var lo = bounds_p[unsafe_offset=c]
+            var t = Int(cells[unsafe_offset=r * 256 + lo])
             if t < 0:
-                continue  # dead: this class's lanes stay -1
-            var span = _IOTA256.ge(rep_lo[c]) & _IOTA256.le(rep_hi[c])
-            row2 = span.select(SIMD[DType.int32, 256](remap[t]), row2)
-        new_rows.append(row2)
+                continue  # dead: this class's cells stay -1
+            _cells_fill(
+                new_cells.unsafe_offset(nb * 256),
+                lo,
+                bounds_p[unsafe_offset=c + 1] - 1,
+                remap[t],
+            )
         new_flags.append(flags.unsafe_get(r))
     for i in range(len(starts)):
         starts[i] = Int(remap[starts[i]])
@@ -1403,12 +1562,20 @@ def build_eager_dfa(nfa: NFA, enabled: Bool, minimize: Bool = True) -> EagerDFA:
     var word_cls = _word_classes(rep_lo, nclasses)
 
     # --- State-set bookkeeping: bitsets, hashes in SIMD lanes, flags. ---
+    # The interned sets are found through `htab` (see `_HTab`) and read,
+    # like every List in the loops below, through a raw pointer that is
+    # re-taken after each append: a pointer read is ~0.5 us in the comptime
+    # interpreter, `unsafe_get` ~26.
+    var nw = _bs_words(n)
     var sets_bits = List[_StateBits]()
     var sets_rw = List[_StateBits]()  # resolved, next byte word (has_wb)
     var sets_rn = List[_StateBits]()  # resolved, next byte non-word
     var prevv = SIMD[DType.int8, 256](0)
     var flags = List[Int]()
     var hashv = SIMD[DType.uint64, 256](0)
+    var htab = _HTab(0)
+    var nsets = 0
+    var sets_p = sets_bits.unsafe_ptr()
 
     # Same three position contexts as LazyDFA._ensure_init, plus the
     # mid-line-after-a-word-byte context when a word anchor exists.
@@ -1427,18 +1594,23 @@ def build_eager_dfa(nfa: NFA, enabled: Bool, minimize: Bool = True) -> EagerDFA:
             WbMode.pending,
         )
         var prev = k == 3 and _bs_any(closed & wb_bits)
-        var h = _bs_hash(closed)
+        var h = _bs_hash_w(closed, nw)
         if prev:
             h ^= _WB_PREV_SALT
         var found = -1
-        for j in range(len(sets_bits)):
-            if (
-                hashv[j] == h
-                and Int(prevv[j]) == Int(prev)
-                and _bs_eq(sets_bits.unsafe_get(j), closed)
-            ):
-                found = j
+        var hs = _ht_slot(h)
+        while True:
+            var e = Int(htab[hs])
+            if e == 0:
                 break
+            if (
+                hashv[e - 1] == h
+                and Int(prevv[e - 1]) == Int(prev)
+                and _bs_eq(sets_p[unsafe_offset=e - 1], closed)
+            ):
+                found = e - 1
+                break
+            hs = (hs + 1) & (_HT_CAP - 1)
         if found < 0:
             var r_w = closed
             var r_n = closed
@@ -1457,22 +1629,37 @@ def build_eager_dfa(nfa: NFA, enabled: Bool, minimize: Bool = True) -> EagerDFA:
             flags.append(
                 _classic_flags(r_w, r_n, match_bits, eol_end_ok, eol_nl_ok)
             )
-            found = len(sets_bits)
+            found = nsets
             hashv[found] = h
             prevv[found] = Int8(1) if prev else Int8(0)
+            htab[hs] = Int16(found + 1)
             sets_bits.append(closed)
+            sets_p = sets_bits.unsafe_ptr()
+            nsets += 1
         starts.append(found)
 
     # --- Main loop: one member pass per DFA state feeds ALL classes. ---
     # Per-class accumulators are generation-stamped so they need no
     # per-state reset.
     var rows = List[SIMD[DType.int32, 256]]()
-    var accu = List[_StateBits](fill=_StateBits(0), length=256)
-    var accu_gen = SIMD[DType.int32, 256](-1)
+    var accu = List[_StateBits](fill=_StateBits(0), length=nclasses)
+    var accu_gen = List[Int](fill=-1, length=nclasses)
+    var accu_p = accu.unsafe_ptr()
+    var agen_p = accu_gen.unsafe_ptr()
+    var out1_p = out1s.unsafe_ptr()
+    var cm_p = cls_mask.unsafe_ptr()
+    var tslot_p = tslot.unsafe_ptr()
+    var gslot_p = gslot.unsafe_ptr()
+    var gvo_p = gval_o.unsafe_ptr()
+    var gvn_p = gval_n.unsafe_ptr()
+    var ngval = 0
+    var ncw = (nclasses + 63) >> 6
+    var bounds = _class_bounds(flat.reps)
+    var reps_p = bounds.unsafe_ptr()
     var gen = 0
     var cur = 0
     var work = 0
-    while cur < len(sets_bits):
+    while cur < nsets:
         var r_w = _StateBits(0)
         var r_n = _StateBits(0)
         var cur_bits: _StateBits
@@ -1483,19 +1670,19 @@ def build_eager_dfa(nfa: NFA, enabled: Bool, minimize: Bool = True) -> EagerDFA:
             split_wb = not _bs_eq(r_w, r_n)
             cur_bits = (r_w | r_n) & consuming_bits
         else:
-            cur_bits = sets_bits.unsafe_get(cur) & consuming_bits
+            cur_bits = sets_p[unsafe_offset=cur] & consuming_bits
         gen += 1
-        for l in range(64):
+        for l in range(nw):
             var w = cur_bits[l]
             while w != 0:
                 var s = 64 * l + Int(count_trailing_zeros(w))
                 w &= w - 1
-                var slot = gslot.unsafe_get(s)
+                var slot = gslot_p[unsafe_offset=s]
                 if slot < 0:
-                    var t = out1s.unsafe_get(s)
+                    var t = out1_p[unsafe_offset=s]
                     if t < 0:
                         continue  # dangling out — accepts into nothing
-                    slot = tslot.unsafe_get(t)
+                    slot = tslot_p[unsafe_offset=t]
                     if slot < 0:
                         var c_o: _StateBits
                         var c_n: _StateBits
@@ -1528,8 +1715,8 @@ def build_eager_dfa(nfa: NFA, enabled: Bool, minimize: Bool = True) -> EagerDFA:
                             # Closure size stands in for the DFS's cost:
                             # a long epsilon chain yields a big closure.
                             var sz = 0
-                            for l in range(64):
-                                sz += Int(pop_count(c_o[l]))
+                            for l2 in range(nw):
+                                sz += Int(pop_count(c_o[l2]))
                             lazy_members += sz
                             if lazy_members > pool_threshold:
                                 pool_o = _closure_pool(
@@ -1542,11 +1729,14 @@ def build_eager_dfa(nfa: NFA, enabled: Bool, minimize: Bool = True) -> EagerDFA:
                                 pool_built = True
                         gval_o.append(c_o)
                         gval_n.append(c_n)
-                        slot = len(gval_o) - 1
-                        tslot[t] = slot
-                    gslot[s] = slot
-                var g_o = gval_o.unsafe_get(slot)
-                var cm = cls_mask.unsafe_get(s)
+                        gvo_p = gval_o.unsafe_ptr()
+                        gvn_p = gval_n.unsafe_ptr()
+                        slot = ngval
+                        ngval += 1
+                        tslot_p[unsafe_offset=t] = slot
+                    gslot_p[unsafe_offset=s] = slot
+                var g_o = gvo_p[unsafe_offset=slot]
+                var cm = cm_p[unsafe_offset=s]
                 if split_wb:
                     # A member live only under one next-byte class feeds
                     # only that class's columns.
@@ -1554,7 +1744,7 @@ def build_eager_dfa(nfa: NFA, enabled: Bool, minimize: Bool = True) -> EagerDFA:
                         cm = cm & ~word_cls
                     if (r_n[s >> 6] >> UInt64(s & 63)) & 1 == 0:
                         cm = cm & word_cls
-                for cw in range(4):
+                for cw in range(ncw):
                     var cwbits = cm[cw]
                     while cwbits != 0:
                         var ci = 64 * cw + Int(count_trailing_zeros(cwbits))
@@ -1562,37 +1752,45 @@ def build_eager_dfa(nfa: NFA, enabled: Bool, minimize: Bool = True) -> EagerDFA:
                         work += 1
                         var gv = g_o
                         if ci == nl_class and has_bol_ml:
-                            gv = gval_n.unsafe_get(slot)
-                        if Int(accu_gen[ci]) == gen:
-                            accu[ci] = accu[ci] | gv
+                            gv = gvn_p[unsafe_offset=slot]
+                        if agen_p[unsafe_offset=ci] == gen:
+                            accu_p[unsafe_offset=ci] = (
+                                accu_p[unsafe_offset=ci] | gv
+                            )
                         else:
-                            accu_gen[ci] = Int32(gen)
-                            accu[ci] = gv
+                            agen_p[unsafe_offset=ci] = gen
+                            accu_p[unsafe_offset=ci] = gv
 
         if work > EDFA_WORK_BUDGET:
             return result^  # attempt too expensive: stay invalid, use LazyDFA
-        var row = SIMD[DType.int32, 256](-1)
+        rows.append(SIMD[DType.int32, 256](-1))
+        var row = _row_cells(rows.unsafe_ptr()).unsafe_offset(cur * 256)
         for ci in range(nclasses):
-            if Int(accu_gen[ci]) != gen:
-                continue  # dead transition: row lanes stay -1
-            var closed = accu.unsafe_get(ci)
+            if agen_p[unsafe_offset=ci] != gen:
+                continue  # dead transition: row cells stay -1
+            var closed = accu_p[unsafe_offset=ci]
             var prev = (
                 has_wb
                 and _bs_any(closed & wb_bits)
                 and _is_word_byte(Int(rep_lo[ci]))
             )
-            var h = _bs_hash(closed)
+            var h = _bs_hash_w(closed, nw)
             if prev:
                 h ^= _WB_PREV_SALT
             var found = -1
-            for j in range(len(sets_bits)):
-                if (
-                    hashv[j] == h
-                    and Int(prevv[j]) == Int(prev)
-                    and _bs_eq(sets_bits.unsafe_get(j), closed)
-                ):
-                    found = j
+            var hs = _ht_slot(h)
+            while True:
+                var e = Int(htab[hs])
+                if e == 0:
                     break
+                if (
+                    hashv[e - 1] == h
+                    and Int(prevv[e - 1]) == Int(prev)
+                    and _bs_eq(sets_p[unsafe_offset=e - 1], closed)
+                ):
+                    found = e - 1
+                    break
+                hs = (hs + 1) & (_HT_CAP - 1)
             if found < 0:
                 var n_w = closed
                 var n_n = closed
@@ -1625,17 +1823,23 @@ def build_eager_dfa(nfa: NFA, enabled: Bool, minimize: Bool = True) -> EagerDFA:
                 flags.append(
                     _classic_flags(n_w, n_n, match_bits, eol_end_ok, eol_nl_ok)
                 )
-                if len(sets_bits) >= EDFA_STATE_CAP + 1:
+                if nsets >= EDFA_STATE_CAP + 1:
                     return result^  # state blowup: stay invalid, use LazyDFA
-                found = len(sets_bits)
+                found = nsets
                 hashv[found] = h
                 prevv[found] = Int8(1) if prev else Int8(0)
+                htab[hs] = Int16(found + 1)
                 sets_bits.append(closed)
-            for b in range(Int(rep_lo[ci]), Int(rep_hi[ci]) + 1):
-                row[b] = Int32(found)
-        rows.append(row)
+                sets_p = sets_bits.unsafe_ptr()
+                nsets += 1
+            _cells_fill(
+                row,
+                reps_p[unsafe_offset=ci],
+                reps_p[unsafe_offset=ci + 1] - 1,
+                Int32(found),
+            )
         cur += 1
-        if len(sets_bits) > EDFA_STATE_CAP:
+        if nsets > EDFA_STATE_CAP:
             return result^  # state blowup: stay invalid, use LazyDFA
 
     var pstarts = _edfa_finish(
@@ -1712,15 +1916,29 @@ def _edfa_finish(
     var new_rows = List[SIMD[DType.int32, 256]](
         fill=SIMD[DType.int32, 256](-1), length=nsets
     )
+    # Renumber a row one byte CLASS at a time (every producer gives all
+    # bytes of a class one target — `_minimize`'s precondition too): one
+    # compare-and-select per class where the per-byte form paid a ~12 us
+    # lane write for each of up to 256 cells, 3-5 ms per state in the
+    # comptime interpreter and most of what a small DFA cost to build.
+    var old_cells = _row_cells(rows.unsafe_ptr())
+    var new_rows_p = new_rows.unsafe_ptr()
+    var new_cells = _row_cells(new_rows_p)
+    var bounds = _class_bounds_of(rep_lo, nclasses)
+    var bounds_p = bounds.unsafe_ptr()
     for s in range(nsets):
-        var row = rows.unsafe_get(s)
-        var row2 = SIMD[DType.int32, 256](-1)
-        for b in range(256):
-            var t = Int(row[b])
+        var ps = Int(perm[s])
+        for c in range(nclasses):
+            var lo = bounds_p[unsafe_offset=c]
+            var t = Int(old_cells[unsafe_offset=s * 256 + lo])
             if t >= 0:
-                row2[b] = perm[t]
-        new_rows[Int(perm[s])] = row2
-        new_flags[Int(perm[s])] = flags.unsafe_get(s)
+                _cells_fill(
+                    new_cells.unsafe_offset(ps * 256),
+                    lo,
+                    bounds_p[unsafe_offset=c + 1] - 1,
+                    perm[t],
+                )
+        new_flags[ps] = flags.unsafe_get(s)
 
     # Region acceleration over the unanchored start states (see
     # EagerDFA.region_states): members must be flag-free and unvetoed,
@@ -1802,11 +2020,9 @@ def _edfa_finish(
                 is_member = True
         if is_member:
             continue
-        var exits = accel_exits(
-            new_rows.unsafe_get(s).ne(SIMD[DType.int32, 256](Int32(s)))
+        result.accel.add_lanes(
+            s, new_rows_p[unsafe_offset=s].ne(SIMD[DType.int32, 256](Int32(s)))
         )
-        if len(exits) > 0:
-            result.accel.add(s, exits)
     # The veto has done its job; the walkers' flag bytes never carry it.
     for s in range(nsets):
         new_flags[s] &= ~Int(EDFA_NO_ACCEL)
@@ -1814,10 +2030,13 @@ def _edfa_finish(
     # One 256-lane vector store per row: the comptime interpreter runs it
     # as a single op, where the 256 appends it replaces cost ~35 us each
     # (a 128-state table: ~1.1 s -> ~0). `fill=` is ~1.6 us per element.
-    var new_table = List[Int](fill=EDFA_DEAD, length=nsets * 256)
+    # No `fill=` (~5 us per element, 1.4 ms per state): every row is
+    # stored whole below.
+    var new_table = List[Int](unsafe_uninit_length=nsets * 256)
+    var table_p = new_table.unsafe_ptr().unsafe_bitcast[Int64]()
     for s in range(nsets):
-        Pointer(to=new_table[s * 256]).unsafe_bitcast[Int64]().unsafe_store(
-            new_rows.unsafe_get(s).cast[DType.int64]()
+        table_p.unsafe_offset(s * 256).unsafe_store(
+            new_rows_p[unsafe_offset=s].cast[DType.int64]()
         )
 
     result.valid = True

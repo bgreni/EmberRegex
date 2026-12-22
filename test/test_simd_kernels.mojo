@@ -12,9 +12,11 @@ including bytes >= 0x80.
 from emberregex import Regex
 from emberregex.simd_kernels import (
     AccelKind,
+    AccelSet,
     HAS_FAST_BYTE_SHUFFLE,
     HAS_WIDE_BYTE_SHUFFLE,
     NIBBLE_TABLE_SIZE,
+    accel_exits,
     build_shufti_masks,
     build_truffle_masks,
     find_in_class,
@@ -294,6 +296,82 @@ def test_wide_lookup_broadcast_index() raises:
             )
             for i in range(NIBBLE_TABLE_SIZE):
                 assert_equal(got[i], table[s])
+
+
+def _assert_same_ints(a: List[Int], b: List[Int], what: String) raises:
+    assert_equal(len(a), len(b), what)
+    for i in range(len(a)):
+        assert_equal(a[i], b[i], what)
+
+
+def _add_both(
+    mut by_lanes: AccelSet,
+    mut by_list: AccelSet,
+    state: Int,
+    exit_lanes: SIMD[DType.bool, 256],
+):
+    by_lanes.add_lanes(state, exit_lanes)
+    var exits = accel_exits(exit_lanes)
+    if len(exits) > 0:
+        by_list.add(state, exits)
+
+
+def test_add_lanes_builds_what_add_builds_from_the_byte_list() raises:
+    # The determinizers hand `add_lanes` a state's exit lanes; the list
+    # form (`add(accel_exits(...))`) is the reference it must reproduce
+    # entry for entry — same lane, same exit bytes, same kind, same
+    # nibble tables. Byte sets by rule, covering every branch: nothing to
+    # skip (none / all), the 1- and 2-exit compare forms, shufti sets
+    # (<= 8 high nibbles, one and several rows) and truffle sets (a word
+    # class's complement, a sparse set over 16 rows, everything but one).
+    var io = SIMD[DType.int32, 256](0)
+    for b in range(256):
+        io[b] = Int32(b)
+    var by_lanes = AccelSet()
+    var by_list = AccelSet()
+    _add_both(by_lanes, by_list, 0, io.lt(0))  # none
+    _add_both(by_lanes, by_list, 1, io.ge(0))  # all
+    _add_both(by_lanes, by_list, 2, io.eq(10))  # one exit
+    _add_both(by_lanes, by_list, 3, io.eq(34) | io.eq(255))  # two exits
+    # Three exits in three rows.
+    _add_both(by_lanes, by_list, 4, io.eq(0) | io.eq(64) | io.eq(127))
+    # [a-z]: two rows, shufti.
+    _add_both(by_lanes, by_list, 5, io.ge(97) & io.le(122))
+    # Digits and '.'.
+    _add_both(by_lanes, by_list, 6, io.ge(48) & io.le(57) | io.eq(46))
+    # 8 rows exactly: still shufti.
+    _add_both(by_lanes, by_list, 7, (io & 0x1F).eq(3))
+    # 16 rows: truffle.
+    _add_both(by_lanes, by_list, 8, (io & 0x0F).eq(5))
+    _add_both(by_lanes, by_list, 9, io.ne(10))  # everything but '\n'
+    var word = (
+        io.ge(48) & io.le(57)
+        | io.ge(65) & io.le(90)
+        | io.ge(97) & io.le(122)
+        | io.eq(95)
+    )
+    _add_both(by_lanes, by_list, 10, ~word)  # exits of a `\w+` self-loop
+    # Scattered over every row.
+    _add_both(by_lanes, by_list, 11, (io * 37 & 0xFF).lt(90))
+    _assert_same_ints(by_lanes.states, by_list.states, "states")
+    _assert_same_ints(by_lanes.exit1, by_list.exit1, "exit1")
+    _assert_same_ints(by_lanes.exit2, by_list.exit2, "exit2")
+    _assert_same_ints(by_lanes.nib_states, by_list.nib_states, "nib_states")
+    _assert_same_ints(by_lanes.nib_t0, by_list.nib_t0, "nib_t0")
+    _assert_same_ints(by_lanes.nib_t1, by_list.nib_t1, "nib_t1")
+    assert_equal(len(by_lanes.nib_kind), len(by_list.nib_kind))
+    for i in range(len(by_lanes.nib_kind)):
+        assert_true(by_lanes.nib_kind[i] == by_list.nib_kind[i])
+    # The branches really were taken: two compare-form entries, and on a
+    # shuffle target both nibble kinds.
+    assert_equal(len(by_lanes.states), 2)
+    comptime if HAS_FAST_BYTE_SHUFFLE:
+        assert_equal(len(by_lanes.nib_states), 8)
+        var n_shufti = 0
+        for k in by_lanes.nib_kind:
+            if k == AccelKind.shufti:
+                n_shufti += 1
+        assert_equal(n_shufti, 4)
 
 
 def main() raises:

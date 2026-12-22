@@ -104,7 +104,6 @@ from .static_dfa import (
     _nfa_has_word_anchor,
     _wb_holds,
 )
-from .simd_kernels import accel_exits
 
 # Caps. A DFA state is one NFA transition target in one context, so the
 # state count is bounded by the NFA; the cap keeps the table (and the
@@ -588,9 +587,7 @@ def build_onepass(nfa: NFA, enabled: Bool) -> OnePass:
             var cell = s * nclasses + c
             if trans_next[cell] == s and trans_eps[cell] == 0:
                 loopb |= classv.eq(SIMD[DType.int64, 256](c))
-        var exits = accel_exits(~loopb)
-        if len(exits) > 0:
-            accel.accel.add(s, exits)
+        accel.accel.add_lanes(s, ~loopb)
 
     var any_need = False
     for s in range(num_states):

@@ -50,28 +50,33 @@ from std.sys import simd_width_of
 from .ast import AnchorKind
 from .constants import CHAR_NEWLINE, is_word_byte
 from .nfa import NFA, NFAStateKind
-from .set_reverse import _reverse_edges, _rev_flat_closure
+from .set_reverse import _rev_flat_closure
 from .simd_kernels import (
     AccelSet,
     _class_contains,
-    accel_exits,
     nibble_table_from,
     rfind_in_class,
 )
 from .simd_scan import lane_bits, last_lane_index
 from .static_dfa import (
     edfa_id_dtype,
-    EDFA_DEAD,
     EDFA_NFA_CAP,
+    _HT_CAP,
+    _HTab,
     _MIN_CAP,
     _StateBits,
     _WB_PREV_SALT,
     _bs_any,
     _bs_eq,
-    _bs_hash,
+    _bs_hash_w,
     _bs_set,
+    _bs_words,
+    _cells_fill,
+    _class_bounds,
     _FlatNFA,
     _class_ranges,
+    _ht_slot,
+    _row_cells,
     _word_classes,
     _minimize,
     _nfa_has_word_anchor,
@@ -120,7 +125,11 @@ struct RDFA(Copyable, Movable):
     def __init__(out self):
         self.valid = False
         self.num_states = 1
-        self.table = List[Int](fill=-1, length=256)
+        # One vector store, not `fill=` (see `EagerDFA.__init__`).
+        self.table = List[Int](unsafe_uninit_length=256)
+        self.table.unsafe_ptr().unsafe_bitcast[Int64]().unsafe_store(
+            SIMD[DType.int64, 256](-1)
+        )
         self.flags = List[Int](fill=0, length=1)
         self.seed_at_end = 0
         self.seed_at_nl = 0
@@ -269,8 +278,6 @@ def build_reverse_dfa(nfa: NFA, enabled: Bool) -> RDFA:
     var n = len(nfa.states)
     if n > EDFA_NFA_CAP:
         return result^
-    var preds = _reverse_edges(nfa)
-
     var flat = _FlatNFA(nfa)
     var nclasses = flat.nclasses
     var nl_class = flat.nl_class
@@ -282,36 +289,84 @@ def build_reverse_dfa(nfa: NFA, enabled: Bool) -> RDFA:
     var rep_lo = SIMD[DType.int32, 256](0)
     var rep_hi = SIMD[DType.int32, 256](0)
     _class_ranges(flat.reps, rep_lo, rep_hi)
+    var nw = _bs_words(n)
+    var ncw = (nclasses + 63) >> 6
+    # Every List below is read and written through a raw pointer (~0.5 us
+    # in the comptime interpreter; `unsafe_get` ~26, `list[i]` ~50, a lane
+    # write into a 64-lane bitset ~5), bitsets a word at a time.
+    var kinds_p = kinds.unsafe_ptr()
+    var anchors_p = anchors.unsafe_ptr()
+    var out1_p = flat.out1s.unsafe_ptr()
+    var out2_p = flat.out2s.unsafe_ptr()
+    var cm_p = cls_mask.unsafe_ptr()
 
-    var pred_data = List[Int]()
-    var pred_off = List[Int]()
-    var pred_len = List[Int]()
-    var pred_bits = List[_StateBits]()
-    for t in range(n):
-        pred_off.append(len(pred_data))
-        pred_len.append(len(preds[t]))
-        var pb = _StateBits(0)
-        for k in range(len(preds[t])):
-            var p = preds[t][k]
-            pred_data.append(p)
-            _bs_set(pb, p)
-        pred_bits.append(pb)
-
-    var acc = List[_StateBits](fill=_StateBits(0), length=nclasses)
+    # Predecessors over the main control flow, in `_reverse_edges` order
+    # (sources ascending, a SPLIT's `out1` edge before its `out2` edge),
+    # as one flat list with per-target offsets, plus a bitset per target.
+    var pred_len = List[Int](fill=0, length=n)
+    var plen_p = pred_len.unsafe_ptr()
     for s in range(n):
-        var cm = cls_mask.unsafe_get(s)
-        for cw in range(4):
+        var kind = kinds_p[unsafe_offset=s]
+        if kind == NFAStateKind.match:
+            continue
+        var t1 = out1_p[unsafe_offset=s]
+        if t1 >= 0 and t1 < n:
+            plen_p[unsafe_offset=t1] = plen_p[unsafe_offset=t1] + 1
+        if kind == NFAStateKind.split:
+            var t2 = out2_p[unsafe_offset=s]
+            if t2 >= 0 and t2 < n:
+                plen_p[unsafe_offset=t2] = plen_p[unsafe_offset=t2] + 1
+    var pred_off = List[Int](fill=0, length=n)
+    var poff_p = pred_off.unsafe_ptr()
+    var fill_at = List[Int](fill=0, length=n)
+    var fill_p = fill_at.unsafe_ptr()
+    var npred = 0
+    for t in range(n):
+        poff_p[unsafe_offset=t] = npred
+        fill_p[unsafe_offset=t] = npred
+        npred += plen_p[unsafe_offset=t]
+    var pred_data = List[Int](fill=0, length=npred)
+    var pdata_p = pred_data.unsafe_ptr()
+    var pred_bits = List[_StateBits](fill=_StateBits(0), length=n)
+    var pbits_p = pred_bits.unsafe_ptr()
+    var pbits_w = pbits_p.unsafe_bitcast[UInt64]()
+    for s in range(n):
+        var kind = kinds_p[unsafe_offset=s]
+        if kind == NFAStateKind.match:
+            continue
+        var sbit = UInt64(1) << UInt64(s & 63)
+        var t1 = out1_p[unsafe_offset=s]
+        if t1 >= 0 and t1 < n:
+            pdata_p[unsafe_offset=fill_p[unsafe_offset=t1]] = s
+            fill_p[unsafe_offset=t1] = fill_p[unsafe_offset=t1] + 1
+            var wi = t1 * 64 + (s >> 6)
+            pbits_w[unsafe_offset=wi] = pbits_w[unsafe_offset=wi] | sbit
+        if kind == NFAStateKind.split:
+            var t2 = out2_p[unsafe_offset=s]
+            if t2 >= 0 and t2 < n:
+                pdata_p[unsafe_offset=fill_p[unsafe_offset=t2]] = s
+                fill_p[unsafe_offset=t2] = fill_p[unsafe_offset=t2] + 1
+                var wi = t2 * 64 + (s >> 6)
+                pbits_w[unsafe_offset=wi] = pbits_w[unsafe_offset=wi] | sbit
+
+    # Per class: the states accepting it.
+    var acc = List[_StateBits](fill=_StateBits(0), length=nclasses)
+    var acc_p = acc.unsafe_ptr()
+    var acc_w = acc_p.unsafe_bitcast[UInt64]()
+    for s in range(n):
+        var cm = cm_p[unsafe_offset=s]
+        var sbit = UInt64(1) << UInt64(s & 63)
+        for cw in range(ncw):
             var cwbits = cm[cw]
             while cwbits != 0:
                 var ci = 64 * cw + Int(count_trailing_zeros(cwbits))
                 cwbits &= cwbits - 1
-                var av = acc.unsafe_get(ci)
-                _bs_set(av, s)
-                acc[ci] = av
+                var wi = ci * 64 + (s >> 6)
+                acc_w[unsafe_offset=wi] = acc_w[unsafe_offset=wi] | sbit
 
     var match_states = List[Int]()
     for s in range(n):
-        if kinds.unsafe_get(s) == NFAStateKind.match:
+        if kinds_p[unsafe_offset=s] == NFAStateKind.match:
             match_states.append(s)
     if len(match_states) == 0:
         return result^
@@ -324,9 +379,9 @@ def build_reverse_dfa(nfa: NFA, enabled: Bool) -> RDFA:
     var bol_bits = _StateBits(0)
     var bol_ml_bits = _StateBits(0)
     for s in range(n):
-        if kinds.unsafe_get(s) != NFAStateKind.anchor:
+        if kinds_p[unsafe_offset=s] != NFAStateKind.anchor:
             continue
-        match anchors.unsafe_get(s):
+        match anchors_p[unsafe_offset=s]:
             case .bol:
                 _bs_set(bol_bits, s)
             case .bol_multiline:
@@ -343,6 +398,10 @@ def build_reverse_dfa(nfa: NFA, enabled: Bool) -> RDFA:
         0
     )  # word class of the byte just consumed
     var hashv = SIMD[DType.uint64, 256](0)
+    # Interned sets are found through `htab` (static_dfa `_HTab`).
+    var htab = _HTab(0)
+    var nsets = 0
+    var sets_p = sets_bits.unsafe_ptr()
 
     # Seeds: MATCH closed in each end context (plus the mid-input context
     # after a word byte when a word anchor exists).
@@ -364,36 +423,50 @@ def build_reverse_dfa(nfa: NFA, enabled: Bool) -> RDFA:
             WbMode.pending,
         )
         var right = k == 3 and _bs_any(closed & wb_bits)
-        var h = _bs_hash(closed)
+        var h = _bs_hash_w(closed, nw)
         if right:
             h ^= _WB_PREV_SALT
         var found = -1
-        for j in range(len(sets_bits)):
-            if (
-                hashv[j] == h
-                and Int(rightv[j]) == Int(right)
-                and _bs_eq(sets_bits.unsafe_get(j), closed)
-            ):
-                found = j
+        var hs = _ht_slot(h)
+        while True:
+            var e = Int(htab[hs])
+            if e == 0:
                 break
+            if (
+                hashv[e - 1] == h
+                and Int(rightv[e - 1]) == Int(right)
+                and _bs_eq(sets_p[unsafe_offset=e - 1], closed)
+            ):
+                found = e - 1
+                break
+            hs = (hs + 1) & (_HT_CAP - 1)
         if found < 0:
-            found = len(sets_bits)
+            found = nsets
             hashv[found] = h
             rightv[found] = Int8(1) if right else Int8(0)
+            htab[hs] = Int16(found + 1)
             sets_bits.append(closed)
+            sets_p = sets_bits.unsafe_ptr()
+            nsets += 1
         starts.append(found)
 
     var gslot = List[Int](fill=-1, length=n)
+    var gslot_p = gslot.unsafe_ptr()
     var gval_o = List[_StateBits]()
     var gval_n = List[_StateBits]()
+    var gvo_p = gval_o.unsafe_ptr()
+    var gvn_p = gval_n.unsafe_ptr()
+    var ngval = 0
     var one_seed = List[Int](fill=0, length=1)
     var need_nl_variant = has_bol_ml or _bs_any(eol_bits)
     var word_cls = _word_classes(rep_lo, nclasses)
+    var bounds = _class_bounds(flat.reps)
+    var bounds_p = bounds.unsafe_ptr()
 
     var rows = List[SIMD[DType.int32, 256]]()
     var cur = 0
-    while cur < len(sets_bits):
-        var cur_bits = sets_bits.unsafe_get(cur)
+    while cur < nsets:
+        var cur_bits = sets_p[unsafe_offset=cur]
         var cur_right = Int(rightv[cur]) != 0
         var cur_wb = has_wb and _bs_any(cur_bits & wb_bits)
         # Predecessors of the members that may be stepped past: the
@@ -401,21 +474,21 @@ def build_reverse_dfa(nfa: NFA, enabled: Bool) -> RDFA:
         # below (BOL_MULTILINE on '\n', word anchors that hold).
         var step_bits = cur_bits & ~bol_bits & ~wb_bits
         var pu0 = _StateBits(0)
-        for l in range(64):
+        for l in range(nw):
             var w = step_bits[l]
             while w != 0:
                 var t = 64 * l + Int(count_trailing_zeros(w))
                 w &= w - 1
-                pu0 = pu0 | pred_bits.unsafe_get(t)
+                pu0 = pu0 | pbits_p[unsafe_offset=t]
         var pu_nl = pu0
         if has_bol_ml and _bs_any(cur_bits & bol_ml_bits):
             var bm = cur_bits & bol_ml_bits
-            for l in range(64):
+            for l in range(nw):
                 var w = bm[l]
                 while w != 0:
                     var t = 64 * l + Int(count_trailing_zeros(w))
                     w &= w - 1
-                    pu_nl = pu_nl | pred_bits.unsafe_get(t)
+                    pu_nl = pu_nl | pbits_p[unsafe_offset=t]
         # Word anchors resolve against the class of the byte about to be
         # consumed: one resolved predecessor set per class.
         var pu_w = pu0
@@ -444,12 +517,12 @@ def build_reverse_dfa(nfa: NFA, enabled: Bool) -> RDFA:
                 # resolved (their predecessors are stepped past now).
                 var extra = ((r & ~cur_bits) & ~bol_bits & ~wb_bits) | resolved
                 var pe = _StateBits(0)
-                for l in range(64):
+                for l in range(nw):
                     var w = extra[l]
                     while w != 0:
                         var t = 64 * l + Int(count_trailing_zeros(w))
                         w &= w - 1
-                        pe = pe | pred_bits.unsafe_get(t)
+                        pe = pe | pbits_p[unsafe_offset=t]
                 if left:
                     pu_w = pu0 | pe
                 else:
@@ -458,15 +531,16 @@ def build_reverse_dfa(nfa: NFA, enabled: Bool) -> RDFA:
                     # past on the '\n' transition like a pending one.
                     var extra_ml = (r & ~cur_bits) & bol_ml_bits
                     var pe_ml = _StateBits(0)
-                    for l in range(64):
+                    for l in range(nw):
                         var w = extra_ml[l]
                         while w != 0:
                             var t = 64 * l + Int(count_trailing_zeros(w))
                             w &= w - 1
-                            pe_ml = pe_ml | pred_bits.unsafe_get(t)
+                            pe_ml = pe_ml | pbits_p[unsafe_offset=t]
                     pu_n_nl = pu_nl | pe | pe_ml
 
-        var row = SIMD[DType.int32, 256](-1)
+        rows.append(SIMD[DType.int32, 256](-1))
+        var row = _row_cells(rows.unsafe_ptr()).unsafe_offset(cur * 256)
         for ci in range(nclasses):
             var is_nl = ci == nl_class
             var cw = (word_cls[ci >> 6] >> UInt64(ci & 63)) & 1 != 0
@@ -477,16 +551,17 @@ def build_reverse_dfa(nfa: NFA, enabled: Bool) -> RDFA:
                 pu = pu_w
             else:
                 pu = pu_n
-            var raw = pu & acc.unsafe_get(ci)
-            if not _bs_any(raw):
-                continue
+            var raw = pu & acc_p[unsafe_offset=ci]
             var closed = _StateBits(0)
-            for l in range(64):
+            var live = False
+            for l in range(nw):
                 var w = raw[l]
+                if w != 0:
+                    live = True
                 while w != 0:
                     var p = 64 * l + Int(count_trailing_zeros(w))
                     w &= w - 1
-                    var slot = gslot.unsafe_get(p)
+                    var slot = gslot_p[unsafe_offset=p]
                     if slot < 0:
                         one_seed[0] = p
                         var g_o = _rev_flat_closure(
@@ -515,37 +590,53 @@ def build_reverse_dfa(nfa: NFA, enabled: Bool) -> RDFA:
                             )
                         gval_o.append(g_o)
                         gval_n.append(g_n)
-                        slot = len(gval_o) - 1
-                        gslot[p] = slot
+                        gvo_p = gval_o.unsafe_ptr()
+                        gvn_p = gval_n.unsafe_ptr()
+                        slot = ngval
+                        ngval += 1
+                        gslot_p[unsafe_offset=p] = slot
                     if is_nl:
-                        closed = closed | gval_n.unsafe_get(slot)
+                        closed = closed | gvn_p[unsafe_offset=slot]
                     else:
-                        closed = closed | gval_o.unsafe_get(slot)
+                        closed = closed | gvo_p[unsafe_offset=slot]
+            if not live:
+                continue
             var right = cw and has_wb and _bs_any(closed & wb_bits)
-            var h = _bs_hash(closed)
+            var h = _bs_hash_w(closed, nw)
             if right:
                 h ^= _WB_PREV_SALT
             var tid = -1
-            for k in range(len(sets_bits)):
-                if (
-                    hashv[k] == h
-                    and Int(rightv[k]) == Int(right)
-                    and _bs_eq(sets_bits.unsafe_get(k), closed)
-                ):
-                    tid = k
+            var hs = _ht_slot(h)
+            while True:
+                var e = Int(htab[hs])
+                if e == 0:
                     break
+                if (
+                    hashv[e - 1] == h
+                    and Int(rightv[e - 1]) == Int(right)
+                    and _bs_eq(sets_p[unsafe_offset=e - 1], closed)
+                ):
+                    tid = e - 1
+                    break
+                hs = (hs + 1) & (_HT_CAP - 1)
             if tid < 0:
-                if len(sets_bits) >= RDFA_STATE_CAP + 1:
+                if nsets >= RDFA_STATE_CAP + 1:
                     return result^
-                tid = len(sets_bits)
+                tid = nsets
                 hashv[tid] = h
                 rightv[tid] = Int8(1) if right else Int8(0)
+                htab[hs] = Int16(tid + 1)
                 sets_bits.append(closed)
-            for b in range(Int(rep_lo[ci]), Int(rep_hi[ci]) + 1):
-                row[b] = Int32(tid)
-        rows.append(row)
+                sets_p = sets_bits.unsafe_ptr()
+                nsets += 1
+            _cells_fill(
+                row,
+                bounds_p[unsafe_offset=ci],
+                bounds_p[unsafe_offset=ci + 1] - 1,
+                Int32(tid),
+            )
         cur += 1
-        if len(sets_bits) > RDFA_STATE_CAP:
+        if nsets > RDFA_STATE_CAP:
             return result^
 
     # Accept flags per state from the member lists.
@@ -628,11 +719,14 @@ def build_reverse_dfa(nfa: NFA, enabled: Bool) -> RDFA:
     _minimize(rows, flags, starts, rep_lo, rep_hi, nclasses)
 
     var nfinal = len(rows)
-    # One 256-lane vector store per row (see `_edfa_finish`).
-    var table = List[Int](fill=EDFA_DEAD, length=nfinal * 256)
+    # One 256-lane vector store per row, into a table allocated without a
+    # `fill=` (see `_edfa_finish`): every row is stored whole.
+    var table = List[Int](unsafe_uninit_length=nfinal * 256)
+    var table_p = table.unsafe_ptr().unsafe_bitcast[Int64]()
+    var rows_p = rows.unsafe_ptr()
     for si in range(nfinal):
-        Pointer(to=table[si * 256]).unsafe_bitcast[Int64]().unsafe_store(
-            rows.unsafe_get(si).cast[DType.int64]()
+        table_p.unsafe_offset(si * 256).unsafe_store(
+            rows_p[unsafe_offset=si].cast[DType.int64]()
         )
     for f in flags:
         if f & Int(RDFA_BOL0) != 0:
@@ -657,11 +751,9 @@ def build_reverse_dfa(nfa: NFA, enabled: Bool) -> RDFA:
             != 0
         ):
             continue
-        var exits = accel_exits(
-            rows.unsafe_get(si).ne(SIMD[DType.int32, 256](Int32(si)))
+        result.accel.add_lanes(
+            si, rows_p[unsafe_offset=si].ne(SIMD[DType.int32, 256](Int32(si)))
         )
-        if len(exits) > 0:
-            result.accel.add(si, exits)
     result.valid = True
     result.num_states = nfinal
     result.table = table^

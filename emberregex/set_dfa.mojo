@@ -40,7 +40,6 @@ from .set_pike import SetMatch
 from .simd_kernels import (
     AccelSet,
     _class_contains,
-    accel_exits,
     accel_pack,
     accel_unpack,
     find_in_class,
@@ -542,11 +541,9 @@ def _mdfa_finish(
     for s in range(n):
         if s < num_report:
             continue
-        var exits = accel_exits(
-            new_rows.unsafe_get(s).ne(SIMD[DType.int32, 256](Int32(s)))
+        result.accel.add_lanes(
+            s, new_rows.unsafe_get(s).ne(SIMD[DType.int32, 256](Int32(s)))
         )
-        if len(exits) > 0:
-            result.accel.add(s, exits)
 
     # One 256-lane vector store per row (see static_dfa `_edfa_finish`).
     var new_table = List[Int](fill=-1, length=n * 256)
