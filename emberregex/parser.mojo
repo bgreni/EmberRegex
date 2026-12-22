@@ -626,8 +626,16 @@ struct Parser[origin: Origin](Movable):
             elif modifier == CHAR_P_UPPER:
                 self.pos += 1  # consume 'P'
                 self._expect(CHAR_LESS_THAN)
+                var name_pos = self.pos
                 var name = self._parse_group_name()
                 self._expect(CHAR_GREATER_THAN)
+                # Python's rule (and PCRE's without (?J)): one group per
+                # name. A second definition used to replace the first
+                # silently, so `\\g<name>` meant whichever came last.
+                if name in self.ast.group_names:
+                    raise _regex_error(
+                        "Redefinition of group name '" + name + "'", name_pos
+                    )
                 self.ast.group_count += 1
                 group_index = self.ast.group_count
                 self.ast.group_names[name^] = group_index

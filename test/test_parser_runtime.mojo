@@ -527,6 +527,12 @@ def test_parse_groups() raises:
     # Group-name characters: letters, digits, underscore.
     a = parse("(?P<Ab_9>x)")
     assert_equal(a.group_names["Ab_9"], 1)
+    # One group per name: the second definition used to replace the
+    # first without a word.
+    assert_equal(
+        _err("(?P<n>a)(?P<n>b)"),
+        "RegexError at position 12: Redefinition of group name 'n'",
+    )
     assert_equal(
         _err("(?"),
         "RegexError at position 2: Unexpected end of pattern after '(?'",
