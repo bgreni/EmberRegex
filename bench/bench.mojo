@@ -26,6 +26,16 @@ from std.sys import simd_width_of
 
 comptime ITERS_PER_CALL = 100
 
+# A row observes its result through a COPY of the field it names —
+# `keep(Bool(r.matched))`, `keep(Int(r.end))` — never `keep(r.matched)`.
+# `keep` hides the ADDRESS of its argument from the optimizer, and since
+# Mojo 1.3 a field projection passed to it is a pointer into `r` (Mojo 1.1
+# handed it a one-byte temporary). That pins the whole `MatchResult` in
+# memory, so the row also times computing and storing `start`, `end` and
+# every slot, which the statement never asked to observe: +0.3-0.4 ns on
+# the sub-2 ns rows (1.4x on `simd_literal_match`), and the slot copy on
+# the capture rows.
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -74,7 +84,7 @@ def bench_static_dfa_literal_match(mut b: Bench) raises:
         def call() raises {mut re, imm input}:
             for _ in range(ITERS_PER_CALL):
                 var r = re.match(input)
-                keep(r.matched)
+                keep(Bool(r.matched))
 
         bench.iter(call)
 
@@ -91,7 +101,7 @@ def bench_static_dfa_char_class(mut b: Bench) raises:
         def call() raises {mut re, imm input}:
             for _ in range(ITERS_PER_CALL):
                 var r = re.match(input)
-                keep(r.matched)
+                keep(Bool(r.matched))
 
         bench.iter(call)
 
@@ -108,7 +118,7 @@ def bench_static_dfa_alternation(mut b: Bench) raises:
         def call() raises {mut re, imm input}:
             for _ in range(ITERS_PER_CALL):
                 var r = re.match(input)
-                keep(r.matched)
+                keep(Bool(r.matched))
 
         bench.iter(call)
 
@@ -125,7 +135,7 @@ def bench_static_dfa_quantifier(mut b: Bench) raises:
         def call() raises {mut re, imm input}:
             for _ in range(ITERS_PER_CALL):
                 var r = re.match(input)
-                keep(r.matched)
+                keep(Bool(r.matched))
 
         bench.iter(call)
 
@@ -147,7 +157,7 @@ def bench_static_capture_simple(mut b: Bench) raises:
         def call() raises {mut re, imm input}:
             for _ in range(ITERS_PER_CALL):
                 var r = re.match(input)
-                keep(r.matched)
+                keep(Bool(r.matched))
 
         bench.iter(call)
 
@@ -164,7 +174,7 @@ def bench_static_nested_groups(mut b: Bench) raises:
         def call() raises {mut re, imm input}:
             for _ in range(ITERS_PER_CALL):
                 var r = re.match(input)
-                keep(r.matched)
+                keep(Bool(r.matched))
 
         bench.iter(call)
 
@@ -191,7 +201,7 @@ def bench_capture_search_miss_100KB(mut b: Bench) raises:
         def call() raises {mut re, imm input}:
             for _ in range(ITERS_PER_CALL):
                 var r = re.search(input)
-                keep(r.matched)
+                keep(Bool(r.matched))
 
         bench.iter(call)
 
@@ -250,7 +260,7 @@ def bench_reverse_suffix_search_64KB(mut b: Bench) raises:
         def call() raises {mut re, imm input}:
             for _ in range(ITERS_PER_CALL):
                 var r = re.search(input)
-                keep(r.matched)
+                keep(Bool(r.matched))
 
         bench.iter(call)
 
@@ -281,7 +291,7 @@ def bench_reverse_inner_search_64KB(mut b: Bench) raises:
         def call() raises {mut re, imm input}:
             for _ in range(ITERS_PER_CALL):
                 var r = re.search(input)
-                keep(r.matched)
+                keep(Bool(r.matched))
 
         bench.iter(call)
 
@@ -308,7 +318,7 @@ def bench_onepass_match_kv(mut b: Bench) raises:
         def call() raises {mut re, imm input}:
             for _ in range(ITERS_PER_CALL):
                 var r = re.match(input)
-                keep(r.matched)
+                keep(Bool(r.matched))
 
         bench.iter(call)
 
@@ -356,7 +366,7 @@ def bench_static_greedy_vs_lazy(mut b: Bench) raises:
         def call() raises {mut re_greedy, imm input}:
             for _ in range(ITERS_PER_CALL):
                 var r = re_greedy.match(input)
-                keep(r.matched)
+                keep(Bool(r.matched))
 
         bench.iter(call)
 
@@ -366,7 +376,7 @@ def bench_static_greedy_vs_lazy(mut b: Bench) raises:
         def call() raises {mut re_lazy, imm input}:
             for _ in range(ITERS_PER_CALL):
                 var r = re_lazy.match(input)
-                keep(r.matched)
+                keep(Bool(r.matched))
 
         bench.iter(call)
 
@@ -389,7 +399,7 @@ def bench_static_backref(mut b: Bench) raises:
         def call() raises {mut re, imm input}:
             for _ in range(ITERS_PER_CALL):
                 var r = re.match(input)
-                keep(r.matched)
+                keep(Bool(r.matched))
 
         bench.iter(call)
 
@@ -406,7 +416,7 @@ def bench_static_html_tag(mut b: Bench) raises:
         def call() raises {mut re, imm input}:
             for _ in range(ITERS_PER_CALL):
                 var r = re.match(input)
-                keep(r.matched)
+                keep(Bool(r.matched))
 
         bench.iter(call)
 
@@ -428,7 +438,7 @@ def bench_static_search_short(mut b: Bench) raises:
         def call() raises {mut re, imm input}:
             for _ in range(ITERS_PER_CALL):
                 var r = re.search(input)
-                keep(r.matched)
+                keep(Bool(r.matched))
 
         bench.iter(call)
 
@@ -445,7 +455,7 @@ def bench_static_search_medium(mut b: Bench) raises:
         def call() raises {mut re, imm input}:
             for _ in range(ITERS_PER_CALL):
                 var r = re.search(input)
-                keep(r.matched)
+                keep(Bool(r.matched))
 
         bench.iter(call)
 
@@ -462,7 +472,7 @@ def bench_static_search_long(mut b: Bench) raises:
         def call() raises {mut re, imm input}:
             for _ in range(ITERS_PER_CALL):
                 var r = re.search(input)
-                keep(r.matched)
+                keep(Bool(r.matched))
 
         bench.iter(call)
 
@@ -479,7 +489,7 @@ def bench_static_search_no_match(mut b: Bench) raises:
         def call() raises {mut re, imm input}:
             for _ in range(ITERS_PER_CALL):
                 var r = re.search(input)
-                keep(r.matched)
+                keep(Bool(r.matched))
 
         bench.iter(call)
 
@@ -496,7 +506,7 @@ def bench_static_search_capture(mut b: Bench) raises:
         def call() raises {mut re, imm input}:
             for _ in range(ITERS_PER_CALL):
                 var r = re.search(input)
-                keep(r.matched)
+                keep(Bool(r.matched))
 
         bench.iter(call)
 
@@ -592,7 +602,7 @@ def bench_static_ignorecase(mut b: Bench) raises:
         def call() raises {mut re_plain, imm input}:
             for _ in range(ITERS_PER_CALL):
                 var r = re_plain.match(input)
-                keep(r.matched)
+                keep(Bool(r.matched))
 
         bench.iter(call)
 
@@ -602,7 +612,7 @@ def bench_static_ignorecase(mut b: Bench) raises:
         def call() raises {mut re_icase, imm input}:
             for _ in range(ITERS_PER_CALL):
                 var r = re_icase.match(input)
-                keep(r.matched)
+                keep(Bool(r.matched))
 
         bench.iter(call)
 
@@ -625,7 +635,7 @@ def bench_static_lookahead(mut b: Bench) raises:
         def call() raises {mut re, imm input}:
             for _ in range(ITERS_PER_CALL):
                 var r = re.search(input)
-                keep(r.matched)
+                keep(Bool(r.matched))
 
         bench.iter(call)
 
@@ -642,7 +652,7 @@ def bench_static_lookbehind(mut b: Bench) raises:
         def call() raises {mut re, imm input}:
             for _ in range(ITERS_PER_CALL):
                 var r = re.search(input)
-                keep(r.matched)
+                keep(Bool(r.matched))
 
         bench.iter(call)
 
@@ -664,7 +674,7 @@ def bench_static_optional_8(mut b: Bench) raises:
         def call() raises {mut re, imm input}:
             for _ in range(ITERS_PER_CALL):
                 var r = re.match(input)
-                keep(r.matched)
+                keep(Bool(r.matched))
 
         bench.iter(call)
 
@@ -681,7 +691,7 @@ def bench_static_dotstar(mut b: Bench) raises:
         def call() raises {mut re, imm input}:
             for _ in range(ITERS_PER_CALL):
                 var r = re.match(input)
-                keep(r.matched)
+                keep(Bool(r.matched))
 
         bench.iter(call)
 
@@ -700,7 +710,7 @@ def bench_static_dotstar_search(mut b: Bench) raises:
         def call() raises {mut re, imm input}:
             for _ in range(ITERS_PER_CALL):
                 var r = re.search(input)
-                keep(r.end)
+                keep(Int(r.end))
 
         bench.iter(call)
 
@@ -719,7 +729,7 @@ def bench_static_bol_alternation_miss(mut b: Bench) raises:
         def call() raises {mut re, imm input}:
             for _ in range(ITERS_PER_CALL):
                 var r = re.search(input)
-                keep(r.matched)
+                keep(Bool(r.matched))
 
         bench.iter(call)
 
@@ -760,7 +770,7 @@ def bench_static_ignorecase_search(mut b: Bench) raises:
         def call() raises {mut re, imm input}:
             for _ in range(ITERS_PER_CALL):
                 var r = re.search(input)
-                keep(r.start)
+                keep(Int(r.start))
 
         bench.iter(call)
 
@@ -782,7 +792,7 @@ def bench_static_teddy_prefix_search(mut b: Bench) raises:
         def call() raises {mut re, imm input}:
             for _ in range(ITERS_PER_CALL):
                 var r = re.search(input)
-                keep(r.start)
+                keep(Int(r.start))
 
         bench.iter(call)
 
@@ -807,7 +817,7 @@ def bench_static_url_search(mut b: Bench) raises:
         def call() raises {mut re, imm input}:
             for _ in range(ITERS_PER_CALL):
                 var r = re.search(input)
-                keep(r.start)
+                keep(Int(r.start))
 
         bench.iter(call)
 
@@ -830,7 +840,7 @@ def bench_static_ignorecase_alternation(mut b: Bench) raises:
         def call() raises {mut re, imm input}:
             for _ in range(ITERS_PER_CALL):
                 var r = re.search(input)
-                keep(r.start)
+                keep(Int(r.start))
 
         bench.iter(call)
 
@@ -849,7 +859,7 @@ def bench_pathological_pike_search_miss(mut b: Bench) raises:
         @always_inline
         def call() raises {mut re, imm input}:
             var r = re.search(input)
-            keep(r.matched)
+            keep(Bool(r.matched))
 
         bench.iter(call)
 
@@ -866,7 +876,7 @@ def bench_static_nested_quantifier(mut b: Bench) raises:
         def call() raises {mut re, imm input}:
             for _ in range(ITERS_PER_CALL):
                 var r = re.match(input)
-                keep(r.matched)
+                keep(Bool(r.matched))
 
         bench.iter(call)
 
@@ -956,7 +966,7 @@ def bench_match_single_byte_run_20KB(mut b: Bench) raises:
         def call() raises {mut re, imm input}:
             for _ in range(ITERS_PER_CALL):
                 var r = re.match(input)
-                keep(r.end)
+                keep(Int(r.end))
 
         bench.iter(call)
 
@@ -976,7 +986,7 @@ def bench_lf_dfa_class_run_search_20KB(mut b: Bench) raises:
         def call() raises {mut re, imm input}:
             for _ in range(ITERS_PER_CALL):
                 var r = re.search(input)
-                keep(r.end)
+                keep(Int(r.end))
 
         bench.iter(call)
 
@@ -998,7 +1008,7 @@ def bench_static_email(mut b: Bench) raises:
         def call() raises {mut re, imm input}:
             for _ in range(ITERS_PER_CALL):
                 var r = re.match(input)
-                keep(r.matched)
+                keep(Bool(r.matched))
 
         bench.iter(call)
 
@@ -1020,7 +1030,7 @@ def bench_static_email_search_2KB(mut b: Bench) raises:
         def call() raises {mut re, imm input}:
             for _ in range(ITERS_PER_CALL):
                 var r = re.search(input)
-                keep(r.matched)
+                keep(Bool(r.matched))
 
         bench.iter(call)
 
@@ -1045,7 +1055,7 @@ def bench_static_email_search_long_tokens(mut b: Bench) raises:
         def call() raises {mut re, imm input}:
             for _ in range(ITERS_PER_CALL):
                 var r = re.search(input)
-                keep(r.matched)
+                keep(Bool(r.matched))
 
         bench.iter(call)
 
@@ -1062,7 +1072,7 @@ def bench_static_ip_address(mut b: Bench) raises:
         def call() raises {mut re, imm input}:
             for _ in range(ITERS_PER_CALL):
                 var r = re.match(input)
-                keep(r.matched)
+                keep(Bool(r.matched))
 
         bench.iter(call)
 
@@ -1081,7 +1091,7 @@ def bench_static_log_parse(mut b: Bench) raises:
         def call() raises {mut re, imm input}:
             for _ in range(ITERS_PER_CALL):
                 var r = re.match(input)
-                keep(r.matched)
+                keep(Bool(r.matched))
 
         bench.iter(call)
 
@@ -1120,7 +1130,7 @@ def bench_throughput_literal_100B(mut b: Bench) raises:
         def call() raises {mut re, imm input}:
             for _ in range(ITERS_PER_CALL):
                 var r = re.search(input)
-                keep(r.matched)
+                keep(Bool(r.matched))
 
         bench.iter(call)
 
@@ -1137,7 +1147,7 @@ def bench_throughput_literal_10KB(mut b: Bench) raises:
         def call() raises {mut re, imm input}:
             for _ in range(ITERS_PER_CALL):
                 var r = re.search(input)
-                keep(r.matched)
+                keep(Bool(r.matched))
 
         bench.iter(call)
 
@@ -1154,7 +1164,7 @@ def bench_throughput_literal_100KB(mut b: Bench) raises:
         def call() raises {mut re, imm input}:
             for _ in range(ITERS_PER_CALL):
                 var r = re.search(input)
-                keep(r.matched)
+                keep(Bool(r.matched))
 
         bench.iter(call)
 
@@ -1171,7 +1181,7 @@ def bench_throughput_literal_1MB(mut b: Bench) raises:
         def call() raises {mut re, imm input}:
             for _ in range(ITERS_PER_CALL):
                 var r = re.search(input)
-                keep(r.matched)
+                keep(Bool(r.matched))
 
         bench.iter(call)
 
@@ -1188,7 +1198,7 @@ def bench_throughput_class_10KB(mut b: Bench) raises:
         def call() raises {mut re, imm input}:
             for _ in range(ITERS_PER_CALL):
                 var r = re.search(input)
-                keep(r.matched)
+                keep(Bool(r.matched))
 
         bench.iter(call)
 
@@ -1205,7 +1215,7 @@ def bench_throughput_nomatch_100KB(mut b: Bench) raises:
         def call() raises {mut re, imm input}:
             for _ in range(ITERS_PER_CALL):
                 var r = re.search(input)
-                keep(r.matched)
+                keep(Bool(r.matched))
 
         bench.iter(call)
 
@@ -1227,7 +1237,7 @@ def bench_anchor_bol(mut b: Bench) raises:
         def call() raises {mut re, imm input}:
             for _ in range(ITERS_PER_CALL):
                 var r = re.search(input)
-                keep(r.matched)
+                keep(Bool(r.matched))
 
         bench.iter(call)
 
@@ -1244,7 +1254,7 @@ def bench_anchor_eol(mut b: Bench) raises:
         def call() raises {mut re, imm input}:
             for _ in range(ITERS_PER_CALL):
                 var r = re.search(input)
-                keep(r.matched)
+                keep(Bool(r.matched))
 
         bench.iter(call)
 
@@ -1261,7 +1271,7 @@ def bench_anchor_word_boundary(mut b: Bench) raises:
         def call() raises {mut re, imm input}:
             for _ in range(ITERS_PER_CALL):
                 var r = re.search(input)
-                keep(r.matched)
+                keep(Bool(r.matched))
 
         bench.iter(call)
 
@@ -1278,7 +1288,7 @@ def bench_anchor_word_boundary_miss(mut b: Bench) raises:
         def call() raises {mut re, imm input}:
             for _ in range(ITERS_PER_CALL):
                 var r = re.search(input)
-                keep(r.matched)
+                keep(Bool(r.matched))
 
         bench.iter(call)
 
@@ -1295,7 +1305,7 @@ def bench_anchor_bol_long_input(mut b: Bench) raises:
         def call() raises {mut re, imm input}:
             for _ in range(ITERS_PER_CALL):
                 var r = re.search(input)
-                keep(r.matched)
+                keep(Bool(r.matched))
 
         bench.iter(call)
 
@@ -1351,7 +1361,7 @@ def bench_dotall_match(mut b: Bench) raises:
         def call() raises {mut re, imm input}:
             for _ in range(ITERS_PER_CALL):
                 var r = re.match(input)
-                keep(r.matched)
+                keep(Bool(r.matched))
 
         bench.iter(call)
 
@@ -1373,7 +1383,7 @@ def bench_named_groups(mut b: Bench) raises:
         def call() raises {mut re, imm input}:
             for _ in range(ITERS_PER_CALL):
                 var r = re.match(input)
-                keep(r.matched)
+                keep(Bool(r.matched))
 
         bench.iter(call)
 
@@ -1391,7 +1401,7 @@ def bench_named_vs_unnamed(mut b: Bench) raises:
         def call() raises {mut re_named, imm input}:
             for _ in range(ITERS_PER_CALL):
                 var r = re_named.match(input)
-                keep(r.matched)
+                keep(Bool(r.matched))
 
         bench.iter(call)
 
@@ -1401,7 +1411,7 @@ def bench_named_vs_unnamed(mut b: Bench) raises:
         def call() raises {mut re_pos, imm input}:
             for _ in range(ITERS_PER_CALL):
                 var r = re_pos.match(input)
-                keep(r.matched)
+                keep(Bool(r.matched))
 
         bench.iter(call)
 
@@ -1424,7 +1434,7 @@ def bench_neg_lookahead(mut b: Bench) raises:
         def call() raises {mut re, imm input}:
             for _ in range(ITERS_PER_CALL):
                 var r = re.search(input)
-                keep(r.matched)
+                keep(Bool(r.matched))
 
         bench.iter(call)
 
@@ -1441,7 +1451,7 @@ def bench_neg_lookbehind(mut b: Bench) raises:
         def call() raises {mut re, imm input}:
             for _ in range(ITERS_PER_CALL):
                 var r = re.search(input)
-                keep(r.matched)
+                keep(Bool(r.matched))
 
         bench.iter(call)
 
@@ -1458,7 +1468,7 @@ def bench_password_lookahead(mut b: Bench) raises:
         def call() raises {mut re, imm input}:
             for _ in range(ITERS_PER_CALL):
                 var r = re.match(input)
-                keep(r.matched)
+                keep(Bool(r.matched))
 
         bench.iter(call)
 
@@ -1480,7 +1490,7 @@ def bench_alternation_4(mut b: Bench) raises:
         def call() raises {mut re, imm input}:
             for _ in range(ITERS_PER_CALL):
                 var r = re.match(input)
-                keep(r.matched)
+                keep(Bool(r.matched))
 
         bench.iter(call)
 
@@ -1499,7 +1509,7 @@ def bench_alternation_4_search_2KB(mut b: Bench) raises:
         def call() raises {mut re, imm input}:
             for _ in range(ITERS_PER_CALL):
                 var r = re.search(input)
-                keep(r.matched)
+                keep(Bool(r.matched))
 
         bench.iter(call)
 
@@ -1519,7 +1529,7 @@ def bench_alternation_16(mut b: Bench) raises:
         def call() raises {mut re, imm input}:
             for _ in range(ITERS_PER_CALL):
                 var r = re.match(input)
-                keep(r.matched)
+                keep(Bool(r.matched))
 
         bench.iter(call)
 
@@ -1545,7 +1555,7 @@ def bench_sheng64_alt_32_search_2KB(mut b: Bench) raises:
         def call() raises {mut re, imm input}:
             for _ in range(ITERS_PER_CALL):
                 var r = re.search(input)
-                keep(r.matched)
+                keep(Bool(r.matched))
 
         bench.iter(call)
 
@@ -1565,7 +1575,7 @@ def bench_alternation_miss(mut b: Bench) raises:
         def call() raises {mut re, imm input}:
             for _ in range(ITERS_PER_CALL):
                 var r = re.match(input)
-                keep(r.matched)
+                keep(Bool(r.matched))
 
         bench.iter(call)
 
@@ -1705,7 +1715,7 @@ def bench_pathological_optional_16(mut b: Bench) raises:
         def call() raises {mut re, imm input}:
             for _ in range(ITERS_PER_CALL):
                 var r = re.match(input)
-                keep(r.matched)
+                keep(Bool(r.matched))
 
         bench.iter(call)
 
@@ -1722,7 +1732,7 @@ def bench_pathological_dotstar_anchored(mut b: Bench) raises:
         def call() raises {mut re, imm input}:
             for _ in range(ITERS_PER_CALL):
                 var r = re.match(input)
-                keep(r.matched)
+                keep(Bool(r.matched))
 
         bench.iter(call)
 
@@ -1739,7 +1749,7 @@ def bench_pathological_dotstar_miss(mut b: Bench) raises:
         def call() raises {mut re, imm input}:
             for _ in range(ITERS_PER_CALL):
                 var r = re.match(input)
-                keep(r.matched)
+                keep(Bool(r.matched))
 
         bench.iter(call)
 
@@ -1756,7 +1766,7 @@ def bench_pathological_backref_repeated(mut b: Bench) raises:
         def call() raises {mut re, imm input}:
             for _ in range(ITERS_PER_CALL):
                 var r = re.match(input)
-                keep(r.matched)
+                keep(Bool(r.matched))
 
         bench.iter(call)
 
@@ -1782,7 +1792,7 @@ def bench_pathological_nested_quantifier_miss(mut b: Bench) raises:
         def call() raises {mut re, imm input}:
             for _ in range(ITERS_PER_CALL):
                 var r = re.match(input)
-                keep(r.matched)
+                keep(Bool(r.matched))
 
         bench.iter(call)
 
@@ -1815,7 +1825,7 @@ def bench_memo_ambiguous_plus_miss(mut b: Bench) raises:
         def call() raises {mut re, imm input}:
             for _ in range(ITERS_PER_CALL):
                 var r = re.search(input)
-                keep(r.matched)
+                keep(Bool(r.matched))
 
         bench.iter(call)
 
@@ -1839,7 +1849,7 @@ def bench_memo_ambiguous_plus_in_span(mut b: Bench) raises:
         def call() raises {mut re, imm input}:
             for _ in range(ITERS_PER_CALL):
                 var r = re.search(input)
-                keep(r.matched)
+                keep(Bool(r.matched))
 
         bench.iter(call)
 
@@ -1861,7 +1871,7 @@ def bench_url_parse(mut b: Bench) raises:
         def call() raises {mut re, imm input}:
             for _ in range(ITERS_PER_CALL):
                 var r = re.match(input)
-                keep(r.matched)
+                keep(Bool(r.matched))
 
         bench.iter(call)
 
@@ -1878,7 +1888,7 @@ def bench_phone_number(mut b: Bench) raises:
         def call() raises {mut re, imm input}:
             for _ in range(ITERS_PER_CALL):
                 var r = re.match(input)
-                keep(r.matched)
+                keep(Bool(r.matched))
 
         bench.iter(call)
 
@@ -1895,7 +1905,7 @@ def bench_hex_color(mut b: Bench) raises:
         def call() raises {mut re, imm input}:
             for _ in range(ITERS_PER_CALL):
                 var r = re.match(input)
-                keep(r.matched)
+                keep(Bool(r.matched))
 
         bench.iter(call)
 
@@ -1912,7 +1922,7 @@ def bench_semver(mut b: Bench) raises:
         def call() raises {mut re, imm input}:
             for _ in range(ITERS_PER_CALL):
                 var r = re.match(input)
-                keep(r.matched)
+                keep(Bool(r.matched))
 
         bench.iter(call)
 
@@ -1949,7 +1959,7 @@ def bench_counted_repeat_search_2KB(mut b: Bench) raises:
         def call() raises {mut re, imm input}:
             for _ in range(ITERS_PER_CALL):
                 var r = re.search(input)
-                keep(r.matched)
+                keep(Bool(r.matched))
 
         bench.iter(call)
 
@@ -1988,7 +1998,7 @@ def bench_counted_repeat_giveback_2KB(mut b: Bench) raises:
         def call() raises {mut re, imm input}:
             for _ in range(ITERS_PER_CALL):
                 var r = re.search(input)
-                keep(r.matched)
+                keep(Bool(r.matched))
 
         bench.iter(call)
 
@@ -2067,7 +2077,7 @@ def bench_log_search_in_bulk(mut b: Bench) raises:
         def call() raises {imm input, mut re}:
             for _ in range(ITERS_PER_CALL):
                 var r = re.search(input)
-                keep(r.matched)
+                keep(Bool(r.matched))
 
         bench.iter(call)
 
@@ -2089,7 +2099,7 @@ def bench_inline_ignorecase(mut b: Bench) raises:
         def call() raises {mut re, imm input}:
             for _ in range(ITERS_PER_CALL):
                 var r = re.match(input)
-                keep(r.matched)
+                keep(Bool(r.matched))
 
         bench.iter(call)
 
@@ -2106,7 +2116,7 @@ def bench_inline_multiline(mut b: Bench) raises:
         def call() raises {mut re, imm input}:
             for _ in range(ITERS_PER_CALL):
                 var r = re.search(input)
-                keep(r.matched)
+                keep(Bool(r.matched))
 
         bench.iter(call)
 
@@ -2128,7 +2138,7 @@ def bench_engine_dfa_simple(mut b: Bench) raises:
         def call() raises {mut re, imm input}:
             for _ in range(ITERS_PER_CALL):
                 var r = re.match(input)
-                keep(r.matched)
+                keep(Bool(r.matched))
 
         bench.iter(call)
 
@@ -2145,7 +2155,7 @@ def bench_engine_pike_same(mut b: Bench) raises:
         def call() raises {mut re, imm input}:
             for _ in range(ITERS_PER_CALL):
                 var r = re.match(input)
-                keep(r.matched)
+                keep(Bool(r.matched))
 
         bench.iter(call)
 
@@ -2162,7 +2172,7 @@ def bench_engine_backtrack_same(mut b: Bench) raises:
         def call() raises {mut re, imm input}:
             for _ in range(ITERS_PER_CALL):
                 var r = re.match(input)
-                keep(r.matched)
+                keep(Bool(r.matched))
 
         bench.iter(call)
 
@@ -2188,7 +2198,7 @@ def bench_static_simd_literal_match(mut b: Bench) raises:
         def call() raises {mut re, imm input}:
             for _ in range(ITERS_PER_CALL):
                 var r = re.match(input)
-                keep(r.matched)
+                keep(Bool(r.matched))
 
         bench.iter(call)
 
@@ -2207,7 +2217,7 @@ def bench_static_simd_literal_search(mut b: Bench) raises:
         def call() raises {mut re, imm haystack}:
             for _ in range(ITERS_PER_CALL):
                 var r = re.search(haystack)
-                keep(r.matched)
+                keep(Bool(r.matched))
 
         bench.iter(call)
 
