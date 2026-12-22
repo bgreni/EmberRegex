@@ -474,6 +474,20 @@ def test_pike_reference_degenerate_and_save_paths() raises:
         [SetSpan(0, 0, 1)],
         "pike SOM SAVE",
     )
+    # The epsilon walk keeps its pending SPLIT arms in a list, not on the
+    # native stack: it recursed once per SPLIT on a first-arm chain, and
+    # under `-D ASSERT=all` a set holding `(?:a??){150}c` overflowed a
+    # 64 KiB thread stack from here. 40000 lazy SPLITs in a row would not
+    # fit the 8 MiB default either way.
+    var deep = _tagged("(?:a??){40000}c")
+    assert_reports(
+        set_pike_scan(deep, "aac".as_bytes()), [SetMatch(0, 3)], "pike deep"
+    )
+    assert_spans(
+        set_pike_som_scan(deep, "aac".as_bytes()),
+        [SetSpan(0, 0, 3)],
+        "pike SOM deep",
+    )
 
 
 def test_pike_som_any_and_utf8_gate() raises:

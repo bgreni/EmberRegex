@@ -151,55 +151,57 @@ def _set_add_state[
     input_len: Int,
     pos: Int,
     mut ids: List[Int],
+    mut work: List[Int],
 ):
     """Add a state at `pos`, following epsilon transitions.
 
     SPLIT/SAVE pass through, anchors resolve exactly against (input,
     pos), MATCH states emit their report_id into `ids`, and consuming
     states land in `state_list`. The generation counter dedups visits
-    without per-position clearing. Loops on the tail edge and recurses
-    only for SPLIT's second arm (mirrors PikeVM._add_state).
+    without per-position clearing.
+
+    A SPLIT's first arm is followed at once and its second arm waits in
+    `work` (the scan's own list, empty between calls), so the order is
+    the recursion's — `out1` and everything under it first — without the
+    native stack growing with the pattern's longest epsilon chain
+    (mirrors PikeVM._add_state, where that depth was reproduced
+    overflowing a small thread stack).
     """
     var idx = start_idx
     var num_st = len(nfa.states)
+    var base = len(work)
     while True:
-        if idx < 0 or idx >= num_st:
-            return
-        if gen.unsafe_get(idx) == gen_val:
-            return
-        gen.unsafe_set(idx, gen_val)
+        while idx >= 0 and idx < num_st:
+            if gen.unsafe_get(idx) == gen_val:
+                break
+            gen.unsafe_set(idx, gen_val)
 
-        ref state = nfa.states.unsafe_get(idx)
-        var kind = state.kind
+            ref state = nfa.states.unsafe_get(idx)
+            var kind = state.kind
 
-        match kind:
-            case .split:
-                _set_add_state(
-                    nfa,
-                    state_list,
-                    gen,
-                    gen_val,
-                    state.out1,
-                    input,
-                    input_len,
-                    pos,
-                    ids,
-                )
-                idx = state.out2
-            case .save:
-                idx = state.out1
-            case .anchor:
-                if _bt_check_anchor(state.anchor_type, input, input_len, pos):
+            match kind:
+                case .split:
+                    if state.out2 >= 0:
+                        work.append(state.out2)
                     idx = state.out1
-                else:
-                    return
-            case .match:
-                ids.append(state.report_id)
-                return
-            case _:
-                # Consuming state (CHAR, CHARSET, ANY)
-                state_list.append(idx)
-                return
+                case .save:
+                    idx = state.out1
+                case .anchor:
+                    if not _bt_check_anchor(
+                        state.anchor_type, input, input_len, pos
+                    ):
+                        break
+                    idx = state.out1
+                case .match:
+                    ids.append(state.report_id)
+                    break
+                case _:
+                    # Consuming state (CHAR, CHARSET, ANY)
+                    state_list.append(idx)
+                    break
+        if len(work) == base:
+            return
+        idx = work.pop()
 
 
 @always_inline
@@ -279,13 +281,23 @@ def _pike_add[
     pos: Int,
     mut ids: List[Int],
     mut id_som: List[Int],
+    mut work: List[Int],
 ):
     """`_set_add_state`, plus (SOM lane only) the start offset of every
     thread and report it added: one closure carries one start throughout,
     so the parallel lists just extend to their partners' lengths. The
     plain lane never touches them."""
     _set_add_state(
-        nfa, state_list, gen, gen_val, start_idx, input, input_len, pos, ids
+        nfa,
+        state_list,
+        gen,
+        gen_val,
+        start_idx,
+        input,
+        input_len,
+        pos,
+        ids,
+        work,
     )
     comptime if som:
         state_som.resize(len(state_list), start)
@@ -372,6 +384,7 @@ def _pike_scan[
     var current_som = List[Int]()
     var next_som = List[Int]()
     var id_som = List[Int]()
+    var work = List[Int]()
     comptime if som:
         current_som.reserve(num_states)
         next_som.reserve(num_states)
@@ -391,6 +404,7 @@ def _pike_scan[
         lo,
         ids,
         id_som,
+        work,
     )
     _flush[som](ids, id_som, lo, out)
 
@@ -437,6 +451,7 @@ def _pike_scan[
                     pos + 1,
                     ids,
                     id_som,
+                    work,
                 )
 
         # All-match, unanchored: re-seed the start closure at the next
@@ -454,6 +469,7 @@ def _pike_scan[
             pos + 1,
             ids,
             id_som,
+            work,
         )
 
         var tmp = current^
