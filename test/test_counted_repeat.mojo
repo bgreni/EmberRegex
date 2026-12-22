@@ -27,7 +27,12 @@ that.
 """
 
 from emberregex import Regex
-from emberregex.backtrack import sbt_counted_shapes
+from emberregex.backtrack import (
+    SBT_RUN_LITERAL,
+    SBT_RUN_UNIFORM,
+    sbt_counted_shapes,
+    sbt_run_shapes,
+)
 from emberregex.engine import _sbt_run
 from emberregex.nfa import NFA
 from std.collections import Array
@@ -83,6 +88,85 @@ def test_shape_refuses_fixed_chains() raises:
     assert_equal(_bounds_str["(x)a{4}b"](), "")
     # Same shape from a different surface syntax: a literal run.
     assert_equal(_bounds_str["(x)aaab"](), "")
+
+
+def _fmt_runs(nfa: NFA, cyclic: List[Bool], needs_guard: Bool) -> String:
+    """`"len:kind len:kind"` for every fixed run the walker compiles to
+    one loop, in state order."""
+    var v = sbt_run_shapes(nfa, cyclic, needs_guard)
+    var out = String("")
+    for i in range(0, len(v), 3):
+        if i > 0:
+            out += " "
+        out += String(v[i + 1]) + ":" + String(v[i + 2])
+    return out^
+
+
+def _runs_str[pattern: String]() -> String:
+    comptime s = _fmt_runs(
+        Regex[pattern].nfa,
+        Regex[pattern]._cyclic,
+        Regex[pattern]._sbt_plan.needs_guard,
+    )
+    return s
+
+
+def test_long_fixed_runs_are_one_loop() raises:
+    """A fixed chain is refused by the counted form (above) and used to be
+    one instantiation per copy: exact, but LLVM's cost for the inlined
+    chain grows faster than its length (28 s for `a{400}`). From 16 CHAR
+    states, or 32 class states, the walker compares the run in one loop
+    and then calls the state after it. Shorter runs keep the chain."""
+    comptime LIT = "(\\w+) the quick brown fox (\\d+)"
+    comptime CLS = "(x)[0-9a-f]{32}(y)"
+    assert_equal(_runs_str[LIT](), String("21:") + String(SBT_RUN_LITERAL))
+    assert_equal(_runs_str[CLS](), String("32:") + String(SBT_RUN_UNIFORM))
+    assert_equal(_runs_str["(x)a{4}b"](), "")
+    assert_equal(_runs_str["([a-z]{3,7})\\d"](), "")
+    assert_false(Regex[LIT]._strategy.use_dfa)
+    assert_false(Regex[CLS]._strategy.use_dfa)
+
+    var lit = Regex[LIT]()
+    var base = String("over the quick brown fox 42 jumps")
+    var m = lit.search(base)
+    assert_true(m.matched)
+    assert_equal(m.start, 0)
+    assert_equal(m.end, 27)
+    assert_equal(m.group_str(base, 1), "over")
+    assert_equal(m.group_str(base, 2), "42")
+    # Every byte of the run matters, and so does every byte of the input:
+    # one wrong byte anywhere in the run, or an input that ends inside it,
+    # refutes the match — in agreement with the Pike VM on every verb.
+    var bytes = base.as_bytes()
+    for k in range(4, 25):
+        var wrong = String("")
+        var cut = String("")
+        for i in range(len(bytes)):
+            if i == k:
+                wrong += "#"
+            else:
+                wrong += chr(Int(bytes[i]))
+            if i < k:
+                cut += chr(Int(bytes[i]))
+        assert_false(lit.search(wrong).matched, wrong)
+        assert_false(lit.search(cut).matched, cut)
+        _assert_pike_agrees[LIT](wrong, "wrong byte " + String(k))
+        _assert_pike_agrees[LIT](cut, "cut at " + String(k))
+    _assert_pike_agrees[LIT](base + base, "twice")
+
+    var cls = Regex[CLS]()
+    var hex = String("x0123456789abcdef0123456789ABCDEFy")
+    assert_false(cls.match(hex).matched)  # upper case is not in the class
+    var good = String("x0123456789abcdef0123456789abcdefy")
+    var g = cls.match(good)
+    assert_true(g.matched)
+    assert_equal(g.end, 34)
+    assert_equal(g.slots[2], 33)
+    _sweep[CLS](
+        ["x", "y", "0", "9", "a", "f", "g"],
+        "class run",
+        [good, good + good, "x" + good, String("x") + "0" * 31 + "y", hex],
+    )
 
 
 def test_shape_refuses_input_depth_recursion() raises:

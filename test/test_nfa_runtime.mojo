@@ -18,6 +18,11 @@ from emberregex.ast import AST, ASTNode, AnchorKind
 from emberregex.backtrack import (
     SBT_ARM_VISITS,
     SBT_ARM_VISITS_REST,
+    SBT_RUN_LITERAL,
+    SBT_RUN_MIN,
+    SBT_RUN_MIN_SETS,
+    SBT_RUN_SETS,
+    SBT_RUN_UNIFORM,
     _SP_STRIDE,
     _exit_is_eol_then_match,
     _sbt_arm_filter,
@@ -41,6 +46,7 @@ from emberregex.nfa import (
 from emberregex.nfa_light import nfa_pack, nfa_unpack_from
 from emberregex.optimize import (
     LiteralAlt,
+    _state_bytes,
     extract_required_byte,
     extract_required_literals,
     literal_alt_pack,
@@ -1002,17 +1008,84 @@ def _same_set(a: SIMD[DType.uint8, 32], b: SIMD[DType.uint8, 32]) -> Bool:
     return not a.ne(b).reduce_or()
 
 
-def _check_state_plan(nfa: NFA, needs_guard: Bool, what: String) raises -> Int:
+def _check_run(
+    nfa: NFA, plan: String, s: Int, needs_guard: Bool, what: String
+) raises -> Int:
+    """State `s`'s fixed run in `plan` against the NFA: the chain it
+    claims, and the run table's entry for each of its states. Returns
+    the run's kind."""
+    var n = len(nfa.states)
+    var info = sbt_info_at(plan.unsafe_ptr().unsafe_offset(s * _SP_STRIDE))
+    if not nfa.states[s].kind.is_consuming():
+        assert_equal(info.run_len, 0, what)
+        return 0
+    assert_true(info.run_len >= 1, what)
+    for i in range(info.run_len):
+        ref st = nfa.states[s + i]
+        assert_true(st.kind.is_consuming(), what)
+        if i + 1 < info.run_len:
+            assert_equal(st.out1, s + i + 1, what)
+        else:
+            assert_equal(st.out1, info.run_exit, what)
+        if i > 0 and not needs_guard:
+            # The walker would have taken the counted branch there.
+            assert_false(_sbt_counted_shape(nfa, s + i).ok, what)
+    if info.run_len < SBT_RUN_MIN:
+        assert_equal(info.run_kind, 0, what)
+        return 0
+    # A run of CHAR states is a loop from `SBT_RUN_MIN` states on, any
+    # other from `SBT_RUN_MIN_SETS`.
+    var bytes_only = True
+    for i in range(info.run_len):
+        if nfa.states[s + i].kind != NFAStateKind.char:
+            bytes_only = False
+    assert_equal(
+        info.run_kind != 0,
+        bytes_only or info.run_len >= SBT_RUN_MIN_SETS,
+        what,
+    )
+    var table = plan.unsafe_ptr().unsafe_offset(n * _SP_STRIDE + info.run_off)
+    for i in range(info.run_len):
+        var want = _state_bytes(nfa, s + i)
+        if info.run_kind == 0:
+            break
+        if info.run_kind == SBT_RUN_UNIFORM:
+            assert_true(_same_set(want, _state_bytes(nfa, s)), what)
+        elif info.run_kind == SBT_RUN_LITERAL:
+            assert_true(nfa.states[s + i].kind == NFAStateKind.char, what)
+            assert_equal(
+                UInt32(table[unsafe_offset=i]),
+                nfa.states[s + i].char_value,
+                what,
+            )
+        else:
+            assert_equal(info.run_kind, SBT_RUN_SETS, what)
+            assert_true(
+                _same_set(
+                    want, table.unsafe_offset(32 * i).unsafe_load[width=32]()
+                ),
+                what,
+            )
+    return info.run_kind
+
+
+def _check_state_plan(
+    nfa: NFA, needs_guard: Bool, what: String
+) raises -> List[Int]:
     """Every record of `sbt_state_plan` against the helper it stands in
-    for. Returns how many states carry a recognised counted shape."""
+    for. Returns how many states carry a recognised counted shape, then
+    how many start a run the walker matches with one loop, by kind
+    (uniform, literal, sets)."""
     var n = len(nfa.states)
     var cyc = split_cycle_flags[fast=False](nfa)
     var plan = sbt_state_plan(nfa, cyc, needs_guard)
     var once = sbt_save_once_bytes(nfa, cyc)
     var lb = sbt_last_bytes(nfa)
-    assert_equal(plan.byte_length(), n * _SP_STRIDE, what)
+    assert_true(plan.byte_length() >= n * _SP_STRIDE, what)
     var counted = 0
+    var runs: List[Int] = [0, 0, 0, 0]
     for s in range(n):
+        runs[_check_run(nfa, plan, s, needs_guard, what)] += 1
         var info = sbt_info_at(plan.unsafe_ptr().unsafe_offset(s * _SP_STRIDE))
         ref st = nfa.states[s]
         assert_true(info.valid, what)
@@ -1090,7 +1163,12 @@ def _check_state_plan(nfa: NFA, needs_guard: Bool, what: String) raises -> Int:
         ).cnt_known,
         what,
     )
-    return counted
+    return [
+        counted,
+        runs[SBT_RUN_UNIFORM],
+        runs[SBT_RUN_LITERAL],
+        runs[SBT_RUN_SETS],
+    ]
 
 
 def test_state_plan_records_match_the_reference_helpers() raises:
@@ -1099,34 +1177,49 @@ def test_state_plan_records_match_the_reference_helpers() raises:
     # themselves, so a record that disagrees with its helper changes
     # generated code with nothing else to notice. One pattern per record
     # family; the count is how many chain heads the plan recognised.
-    var cases: List[Tuple[String, Int]] = [
-        ("a{3}b", 0),  # fixed chain: every copy asked, none counted
-        ("a{2,5}b", 1),
-        ("a{2,}?b", 1),
-        ("x[a-c]?[a-c]?[a-c]?y", 1),  # a written `?` ladder
-        ("(?:a?){5}c", 1),
-        ("(a?){5}c", 0),  # captured bodies keep the general path
-        ("a{0,3}?a{0,3}", 2),  # mixed greediness: two runs
-        ("(?m)^(\\w+)\\s*=\\s*(.*?)$", 0),  # simple loops, EOL exit
-        ("(foo|bar|ba[rz])+(?=x)\\1(?<!y)", 0),  # arm filters, backref
+    # (pattern, counted chain heads the plan recognises, then states
+    # starting a run the walker loops over: uniform, literal, sets)
+    var cases: List[Tuple[String, Int, Int, Int, Int]] = [
+        ("a{3}b", 0, 0, 0, 0),  # fixed chain: every copy asked, none counted
+        ("a{2,5}b", 1, 0, 0, 0),
+        ("a{2,}?b", 1, 0, 0, 0),
+        ("x[a-c]?[a-c]?[a-c]?y", 1, 0, 0, 0),  # a written `?` ladder
+        ("(?:a?){5}c", 1, 0, 0, 0),
+        ("(a?){5}c", 0, 0, 0, 0),  # captured bodies keep the general path
+        ("a{0,3}?a{0,3}", 2, 0, 0, 0),  # mixed greediness: two runs
+        ("(?m)^(\\w+)\\s*=\\s*(.*?)$", 0, 0, 0, 0),  # simple loops, EOL exit
+        ("(foo|bar|ba[rz])+(?=x)\\1(?<!y)", 0, 0, 0, 0),  # arm filters, backref
         # A general loop anywhere puts the NFA under the depth guard, and
         # the counted form is refused for all of it.
-        ("(?:a|a{2,3})+b", 0),
-        ("(?i)k{2,4}(?:ab|cd)*z", 0),
+        ("(?:a|a{2,3})+b", 0, 0, 0, 0),
+        ("(?i)k{2,4}(?:ab|cd)*z", 0, 0, 0, 0),
+        # Fixed runs. 36 copies of one class: the first 5 start a run of
+        # 32 or more (31 copies: none does). 21 literal bytes: the first
+        # 6 start a run of 16 or more. `x`, 36 hex digits, `y`: 7, and
+        # the table holds sets because the bodies differ.
+        ("[a-c]{36}(?:x|y)", 0, 5, 0, 0),
+        ("[a-c]{31}(?:x|y)", 0, 0, 0, 0),
+        ("(\\w+) the quick brown fox (\\d+)", 0, 0, 6, 0),
+        ("x[0-9a-f]{36}y", 0, 0, 0, 7),
+        # A run stops where a counted chain starts: 16 `x`, then `a{2,5}`.
+        # And a stretch of one byte inside a longer mixed run is still
+        # compared as bytes: `[xy]`, then 20 `a`.
+        ("x{16}a{2,5}b", 1, 1, 0, 0),
+        ("[xy]a{20}(?:b|c)", 0, 5, 0, 0),
     ]
     var total = 0
     for i in range(len(cases)):
         var nfa = _nfa(cases[i][0])
         var cyc = split_cycle_flags[fast=False](nfa)
         var guarded = sbt_depth_plan[fast=False](nfa, cyc).needs_guard
-        assert_equal(
-            _check_state_plan(nfa, guarded, cases[i][0]),
-            cases[i][1],
-            cases[i][0],
-        )
-        total += _check_state_plan(nfa, False, cases[i][0])
-    # With the guard lifted the last two show their chains too.
-    assert_equal(total, 8)
+        var got = _check_state_plan(nfa, guarded, cases[i][0])
+        assert_equal(got[0], cases[i][1], cases[i][0])
+        assert_equal(got[1], cases[i][2], cases[i][0])
+        assert_equal(got[2], cases[i][3], cases[i][0])
+        assert_equal(got[3], cases[i][4], cases[i][0])
+        total += _check_state_plan(nfa, False, cases[i][0])[0]
+    # With the guard lifted the two guarded patterns show their chains too.
+    assert_equal(total, 9)
 
 
 def main() raises:

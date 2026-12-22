@@ -1690,8 +1690,8 @@ def _sbt_slots_alive[n: Int](a: Array[Int, n]):
 # walker variant of a state (`anchored_end`, `memo_on`) shares them.
 # ---------------------------------------------------------------------------
 
-# Record layout: 20 `Int32` cells, then six 32-byte sets.
-comptime _SP_CELLS = 20
+# Record layout: 22 `Int32` cells, then six 32-byte sets.
+comptime _SP_CELLS = 22
 comptime _SP_SETS = 6
 comptime _SP_STRIDE = 4 * _SP_CELLS + 32 * _SP_SETS
 # log2 of the segment tree's fan-out.
@@ -1715,6 +1715,31 @@ comptime _SPC_CNT_EXIT = 14
 comptime _SPC_LF_MODE = 15
 comptime _SPC_A1_SINGLE = 16
 comptime _SPC_A2_SINGLE = 17
+comptime _SPC_RUN_LEN = 18
+comptime _SPC_RUN_EXIT = 19
+comptime _SPC_RUN_KIND = 20
+comptime _SPC_RUN_OFF = 21
+
+# A straight run of at least this many consuming states is matched by one
+# loop instead of one instantiation per state (see the run branch of
+# `_sbt_walk`): `SBT_RUN_MIN` when the run is compared as bytes (all CHAR
+# states), `SBT_RUN_MIN_SETS` when each byte is tested against a class.
+# Measured against the unrolled chain over four code layouts: the byte
+# compare is faster from 16 states on (a 21-byte literal 69-77 -> 63 ns
+# per search, a 41-byte one 9.4 -> 4.3-6.2 ns per match), while the class
+# loop costs 3-5 % (`[0-9a-f]{32}` 34 -> 35.5 ns per search) — one loop
+# branch where the chain had a branch per position — so a class run pays
+# that only once it is long enough for the chain's compile time to matter
+# (~40 ms per state, and more than linear).
+comptime SBT_RUN_MIN = 16
+comptime SBT_RUN_MIN_SETS = 32
+# `SbtInfo.run_kind`, how the run's bytes are tested. UNIFORM: every state
+# of the run has this state's byte set, no table. LITERAL: every state is a
+# CHAR, one byte per state in the run table. SETS: anything else, one
+# 32-byte set per state in the run table.
+comptime SBT_RUN_UNIFORM = 1
+comptime SBT_RUN_LITERAL = 2
+comptime SBT_RUN_SETS = 3
 
 comptime _SPF_GREEDY = 1 << 0
 comptime _SPF_NEGATED = 1 << 1
@@ -1789,6 +1814,19 @@ struct SbtInfo(Copyable, Movable):
     var lb_ep: Bool
     var lb_ne: SIMD[DType.uint8, 32]
     """`sbt_last_bytes` of this state."""
+    var run_len: Int
+    """States in the fixed run that starts here: this consuming state and
+    the consuming states after it, each the next one's `out1` AND its
+    index + 1, none of them a counted chain's head. 0 for a state that
+    does not consume."""
+    var run_exit: Int
+    """The state after the run."""
+    var run_kind: Int
+    """`SBT_RUN_*` when the walker matches the run with one loop, else 0
+    (the run is too short for its kind)."""
+    var run_off: Int
+    """Byte offset of this state's entry in the pattern's run table
+    (`_SbtPlanOf.runs`), for the LITERAL and SETS kinds."""
 
 
 def _sbt_giveback_code(m: SbtGiveback) -> Int:
@@ -2024,6 +2062,24 @@ def _sbt_counted_at(
     return SbtCounted(True, lo, hi, body, cur, greedy)
 
 
+def _sbt_shape_ok(
+    nfa: NFA,
+    s: Int,
+    mut done: List[Bool],
+    mut shapes: List[SbtCounted],
+    mut run_n: List[Int],
+    mut run_end: List[Int],
+) -> Bool:
+    """Comptime: is `s` a counted chain's head (`_sbt_counted_at(s).ok`)?
+    `shapes[s]` holds the shape once `done[s]`."""
+    var dp = done.unsafe_ptr()
+    var shp = shapes.unsafe_ptr()
+    if not dp[unsafe_offset=s]:
+        shp[unsafe_offset=s] = _sbt_counted_at(nfa, s, run_n, run_end)
+        dp[unsafe_offset=s] = True
+    return shp[unsafe_offset=s].ok
+
+
 def _sbt_first_bytes_at(
     nfa: NFA,
     state_idx: Int,
@@ -2096,17 +2152,19 @@ def sbt_state_plan(nfa: NFA, cyclic: List[Bool], needs_guard: Bool) -> String:
 
     The counted shape is computed for the states the walker can be
     instantiated at — a walk from the two entry states that steps over a
-    recognised chain to its exit, as the walker does — and marked unknown
-    elsewhere: a chain's interior states would each walk the rest of the
-    chain (quadratic in a counted ladder's length), and the walker never
-    asks about them. Under a depth guard the walker does not ask at all
-    and every state reads "known, not counted"."""
+    recognised chain to its exit, as the walker does — and for the first
+    state of every stretch of identical bodies (the run analysis asks),
+    and marked unknown elsewhere: a chain's interior states would each
+    walk the rest of the chain (quadratic in a counted ladder's length),
+    and the walker never asks about them. Under a depth guard the walker does not ask at all
+    and every state reads "known, not counted".
+
+    The run tables of the fixed runs (`SbtInfo.run_len`) follow the
+    records: one byte per state of a LITERAL run, one 32-byte set per
+    state of a SETS run."""
     var n = len(nfa.states)
-    var out = filled_string(n * _SP_STRIDE, 0)
     if n == 0:
-        return out^
-    var p = out.unsafe_ptr_mut()
-    var cells = p.unsafe_bitcast[Int32]()
+        return String("")
     var sp = nfa.states.unsafe_ptr()
     var cp = nfa.charsets.unsafe_ptr()
     var once = sbt_save_once_bytes(nfa, cyclic)
@@ -2118,6 +2176,7 @@ def sbt_state_plan(nfa: NFA, cyclic: List[Bool], needs_guard: Bool) -> String:
 
     # Counted shapes, over the states the walker can reach.
     var cnt_known_l = List[Bool](unsafe_uninit_length=n + 1)
+    var cnt_done = List[Bool](unsafe_uninit_length=n + 1)
     var cnt_l = List[SbtCounted](capacity=n + 1)
     var run_n = List[Int](unsafe_uninit_length=n + 1)
     var run_end = List[Int](unsafe_uninit_length=n + 1)
@@ -2128,10 +2187,11 @@ def sbt_state_plan(nfa: NFA, cyclic: List[Bool], needs_guard: Bool) -> String:
     var stp = stamp.unsafe_ptr()
     for i in range(n):
         cnt_known[unsafe_offset=i] = needs_guard
+        # Under a guard every shape is "not counted" and none is asked.
+        cnt_done.unsafe_ptr()[unsafe_offset=i] = needs_guard
         rnp[unsafe_offset=i] = 0
         stp[unsafe_offset=i] = -1
         cnt_l.append(_sbt_counted_none())
-    var cnt = cnt_l.unsafe_ptr()
     if not needs_guard:
         var stk = stack.unsafe_ptr()
         stk[unsafe_offset=0] = nfa.start
@@ -2143,12 +2203,12 @@ def sbt_state_plan(nfa: NFA, cyclic: List[Bool], needs_guard: Bool) -> String:
             if s < 0 or s >= n or cnt_known[unsafe_offset=s]:
                 continue
             cnt_known[unsafe_offset=s] = True
-            var c = _sbt_counted_at(nfa, s, run_n, run_end)
-            if c.ok:
+            if _sbt_shape_ok(nfa, s, cnt_done, cnt_l, run_n, run_end):
                 # The chain's interior states get no instantiation.
-                stk[unsafe_offset=top] = c.exit
+                stk[unsafe_offset=top] = cnt_l.unsafe_ptr()[
+                    unsafe_offset=s
+                ].exit
                 top += 1
-                cnt[unsafe_offset=s] = c^
                 continue
             ref st = sp[unsafe_offset=s]
             match st.kind:
@@ -2165,6 +2225,163 @@ def sbt_state_plan(nfa: NFA, cyclic: List[Bool], needs_guard: Bool) -> String:
                 case _:
                     stk[unsafe_offset=top] = st.out1
                     top += 1
+
+    # Fixed runs: consuming states at consecutive indices, each the next
+    # one's `out1`, none after the first a counted chain's head (the
+    # walker takes the counted branch there). Whether a state is such a
+    # head is `_sbt_counted_at`'s answer, and asking it of every state of
+    # a chain would walk a following ladder once per state. So one index
+    # chain is settled at a time, front to back, and the question is
+    # asked only at its first state and wherever the body changes: after
+    # a state that is NOT a head, a state with the same body is not one
+    # either — from it the walk sees the same ladder with one required
+    # copy fewer, which the gate `lo >= 2 or hi > lo + 1` can only refuse
+    # where it refused before. After a state that IS a head the copies
+    # of its body are left "unknown", and a run stops in front of them:
+    # "no run" is always a valid answer. A chain of one state (every arm
+    # of a counted ladder) asks nothing.
+    var frun_l = List[Int](unsafe_uninit_length=n + 1)
+    var fexit_l = List[Int](unsafe_uninit_length=n + 1)
+    var rkind_l = List[Int](unsafe_uninit_length=n + 1)
+    var roff_l = List[Int](unsafe_uninit_length=n + 1)
+    var plain_l = List[Bool](unsafe_uninit_length=n + 1)
+    var frun = frun_l.unsafe_ptr()
+    var fexit = fexit_l.unsafe_ptr()
+    var rkind = rkind_l.unsafe_ptr()
+    var roff = roff_l.unsafe_ptr()
+    var plain = plain_l.unsafe_ptr()  # known not to be a counted head
+    var i0 = 0
+    while i0 < n:
+        frun[unsafe_offset=i0] = 0
+        fexit[unsafe_offset=i0] = -1
+        rkind[unsafe_offset=i0] = 0
+        roff[unsafe_offset=i0] = 0
+        if not sp[unsafe_offset=i0].kind.is_consuming():
+            i0 += 1
+            continue
+        # The index chain [i0, i1).
+        var i1 = i0 + 1
+        while (
+            i1 < n
+            and sp[unsafe_offset=i1 - 1].out1 == i1
+            and sp[unsafe_offset=i1].kind.is_consuming()
+        ):
+            rkind[unsafe_offset=i1] = 0
+            roff[unsafe_offset=i1] = 0
+            i1 += 1
+        if i1 - i0 > 1:
+            var known_plain = not _sbt_shape_ok(
+                nfa, i0, cnt_done, cnt_l, run_n, run_end
+            )
+            for x in range(i0 + 1, i1):
+                if not _sbt_same_body(nfa, x - 1, x):
+                    known_plain = not _sbt_shape_ok(
+                        nfa, x, cnt_done, cnt_l, run_n, run_end
+                    )
+                plain[unsafe_offset=x] = known_plain
+        for back in range(i1 - i0):
+            var x = i1 - 1 - back
+            frun[unsafe_offset=x] = 1
+            fexit[unsafe_offset=x] = sp[unsafe_offset=x].out1
+            if x + 1 < i1 and plain[unsafe_offset=x + 1]:
+                frun[unsafe_offset=x] = 1 + frun[unsafe_offset=x + 1]
+                fexit[unsafe_offset=x] = fexit[unsafe_offset=x + 1]
+        i0 = i1
+    # Kinds and table offsets, one maximal run at a time (scanning up,
+    # the first state of a long enough run starts a maximal one). A run
+    # has up to two tables: one byte per state for the stretch of CHAR
+    # states that ends it (a state inside that stretch compares bytes),
+    # and one set per state for all of it (a state before that stretch,
+    # if its run is long enough for the class loop). `tab` records them
+    # as (first state, states, byte-table offset or -1, set-table offset
+    # or -1).
+    var tables = 0
+    var tab = List[Int]()
+    var t0 = 0
+    while t0 < n:
+        var f = frun[unsafe_offset=t0]
+        if f < SBT_RUN_MIN:
+            t0 += 1
+            continue
+        # `nb`: the states before the trailing CHAR stretch.
+        var nb = f
+        while nb > 0:
+            ref st = sp[unsafe_offset=t0 + nb - 1]
+            var is_byte = False
+            match st.kind:
+                case .char:
+                    is_byte = st.char_value < 256
+                case _:
+                    pass
+            if not is_byte:
+                break
+            nb -= 1
+        var bytes_at = -1
+        var sets_at = -1
+        for i in range(f):
+            var t = t0 + i
+            var ft = f - i
+            if ft < SBT_RUN_MIN:
+                break
+            if i < nb and ft < SBT_RUN_MIN_SETS:
+                continue
+            _sbt_required_run(nfa, t, run_n, run_end)
+            if run_n.unsafe_ptr()[unsafe_offset=t] >= ft:
+                # One body for the rest of the run: no table.
+                rkind[unsafe_offset=t] = SBT_RUN_UNIFORM
+            elif i >= nb:
+                if bytes_at < 0:
+                    bytes_at = tables
+                    tables += f - nb
+                rkind[unsafe_offset=t] = SBT_RUN_LITERAL
+                roff[unsafe_offset=t] = bytes_at + (i - nb)
+            else:
+                if sets_at < 0:
+                    sets_at = tables
+                    tables += 32 * f
+                rkind[unsafe_offset=t] = SBT_RUN_SETS
+                roff[unsafe_offset=t] = sets_at + 32 * i
+        if bytes_at >= 0 or sets_at >= 0:
+            tab.append(t0)
+            tab.append(f)
+            tab.append(nb)
+            tab.append(bytes_at)
+            tab.append(sets_at)
+        t0 += f
+
+    var out = filled_string(n * _SP_STRIDE + tables, 0)
+    var p = out.unsafe_ptr_mut()
+    var cells = p.unsafe_bitcast[Int32]()
+    # The run tables, after the records.
+    for r in range(len(tab) // 5):
+        var r0 = tab[5 * r]
+        var f = tab[5 * r + 1]
+        var nb = tab[5 * r + 2]
+        var bytes_at = tab[5 * r + 3]
+        var sets_at = tab[5 * r + 4]
+        if bytes_at >= 0:
+            var at = n * _SP_STRIDE + bytes_at
+            for i in range(nb, f):
+                Pointer(to=p[unsafe_offset=at + i - nb]).unsafe_store(
+                    UInt8(Int(sp[unsafe_offset=r0 + i].char_value))
+                )
+        if sets_at >= 0:
+            var at = n * _SP_STRIDE + sets_at
+            for i in range(f):
+                ref st = sp[unsafe_offset=r0 + i]
+                # The bytes the state accepts (`_state_bytes`).
+                var acc = SIMD[DType.uint8, 32](0)
+                match st.kind:
+                    case .char:
+                        var ch = Int(st.char_value)
+                        if ch < 256:
+                            acc[ch >> 3] = UInt8(1) << UInt8(ch & 7)
+                    case .any:
+                        acc = _any_byte_bitmap()
+                    case _:
+                        ref cs = cp[unsafe_offset=st.charset_index]
+                        acc = ~cs.bitmap if cs.negated else cs.bitmap
+                Pointer(to=p[unsafe_offset=at + 32 * i]).unsafe_store(acc)
 
     var mark = 0
     for s in range(n):
@@ -2199,8 +2416,8 @@ def sbt_state_plan(nfa: NFA, cyclic: List[Bool], needs_guard: Bool) -> String:
         Pointer(to=p[unsafe_offset=base + _SPS_LB_NE]).unsafe_store(
             lb_ne[unsafe_offset=s]
         )
-        ref ct = cnt[unsafe_offset=s]
-        if cnt_known[unsafe_offset=s]:
+        ref ct = cnt_l.unsafe_ptr()[unsafe_offset=s]
+        if cnt_done.unsafe_ptr()[unsafe_offset=s]:
             flags |= _SPF_CNT_KNOWN
         if ct.ok:
             flags |= _SPF_CNT_OK
@@ -2210,6 +2427,10 @@ def sbt_state_plan(nfa: NFA, cyclic: List[Bool], needs_guard: Bool) -> String:
         cells[unsafe_offset=c0 + _SPC_CNT_HI] = Int32(ct.hi)
         cells[unsafe_offset=c0 + _SPC_CNT_BODY] = Int32(ct.body)
         cells[unsafe_offset=c0 + _SPC_CNT_EXIT] = Int32(ct.exit)
+        cells[unsafe_offset=c0 + _SPC_RUN_LEN] = Int32(frun[unsafe_offset=s])
+        cells[unsafe_offset=c0 + _SPC_RUN_EXIT] = Int32(fexit[unsafe_offset=s])
+        cells[unsafe_offset=c0 + _SPC_RUN_KIND] = Int32(rkind[unsafe_offset=s])
+        cells[unsafe_offset=c0 + _SPC_RUN_OFF] = Int32(roff[unsafe_offset=s])
         # The loop this state owns, as (body, exit); -1 = none.
         var loop_body = -1
         var loop_exit = -1
@@ -2287,6 +2508,60 @@ def sbt_state_plan(nfa: NFA, cyclic: List[Bool], needs_guard: Bool) -> String:
     return out^
 
 
+def sbt_run_shapes(
+    nfa: NFA, cyclic: List[Bool], needs_guard: Bool
+) -> List[Int]:
+    """Compile-time introspection: flat `[state, run_len, run_kind]`
+    triples for every state at which the walker is instantiated AND takes
+    the fixed-run branch, in state order — `sbt_counted_shapes` for runs,
+    read off the same plan the walker reads. Only tests call this."""
+    var n = len(nfa.states)
+    var plan = sbt_state_plan(nfa, cyclic, needs_guard)
+    var seen = List[Bool](fill=False, length=n)
+    var fired = List[Bool](fill=False, length=n)
+    var stack = List[Int]()
+    stack.append(nfa.start)
+    while len(stack) > 0:
+        var s = stack.pop()
+        if s < 0 or s >= n or seen[s]:
+            continue
+        seen[s] = True
+        var info = sbt_info_at(plan.unsafe_ptr().unsafe_offset(s * _SP_STRIDE))
+        var counted = (
+            info.counted.copy() if info.cnt_known else _sbt_counted_shape(
+                nfa, s
+            )
+        )
+        if counted.ok and not needs_guard:
+            stack.append(counted.exit)
+            continue
+        if info.run_kind != 0:
+            fired[s] = True
+            stack.append(info.run_exit)
+            continue
+        match info.kind:
+            case .match:
+                pass
+            case .split:
+                stack.append(info.out1)
+                stack.append(info.out2)
+            case .lookahead | .lookbehind:
+                stack.append(info.sub_start)
+                stack.append(info.out1)
+            case _:
+                stack.append(info.out1)
+    var out = List[Int]()
+    for s in range(n):
+        if fired[s]:
+            var info = sbt_info_at(
+                plan.unsafe_ptr().unsafe_offset(s * _SP_STRIDE)
+            )
+            out.append(s)
+            out.append(info.run_len)
+            out.append(info.run_kind)
+    return out^
+
+
 def _sbt_info_decode(rec: StringLiteral) -> SbtInfo:
     """Comptime: one `sbt_state_plan` record, a literal, as an `SbtInfo`."""
     return sbt_info_at(rec.ptr())
@@ -2346,6 +2621,10 @@ def sbt_info_at[origin: Origin, //](p: Pointer[Byte, origin]) -> SbtInfo:
         lb_prunable=(flags & _SPF_LB_PRUNABLE) != 0,
         lb_ep=(flags & _SPF_LB_EP) != 0,
         lb_ne=p.unsafe_offset(_SPS_LB_NE).unsafe_load[width=32](),
+        run_len=Int(cells[unsafe_offset=_SPC_RUN_LEN]),
+        run_exit=Int(cells[unsafe_offset=_SPC_RUN_EXIT]),
+        run_kind=Int(cells[unsafe_offset=_SPC_RUN_KIND]),
+        run_off=Int(cells[unsafe_offset=_SPC_RUN_OFF]),
     )
 
 
@@ -2395,6 +2674,10 @@ struct _SbtPlanOf[pattern: String]:
     comptime plan = static_bytes[
         sbt_state_plan(Self.nfa, Self.cyclic, Self.needs_guard)
     ]()
+    comptime runs = static_bytes[
+        _sp_slice(Self.plan, Self.n * _SP_STRIDE, Int.max)
+    ]()
+    """The run tables (`sbt_state_plan` puts them after the records)."""
     comptime light = nfa_unpack(static_bytes[nfa_pack(Self.nfa)]())
     """The light copy (nfa_light.mojo), for the direct per-state calls a
     state outside the plan's counted walk falls back to."""
@@ -2876,6 +3159,124 @@ def _sbt_walk[
                     break
                 cur += 1
             return -1
+
+    # A fixed run: `run_len` consuming states in a row, each stepping to
+    # the next and none of them a counted chain's head (`SbtInfo.run_len`).
+    # One instantiation per state is exact but costs LLVM more than
+    # linearly once the chain is inlined into one function (28 s of a 70 s
+    # build for `a{400}`: constraint elimination and instcombine over 400
+    # nested bounds checks), so a long enough run (`SBT_RUN_MIN`,
+    # `SBT_RUN_MIN_SETS`: its `run_kind` is set) is one loop over the
+    # run's byte tests and then the state after it, in tail position like
+    # the calls it replaces. The budget is charged what
+    # the chain charged — one unit per state entered — and tested where
+    # the chain could have conceded, so a walk gives up at the same point.
+    comptime guard state.run_kind == 0 else:
+        comptime RL = state.run_len
+        comptime RKIND = state.run_kind
+        var lim = len(input) - pos
+        if lim > RL:
+            lim = RL
+        var m = 0
+        comptime if RKIND == SBT_RUN_LITERAL or (
+            RKIND == SBT_RUN_UNIFORM
+            and kind == NFAStateKind.char
+            and state.char_value < 256
+        ):
+            # Bytes against bytes: eight at a time, the last (shorter)
+            # stretch as one overlapping compare when the whole run is
+            # there, and byte by byte only from the first chunk that
+            # differs — the unrolled chain's compares were merged into
+            # wide ones by LLVM, and a byte loop measured 1.7-1.8x
+            # slower than that on a 25- and a 41-byte run.
+            var ip = input.unsafe_ptr()
+            var clean = True
+            comptime if RKIND == SBT_RUN_LITERAL:
+                comptime RUNS = _SbtPlanOf[pattern].runs
+                var tp = RUNS.ptr().unsafe_offset(state.run_off)
+                while m + 8 <= lim:
+                    if (
+                        ip.unsafe_offset(pos + m)
+                        .unsafe_load[width=8]()
+                        .ne(tp.unsafe_offset(m).unsafe_load[width=8]())
+                        .reduce_or()
+                    ):
+                        clean = False
+                        break
+                    m += 8
+                if clean and lim == RL and m < RL:
+                    if not (
+                        ip.unsafe_offset(pos + RL - 8)
+                        .unsafe_load[width=8]()
+                        .ne(tp.unsafe_offset(RL - 8).unsafe_load[width=8]())
+                        .reduce_or()
+                    ):
+                        m = RL
+                while (
+                    m < lim and input.unsafe_get(pos + m) == tp[unsafe_offset=m]
+                ):
+                    m += 1
+            else:
+                comptime bv = UInt8(Int(state.char_value))
+                var want = SIMD[DType.uint8, 8](bv)
+                while m + 8 <= lim:
+                    if (
+                        ip.unsafe_offset(pos + m)
+                        .unsafe_load[width=8]()
+                        .ne(want)
+                        .reduce_or()
+                    ):
+                        clean = False
+                        break
+                    m += 8
+                if clean and lim == RL and m < RL:
+                    if not (
+                        ip.unsafe_offset(pos + RL - 8)
+                        .unsafe_load[width=8]()
+                        .ne(want)
+                        .reduce_or()
+                    ):
+                        m = RL
+                while m < lim and input.unsafe_get(pos + m) == bv:
+                    m += 1
+        elif RKIND == SBT_RUN_UNIFORM:
+            while m < lim and _sbt_body_byte[
+                kind, state.char_value, state.cs_bitmap, state.cs_negated
+            ](input.unsafe_get(pos + m)):
+                m += 1
+        else:
+            comptime RUNS = _SbtPlanOf[pattern].runs
+            var tp = RUNS.ptr().unsafe_offset(state.run_off)
+            while m < lim:
+                var b = Int(input.unsafe_get(pos + m))
+                if (
+                    (tp[unsafe_offset=32 * m + (b >> 3)] >> UInt8(b & 7)) & 1
+                ) == 0:
+                    break
+                m += 1
+        if m < RL:
+            # States 1..m were entered; state m refused its byte (or the
+            # input ended).
+            budget -= m
+            return -1
+        budget -= RL - 1
+        if budget < 0:
+            return -1
+        return _sbt_walk[
+            pattern=pattern,
+            state_idx=state.run_exit,
+            num_slots=num_slots,
+            anchored_end=anchored_end,
+            memo_on=memo_on,
+        ](
+            input,
+            pos + RL,
+            slots_addr,
+            budget,
+            memo_addr,
+            stack_floor,
+            end_at,
+        )
 
     comptime match kind:
         case .match:
