@@ -16,7 +16,7 @@ Two deliberate divergences are pinned here rather than left to chance:
   anchor semantics.
 """
 
-from emberregex import SetMatch, Regex, RegexSet
+from emberregex import SetMatch, Regex, RegexSet, escape
 from std.testing import assert_equal, assert_false, assert_true, TestSuite
 
 
@@ -316,6 +316,62 @@ def test_named_and_relative_backreferences_end_to_end() raises:
     assert_equal(m.end, 13)
     assert_equal(m.group_str("say \"hi' 'ok' ", 1), "'")
     assert_equal(_span["(\\w)(\\w)\\g{-1}\\g{-2}"]("xabba"), (1, 5))
+
+
+# --- \Q...\E, escape(), \N, \R, (?U) ----------------------------------------
+
+
+def test_quote_run_and_escape_end_to_end() raises:
+    # `\Qa.b*\E` is the four bytes "a.b*" and nothing else, so the SIMD
+    # literal lane has it (that lane wants a power-of-two width).
+    comptime Q = Regex["\\Qa.b*\\E"]
+    assert_true(Q._strategy.use_simd_literal)
+    var q = Q()
+    assert_equal(q.search("xa.b*c").span(), (1, 5))
+    assert_false(q.search("aXbb").matched)
+    # escape() writes the backslashes at compile time, where a pattern is
+    # composed (README "Escaping literal text").
+    comptime E = Regex["^" + escape("1+1=2") + "$"]
+    assert_equal(E.pattern, "^1\\+1=2$")
+    var e = E()
+    assert_true(e.match("1+1=2").matched)
+    assert_false(e.match("11=2").matched)
+
+
+def test_line_break_escapes_end_to_end() raises:
+    # \R takes "\r\n" as one line break...
+    assert_equal(_span["a\\Rb"]("a\r\nb"), (0, 4))
+    # ...but it is an ordinary alternation, not PCRE's atomic group: with
+    # a \n demanded after it, it gives the \n back and matches the \r.
+    # PCRE2 reports no match here; the README states the difference.
+    assert_equal(_span["\\R\\n"]("\r\n"), (0, 2))
+    # \N stops at a newline even under (?s).
+    assert_equal(_span["(?s)\\N+"]("ab\ncd"), (0, 2))
+
+
+def test_ungreedy_mode_end_to_end() raises:
+    # (?U)<.+> is <.+?>: lazy, and on the leftmost-first DFA lane.
+    comptime U = Regex["(?U)<.+>"]
+    assert_true(U._use_lf_dfa)
+    var u = U()
+    var sp = u.spans("<a><b>")
+    assert_equal(len(sp), 2)
+    assert_equal(sp[0], (0, 3))
+    assert_equal(sp[1], (3, 6))
+    # Scoped: lazy inside the group, greedy again after it (PCRE2 10.42
+    # gives the same two groups).
+    var s = Regex["(?U:(a+))(a*)"]()
+    var m = s.search("aaa")
+    assert_equal(m.group_span(1), (0, 1))
+    assert_equal(m.group_span(2), (1, 3))
+
+
+def test_pcre_escapes_in_a_set() raises:
+    var db = RegexSet[["\\Qa.b\\E", "c\\Rd"]]()
+    var r = db.scan("a.b axb c\r\nd")
+    assert_equal(len(r), 2)
+    assert_true(r[0] == SetMatch(0, 3), "the quoted dot is a dot")
+    assert_true(r[1] == SetMatch(1, 12), "\\r\\n is one line break")
 
 
 def main() raises:

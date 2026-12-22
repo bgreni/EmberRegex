@@ -1,6 +1,7 @@
 """EmberRegex - A high-performance compile-time regex library for Mojo."""
 
 from emberregex.engine import Regex
+from emberregex.escape import escape
 from emberregex.result import MatchResult
 from emberregex.flags import RegexFlags
 from emberregex.set_engine import RegexSet

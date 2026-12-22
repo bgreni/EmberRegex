@@ -83,6 +83,17 @@ from .flags import RegexFlags
 # Bytes of the named-group spellings (?'name'...), \k'name' and \k<name>.
 comptime CHAR_SQUOTE = Byte(39)
 comptime CHAR_K_LOWER = Byte(107)
+# \Q...\E, \N, \R, \e (ESC) and \o{...}.
+comptime CHAR_Q_UPPER = Byte(81)
+comptime CHAR_E_UPPER = Byte(69)
+comptime CHAR_N_UPPER = Byte(78)
+comptime CHAR_R_UPPER = Byte(82)
+comptime CHAR_E_LOWER = Byte(101)
+comptime CHAR_O_LOWER = Byte(111)
+comptime CHAR_ESC = Byte(27)
+comptime CC_NONE = UInt32(0xFFFFFFFF)
+"""`_parse_cc_codepoint`'s "no member here": only `\\Q` / `\\E` marks stood
+before the end of the class."""
 
 
 def _regex_error(message: String, position: Int) -> Error:
@@ -106,6 +117,15 @@ struct Parser[origin: Origin](Movable):
     """True when the atom just parsed was a comment or a bare global
     flag group: nothing a quantifier could repeat (see
     `_parse_quantified`)."""
+    var in_quote: Bool
+    """True between `\\Q` and `\\E`: every byte is a literal there —
+    metacharacters, `|`, `)` and (?x) whitespace included. See
+    `_quote_marks`."""
+    var ungreedy: Bool
+    """(?U), PCRE's and Rust's ungreedy mode: a quantifier is lazy and a
+    trailing `?` makes it greedy. A parse-time switch — it only decides
+    the `greedy` field of the QUANTIFIER nodes made while it is on, so
+    it needs no flag bit and nothing after the parser knows about it."""
 
     def __init__(out self, pattern: Span[Byte, Self.origin]):
         self.pattern = pattern
@@ -114,6 +134,8 @@ struct Parser[origin: Origin](Movable):
         self.inline_flags = RegexFlags()
         self.content_seen = False
         self.bare_group = False
+        self.in_quote = False
+        self.ungreedy = False
 
     def parse(mut self) raises -> AST:
         """Parse the pattern and return the AST."""
@@ -188,7 +210,14 @@ struct Parser[origin: Origin](Movable):
         """concat = quantified+"""
         var parts = List[Int]()
         while True:
+            if self._quote_marks():
+                # Inside \Q...\E: the next byte is an atom whatever it
+                # is, and (?x) skips nothing.
+                parts.append(self._parse_quantified())
+                continue
             self._skip_verbose()
+            if self._at_quote_mark():
+                continue
             if (
                 self._at_end()
                 or self._peek() == CHAR_PIPE
@@ -212,6 +241,13 @@ struct Parser[origin: Origin](Movable):
         self.bare_group = False
         var atom_idx = self._parse_atom()
         var bare = self.bare_group
+
+        # A `\E` here ends the literal run the atom came from, so a
+        # quantifier repeats its last character (`\Qab\E+` is `ab+`); an
+        # empty `\Q\E` is skipped (`a\Q\E+` is `a+`). Still inside a run,
+        # what follows is a literal, never a quantifier.
+        if self._quote_marks():
+            return atom_idx
 
         self._skip_ws_and_comments()
 
@@ -265,6 +301,9 @@ struct Parser[origin: Origin](Movable):
         if not self._at_end() and self._peek() == CHAR_QUESTION:
             self.pos += 1
             greedy = False
+        if self.ungreedy:
+            # (?U) swaps the two readings (PCRE, Rust).
+            greedy = not greedy
 
         # A second quantifier. `*`, `+` and `?` are refused by the next
         # _parse_atom; a brace repetition is not a quantifier there, and
@@ -391,7 +430,42 @@ struct Parser[origin: Origin](Movable):
             or ch == CHAR_S_LOWER
             or ch == CHAR_X_LOWER
             or ch == CHAR_U_LOWER
+            or ch == CHAR_A_LOWER
+            or ch == CHAR_U_UPPER
         )
+
+    def _at_quote_mark(self) -> Bool:
+        """Is the next thing a `\\Q` or a `\\E`?"""
+        if self.pos + 1 >= len(self.pattern) or self._peek() != CHAR_BACKSLASH:
+            return False
+        var c = self.pattern.unsafe_get(self.pos + 1)
+        return c == CHAR_Q_UPPER or c == CHAR_E_UPPER
+
+    def _quote_marks(mut self) -> Bool:
+        """Consume the `\\Q` / `\\E` marks at the current position and
+        report whether a literal run is open with a byte left to read.
+
+        PCRE's rules: `\\Q` starts a run in which nothing is special, up
+        to the next `\\E` or the end of the pattern; `\\Q\\E` is nothing at
+        all; a `\\E` that ends no run is ignored. Called wherever a mark
+        can stand — before an atom, between an atom and its quantifier,
+        around a class member — so the grammar productions never see
+        one."""
+        while self._at_quote_mark():
+            var is_end = self.pattern.unsafe_get(self.pos + 1) == CHAR_E_UPPER
+            if self.in_quote and not is_end:
+                break  # `\Q` inside a run is two literal bytes
+            self.pos += 2
+            self.in_quote = not is_end
+        return self.in_quote and not self._at_end()
+
+    def _quoted_char(mut self) -> UInt32:
+        """The next character of a `\\Q...\\E` run, as itself: one byte,
+        or one codepoint in UTF-8 mode."""
+        var ch = self._advance()
+        if self.inline_flags.unicode() and ch >= 0xC0:
+            return self._utf8_tail(ch)
+        return UInt32(ch)
 
     def _parse_hex_digits(mut self, count: Int) raises -> UInt32:
         """Parse exactly `count` hex digits and return their value."""
@@ -413,10 +487,12 @@ struct Parser[origin: Origin](Movable):
                 )
         return value
 
-    def _parse_brace_hex(mut self) raises -> UInt32:
-        """PCRE's \\x{...}: one to six hex digits between braces. The
-        caller has consumed the '{'. Values > 0xFF need UTF-8 mode,
-        checked at the call sites (same gate as \\uHHHH)."""
+    def _parse_brace_hex(mut self, esc: String = "\\x{...}") raises -> UInt32:
+        """PCRE's \\x{...} and the \\u{...} of JavaScript and Rust (`esc`
+        names the one being read, for the messages): one to six hex
+        digits between braces. The caller has consumed the '{'. Values >
+        0xFF need UTF-8 mode, checked at the call sites (same gate as
+        \\uHHHH)."""
         var value: UInt32 = 0
         var ndig = 0
         while not self._at_end() and self._peek() != CHAR_RBRACE:
@@ -428,17 +504,38 @@ struct Parser[origin: Origin](Movable):
             elif ch >= CHAR_A_UPPER and ch <= CHAR_F_UPPER:
                 value = value * 16 + UInt32(ch - CHAR_A_UPPER + 10)
             else:
-                raise _regex_error(
-                    "Invalid hex digit in \\x{...}", self.pos - 1
-                )
+                raise _regex_error("Invalid hex digit in " + esc, self.pos - 1)
             ndig += 1
             if ndig > 6:
-                raise _regex_error("\\x{...} escape too long", self.pos)
+                raise _regex_error(esc + " escape too long", self.pos)
         if ndig == 0:
-            raise _regex_error("Empty \\x{...} escape", self.pos)
+            raise _regex_error("Empty " + esc + " escape", self.pos)
         self._expect(CHAR_RBRACE)
         if value > 0x10FFFF:
-            raise _regex_error("\\x{...} value above U+10FFFF", self.pos - 1)
+            raise _regex_error(esc + " value above U+10FFFF", self.pos - 1)
+        return value
+
+    def _parse_brace_octal(mut self) raises -> UInt32:
+        """PCRE's \\o{...}: octal digits between braces, any number of
+        them. The caller has consumed the '{'. Values > 0xFF need UTF-8
+        mode, checked at the call sites."""
+        var value: UInt32 = 0
+        var ndig = 0
+        while not self._at_end() and self._peek() != CHAR_RBRACE:
+            var ch = self._advance()
+            if ch < CHAR_ZERO or ch > CHAR_SEVEN:
+                raise _regex_error(
+                    "Invalid octal digit in \\o{...}", self.pos - 1
+                )
+            value = value * 8 + UInt32(ch - CHAR_ZERO)
+            ndig += 1
+            if value > 0x10FFFF:
+                raise _regex_error(
+                    "\\o{...} value above U+10FFFF", self.pos - 1
+                )
+        if ndig == 0:
+            raise _regex_error("Empty \\o{...} escape", self.pos)
+        self._expect(CHAR_RBRACE)
         return value
 
     def _check_needs_unicode(mut self, cp: UInt32, at: Int) raises:
@@ -513,6 +610,10 @@ struct Parser[origin: Origin](Movable):
         `_at_end()` before every `_parse_quantified`, the only caller.
         """
         assert not self._at_end(), "_parse_atom at end of pattern"
+        if self.in_quote:
+            # Between \Q and \E every character is itself.
+            self.content_seen = True
+            return self.ast.add_node(ASTNode.literal(self._quoted_char()))
         var ch = self._peek()
         if ch != CHAR_LPAREN:
             # Any non-group atom is content; groups decide for themselves
@@ -667,6 +768,7 @@ struct Parser[origin: Origin](Movable):
                 group_index = self._open_named_group(CHAR_GREATER_THAN)
             elif Self._is_flag_char(modifier) or modifier == CHAR_MINUS:
                 # Inline flags: (?i), (?m), (?s), (?x), (?i-m), (?-i), etc.
+                var was_ungreedy = self.ungreedy
                 var add_flags, remove_flags = self._parse_inline_flags()
                 if not self._at_end() and self._peek() == CHAR_RPAREN:
                     # (?flags) or (?-flags) — apply globally. Only legal
@@ -701,6 +803,7 @@ struct Parser[origin: Origin](Movable):
                     )
                     var inner = self._parse_alternation()
                     self.inline_flags = saved_flags
+                    self.ungreedy = was_ungreedy
                     self._expect(CHAR_RPAREN)
                     return self.ast.add_node(
                         ASTNode.scoped_flags(inner, add_flags, remove_flags)
@@ -750,16 +853,30 @@ struct Parser[origin: Origin](Movable):
             return RegexFlags.UNICODE
         return 0
 
-    def _parse_inline_flags(mut self) -> Tuple[RegexFlags, RegexFlags]:
-        """Parse inline flag chars (i, m, s, x) with optional removal via '-'.
+    def _parse_inline_flags(
+        mut self,
+    ) raises -> Tuple[RegexFlags, RegexFlags]:
+        """Parse inline flag chars (i, m, s, x, u, a, U) with optional
+        removal via '-'.
 
-        Returns (add_flags, remove_flags).
+        Returns (add_flags, remove_flags) for the flags that have a bit.
+        Two do not: `a` (Python's ASCII flag) is accepted and changes
+        nothing — \\d \\w \\s \\b are ASCII already — and `U` switches
+        `self.ungreedy` here, on or off; the caller restores it at the
+        end of a scoped group.
         """
         var add_val = 0
         var remove_val = 0
 
         # Collect flags to add
         while not self._at_end():
+            if self._peek() == CHAR_A_LOWER:
+                self.pos += 1
+                continue
+            if self._peek() == CHAR_U_UPPER:
+                self.pos += 1
+                self.ungreedy = True
+                continue
             var bit = self._parse_one_flag()
             if bit == 0:
                 break
@@ -769,6 +886,21 @@ struct Parser[origin: Origin](Movable):
         if not self._at_end() and self._peek() == CHAR_MINUS:
             self.pos += 1  # consume '-'
             while not self._at_end():
+                if self._peek() == CHAR_A_LOWER:
+                    # Python refuses this too ("cannot turn off flags
+                    # 'a', 'u' and 'L'").
+                    raise _regex_error(
+                        (
+                            "(?-a) is not supported: \\d \\w \\s \\b are"
+                            " always ASCII; use \\p{...} under (?u) for"
+                            " the Unicode classes"
+                        ),
+                        self.pos,
+                    )
+                if self._peek() == CHAR_U_UPPER:
+                    self.pos += 1
+                    self.ungreedy = False
+                    continue
                 var bit = self._parse_one_flag()
                 if bit == 0:
                     break
@@ -963,6 +1095,66 @@ struct Parser[origin: Origin](Movable):
                 ASTNode.anchor(AstAnchor.not_word_boundary)
             )
 
+        # \N: any character but a newline, whatever (?s) says (PCRE,
+        # Perl) — the class [^\n]. `\N{3}` is that three times; any other
+        # `\N{...}` would be a character by name (Python, Perl) or by
+        # U+ number (PCRE), which this parser does not have.
+        if ch == CHAR_N_UPPER:
+            if not self._at_end() and self._peek() == CHAR_LBRACE:
+                var brace = self.pos
+                var counted = self._try_parse_repetition()
+                self.pos = brace  # the quantifier is _parse_quantified's
+                if not counted[0]:
+                    raise _regex_error(
+                        (
+                            "\\N{...} (a character by name or U+ number)"
+                            " is not supported; write the code point as"
+                            " \\x{...}"
+                        ),
+                        self.pos - 2,
+                    )
+            var ncs = CharSet()
+            ncs.add_range(UInt32(CHAR_NEWLINE), UInt32(CHAR_NEWLINE))
+            ncs.negate()
+            var nidx = self.ast.add_charset(ncs^)
+            return self.ast.add_node(ASTNode.char_class(nidx))
+
+        # \R: one line break (PCRE, Perl) — \r\n, or one of \n \x0b \f \r,
+        # plus U+0085, U+2028 and U+2029 in UTF-8 mode. Lowered as the
+        # ordinary alternation (?:\r\n|[\n-\r]) with \r\n first. PCRE's
+        # is ATOMIC — once it has taken \r\n it never gives the \n back —
+        # and this one is not, so `\R\n` matches "\r\n" here and not
+        # there. Byte mode leaves 0x85 out (PCRE's 8-bit mode has it):
+        # the input is usually UTF-8, where 0x85 is a continuation byte.
+        if ch == CHAR_R_UPPER:
+            var cr = self.ast.add_node(ASTNode.literal(UInt32(CHAR_CR)))
+            var lf = self.ast.add_node(ASTNode.literal(UInt32(CHAR_NEWLINE)))
+            var pair = List[Int]()
+            pair.append(cr)
+            pair.append(lf)
+            var crlf = self.ast.add_node(ASTNode.concat(pair^))
+            var rcs = CharSet()
+            rcs.add_range(UInt32(CHAR_NEWLINE), UInt32(CHAR_CR))
+            if self.inline_flags.unicode():
+                rcs.add_range(0x85, 0x85)
+                rcs.add_range(0x2028, 0x2029)
+            var ridx = self.ast.add_charset(rcs^)
+            var arms = List[Int]()
+            arms.append(crlf)
+            arms.append(self.ast.add_node(ASTNode.char_class(ridx)))
+            return self.ast.add_node(ASTNode.alternation(arms^))
+
+        # \e: the escape character, 0x1B (PCRE, Perl).
+        if ch == CHAR_E_LOWER:
+            return self.ast.add_node(ASTNode.literal(UInt32(CHAR_ESC)))
+
+        # \o{...}: a code point in octal (PCRE, Perl).
+        if ch == CHAR_O_LOWER:
+            self._expect(CHAR_LBRACE)
+            var ocp = self._parse_brace_octal()
+            self._check_needs_unicode(ocp, self.pos - 1)
+            return self.ast.add_node(ASTNode.literal(ocp))
+
         # Octal escapes: \0 plus up to two octal digits (Python's
         # reading: \0 = NUL, \07 = BEL, \012 = LF). A non-octal digit
         # stops the parse, so \08 is NUL followed by literal '8'.
@@ -1055,8 +1247,14 @@ struct Parser[origin: Origin](Movable):
             var cp = self._parse_hex_digits(2)
             return self.ast.add_node(ASTNode.literal(cp))
 
-        # Unicode escapes: \uHHHH and \UHHHHHHHH
+        # Unicode escapes: \uHHHH, \u{...} (JavaScript, Rust — the same
+        # value as \x{...}) and \UHHHHHHHH
         if ch == CHAR_U_LOWER:
+            if not self._at_end() and self._peek() == CHAR_LBRACE:
+                self.pos += 1  # consume '{'
+                var ucp = self._parse_brace_hex("\\u{...}")
+                self._check_needs_unicode(ucp, self.pos - 1)
+                return self.ast.add_node(ASTNode.literal(ucp))
             var cp = self._parse_hex_digits(4)
             self._check_needs_unicode(cp, self.pos - 5)
             return self.ast.add_node(ASTNode.literal(cp))
@@ -1169,8 +1367,21 @@ struct Parser[origin: Origin](Movable):
         \\d/\\w/\\s — those must be detected before calling this helper.
 
         Consumes only single-codepoint escapes and literal bytes.
-        Returns the code-point value as UInt32.
+        Returns the code-point value as UInt32 — or `CC_NONE` when only
+        `\\Q` / `\\E` marks stood before the end of the class.
         """
+        var mark = self.pos
+        if self._quote_marks():
+            # Inside \Q...\E the member is the character itself. A `\E`
+            # right behind it ends the run now, so that a following `-`
+            # can make a range: `[\Qa\E-z]` is [a-z], as in PCRE.
+            var quoted = self._quoted_char()
+            _ = self._quote_marks()
+            return quoted
+        if self.pos != mark and (
+            self._at_end() or self._peek() == CHAR_RBRACKET
+        ):
+            return CC_NONE
         var ch = self._advance()
         if ch != CHAR_BACKSLASH:
             # In UTF-8 mode a multi-byte character written directly in the
@@ -1201,6 +1412,13 @@ struct Parser[origin: Origin](Movable):
             return UInt32(CHAR_FF)
         elif esc == CHAR_A_LOWER:
             return UInt32(CHAR_BELL)
+        elif esc == CHAR_E_LOWER:
+            return UInt32(CHAR_ESC)
+        elif esc == CHAR_O_LOWER:
+            self._expect(CHAR_LBRACE)
+            var bocp = self._parse_brace_octal()
+            self._check_needs_unicode(bocp, self.pos - 1)
+            return bocp
         # Python's in-class rule: ALL numeric escapes are octal
         # characters ([\101] is 'A', [\40] is ' ', [\012] is LF); \8
         # and \9 fall through to the bad-escape rejection below. This
@@ -1231,6 +1449,11 @@ struct Parser[origin: Origin](Movable):
                 return bcp
             return self._parse_hex_digits(2)
         elif esc == CHAR_U_LOWER:
+            if not self._at_end() and self._peek() == CHAR_LBRACE:
+                self.pos += 1  # consume '{'
+                var ucp = self._parse_brace_hex("\\u{...}")
+                self._check_needs_unicode(ucp, self.pos - 1)
+                return ucp
             var cp = self._parse_hex_digits(4)
             self._check_needs_unicode(cp, self.pos - 5)
             return cp
@@ -1316,7 +1539,7 @@ struct Parser[origin: Origin](Movable):
         plain `[` inside the class (which is a literal bracket), so the
         caller can fall through to normal parsing.
         """
-        if self._peek() != CHAR_LBRACKET:
+        if self.in_quote or self._peek() != CHAR_LBRACKET:
             return False
         if self.pos + 1 >= len(self.pattern):
             return False
@@ -1367,18 +1590,27 @@ struct Parser[origin: Origin](Movable):
 
         var cs = CharSet()
 
+        # A `\Q` / `\E` mark is not a member: `[\Q\E]` is `[]`, whose `]`
+        # is the literal below (PCRE).
+        _ = self._quote_marks()
         # Handle ']' as first character in class (literal)
         if not self._at_end() and self._peek() == CHAR_RBRACKET:
             cs.add_range(UInt32(CHAR_RBRACKET), UInt32(CHAR_RBRACKET))
             self.pos += 1
 
-        while not self._at_end() and self._peek() != CHAR_RBRACKET:
+        # `in_quote`: between \Q and \E (the marks themselves are read by
+        # _parse_cc_codepoint) a `]`, a `-` and a backslash are members.
+        while not self._at_end() and (
+            self.in_quote or self._peek() != CHAR_RBRACKET
+        ):
             # POSIX bracket expressions: [[:alpha:]], [[:^digit:]].
             if self._try_posix_class(cs):
                 continue
             # Check for shorthand classes first (they add multiple ranges)
-            if self._peek() == CHAR_BACKSLASH and self.pos + 1 < len(
-                self.pattern
+            if (
+                not self.in_quote
+                and self._peek() == CHAR_BACKSLASH
+                and self.pos + 1 < len(self.pattern)
             ):
                 var esc = self.pattern.unsafe_get(self.pos + 1)
                 var first = len(cs.ranges)
@@ -1466,10 +1698,13 @@ struct Parser[origin: Origin](Movable):
 
             # Single code-point (literal or single-char escape)
             var lo = self._parse_cc_codepoint()
+            if lo == CC_NONE:
+                continue
 
             # Check for range: lo-hi
             if (
                 not self._at_end()
+                and not self.in_quote
                 and self._peek() == CHAR_MINUS
                 and self.pos + 1 < len(self.pattern)
                 and self.pattern.unsafe_get(self.pos + 1) != CHAR_RBRACKET
@@ -1502,6 +1737,12 @@ struct Parser[origin: Origin](Movable):
                             self.pos,
                         )
                 var hi = self._parse_cc_codepoint()
+                if hi == CC_NONE:
+                    # `[a-\Q\E]`: nothing after the '-', which is then
+                    # the literal it is in `[a-]`.
+                    cs.add_range(lo, lo)
+                    cs.add_range(UInt32(CHAR_MINUS), UInt32(CHAR_MINUS))
+                    continue
                 if hi < lo:
                     raise _regex_error("Invalid character range", self.pos - 2)
                 cs.add_range(lo, hi)

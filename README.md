@@ -184,6 +184,26 @@ var parts = re.split("one, two; three   four")
 # parts: ["one", "two", "three", "four"]
 ```
 
+### Escaping literal text
+
+`escape()` backslash-escapes every regex metacharacter of a string, so the
+result matches that string and nothing else. It evaluates at compile time,
+which is where a pattern is put together:
+
+```mojo
+from emberregex import Regex, escape
+
+var re = Regex["^" + escape("1+1=2") + "$"]()   # the pattern ^1\+1=2$
+re.match("1+1=2").matched  # True
+re.match("11=2").matched   # False
+```
+
+The escaped characters are Python 3.7+ `re.escape`'s —
+`()[]{}?*+-|^$\.&~#` and the whitespace ` \t\n\r\v\f` — so the result
+reads the same inside a `[...]` class and under `(?x)`. `escape()` is also
+an ordinary function on a run-time `String`. Inside a pattern, `\Q...\E`
+does the same job without a function call (see Supported Syntax).
+
 ### Flags
 
 Pass `RegexFlags` as a second parameter, or use inline flag syntax in the
@@ -221,10 +241,13 @@ re4.match("a\nb").matched  # True
 | `RegexFlags.DOTALL` | `(?s)` | `.` also matches `\n` |
 | `RegexFlags.VERBOSE` | `(?x)` | whitespace and `#` comments in the pattern are ignored |
 | `RegexFlags.UNICODE` | `(?u)`, `(*UTF8)` | UTF-8 mode: `.` and classes match one codepoint (see below) |
+| — | `(?U)` | ungreedy mode (PCRE, Rust): quantifiers are lazy and a trailing `?` makes them greedy — `(?U)<.+>` is `<.+?>` |
+| — | `(?a)` | Python's ASCII flag, accepted and without effect: `\d` `\w` `\s` `\b` are ASCII already. `(?-a)` is a compile error |
 
 Bare inline flag groups like `(?i)` must appear **before any pattern
 content** (Python's rule — `a(?i)b` is a compile error). To apply flags
-to part of a pattern, use a scoped group: `a(?i:b)` or `(?-i:...)`.
+to part of a pattern, use a scoped group: `a(?i:b)` or `(?-i:...)`;
+`(?U:...)` and `(?-U:...)` scope ungreedy mode the same way.
 
 ## Capture Groups
 
@@ -286,10 +309,14 @@ The `MatchResult` type is returned by `match()` and `search()`:
 | `\w`, `\W` | Word character `[a-zA-Z0-9_]` / non-word |
 | `\s`, `\S` | Whitespace / non-whitespace |
 | `\t`, `\n`, `\r` | Tab, newline, carriage return |
-| `\f`, `\a` | Form feed (`\x0c`), bell (`\x07`) |
+| `\f`, `\a`, `\e` | Form feed (`\x0c`), bell (`\x07`), escape (`\x1b`) |
+| `\N` | Any character except newline, also under `(?s)` (PCRE). `\N{3}` repeats it; `\N{name}` and `\N{U+...}` are compile errors |
+| `\R` | One line break (PCRE): `\r\n`, or one of `\n` `\x0b` `\f` `\r` — plus U+0085, U+2028 and U+2029 under `(?u)`. Not atomic, see below |
+| `\Q...\E` | Literal text: nothing between the two is special, in a class too. An unterminated `\Q` runs to the end of the pattern; a quantifier after `\E` repeats the last character (`\Qab\E+` is `ab+`) |
 | `[\b]` | Backspace (`\x08`) **inside a class** — outside, `\b` is a word boundary |
 | `\xHH`, `\x{...}` | Hex escape: exactly two digits, or PCRE's braced form (`\x{2603}` needs `(?u)` above U+00FF) |
-| `\uHHHH`, `\UHHHHHHHH` | Code point escape (above U+00FF needs `(?u)`) |
+| `\uHHHH`, `\UHHHHHHHH`, `\u{...}` | Code point escape (above U+00FF needs `(?u)`); `\u{...}` is `\x{...}` in JavaScript's and Rust's spelling |
+| `\o{...}` | Code point in octal, braced (PCRE) |
 | `\0oo`, `\ooo` | Octal escape: `\0` plus up to two octal digits, or exactly three (`\101` = `A`); inside a class all numeric escapes are octal |
 | `\cX` | Control character (PCRE formula: uppercase X, then XOR `0x40`) |
 | `\h`, `\H` | Horizontal whitespace `[ \t]` / negation |
@@ -301,6 +328,14 @@ The `MatchResult` type is returned by `match()` and `search()`:
 | `[^abc]` | Negated class |
 | `\p{L}`, `\P{L}` | Unicode property / negation — only in UTF-8 mode (`(?u)`), a compile error without it; see below |
 | `\.`, `\-`, `\#`, … | Any escaped non-alphanumeric character is that character (Python's rule); an escaped ASCII letter or digit that is not a known escape is a compile error |
+
+`\R` is the plain alternation `(?:\r\n|[\n\x0b\f\r])` with `\r\n` tried
+first. PCRE makes it an atomic group — once it has taken `\r\n` it never
+gives the `\n` back — and this library has no atomic groups yet, so the
+two differ when what follows `\R` can only match that `\n`: `\R\n`
+matches `"\r\n"` here and does not in PCRE. Without `(?u)` the byte 0x85
+is not a line break (in PCRE's 8-bit mode it is): the input is normally
+UTF-8, where 0x85 is the second byte of other characters.
 
 ### Unicode (UTF-8 mode)
 

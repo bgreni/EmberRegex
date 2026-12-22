@@ -16,6 +16,7 @@ leaves no node.
 
 from emberregex.ast import AST, ASTNodeKind, AstAnchor
 from emberregex.charset import CharSet
+from emberregex.escape import escape, escape_into
 from emberregex.flags import RegexFlags
 from emberregex.parser import parse, Parser
 from std.testing import assert_equal, assert_false, assert_true, TestSuite
@@ -598,6 +599,272 @@ def test_parse_g_references() raises:
     )
 
 
+def test_parse_quote_runs() raises:
+    # \Q...\E: every character up to \E is a LITERAL — metacharacters,
+    # `|`, `)` and a backslash that is not \E included.
+    var a = parse("\\Qa.b*(c|d)\\E")
+    assert_equal(_literals(a, a.root), "a.b*(c|d)")
+    a = parse("\\Q\\d\\E")
+    assert_equal(_literals(a, a.root), "\\d")
+    # Unterminated: the run goes to the end of the pattern.
+    a = parse("x\\Q.*")
+    assert_equal(_literals(a, a.root), "x.*")
+    # A quantifier after \E repeats the LAST character of the run, and
+    # an empty \Q\E is nothing at all: `a\Q\E+` is `a+` (PCRE).
+    a = parse("\\Qab\\E+")
+    assert_equal(_nchildren(a, a.root), 2)
+    assert_equal(_lit(a, _child(a, a.root, 0)), 97)
+    _assert_quant(a, _child(a, a.root, 1), 1, -1)
+    a = parse("a\\Q\\E+")
+    _assert_quant(a, a.root, 1, -1)
+    a = parse("x\\Q\\Ey")
+    assert_equal(_literals(a, a.root), "xy")
+    # A \E that ends no run is ignored (PCRE).
+    a = parse("a\\Eb")
+    assert_equal(_literals(a, a.root), "ab")
+    # Inside the run a `*` is a literal, after it a quantifier.
+    a = parse("\\Q*\\E*")
+    _assert_quant(a, a.root, 0, -1)
+    assert_equal(_lit(a, _child(a, a.root, 0)), 42)
+    # The run hides `|` and `)` from the grammar: one alternative here,
+    # and a group that closes at the second `)`.
+    a = parse("\\Qa|b\\E|c")
+    assert_equal(_kind(a, a.root), ASTNodeKind.alternation)
+    assert_equal(_nchildren(a, a.root), 2)
+    assert_equal(_literals(a, _child(a, a.root, 0)), "a|b")
+    a = parse("(\\Qa)\\E)")
+    assert_equal(_kind(a, a.root), ASTNodeKind.group)
+    assert_equal(_literals(a, _child(a, a.root, 0)), "a)")
+    # (?x) skips nothing inside a run, and skips again after it.
+    a = parse("(?x) a \\Q b#\\E c")
+    assert_equal(_literals(a, a.root, 1), "a b#c")
+    # UTF-8 mode: one LITERAL per codepoint.
+    a = parse("(?u)\\Qé.\\E")
+    assert_equal(_nchildren(a, a.root), 3)
+    assert_equal(_lit(a, _child(a, a.root, 1)), 0xE9)
+    assert_equal(
+        _err("\\Q\\E+"),
+        "RegexError at position 4: Quantifier without preceding element",
+    )
+    assert_equal(_err("(\\Qa)"), "RegexError at position 5: Expected ')'")
+
+
+def test_parse_quote_runs_in_classes() raises:
+    # Inside a run `-`, `]`, `^`, `[:` and a backslash are members.
+    var a = parse("[\\Qa-z\\E]")
+    _assert_class(a, a.root, [97, 45, 122], [98, 121])
+    a = parse("[\\Q]^\\E]")
+    _assert_class(a, a.root, [93, 94], [92, 81, 69])
+    a = parse("[\\Q\\d\\E]")
+    _assert_class(a, a.root, [92, 100], [48, 57])
+    a = parse("[\\Q[:alpha:]\\E]")
+    _assert_class(a, a.root, [91, 58, 97, 108, 93], [98, 122])
+    # A `-` OUTSIDE the run still makes a range with a quoted endpoint.
+    a = parse("[\\Qa\\E-z]")
+    _assert_class(a, a.root, [97, 109, 122], [45])
+    a = parse("[a-\\Qz\\E]")
+    _assert_class(a, a.root, [97, 109, 122], [45])
+    a = parse("[\\Qab\\E-d]")
+    _assert_class(a, a.root, [97, 98, 99, 100], [45])
+    # Marks are not members: `[a\Q\E]` is `[a]`, `[a\Eb]` is `[ab]`...
+    a = parse("[a\\Q\\E]")
+    _assert_class(a, a.root, [97], [81, 69, 92])
+    a = parse("[a\\Eb]")
+    _assert_class(a, a.root, [97, 98], [69, 92])
+    a = parse("[a-\\Q\\E]")
+    _assert_class(a, a.root, [97, 45], [98])
+    # ...so `[\Q\E]` is `[]`, whose `]` is a literal: unterminated.
+    assert_equal(
+        _err("[\\Q\\E]"),
+        "RegexError at position 6: Unterminated character class",
+    )
+    assert_equal(
+        _err("[\\Qab"), "RegexError at position 5: Unterminated character class"
+    )
+
+
+def test_parse_pcre_escapes() raises:
+    # \N is the class [^\n], whatever (?s) says.
+    var a = parse("\\N")
+    _assert_class(a, a.root, [97, 13, 0, 255], [10])
+    a = parse("(?s)\\N")
+    _assert_class(a, _after_flags(a), [97, 13], [10])
+    # \N{3} is \N three times; any other \N{...} is a named character,
+    # which is refused by name.
+    a = parse("\\N{3}")
+    _assert_quant(a, a.root, 3, 3)
+    assert_equal(
+        _err("a\\N{U+41}"),
+        (
+            "RegexError at position 1: \\N{...} (a character by name or U+"
+            " number) is not supported; write the code point as \\x{...}"
+        ),
+    )
+    # \R is (?:\r\n|[\n\x0b\f\r]) with \r\n first: an ordinary
+    # alternation (PCRE's is atomic).
+    a = parse("\\R")
+    assert_equal(_kind(a, a.root), ASTNodeKind.alternation)
+    assert_equal(_nchildren(a, a.root), 2)
+    assert_equal(_literals(a, _child(a, a.root, 0)), "\r\n")
+    _assert_class(a, _child(a, a.root, 1), [10, 11, 12, 13], [9, 14, 0x85])
+    # UTF-8 mode adds NEL and the two Unicode separators.
+    a = parse("(?u)\\R")
+    var line = _child(a, _after_flags(a), 1)
+    ref rcs = a.charsets[a.nodes[line].charset_index]
+    assert_equal(len(rcs.ranges), 3)
+    assert_equal(Int(rcs.ranges[1].lo), 0x85)
+    assert_equal(Int(rcs.ranges[2].lo), 0x2028)
+    assert_equal(Int(rcs.ranges[2].hi), 0x2029)
+    # \e is ESC, \o{...} a code point in octal, \u{...} one in hex.
+    a = parse("\\e\\o{101}\\u{41}\\o{0}")
+    assert_equal(_lit(a, _child(a, a.root, 0)), 27)
+    assert_equal(_lit(a, _child(a, a.root, 1)), 65)
+    assert_equal(_lit(a, _child(a, a.root, 2)), 65)
+    assert_equal(_lit(a, _child(a, a.root, 3)), 0)
+    a = parse("[\\e\\o{101}-\\u{43}]")
+    _assert_class(a, a.root, [27, 65, 66, 67], [68, 101])
+    a = parse("(?u)\\u{1F600}\\o{20254}")
+    assert_equal(_lit(a, _child(a, a.root, 1)), 0x1F600)
+    assert_equal(_lit(a, _child(a, a.root, 2)), 0x20AC)
+    assert_equal(
+        _err("\\o{}"), "RegexError at position 3: Empty \\o{...} escape"
+    )
+    assert_equal(
+        _err("\\o{8}"),
+        "RegexError at position 3: Invalid octal digit in \\o{...}",
+    )
+    assert_equal(_err("\\o101"), "RegexError at position 2: Expected '{'")
+    assert_equal(
+        _err("\\o{7777777}"),
+        "RegexError at position 9: \\o{...} value above U+10FFFF",
+    )
+    assert_equal(
+        _err("\\o{400}"),
+        (
+            "RegexError at position 6: Unicode code point > U+00FF needs"
+            " UTF-8 mode — prefix the pattern with (?u) or (*UTF8)"
+        ),
+    )
+    assert_equal(
+        _err("\\u{}"), "RegexError at position 3: Empty \\u{...} escape"
+    )
+    assert_equal(
+        _err("\\u{4g}"),
+        "RegexError at position 4: Invalid hex digit in \\u{...}",
+    )
+    assert_equal(
+        _err("\\u{110000}"),
+        "RegexError at position 9: \\u{...} value above U+10FFFF",
+    )
+    # \N and \R are not class members (PCRE refuses them there too).
+    assert_equal(
+        _err("[\\N]"),
+        (
+            "RegexError at position 1: Invalid escape sequence '\\N' in"
+            " character class"
+        ),
+    )
+    assert_equal(
+        _err("[\\R]"),
+        (
+            "RegexError at position 1: Invalid escape sequence '\\R' in"
+            " character class"
+        ),
+    )
+
+
+def test_parse_ungreedy_and_ascii_flags() raises:
+    # (?U) swaps the readings: a bare quantifier is lazy, `?` makes it
+    # greedy. It is a parser switch — no flag bit, no node.
+    var a = parse("(?U)a+")
+    assert_equal(a.flags.value, 0)
+    _assert_quant(a, _after_flags(a), 1, -1, False)
+    a = parse("(?U)a+?")
+    _assert_quant(a, _after_flags(a), 1, -1, True)
+    a = parse("(?U)a{2,5}b*?")
+    _assert_quant(a, _child(a, a.root, 1), 2, 5, False)
+    _assert_quant(a, _child(a, a.root, 2), 0, -1, True)
+    # Scoped: on inside the group, back to what it was after it.
+    a = parse("(?U:a+)b+")
+    assert_equal(_kind(a, _child(a, a.root, 0)), ASTNodeKind.scoped_flags)
+    _assert_quant(a, _child(a, _child(a, a.root, 0), 0), 1, -1, False)
+    _assert_quant(a, _child(a, a.root, 1), 1, -1, True)
+    a = parse("(?U)(?-U:a+)b+")
+    _assert_quant(a, _child(a, _child(a, a.root, 1), 0), 1, -1, True)
+    _assert_quant(a, _child(a, a.root, 2), 1, -1, False)
+    # It combines with the flags that have a bit.
+    a = parse("(?iU)a*")
+    assert_equal(a.flags.value, RegexFlags.IGNORECASE)
+    _assert_quant(a, _after_flags(a), 0, -1, False)
+    # (?a), Python's ASCII flag, is accepted and changes nothing.
+    a = parse("(?a)\\w")
+    assert_equal(a.flags.value, 0)
+    _assert_class(a, _after_flags(a), [97, 95, 48], [0xE9])
+    a = parse("(?ai)x")
+    assert_equal(a.flags.value, RegexFlags.IGNORECASE)
+    a = parse("(?a:x)")
+    assert_equal(_kind(a, a.root), ASTNodeKind.scoped_flags)
+    assert_equal(
+        _err("(?-a)\\w"),
+        (
+            "RegexError at position 3: (?-a) is not supported: \\d \\w \\s \\b"
+            " are always ASCII; use \\p{...} under (?u) for the Unicode"
+            " classes"
+        ),
+    )
+    # Like every bare flag group, (?U) is legal only before any content.
+    assert_equal(
+        _err("a(?U)a+"),
+        (
+            "RegexError at position 4: global flags not at the start of the"
+            " pattern — use (?flags:...) to scope flags to part of it"
+        ),
+    )
+
+
+def test_escape_round_trips_every_byte() raises:
+    # escape() quotes exactly Python 3.7+ re.escape's characters...
+    assert_equal(
+        escape("()[]{}?*+-|^$\\.&~# \t\n\r\x0b\x0c"),
+        (
+            "\\(\\)\\[\\]\\{\\}\\?\\*\\+\\-\\|\\^\\$\\\\\\.\\&\\~\\#\\"
+            " \\\t\\\n\\\r\\\x0b\\\x0c"
+        ),
+    )
+    assert_equal(escape("aZ09_!\"%',/:;<=>@`é"), "aZ09_!\"%',/:;<=>@`é")
+    assert_equal(escape(""), "")
+    # ...and each of the 256 byte values, escaped, parses back to one
+    # LITERAL of that value: bare, under (?x) (which would skip the
+    # whitespace and `#`), and as the only member of a class.
+    var escaped = 0
+    for b in range(256):
+        var one = List[UInt8]()
+        one.append(UInt8(b))
+        var out = List[UInt8]()
+        escape_into(Span(one), out)
+        if len(out) == 2:
+            assert_equal(Int(out[0]), 92)
+            escaped += 1
+        else:
+            assert_equal(len(out), 1)
+        assert_equal(Int(out[len(out) - 1]), b)
+        var bare = Parser(Span(out))
+        var a = bare.parse()
+        assert_equal(len(a.nodes), 1)
+        assert_equal(_lit(a, a.root), b)
+        var vp = Parser(Span(_bytes("(?x)", out)))
+        var v = vp.parse()
+        assert_equal(_lit(v, _after_flags(v)), b)
+        var member = _bytes("[", out)
+        member.append(93)
+        var cp = Parser(Span(member))
+        var c = cp.parse()
+        ref cs = c.charsets[c.nodes[c.root].charset_index]
+        for other in range(256):
+            assert_equal(cs.contains(UInt32(other)), other == b)
+    assert_equal(escaped, 24)
+
+
 def test_parse_anchors() raises:
     def anchor(pattern: String) raises -> AstAnchor:
         var a = parse(pattern)
@@ -1011,12 +1278,10 @@ def test_parse_class_items() raises:
             " character class"
         ),
     )
+    # \\Q opens a literal run in a class too (test_parse_quote_runs_in_
+    # classes), so this `]` is a member and the class never closes.
     assert_equal(
-        _err("[\\Q]"),
-        (
-            "RegexError at position 1: Invalid escape sequence '\\Q' in"
-            " character class"
-        ),
+        _err("[\\Q]"), "RegexError at position 4: Unterminated character class"
     )
 
 
