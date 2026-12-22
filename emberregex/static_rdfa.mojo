@@ -783,10 +783,12 @@ def rdfa_find_start[
     # `sete; setle; or; jne` with `setle` writing the low byte of the
     # register that holds `f`: through that merge the exit branch depends
     # on the flag load, and so on the table-load chain the walk is bound
-    # by. Measured on the 22-byte walk of the 2 KB email search row: 79 ns
-    # per search in three code layouts and 101 ns in the fourth, against
-    # 75-76 ns in all four with the single compare (and with the two
-    # branches restored by hand in the slow layout's assembly).
+    # by. It is a cost per call, not per byte (a late-resolved exit
+    # branch), and it comes and goes with code layout. Measured on the
+    # 22-byte walk of the 2 KB email search row: 75 ns per search in one
+    # layout and 97-101 ns in four others, against 71-72 ns in all five
+    # with the single compare (and 72-74 ns with an `xor` of that register
+    # inserted by hand before the `cmp`, which only breaks the dependency).
     comptime plain_stop = not (d.any_bol0 or d.any_wb or d.any_bolnl)
     while True:
         var f = flg.unsafe_get(cur)

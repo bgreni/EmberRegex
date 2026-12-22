@@ -97,9 +97,9 @@ def any_zero_lane[W: Int, //](v: SIMD[DType.uint8, W]) -> Bool:
     emits it as written — six cross-lane shuffles per test at 64 lanes
     (`vshufi64x2` twice, `valignq`, `valignd`, `vpermw`, `vpermb`), all on
     the one port that shuffles a zmm register. Measured on the 2 KB email
-    search row, whose pivot scan runs 12 such tests: 103 -> 79 ns per
-    search in the same code layout (Mojo 1.1 built the row at 90).
-    `reduce_max()` has the same shape.
+    search row, whose pivot scan runs 12 such tests: 20-24 ns of a
+    97-119 ns search, in every code layout tried (Mojo 1.1 built the row
+    at 86-88). `reduce_max()` has the same shape.
     """
     comptime if CompilationTarget.has_neon():
         return v.reduce_min() == 0
@@ -114,8 +114,8 @@ def any_nonzero_lane[W: Int, //](v: SIMD[DType.uint8, W]) -> Bool:
     `reduce_max()` is the same six-shuffle rotate tree, where a compare
     and an or-reduce is one mask test + `kortest`. Measured on the set
     Teddy skip loop (one test per four chunks, `set_teddy8_sparse_16k`):
-    753 -> 672 ns per 16 KB scan in every code layout tried (Mojo 1.1
-    built it at 724). NEON keeps `reduce_max()`."""
+    755-768 -> 674-681 ns per 16 KB scan over four code layouts (Mojo 1.1
+    built it at 724-732). NEON keeps `reduce_max()`."""
     comptime if CompilationTarget.has_neon():
         return v.reduce_max() != 0
     else:
