@@ -19,6 +19,54 @@ from std.collections import Array
 from std.memory import unsafe_memset
 
 
+# Lookahead tables one `_VMBuffers` builds before it stops (a pattern
+# with several pathological lookaheads rebuilds on every switch).
+comptime LOOK_TABLE_BUILDS = 8
+
+
+struct _LookMemo(Copyable):
+    """What a `_VMBuffers` remembers about lookaround bodies whose
+    heap-stack walk ran out of its allowance (`hbt_look_steps`) — the
+    pathological lane, where the Pike VM used to pay, at EVERY position,
+    for the abandoned walk and then for a nested simulation over the rest
+    of the input: quadratic per search (`(?=(a+)+b)a` over 5000 `a`s took
+    0.94 s).
+
+    `state` — the lookaround state whose walk last gave up: its next
+    evaluations skip the walk. `ok` — for the lookahead state `tab_state`
+    and the input at (`addr`, `len`), one byte per position: does the
+    body match starting there (`PikeVM._look_build`, one reverse pass).
+    A `0` answers the assertion outright.
+
+    The table is dropped at the start of every top-level execution
+    unless `keep` is set: a verb that runs several executions over ONE
+    input with one `_VMBuffers` (the finditer / replace / split loops)
+    sets it, and the table then lasts the verb. It is still keyed by the
+    input's address and length, but that is not a licence to keep it
+    across inputs — another input can sit at the same address with the
+    same length.
+    """
+
+    var state: Int
+    var keep: Bool
+    var tab_state: Int
+    var supported: Bool
+    var addr: Int
+    var len: Int
+    var builds: Int
+    var ok: List[UInt8]
+
+    def __init__(out self):
+        self.state = -1
+        self.keep = False
+        self.tab_state = -1
+        self.supported = False
+        self.addr = 0
+        self.len = 0
+        self.builds = 0
+        self.ok = List[UInt8]()
+
+
 struct _VMBuffers(Copyable):
     """Pre-allocated buffers for Pike VM execution.
 
@@ -39,6 +87,7 @@ struct _VMBuffers(Copyable):
     """`PikeVM._add_state`'s explicit stack (empty between calls)."""
     var snaps: List[Int]
     """Slot rows `_add_state` saved across a kept lookaround."""
+    var look: _LookMemo
     var num_states: Int
     var num_slots: Int
     var stride: Int
@@ -59,6 +108,7 @@ struct _VMBuffers(Copyable):
         self.init_slots = List[Int](length=stride, fill=-1)
         self.work = List[Int]()
         self.snaps = List[Int]()
+        self.look = _LookMemo()
         self.num_states = num_states
         self.num_slots = num_slots
         self.stride = stride
@@ -164,6 +214,10 @@ struct PikeVM[num_slots: Int](Copyable):
 
         var ptr = Pointer(input.unsafe_ptr())
         bufs.reset()
+        if not bufs.look.keep:
+            # See `_LookMemo`: without the verb's word that this is the
+            # same input as last time, the lookahead table goes.
+            bufs.look.tab_state = -1
 
         # Seed with start state. init_slots holds -1 capture slots; its
         # extra stride slot carries the thread's start position.
@@ -182,6 +236,7 @@ struct PikeVM[num_slots: Int](Copyable):
             start_pos,
             bufs.work,
             bufs.snaps,
+            bufs.look,
         )
 
         var best_match_end = -1
@@ -265,6 +320,7 @@ struct PikeVM[num_slots: Int](Copyable):
                         pos + 1,
                         bufs.work,
                         bufs.snaps,
+                        bufs.look,
                     )
 
             # Unanchored: seed a fresh lowest-priority thread at the next
@@ -298,6 +354,7 @@ struct PikeVM[num_slots: Int](Copyable):
                     pos + 1,
                     bufs.work,
                     bufs.snaps,
+                    bufs.look,
                 )
 
             # Swap current <-> next
@@ -359,6 +416,7 @@ struct PikeVM[num_slots: Int](Copyable):
         pos: Int,
         mut work: List[Int],
         mut snaps: List[Int],
+        mut look: _LookMemo,
     ):
         """Add a state, following epsilon transitions (SPLIT, SAVE, ANCHOR,
         lookaround) in priority order: `out1` and everything under it
@@ -438,26 +496,53 @@ struct PikeVM[num_slots: Int](Copyable):
                             pos if is_ahead else pos - state.lookbehind_len
                         )
                         if sub_pos >= 0:
-                            var sub_end = _bt_try_match(
-                                self.nfa,
-                                input,
-                                state.sub_start,
-                                sub_pos,
-                                sub_slots,
-                            )
-                            if sub_end == HBT_GAVE_UP:
-                                # The body is re-exploring (state, position)
-                                # pairs: decide it in polynomial time instead.
-                                # The abandoned walk left its SAVE writes in
-                                # `sub_slots`, so start from the thread's again.
-                                sub_slots = slots.copy()
-                                sub_end = self._look_pike(
+                            # A state whose walk already gave up in this
+                            # run skips it: the walk would spend its
+                            # allowance again at every position.
+                            var sub_end = HBT_GAVE_UP
+                            if look.state != state_idx:
+                                sub_end = _bt_try_match(
+                                    self.nfa,
                                     input,
                                     state.sub_start,
                                     sub_pos,
-                                    -1 if is_ahead else pos,
                                     sub_slots,
                                 )
+                                if sub_end == HBT_GAVE_UP:
+                                    look.state = state_idx
+                                    # The abandoned walk left its SAVE
+                                    # writes in `sub_slots`: start from
+                                    # the thread's again.
+                                    sub_slots = slots.copy()
+                            if sub_end == HBT_GAVE_UP:
+                                # The body is re-exploring (state, position)
+                                # pairs: decide it in polynomial time
+                                # instead. A lookahead first asks the
+                                # reverse table whether the body matches
+                                # here at all; only a positive assertion
+                                # that holds needs the nested simulation,
+                                # for the end and the capture slots.
+                                var known = -1
+                                if is_ahead:
+                                    known = self._look_ok(
+                                        input,
+                                        state_idx,
+                                        state.sub_start,
+                                        sub_pos,
+                                        look,
+                                    )
+                                if known == 0:
+                                    sub_end = -1
+                                elif known == 1 and state.negated:
+                                    sub_end = sub_pos
+                                else:
+                                    sub_end = self._look_pike(
+                                        input,
+                                        state.sub_start,
+                                        sub_pos,
+                                        -1 if is_ahead else pos,
+                                        sub_slots,
+                                    )
                             matched = (
                                 sub_end >= 0 if is_ahead else sub_end == pos
                             )
@@ -498,6 +583,181 @@ struct PikeVM[num_slots: Int](Copyable):
                     slots.unsafe_set(top, work.pop())
             if state_idx < 0:
                 return
+
+    @no_inline
+    def _look_ok[
+        origin: Origin, //
+    ](
+        self,
+        input: Span[Byte, origin],
+        look_idx: Int,
+        sub_start: Int,
+        pos: Int,
+        mut look: _LookMemo,
+    ) -> Int:
+        """Does the body of the lookahead state `look_idx` match starting
+        at `pos`: 1, 0, or -1 when there is no table to ask (a body
+        `_look_build` does not handle, or this `_VMBuffers` has built
+        its share). Builds the table for (`look_idx`, this input) on the
+        first question."""
+        var addr = Int(input.unsafe_ptr())
+        var n = len(input)
+        if look.tab_state != look_idx or look.addr != addr or look.len != n:
+            if look.builds >= LOOK_TABLE_BUILDS:
+                return -1
+            look.builds += 1
+            look.tab_state = look_idx
+            look.addr = addr
+            look.len = n
+            look.supported = self._look_build(input, sub_start, look.ok)
+        if not look.supported:
+            return -1
+        return Int(look.ok.unsafe_get(pos))
+
+    @no_inline
+    def _look_build[
+        origin: Origin, //
+    ](
+        self, input: Span[Byte, origin], sub_start: Int, mut ok: List[UInt8]
+    ) -> Bool:
+        """`ok[q] = 1` iff the lookahead body rooted at `sub_start`
+        matches starting at `q`, for every `q` in `[0, len(input)]` —
+        one pass from the end of the input to its start, O(states) per
+        byte, where asking position by position costs a simulation over
+        the rest of the input each time.
+
+        `R(q)` is the set of body states from which MATCH is reachable
+        when the state is entered at `q`: MATCH itself (the body may end
+        anywhere), a consuming state that accepts byte `q` and whose
+        successor is in `R(q + 1)`, and every epsilon state (SPLIT, SAVE,
+        an ANCHOR that holds at `q`) with a successor in `R(q)`. Marks
+        are stamped with the position, so one array holds `R(q + 1)`
+        while the seeds of `R(q)` are collected and `R(q)` after.
+
+        Returns False, with `ok` unspecified, for a body that holds a
+        nested lookaround or a backreference: the caller keeps the
+        nested simulation for those.
+        """
+        var ns = len(self.nfa.states)
+        var n = len(input)
+        # The body: states reachable from `sub_start`.
+        var seen = List[Bool](length=ns, fill=False)
+        var body = List[Int]()
+        var stack = List[Int]()
+        stack.append(sub_start)
+        while len(stack) > 0:
+            var s = stack.pop()
+            if s < 0 or seen.unsafe_get(s):
+                continue
+            seen.unsafe_set(s, True)
+            body.append(s)
+            ref st = self.nfa.states.unsafe_get(s)
+            match st.kind:
+                case .lookahead | .lookbehind | .backref:
+                    return False
+                case .match:
+                    pass
+                case .split:
+                    stack.append(st.out1)
+                    stack.append(st.out2)
+                case .save | .anchor | .char | .charset | .any:
+                    stack.append(st.out1)
+        # Epsilon predecessors of every body state, as offsets into one
+        # list (`poff[t] .. poff[t + 1]`).
+        var poff = List[Int](length=ns + 1, fill=0)
+        for i in range(len(body)):
+            ref st = self.nfa.states.unsafe_get(body.unsafe_get(i))
+            match st.kind:
+                case .split:
+                    if st.out1 >= 0:
+                        poff.unsafe_set(st.out1 + 1, poff[st.out1 + 1] + 1)
+                    if st.out2 >= 0:
+                        poff.unsafe_set(st.out2 + 1, poff[st.out2 + 1] + 1)
+                case .save | .anchor:
+                    if st.out1 >= 0:
+                        poff.unsafe_set(st.out1 + 1, poff[st.out1 + 1] + 1)
+                case _:
+                    pass
+        for t in range(ns):
+            poff.unsafe_set(t + 1, poff[t + 1] + poff[t])
+        var preds = List[Int](length=poff[ns], fill=0)
+        var at = poff.copy()
+        var consuming = List[Int]()
+        var accepts = List[Int]()
+        for i in range(len(body)):
+            var s = body.unsafe_get(i)
+            ref st = self.nfa.states.unsafe_get(s)
+            match st.kind:
+                case .split:
+                    if st.out1 >= 0:
+                        preds.unsafe_set(at[st.out1], s)
+                        at.unsafe_set(st.out1, at[st.out1] + 1)
+                    if st.out2 >= 0:
+                        preds.unsafe_set(at[st.out2], s)
+                        at.unsafe_set(st.out2, at[st.out2] + 1)
+                case .save | .anchor:
+                    if st.out1 >= 0:
+                        preds.unsafe_set(at[st.out1], s)
+                        at.unsafe_set(st.out1, at[st.out1] + 1)
+                case .match:
+                    accepts.append(s)
+                case .char | .charset | .any:
+                    consuming.append(s)
+                case _:
+                    pass
+
+        ok.resize(n + 1, 0)
+        var mark = List[Int](length=ns, fill=-1)
+        var ptr = Pointer(input.unsafe_ptr())
+        var q = n
+        while q >= 0:
+            # Seeds of R(q), read while the marks still say R(q + 1).
+            stack.clear()
+            for i in range(len(accepts)):
+                stack.append(accepts.unsafe_get(i))
+            if q < n:
+                var ch = UInt32(ptr.unsafe_offset(q).unsafe_load())
+                for i in range(len(consuming)):
+                    var s = consuming.unsafe_get(i)
+                    ref st = self.nfa.states.unsafe_get(s)
+                    if st.out1 < 0 or mark.unsafe_get(st.out1) != q + 1:
+                        continue
+                    var hit = False
+                    match st.kind:
+                        case .char:
+                            hit = ch == st.char_value
+                        case .any:
+                            hit = ch != UInt32(CHAR_NEWLINE)
+                        case .charset:
+                            hit = self.nfa.charsets.unsafe_get(
+                                st.charset_index
+                            ).contains(ch)
+                        case _:
+                            pass
+                    if hit:
+                        stack.append(s)
+            # R(q): the seeds and their epsilon predecessors.
+            var seeds = len(stack)
+            for i in range(seeds):
+                mark.unsafe_set(stack.unsafe_get(i), q)
+            while len(stack) > 0:
+                var t = stack.pop()
+                for k in range(poff.unsafe_get(t), poff.unsafe_get(t + 1)):
+                    var s = preds.unsafe_get(k)
+                    if mark.unsafe_get(s) == q:
+                        continue
+                    ref st = self.nfa.states.unsafe_get(s)
+                    if st.kind == NFAStateKind.anchor and not _bt_check_anchor(
+                        st.anchor_type, input, n, q
+                    ):
+                        continue
+                    mark.unsafe_set(s, q)
+                    stack.append(s)
+            ok.unsafe_set(
+                q, UInt8(1) if mark.unsafe_get(sub_start) == q else UInt8(0)
+            )
+            q -= 1
+        return True
 
     @no_inline
     def _look_pike[

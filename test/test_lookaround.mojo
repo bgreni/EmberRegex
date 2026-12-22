@@ -332,6 +332,60 @@ def test_pike_lookaround_pathological_body_is_polynomial() raises:
     )
 
 
+def test_pike_lookahead_table_decides_every_position_once() raises:
+    # Once a lookahead body's walk has given up, the Pike VM used to pay
+    # for the abandoned walk and a nested simulation over the rest of the
+    # input at EVERY position: quadratic per search (`(?=(a+)+b)a` over
+    # 5000 `a`s took 0.94 s; 0.6 ms now). It builds one reverse table
+    # instead — for each position, does the body match there — and only a
+    # positive assertion that holds still runs the nested simulation, for
+    # its captures. Runtime-built NFAs, driven directly: no comptime
+    # instantiation, no lane pin.
+    var nfa = _build_static_nfa("(?=(a+)+b)a")
+    var num_states = len(nfa.states)
+    var vm = PikeVM[2](nfa^)
+    var bufs = _VMBuffers(num_states, 2)
+    var miss = String("a") * 3000
+    assert_false(
+        vm._execute_with_bufs(miss.as_bytes(), 0, bufs, unanchored=True).matched
+    )
+    assert_true(bufs.look.tab_state >= 0)
+    assert_true(bufs.look.supported)
+    assert_equal(bufs.look.builds, 1)
+    # The same buffers on another input: the table is not kept (`keep`
+    # is the verb loops' word that the input is the same), and the hit's
+    # captures come from the nested run.
+    var hit = "c" + String("a") * 3000 + "b"
+    var m = vm._execute_with_bufs(hit.as_bytes(), 0, bufs, unanchored=True)
+    assert_true(m.matched)
+    assert_equal(m.start, 1)
+    assert_equal(m.end, 2)
+    assert_equal(m.group_span(1)[0], 1)
+    assert_equal(m.group_span(1)[1], 3001)
+    assert_equal(bufs.look.builds, 2)
+    # The table against the nested simulation at every position, on a
+    # body with a `\\b` and a `$` in it and an input that takes both
+    # ways out of each.
+    var nfa2 = _build_static_nfa("(?m)(?=(\\w+)*\\b!|(?:a|a)*$)\\w")
+    var sub = -1
+    for i in range(len(nfa2.states)):
+        if nfa2.states[i].sub_start >= 0:
+            sub = nfa2.states[i].sub_start
+    assert_true(sub >= 0)
+    var vm2 = PikeVM[2](nfa2^)
+    var text = "aa! ab aaa\nb!a a_a! aaaa"
+    var ok = List[UInt8]()
+    assert_true(vm2._look_build(text.as_bytes(), sub, ok))
+    assert_equal(len(ok), text.byte_length() + 1)
+    var yes = 0
+    for q in range(text.byte_length() + 1):
+        var slots = List[Int](length=3, fill=-1)
+        var end = vm2._look_pike(text.as_bytes(), sub, q, -1, slots)
+        assert_equal(Int(ok[q]), 1 if end >= 0 else 0, String("position ", q))
+        yes += Int(ok[q])
+    assert_true(yes > 4 and yes < text.byte_length())
+
+
 def test_lookbehind_with_nested_lookahead() raises:
     # Nested lookaround is zero-width, so the lookbehind stays fixed at 3.
     # Python: (?<=\d{3}(?!999))foo on '123foo' -> (3,6); on '999foo' also

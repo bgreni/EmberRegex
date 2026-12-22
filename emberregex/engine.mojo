@@ -3787,6 +3787,8 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         var num_states = len(nfa.states)
         var vm = PikeVM[Self._num_slots](nfa^)
         var bufs = _VMBuffers(num_states, Self._num_slots)
+        # One input for the whole loop: lookahead tables last it.
+        bufs.look.keep = True
         var results = List[String]()
         var input_bytes = input.as_bytes()
         var input_len = input.byte_length()
@@ -5131,6 +5133,8 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         var num_states = len(nfa.states)
         var vm = PikeVM[Self._num_slots](nfa^)
         var bufs = _VMBuffers(num_states, Self._num_slots)
+        # One input for the whole loop: lookahead tables last it.
+        bufs.look.keep = True
         var results = List[MatchResult[Self._num_slots]]()
         var input_bytes = input.as_bytes()
         var input_len = input.byte_length()
@@ -5157,6 +5161,8 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         var num_states = len(nfa.states)
         var vm = PikeVM[Self._num_slots](nfa^)
         var bufs = _VMBuffers(num_states, Self._num_slots)
+        # One input for the whole loop: lookahead tables last it.
+        bufs.look.keep = True
         var output = String()
         var input_bytes = input.as_bytes()
         var input_len = input.byte_length()
@@ -5192,6 +5198,8 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         var num_states = len(nfa.states)
         var vm = PikeVM[Self._num_slots](nfa^)
         var bufs = _VMBuffers(num_states, Self._num_slots)
+        # One input for the whole loop: lookahead tables last it.
+        bufs.look.keep = True
         var parts = List[String]()
         var input_bytes = input.as_bytes()
         var input_len = input.byte_length()
