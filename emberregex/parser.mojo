@@ -850,6 +850,7 @@ struct Parser[origin: Origin](Movable):
                 cs = CharSet.word()
             else:
                 cs = CharSet.whitespace()
+            cs.mark_plain(0)
             if ch <= CHAR_Z_UPPER:  # the uppercase forms
                 cs.negate()
             var cs_idx = self.ast.add_charset(cs^)
@@ -1283,9 +1284,11 @@ struct Parser[origin: Origin](Movable):
                 self.pattern
             ):
                 var esc = self.pattern.unsafe_get(self.pos + 1)
+                var first = len(cs.ranges)
                 if esc == CHAR_D_LOWER:
                     self.pos += 2
                     cs.add_range(UInt32(CHAR_ZERO), UInt32(CHAR_NINE))
+                    cs.mark_plain(first)
                     continue
                 elif esc == CHAR_D_UPPER:
                     # The negated shorthands complement over EVERY
@@ -1299,6 +1302,7 @@ struct Parser[origin: Origin](Movable):
                     self.pos += 2
                     cs.add_range(0, UInt32(CHAR_ZERO) - 1)
                     cs.add_range(UInt32(CHAR_NINE) + 1, 0x10FFFF)
+                    cs.mark_plain(first)
                     continue
                 elif esc == CHAR_W_LOWER:
                     self.pos += 2
@@ -1308,6 +1312,7 @@ struct Parser[origin: Origin](Movable):
                     cs.add_range(
                         UInt32(CHAR_UNDERSCORE), UInt32(CHAR_UNDERSCORE)
                     )
+                    cs.mark_plain(first)
                     continue
                 elif esc == CHAR_W_UPPER:
                     self.pos += 2
@@ -1316,6 +1321,7 @@ struct Parser[origin: Origin](Movable):
                     cs.add_range(91, 94)
                     cs.add_range(96, 96)
                     cs.add_range(123, 0x10FFFF)
+                    cs.mark_plain(first)
                     continue
                 elif esc == CHAR_S_LOWER:
                     self.pos += 2
@@ -1325,12 +1331,14 @@ struct Parser[origin: Origin](Movable):
                     cs.add_range(UInt32(CHAR_CR), UInt32(CHAR_CR))
                     cs.add_range(0x0B, 0x0B)
                     cs.add_range(0x0C, 0x0C)
+                    cs.mark_plain(first)
                     continue
                 elif esc == CHAR_S:
                     self.pos += 2
                     cs.add_range(0, 8)
                     cs.add_range(14, 31)
                     cs.add_range(33, 0x10FFFF)
+                    cs.mark_plain(first)
                     continue
                 elif esc == CHAR_H_LOWER:
                     # \h in a class is the same horizontal-whitespace
@@ -1338,21 +1346,25 @@ struct Parser[origin: Origin](Movable):
                     self.pos += 2
                     cs.add_range(UInt32(CHAR_TAB), UInt32(CHAR_TAB))
                     cs.add_range(UInt32(CHAR_SPACE), UInt32(CHAR_SPACE))
+                    cs.mark_plain(first)
                     continue
                 elif esc == CHAR_H_UPPER:
                     self.pos += 2
                     cs.add_range(0, 8)
                     cs.add_range(10, 31)
                     cs.add_range(33, 0x10FFFF)
+                    cs.mark_plain(first)
                     continue
                 elif esc == CHAR_V_LOWER:
                     self.pos += 2
                     cs.add_range(0x0A, 0x0D)
+                    cs.mark_plain(first)
                     continue
                 elif esc == CHAR_V_UPPER:
                     self.pos += 2
                     cs.add_range(0, 9)
                     cs.add_range(14, 0x10FFFF)
+                    cs.mark_plain(first)
                     continue
 
             # Single code-point (literal or single-char escape)

@@ -174,6 +174,22 @@ def test_pike_unanchored_starts_at_character_boundaries() raises:
     assert_equal(raw.start, 2)
 
 
+def test_pike_unicode_ignorecase_leaves_shorthands_alone() raises:
+    # (?iu) folds the characters and ranges a class LISTS over their case
+    # orbits (s ~ ſ, k ~ the Kelvin sign); a shorthand is the fixed ASCII
+    # set it is for `\b`. Folding it gave `[\W]` — which holds ſ and the
+    # Kelvin sign — the letters s and k: `(?iu)[\W]+` matched "skis".
+    assert_false(_pike_search[0]("(?iu)[\\W]", "skis").matched)
+    assert_false(_pike_search[0]("(?iu)\\w", "\u017f\u212a").matched)
+    var nw = _pike_search[0]("(?iu)\\W+", "s\u017f\u212ak")
+    assert_equal(nw.start, 1)
+    assert_equal(nw.end, 6)
+    # A listed range beside the shorthand still folds: `[a-z]` takes ſ.
+    var mixed = _pike_search[0]("(?iu)[\\da-z]+", "1\u017fS\u212a!")
+    assert_equal(mixed.start, 0)
+    assert_equal(mixed.end, 7)
+
+
 def test_pike_nullable_loop_iterations() raises:
     # A loop iteration that matches empty ends the loop, at the priority
     # its body gave the empty way through, and its SAVEs run: Python's

@@ -332,7 +332,10 @@ Kelvin sign, and every Cyrillic, Greek or Latin-extended letter its other
 cases. The orbits come from CPython's own tables
 (`tools/gen_case_tables.py` → `case_tables.mojo`). Backreferences compare
 by simple lowercase instead, as Python does, so `(?iu)(s)\1` matches `sS`
-but not `sſ`.
+but not `sſ`. Folding applies to the characters and ranges a pattern
+lists, not to the shorthand escapes, which stay the ASCII sets they are
+(next paragraph): `(?iu)[a-z]` matches `ſ`, `(?iu)\w` does not, and
+`(?iu)[\W]` does not match `s`.
 
 Three caveats worth knowing:
 

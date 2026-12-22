@@ -982,11 +982,35 @@ def _build_fragment(
             # rejects every orbit member of every listed character.
             ref ucs = nfa.charsets[node.charset_index]
             var cp_ranges = List[Int]()
-            for r in ucs.ranges:
-                cp_ranges.append(Int(r.lo))
-                cp_ranges.append(Int(r.hi))
-            if flags.ignorecase():
+            if flags.ignorecase() and len(ucs.plain) > 0:
+                # What a shorthand escape contributed is not folded:
+                # `\\w` is the ASCII word SET, as it is for `\\b`, so
+                # `(?iu)\\w` does not gain ſ and the Kelvin sign through
+                # `s` and `k` — and `[\\W]`, which holds those two, does
+                # not gain `s` and `k` through them (it matched "skis").
+                # Python folds the characters and ranges a class lists,
+                # never a category.
+                var plain_ranges = List[Int]()
+                var span = 0
+                for i in range(len(ucs.ranges)):
+                    while span < len(ucs.plain) and i >= ucs.plain[span + 1]:
+                        span += 2
+                    var r = ucs.ranges[i]
+                    if span < len(ucs.plain) and i >= ucs.plain[span]:
+                        plain_ranges.append(Int(r.lo))
+                        plain_ranges.append(Int(r.hi))
+                    else:
+                        cp_ranges.append(Int(r.lo))
+                        cp_ranges.append(Int(r.hi))
                 cp_ranges = case_fold_ranges(cp_ranges)
+                cp_ranges.extend(plain_ranges^)
+                cp_ranges = normalize_ranges(cp_ranges)
+            else:
+                for r in ucs.ranges:
+                    cp_ranges.append(Int(r.lo))
+                    cp_ranges.append(Int(r.hi))
+                if flags.ignorecase():
+                    cp_ranges = case_fold_ranges(cp_ranges)
             if ucs.negated:
                 cp_ranges = negate_ranges(cp_ranges)
             return _utf8_class_fragment(nfa, cp_ranges)

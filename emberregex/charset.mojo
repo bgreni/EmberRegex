@@ -37,6 +37,11 @@ struct CharSet(Copyable):
 
     var ranges: List[CharRange]
     var negated: Bool
+    var plain: List[Int]
+    """Index spans `[from, to)` of `ranges`, flattened, that came from a
+    shorthand escape (`\\w`, `\\W`, `\\d`, ...). A shorthand is a fixed
+    ASCII set, not a list of characters, so IGNORECASE does not fold it
+    (see the `(?iu)` class arm of `_build_fragment`)."""
     # 256-bit bitmap for ASCII fast path: bit i is set if char i is in the set.
     # Stored as 32 bytes.
     var bitmap: SIMD[DType.uint8, BITMAP_WIDTH]
@@ -45,6 +50,7 @@ struct CharSet(Copyable):
     def __init__(out self):
         self.ranges = List[CharRange]()
         self.negated = False
+        self.plain = List[Int]()
         self.bitmap = SIMD[DType.uint8, BITMAP_WIDTH](0)
         self.bitmap_valid = False
 
@@ -86,6 +92,11 @@ struct CharSet(Copyable):
         """Add a range [lo, hi] to the set. Maintains sorted order."""
         self.ranges.append(CharRange(lo, hi))
         self.bitmap_valid = False
+
+    def mark_plain(mut self, start: Int):
+        """Record `ranges[start:]` as a shorthand's members (`plain`)."""
+        self.plain.append(start)
+        self.plain.append(len(self.ranges))
 
     def negate(mut self):
         """Toggle negation of this charset."""
