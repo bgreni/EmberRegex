@@ -75,8 +75,10 @@ comptime MDFA_STATE_CAP = 512
 # Bound on the determinization work, in member-class visits (the inner
 # loop of both set determinizers; ~50 us each in the comptime
 # interpreter), for the unions `_needs_more_sets` cannot rule out up
-# front. Far above every table that fits the state cap — a 128-pattern
-# union takes 268k — because a set that loses its table loses throughput.
+# front. Far above every table that fits the state cap, because a set that
+# loses its table loses throughput. Per 16 patterns: the restart keeps the
+# first states of every pattern in every set, so the work of a union grows
+# with the number of patterns without being a blowup.
 comptime SET_DFA_WORK_BUDGET = 1 << 19
 
 

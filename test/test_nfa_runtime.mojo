@@ -507,14 +507,29 @@ def test_atomic_groups_that_decide_nothing_are_dropped() raises:
         "a++(?=b)",
         "(a)b*+\\1",
         "(?>(?u:.)|.)x",  # one or two bytes: not a fixed width
+        # Both arms are live at the end of input, and capture differently.
+        "(?>(?:$|b)|(?:$()|c))\\1",
     ]
     for p in kept:
         var nfa = _nfa(p)
         assert_false(nfa.can_use_dfa, p)
         assert_true(sbt_fallback(nfa) != SbtFallback.pike, p)
+    # Kept for the same reason, and a condition cannot ask about it.
+    with assert_raises(contains="captured inside a lookaround"):
+        _ = _nfa("(?>(?:$|b)|(?:$()|c))(?(1)|x)")
     # An anchor at the head of the body does not lead the pattern: a
     # search that jumped past it would start inside the body.
     assert_true(_nfa("(?>^a|^ab)c").start_anchor == AnchorKind.none)
+
+
+def test_self_references_do_not_multiply() raises:
+    # "Can this body be empty" and "how wide is it" follow a reference into
+    # its group. In a group that names itself that visited the body once per
+    # path of references: 12^8 times here, a build that never ended.
+    var refs = String("\\1") * 12
+    _ = _nfa("(?:(a|" + refs + "))+")
+    with assert_raises(contains="Lookbehind requires"):
+        _ = _nfa("(a|" + refs + ")(?<=\\1)b")
 
 
 def test_atomic_group_states() raises:

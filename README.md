@@ -549,11 +549,12 @@ participate. For groups by name see Named Groups above.
 
 `\R` is the plain alternation `(?:\r\n|[\n\x0b\f\r])` with `\r\n` tried
 first. PCRE makes it an atomic group — once it has taken `\r\n` it never
-gives the `\n` back — and this library has no atomic groups yet, so the
-two differ when what follows `\R` can only match that `\n`: `\R\n`
-matches `"\r\n"` here and does not in PCRE, and `\R{2}` or `\R\R` match a
-single `"\r\n"` as two breaks — for a blank line write
-`(?:\r\n|\n){2}` with the endings you expect. Without `(?u)` the byte 0x85
+gives the `\n` back — and here it is not one, because that would take the
+pattern off the DFA engines. The two differ when what follows `\R` can
+only match that `\n`: `\R\n` matches `"\r\n"` here and does not in PCRE,
+and `\R{2}` or `\R\R` match a single `"\r\n"` as two breaks. Write
+`(?>\R)` where you need PCRE's meaning, as in `(?>\R){2}` for a blank
+line. Without `(?u)` the byte 0x85
 is not a line break (in PCRE's 8-bit mode it is): the input is normally
 UTF-8, where 0x85 is the second byte of other characters.
 
@@ -889,7 +890,8 @@ Every scan verb, `is_match` and `matched_ids` included, takes Python's `pos` and
 not matched but `^`, `\b` and lookbehind still see them, so `^` does not match
 at `pos`; `endpos` is the end of the input as far as `$` and lookahead are
 concerned. A set with `^` or `\b` pays for that context: a reverse walk per
-reported end, or a scan on the Pike VM where the set has no reverse automaton.
+reported end, or a scan on the Pike VM where the set has no reverse automaton
+or the walks add up to more than such a scan.
 
 ### Streaming
 

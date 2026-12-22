@@ -1227,6 +1227,10 @@ comptime LF_SBT_ATTEMPT_BUDGET = 2048
 # on: `(\\w+)=(.*);` on `a=a=a=...` walks to the end of the line each time,
 # and steps alone allowed it 400 of those walks.
 comptime LF_FAIL_ALLOWANCE = 256
+# The same for a call that wants no slots (spans, split, literal replace).
+# Its alternative is two table walks and nothing else, so it concedes
+# sooner, and for the rest of the walk: on prose where most candidates
+# fail, paying 256 on every call made it twice as slow as the scan.
 comptime LF_FAIL_ALLOWANCE_SPAN = 64
 comptime LF_FAIL_CHARGE = 16
 comptime LF_FAIL_CHARGE_RESCAN = 48
@@ -1236,6 +1240,8 @@ comptime LF_FAIL_DENSE = 8
 # failed ones of one call may walk, each counted with
 # LF_CLASSIC_WASTE_BASE more for the hop to the next candidate.
 comptime LF_CLASSIC_WINDOW = 32
+# Inputs with fewer bytes than this left go to the scan: there is no run of
+# tokens to win on, and entering the attempts costs 5-10 ns.
 comptime LF_CLASSIC_MIN_REST = 16
 comptime LF_CLASSIC_WASTE = 64
 comptime LF_CLASSIC_WASTE_BASE = 16
@@ -3718,8 +3724,8 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         Python's `fullmatch`). The window works as in `search`.
 
         Leftmost-first, like the search verbs: `a|ab` on "ab" is (0, 1).
-        Nothing past the match is looked at, so a miss costs a few bytes
-        where `search` would go on to the end of the input."""
+        A miss is decided where no match can go on, usually within a few
+        bytes, where `search` would go on to the end of the input."""
         return self._match_prefix_in[False](input.as_bytes(), pos, Int.max)
 
     def match_prefix[

@@ -16,7 +16,7 @@ pin both the (large) region where they agree and the exact divergence.
 from emberregex import SetSpan, RegexSet
 from emberregex.set_nfa import build_union_nfa
 from emberregex.set_engine import _SpanCand, _StartMap, _first_start
-from emberregex.set_pike import PikeReverse, set_pike_som_scan
+from emberregex.set_pike import PikeReverse, set_pike_scan, set_pike_som_scan
 from std.testing import assert_equal, assert_false, assert_true, TestSuite
 
 
@@ -326,6 +326,20 @@ def test_window_sees_what_is_before_it() raises:
     comptime e_rdfa = RegexSet[E, True]._use_rdfa
     assert_true(e_rdfa)
     _assert_windows_agree[E, True](["abba"], "empty before the window")
+    # Many ends that reach far back: the walks would be quadratic, so past
+    # WINDOW_WALK_BUDGET the Pike VM answers, the same.
+    var dense = String("a") + "b" * 300
+    var e = RegexSet[E, True]()
+    var want = set_pike_scan(e._nfa, dense.as_bytes(), 150)
+    assert_equal(len(want), 152)
+    var got = e.scan(dense, 150)
+    assert_equal(len(got), len(want))
+    for i in range(len(want)):
+        assert_equal(got[i].end, want[i].end)
+    var a = RegexSet[A]()
+    assert_equal(len(a.scan(dense, 1)), 0)
+    assert_false(a.is_match(dense, 1))
+    assert_true(a.is_match(dense))
     # The spans resume from the first one in the window.
     var db = RegexSet[["ab|b[^z]*z"]]()
     assert_spans(

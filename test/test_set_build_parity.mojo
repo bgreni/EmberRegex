@@ -132,6 +132,17 @@ def test_parity_mdfa_mixed() raises:
     )
 
 
+def test_many_patterns_are_not_a_blowup() raises:
+    # Every state set of an unanchored union holds the first states of all
+    # its patterns, so the work grows with their number: a flat budget took
+    # the tables from sets like this one.
+    var many = List[String]()
+    for i in range(120):
+        many.append(String("[a-z]{1,3}k", i, "[0-9a-f]"))
+    var nfa = build_union_subset_nfa(many, List[Int](fill=0, length=120), True)
+    assert_true(build_multi_dfa(nfa, True).valid)
+
+
 def test_parity_capped_blowup() raises:
     check(["a[ab]{10}", "timeout", "\\d+ms"])
 

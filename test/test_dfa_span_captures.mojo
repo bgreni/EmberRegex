@@ -421,6 +421,12 @@ def test_reverse_inner_start_is_the_attempt_candidate() raises:
             ".com a@b.comx @.com c@d.com e@f.comy zz@y.com"
         )
     )
+    # Starts the literal gives that keep failing use up the allowance too.
+    assert_false(
+        _spans_by_attempt["(\\w+)@(\\w+)\\.com\\b"](
+            String("a@b.comx ") * 40 + "zz@y.com"
+        )
+    )
     _assert_pike_agreement["(\\w+)@(\\w+)\\.com\\b"](
         ".com a@b.comx @.com c@d.com e@f.comy zz@y.com.com", "inner start"
     )

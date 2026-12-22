@@ -1869,7 +1869,13 @@ def _ast_width(
             # As wide as its group (Python accepts ([ab])...(?<=\1)z),
             # except under (?iu): a code point's case variants differ in
             # length, so the text need not be as long as the capture.
-            if depth >= 8 or (flags.unicode() and flags.ignorecase()):
+            # A group that refers to itself has no bound; saying so here
+            # avoids one visit of its body per path of references.
+            if (
+                depth >= 8
+                or node.group_index in ast.open_refs
+                or (flags.unicode() and flags.ignorecase())
+            ):
                 return AstWidth(0, -1)
             if ast.root < 0:
                 return AstWidth(0, -1)

@@ -48,6 +48,9 @@ Thompson's construction. Builds `NFAFragment` values (start state + list of dang
 - `SPLIT` — alternation and quantifiers (carries `greedy: Bool`)
 - `SAVE` — entry/exit of each capture group (two per group)
 - `ANCHOR`, `LOOKAHEAD`, `LOOKBEHIND`, `BACKREF` — advanced features
+- `ATOMIC` / `CUT` — the brackets around an atomic group's body (`(?>...)`, `x*+`) on the main graph. `_lower_atomics` removes both when the next byte alone decides every SPLIT of the body, so most possessive quantifiers build the plain pattern's NFA and keep its DFA lanes
+
+Conditionals `(?(1)yes|no)` have no state kind: `_lower_conditionals` multiplies the NFA by "group N was captured" and no engine sees them. A new state kind must be handled by every exhaustive `match`; one that reads captures or cannot run on the Pike VM also belongs in `sbt_fallback` and `_nfa_has_backref`.
 
 The NFA records capability flags used for engine selection:
 
@@ -65,7 +68,7 @@ Engine selection happens at compile time via `comptime if` branches:
 | `use_sheng` (a DFA small enough for a shuffle tier, on a target with a native byte shuffle) | Sheng (`sheng.mojo`): the same walkers with each transition as one `tbl` shuffle. `sheng_cap_for` picks the NARROWEST tier that holds the DFA plus a dead lane when some transition dies (`_sheng_lanes`) — 16/32/64 lanes on NEON, 16 only on x86 (`pshufb` has no multi-register form) — because a wider tier is not free |
 | `Regex._use_onepass` (captures, one-pass NFA — at most one thread consumes each byte — with an alternation inside a general loop, `onepass_shape`) | One-pass DFA (`onepass.mojo`): `match()` is one forward table walk writing the slots; the capture lane below uses it for the span confirm instead of the backtracker/Pike. Other shapes stay on the backtracker (faster on short/simple inputs) |
 | `Regex._use_dfa_span` (captures, same shape, no backrefs/lookaround) | search-family verbs: leftmost-first DFA + reverse DFA for the span, then the one-pass DFA (or, when not one-pass, the backtracker anchored at the start and pinned to the end) in `_span_fill_slots` for the slots; Pike VM on that span if the backtracker gives up. `match()` stays on the backtracker when not one-pass |
-| otherwise | Specialized backtracker (`backtrack.mojo`), with Pike VM fallback. Backreference patterns run unbudgeted (the Pike VM has no BACKREF arm) and, when the stack guard trips, continue on the heap-stack backtracker (`heapbt_match`, `executor.mojo`) |
+| otherwise | Specialized backtracker (`backtrack.mojo`), with Pike VM fallback. Backreference patterns run unbudgeted (the Pike VM has no BACKREF arm) and, when the stack guard trips, continue on the heap-stack backtracker (`heapbt_match`, `executor.mojo`). Atomic groups and possessive quantifiers that `_lower_atomics` could not drop are the third case: budgeted, then the heap walk with a failure memo. `sbt_fallback(nfa)` (`SbtFallback`: `pike`, `heap`, `heap_memo`) is the one place that decides |
 
 `extract_literal_prefix` (`optimize.mojo`) walks the NFA at compile time to find any guaranteed literal byte sequence at the start. If found, `search` / `findall` / `replace` use `simd_find_prefix` (`simd_scan.mojo`) to skip non-candidate positions before invoking the engine.
 
@@ -109,6 +112,15 @@ A long fixed run is a loop of its own kind (the run branch of `_sbt_walk`, `SbtI
 - **Engines give up with a typed error**: `raise EngineGaveUp.sbt_budget` under a `raises EngineGaveUp` signature (fallback.mojo), never a string `Error`. A `try` that mixes it with `Error`-raising calls unifies to `Error`; use `except EngineGaveUp as e:` first when the case matters.
 - **Use `elif`/`else` with `comptime if` for exclusive branches** — when a `comptime if` is followed by another `comptime if` testing a mutually exclusive condition (e.g. `comptime if X:` … `comptime if not X:`), use `elif` or `else` instead. The successive branches are still evaluated at compile time. Only use separate `comptime if` blocks when the conditions are truly independent.
 
+
+## Search verbs
+
+Every list verb, `replace` and `split` is one loop, `Regex._each_match`, with a
+small sink per verb; a new verb is a new sink, not a new loop. The loop owns the
+`_LFWalk` (its `speculate` latch must survive from match to match, in
+`Regex.iter()` too), the empty-match rule and the hand-over when an engine gives
+up. Verbs take a `String` or a `Span[Byte]`, and `pos` / `endpos` where the bytes
+before `pos` stay visible to `^`, `\b` and lookbehind.
 
 ## Tests must earn their keep
 
@@ -392,15 +404,17 @@ loops at 35-70 us per element op, spread over every lane. Rules:
   runtime-built NFA passes `fast=False` (`split_cycle_flags[fast=False]`,
   `_dfa_end_is_leftmost_first[fast=False]`, `sbt_depth_plan[fast=False]`)
   and gets the List reference version.
-- **The classic determinization attempt is work-budgeted; the others
-  are only state-capped.** `EDFA_WORK_BUDGET` (static_dfa.mojo) bounds
+- **The classic and the set determinizations are work-budgeted; the
+  others are only state-capped.** `EDFA_WORK_BUDGET` (static_dfa.mojo) bounds
   the classic attempt in member-class visits; a counted ladder that blows
   the state cap (`a{1,2000}b`) used to spend ~70 s reaching it. Valid
   tables need < 500 visits; the budget is 32768. The leftmost-first and
   reverse tables sit behind `_edfa.valid`, so a classic bail never reaches
-  them, but `build_onepass` and the set determinizers (`build_multi_dfa`,
-  `build_rose`, the set reverse table) run to their state caps with no
-  visit budget — a counted-ladder shape inside a `RegexSet` still pays.
+  them, but `build_onepass` and `build_rose` run to their state caps with
+  no visit budget. `build_multi_dfa` and the set reverse table first ask
+  `_needs_more_sets` whether the state cap is certain to blow (it is for a
+  counted ladder), then run under `SET_DFA_WORK_BUDGET` per 16 patterns; a
+  flat budget took valid tables from sets of 80 wide patterns.
 - **The per-file floor is bigger than the per-pattern cost.** With the
   package, a test binary pays ~4.7 s before its first test (import 1.2 s,
   TestSuite, first-use elaboration) and ~2.3 s more for the first

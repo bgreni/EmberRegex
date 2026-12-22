@@ -1442,7 +1442,9 @@ struct Parser[origin: Origin](Movable):
         # ordinary alternation (?:\r\n|[\n-\r]) with \r\n first. PCRE's
         # is ATOMIC — once it has taken \r\n it never gives the \n back —
         # and this one is not, so `\R\n` matches "\r\n" here and not
-        # there. Byte mode leaves 0x85 out (PCRE's 8-bit mode has it):
+        # there: an atomic group would take these patterns off the DFA
+        # lanes (`\w+\R` over text without a line break went from linear
+        # to quadratic). Byte mode leaves 0x85 out (PCRE's 8-bit mode has it):
         # the input is usually UTF-8, where 0x85 is a continuation byte.
         if ch == CHAR_R_UPPER:
             var cr = self.ast.add_node(ASTNode.literal(UInt32(CHAR_CR)))
