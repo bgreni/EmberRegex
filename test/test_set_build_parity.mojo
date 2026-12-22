@@ -147,6 +147,10 @@ def test_parity_anchor_chains() raises:
     check(["^^a", "(?m)^^a", "(?:^|^)a"])
     check(["ab|ab", "a^"])
     check(["(?m)^ab", "[^a]+"])
+    # A mid-pattern `(?m)^` reached through a SPLIT or another anchor:
+    # the reverse step on '\n' continues from everything that reaches
+    # the anchor without consuming, in both builders.
+    check(["a\\n+(?m:^)b", "(?m)\\n^^b", "[a\\n](?:(?m:^)|b)c"])
 
 
 def test_parity_over_capacity_fallbacks() raises:

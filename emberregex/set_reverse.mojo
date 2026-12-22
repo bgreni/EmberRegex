@@ -296,6 +296,112 @@ def _bol_start_ids(
     return _sorted_dedup(ids^)
 
 
+def _bol_ml_back(nfa: NFA, preds: List[List[Int]], anchor: Int) -> List[Int]:
+    """Comptime: `anchor` (a BOL_MULTILINE state) plus every state that
+    reaches it without consuming, once the walk knows the byte before it
+    is a '\\n': back through SPLIT/SAVE and further BOL_MULTILINE anchors
+    (a BOL cannot hold there — the position is not 0).
+
+    These are the states whose consuming predecessors the leftward step
+    on '\\n' continues from. Taking only the anchor's own predecessors lost
+    every path that reaches it through a SPLIT: `a\\n+(?m:^)b` on
+    "a\\n\\nb" had no start at all, the loop's SPLIT sitting between the
+    last `\\n` and the anchor.
+
+    EOL kinds are not walked through: whether one holds here depends on
+    the byte AFTER the position, which the state set no longer knows.
+    `_eol_behind_bol` keeps such NFAs off the reverse DFA."""
+    var n = len(nfa.states)
+    var out = List[Int]()
+    var visited = List[Bool](fill=False, length=n)
+    var stack = List[Int]()
+    stack.append(anchor)
+    while len(stack) > 0:
+        var s = stack.pop()
+        if s < 0 or s >= n or visited[s]:
+            continue
+        visited[s] = True
+        out.append(s)
+        for p in preds[s]:
+            match nfa.states[p].kind:
+                case .split | .save:
+                    stack.append(p)
+                case .anchor:
+                    if nfa.states[p].anchor_type == AnchorKind.bol_multiline:
+                        stack.append(p)
+                case _:
+                    pass
+    return out^
+
+
+def _bol_states(nfa: NFA) -> List[Int]:
+    """Comptime: the BOL-kind anchor states, for the List-based builder
+    (the bitset builder already has them as a bitset)."""
+    var out = List[Int]()
+    var sp = nfa.states.unsafe_ptr()
+    for s in range(len(nfa.states)):
+        if (
+            sp[unsafe_offset=s].kind == NFAStateKind.anchor
+            and sp[unsafe_offset=s].anchor_type.is_bol_kind()
+        ):
+            out.append(s)
+    return out^
+
+
+def _eol_behind_bol(
+    nfa: NFA, preds: List[List[Int]], var stack: List[Int]
+) -> Bool:
+    """Comptime: does some EOL-kind anchor reach a BOL-kind anchor without
+    consuming (`$^`, `(?m)$\\n*^`)? `stack` holds the BOL-kind anchor
+    states. The reverse walk resolves a BOL anchor one step after the
+    closure that met it, and by then the context an EOL anchor behind it
+    needs — is this the end, is the next byte a '\\n' — is gone. Such
+    unions take the SOM-carrying Pike instead."""
+    var n = len(nfa.states)
+    if len(stack) == 0:
+        return False
+    var visited = List[Bool](fill=False, length=n)
+    while len(stack) > 0:
+        var s = stack.pop()
+        if s < 0 or s >= n or visited[s]:
+            continue
+        visited[s] = True
+        for p in preds[s]:
+            match nfa.states[p].kind:
+                case .split | .save:
+                    stack.append(p)
+                case .anchor:
+                    if nfa.states[p].anchor_type.is_eol_kind():
+                        return True
+                    if nfa.states[p].anchor_type.is_bol_kind():
+                        stack.append(p)
+                case _:
+                    pass
+    return False
+
+
+def _rev_take(
+    nfa: NFA, preds: List[List[Int]], t: Int, byte: Int, mut out: List[Int]
+):
+    """Comptime: append the predecessors of `t` that consume `byte`."""
+    for p in preds[t]:
+        var pk = nfa.states[p].kind
+        var ok: Bool
+        match pk:
+            case .char:
+                ok = UInt32(byte) == nfa.states[p].char_value
+            case .any:
+                ok = byte != Int(CHAR_NEWLINE)
+            case .charset:
+                ok = nfa.charsets[nfa.states[p].charset_index].contains(
+                    UInt32(byte)
+                )
+            case _:
+                ok = False
+        if ok:
+            out.append(p)
+
+
 def _rev_step(
     nfa: NFA, preds: List[List[Int]], states: List[Int], byte: Int
 ) -> List[Int]:
@@ -315,31 +421,20 @@ def _rev_step(
         # one before the anchor's position), BOL never mid-input. Its
         # predecessors must not feed the step otherwise, or `(?:x^y|y)`
         # on "xy" walks to start 0 through an anchor that never held.
+        # Where it does resolve, everything that reaches it without
+        # consuming is live here too (`_bol_ml_back`).
         if nfa.states[t].kind == NFAStateKind.anchor:
             match nfa.states[t].anchor_type:
                 case .bol:
                     continue
                 case .bol_multiline:
-                    if byte != Int(CHAR_NEWLINE):
-                        continue
+                    if byte == Int(CHAR_NEWLINE):
+                        for u in _bol_ml_back(nfa, preds, t):
+                            _rev_take(nfa, preds, u, byte, out)
+                    continue
                 case _:
                     pass
-        for p in preds[t]:
-            var pk = nfa.states[p].kind
-            var ok: Bool
-            match pk:
-                case .char:
-                    ok = UInt32(byte) == nfa.states[p].char_value
-                case .any:
-                    ok = byte != Int(CHAR_NEWLINE)
-                case .charset:
-                    ok = nfa.charsets[nfa.states[p].charset_index].contains(
-                        UInt32(byte)
-                    )
-                case _:
-                    ok = False
-            if ok:
-                out.append(p)
+        _rev_take(nfa, preds, t, byte, out)
     return out^
 
 
@@ -619,6 +714,16 @@ def build_reverse_dfa(nfa: NFA, enabled: Bool) -> ReverseDFA:
             case _:
                 pass
 
+    # An EOL anchor behind one of them: not for this lane. Only a union
+    # that has both kinds pays for the walk that finds out.
+    if _bs_any(bol_bits) and _bs_any(eol_bits):
+        if _eol_behind_bol(nfa, preds, _bs_members(bol_bits, nw)):
+            return result^
+
+    var ml_slot = List[Int](fill=-1, length=n)
+    var ml_slot_p = ml_slot.unsafe_ptr()
+    var ml_back = List[_StateBits]()
+
     var rows = List[SIMD[DType.int32, 256]]()
     var bounds = _class_bounds(flat.reps)
     var bounds_p = bounds.unsafe_ptr()
@@ -644,7 +749,18 @@ def build_reverse_dfa(nfa: NFA, enabled: Bool) -> ReverseDFA:
                 while w != 0:
                     var t = 64 * l + Int(count_trailing_zeros(w))
                     w &= w - 1
-                    pu_nl = pu_nl | pbits_p[unsafe_offset=t]
+                    # Predecessors of everything that reaches the
+                    # anchor without consuming (`_bol_ml_back`), not of
+                    # the anchor alone. Once per anchor.
+                    var slot = ml_slot_p[unsafe_offset=t]
+                    if slot < 0:
+                        var back = _StateBits(0)
+                        for u in _bol_ml_back(nfa, preds, t):
+                            back = back | pbits_p[unsafe_offset=u]
+                        slot = len(ml_back)
+                        ml_back.append(back)
+                        ml_slot_p[unsafe_offset=t] = slot
+                    pu_nl = pu_nl | ml_back.unsafe_ptr()[unsafe_offset=slot]
 
         # The row is written in place, a class's span at a time (see
         # static_dfa `_cells_fill`).
@@ -741,6 +857,8 @@ def _build_reverse_dfa_list(nfa: NFA) -> ReverseDFA:
     var result = ReverseDFA()
 
     var preds = _reverse_edges(nfa)
+    if _eol_behind_bol(nfa, preds, _bol_states(nfa)):
+        return result^
     var class_of = List[Int](fill=-1, length=256)
     var reps = _byte_classes(nfa, class_of)
 

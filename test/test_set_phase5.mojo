@@ -14,8 +14,9 @@ pin both the (large) region where they agree and the exact divergence.
 """
 
 from emberregex import SetSpan, RegexSet
+from emberregex.set_engine import _SpanCand, _first_start
 from emberregex.set_nfa import build_union_nfa
-from emberregex.set_pike import set_pike_som_scan
+from emberregex.set_pike import PikeReverse, set_pike_som_scan
 from std.testing import assert_equal, assert_false, assert_true, TestSuite
 
 
@@ -193,6 +194,78 @@ def test_som_both_anchors() raises:
     var db = RegexSet[["^a+$"]]()
     assert_spans(db.scan_som("aaa"), [SetSpan(0, 0, 3)], "^a+$ whole")
     assert_spans(db.scan_som("aaab"), List[SetSpan](), "^a+$ no match")
+
+
+# --- Every start, not only the leftmost -------------------------------------
+
+
+def _assert_starts_agree[
+    patterns: List[String], allow_empty: Bool
+](inputs: List[String], label: String) raises:
+    """For every (id, end, floor): the first start `>= floor` the reverse
+    lane records (`_starts_into` — the reverse DFA, or the union NFA
+    walked leftwards on sets without one) against a forward run of the
+    SOM-carrying Pike windowed to `[floor, end]`.
+
+    `scan_som` only ever shows the LEFTMOST start of an end, which hides a
+    reverse table that reports too many starts or loses all but one."""
+    var db = RegexSet[patterns, allow_empty]()
+    comptime np = RegexSet[patterns, allow_empty].num_patterns
+    var rev = PikeReverse()
+    for inp in inputs:
+        var data = inp.as_bytes()
+        var n = len(data)
+        for floor in range(n + 1):
+            var want = List[Int](fill=-1, length=(n + 1) * np)
+            for sp in set_pike_som_scan(db._nfa, data, floor, n):
+                want[sp.end * np + sp.id] = sp.start
+            for id in range(np):
+                for end in range(floor, n + 1):
+                    var bits = List[UInt64](
+                        fill=0, length=((end - floor) >> 6) + 1
+                    )
+                    db._starts_into(data, id, end, floor, bits, 0, rev)
+                    assert_equal(
+                        _first_start(bits, _SpanCand(-1, end, 0, floor), floor),
+                        want[end * np + id],
+                        String(
+                            label, " id=", id, " end=", end, " floor=", floor
+                        ),
+                    )
+
+
+def test_starts_from_every_floor() raises:
+    # A BOL_MULTILINE anchor in the MIDDLE of a pattern, reached through
+    # the loop's SPLIT rather than straight from a consuming state. The
+    # reverse step on '\n' continued from the anchor's own predecessors
+    # only, so the match had no start at all: scan_som said (0, -1, 4)
+    # and scan_spans dropped it.
+    comptime A = RegexSet[["a\\n+(?m:^)b"]]
+    comptime a_rdfa = A._use_rdfa
+    assert_true(a_rdfa)
+    var a = RegexSet[["a\\n+(?m:^)b"]]()
+    assert_spans(a.scan_som("a\n\nb"), [SetSpan(0, 0, 4)], "through the loop")
+    _assert_starts_agree[["a\\n+(?m:^)b"], False](
+        ["a\n\nb", "a\nb\n\n\nba\na\nb"], "split behind ^"
+    )
+    # An EOL anchor right behind a BOL one needs the byte AFTER the
+    # position when the walk is already one step past it, so such a union
+    # stays off the reverse DFA (this one, a Rose-lane set, had no start
+    # for "foox\n" either).
+    comptime E = RegexSet[["(?m)foox\\n$^", "barbaz"]]
+    comptime e_rdfa = E._use_rdfa
+    assert_false(e_rdfa)
+    _assert_starts_agree[["(?m)foox\\n$^", "barbaz"], False](
+        ["foox\n\ny barbaz", "foox\ny foox\n"], "$ behind ^"
+    )
+    # Entry anchors (the bol0 / bolnl slices), and the lane without a
+    # reverse DFA, where the union NFA is walked leftwards.
+    _assert_starts_agree[["^ab+", "(?m)^cd"], False](
+        ["abb\ncd\nabcd", "cd\n\ncdab"], "entry ^"
+    )
+    _assert_starts_agree[["\\bab|b+"], False](
+        ["abb b ab", "b abbb"], "pike lane"
+    )
 
 
 # --- Fallback lane ----------------------------------------------------------
