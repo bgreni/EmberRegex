@@ -32,6 +32,7 @@ from .set_pike import (
     sort_reports,
 )
 from .simd_kernels import NIBBLE_TABLE_SIZE, nibble_lookup
+from .static_bytes import pack_int_lists, table_bytes, unpack_int_lists
 from .simd_scan import (
     any_nonzero_lane,
     clear_first_lane,
@@ -81,6 +82,74 @@ struct LiteralSet(Copyable, Movable):
         self.min_len = 0
         self.buckets = List[List[Int]]()
         self.walk_pops = 0
+
+
+def litset_pack(ls: LiteralSet) -> String:
+    """Comptime: every field of `ls` as little-endian `Int64` cells, the
+    form `static_bytes` turns into a literal (see `litset_unpack`)."""
+    var c = List[Int]()
+    c.append(Int(ls.valid))
+    c.append(ls.min_len)
+    c.append(ls.walk_pops)
+    c.append(len(ls.ids))
+    for i in range(len(ls.ids)):
+        c.append(ls.ids[i])
+    pack_int_lists(c, ls.lits)
+    pack_int_lists(c, ls.buckets)
+    c.append(len(ls.caseless))
+    for i in range(len(ls.caseless)):
+        c.append(len(ls.caseless[i]))
+        for j in range(len(ls.caseless[i])):
+            c.append(Int(ls.caseless[i][j]))
+    return table_bytes[DType.int64](c, len(c))
+
+
+def litset_unpack(cells: StringLiteral) -> LiteralSet:
+    """Comptime: a field-for-field copy of the `LiteralSet` that
+    `litset_pack` flattened, for the scan to read.
+
+    `_litset_verify_at` unrolls per bucket, per literal and (in `_lit_at`)
+    per byte, each step a decl-level read, and such a read costs as much
+    as the heap of the evaluation that PRODUCED the value
+    (nfa_light.mojo): `extract_literal_set` takes the union NFA, so every
+    `lit[j]` paid for that NFA again — 20-55 ms each, 26 s of the 67 s the
+    comptime interpreter spent on test_set_bench_coverage. The copy is
+    rebuilt from a literal, in an evaluation with nothing else in its
+    heap. Use at decl level:
+
+        comptime ls = litset_unpack(static_bytes[litset_pack(ls_full)]())
+    """
+    return litset_unpack_from(cells.ptr().unsafe_bitcast[Int64]())
+
+
+def litset_unpack_from[
+    origin: Origin, //
+](p: Pointer[Int64, origin]) -> LiteralSet:
+    """The `LiteralSet` `litset_pack` flattened, rebuilt from its cells."""
+    var ls = LiteralSet()
+    ls.valid = p[unsafe_offset=0] != 0
+    ls.min_len = Int(p[unsafe_offset=1])
+    ls.walk_pops = Int(p[unsafe_offset=2])
+    var n_ids = Int(p[unsafe_offset=3])
+    var at = 4
+    ls.ids.reserve(n_ids)
+    for k in range(n_ids):
+        ls.ids.append(Int(p[unsafe_offset=at + k]))
+    at += n_ids
+    ls.lits = unpack_int_lists(p, at)
+    ls.buckets = unpack_int_lists(p, at)
+    var n_cl = Int(p[unsafe_offset=at])
+    at += 1
+    ls.caseless.reserve(n_cl)
+    for _ in range(n_cl):
+        var m = Int(p[unsafe_offset=at])
+        at += 1
+        var cl = List[Bool](capacity=m)
+        for j in range(m):
+            cl.append(p[unsafe_offset=at + j] != 0)
+        at += m
+        ls.caseless.append(cl^)
+    return ls^
 
 
 def extract_literal_set(nfa: NFA, num_patterns: Int) -> LiteralSet:

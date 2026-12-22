@@ -46,6 +46,8 @@ from .optimize import (
     extract_required_literals,
     extract_match_sandwich,
     is_pure_literal,
+    literal_alt_pack,
+    literal_alt_unpack,
     prefix_nfa,
     rev_inner_safe,
     select_probe_offsets,
@@ -1430,6 +1432,16 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     comptime _first_byte_bitmap = extract_first_byte_bitmap(Self.nfa)
     comptime _sandwich = extract_match_sandwich(Self.nfa)
     comptime _lit_alt = extract_literal_alternation(Self.nfa)
+    # What the Teddy walkers read: the two literal alternations again,
+    # rebuilt from a literal so their per-literal, per-byte decl-level
+    # reads do not each pay for the NFA behind the extraction (see
+    # `literal_alt_unpack`).
+    comptime _lit_alt_rt = literal_alt_unpack(
+        static_bytes[literal_alt_pack(Self._lit_alt)]()
+    )
+    comptime _alt_prefix_rt = literal_alt_unpack(
+        static_bytes[literal_alt_pack(Self._alt_prefix)]()
+    )
     # Evaluated once as a field: _dfa_candidate walks the NFA several
     # times, and comptime memoization covers field declarations, not
     # repeated internal calls.
@@ -1924,7 +1936,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     @always_inline
     def _dfa_full_match(mut self, input: String) raises EngineGaveUp -> Bool:
         comptime if Self._strategy.use_teddy:
-            return teddy_full_match[alt=Self._lit_alt](input.as_bytes())
+            return teddy_full_match[alt=Self._lit_alt_rt](input.as_bytes())
         elif Self._strategy.use_sheng:
             return sheng_full_match[
                 d=Self._edfa,
@@ -1950,7 +1962,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         mut self, input: Span[Byte, origin], start: Int
     ) raises EngineGaveUp -> Int:
         comptime if Self._strategy.use_teddy:
-            return teddy_match_at[alt=Self._lit_alt](input, start)
+            return teddy_match_at[alt=Self._lit_alt_rt](input, start)
         else:
             ref dfa_nfa = rebind[NFA](self._dfa_nfa)
             ref dfa = rebind[LazyDFA](self._dfa)
@@ -1963,7 +1975,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         mut self, input: Span[Byte, origin], start: Int
     ) raises EngineGaveUp -> Tuple[Int, Int]:
         comptime if Self._strategy.use_teddy:
-            return teddy_search_forward[alt=Self._lit_alt](input, start)
+            return teddy_search_forward[alt=Self._lit_alt_rt](input, start)
         else:
             ref dfa_nfa = rebind[NFA](self._dfa_nfa)
             ref dfa = rebind[LazyDFA](self._dfa)
@@ -4061,9 +4073,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         comptime if Self._strategy.fprefix_len > 0:
             return self._find_prefix_candidate(input, input_len, pos)
         else:
-            return teddy_search_forward[alt=Self._alt_prefix, want_end=False](
-                input, pos
-            )[0]
+            return teddy_search_forward[
+                alt=Self._alt_prefix_rt, want_end=False
+            ](input, pos)[0]
 
     @always_inline
     def _lit_find[
@@ -4151,8 +4163,11 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         `_compute_strategy`): True when a byte every match contains is
         missing from `input`. Always False, at comptime, without one."""
         comptime if Self._strategy.required_byte >= 0:
-            comptime lits = extract_required_literals(
+            comptime lits_full = extract_required_literals(
                 Self.nfa, Self._strategy.required_byte
+            )
+            comptime lits = literal_alt_unpack(
+                static_bytes[literal_alt_pack(lits_full)]()
             )
             comptime if (
                 lits.valid

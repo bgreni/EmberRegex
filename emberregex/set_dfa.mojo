@@ -41,10 +41,13 @@ from .simd_kernels import (
     AccelSet,
     _class_contains,
     accel_exits,
+    accel_pack,
+    accel_unpack,
     find_in_class,
     nibble_table_from,
 )
 from .simd_scan import first_lane_index, lane_bits
+from .static_bytes import static_bytes
 from .static_dfa import (
     EDFA_NFA_CAP,
     _FlatNFA,
@@ -678,9 +681,12 @@ def _mdfa_accel_skip[
     if pos + W > len(input):
         return pos
     comptime NW = (d.num_states + 63) >> 6
+    # `d.accel` again, from a literal: the unrolled reads below would each
+    # pay for the determinization behind `d` (see `accel_unpack`).
+    comptime acc = accel_unpack(static_bytes[accel_pack(d.accel)]())
     var in_accel = False
     comptime for w in range(NW):
-        comptime mw = d.accel.mask_word(w)
+        comptime mw = acc.mask_word(w)
         comptime if mw != 0:
             if (cur >> 6) == w:
                 in_accel = ((mw >> UInt64(cur & 63)) & 1) != 0
@@ -688,19 +694,19 @@ def _mdfa_accel_skip[
         return pos
 
     var p = pos
-    comptime for ai in range(len(d.accel.states)):
-        comptime a_state = d.accel.states[ai]
-        comptime a_e1 = UInt8(d.accel.exit1[ai])
+    comptime for ai in range(len(acc.states)):
+        comptime a_state = acc.states[ai]
+        comptime a_e1 = UInt8(acc.exit1[ai])
         comptime a_e2 = UInt8(
-            d.accel.exit2[ai] if d.accel.exit2[ai] >= 0 else d.accel.exit1[ai]
+            acc.exit2[ai] if acc.exit2[ai] >= 0 else acc.exit1[ai]
         )
         if cur == a_state:
             p = _find_exit2[e1=a_e1, e2=a_e2](input, p)
-    comptime for ai in range(len(d.accel.nib_states)):
-        comptime a_state = d.accel.nib_states[ai]
-        comptime a_kind = d.accel.nib_kind[ai]
-        comptime a_t0 = nibble_table_from(d.accel.nib_t0, ai)
-        comptime a_t1 = nibble_table_from(d.accel.nib_t1, ai)
+    comptime for ai in range(len(acc.nib_states)):
+        comptime a_state = acc.nib_states[ai]
+        comptime a_kind = acc.nib_kind[ai]
+        comptime a_t0 = nibble_table_from(acc.nib_t0, ai)
+        comptime a_t1 = nibble_table_from(acc.nib_t1, ai)
         if cur == a_state:
             # Scalar peek: only vectorize when the current byte actually
             # self-loops; instant exits go back to the table walk.

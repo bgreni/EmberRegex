@@ -31,6 +31,7 @@ from std.sys.intrinsics import llvm_intrinsic
 
 from .charset import BITMAP_WIDTH
 from .simd_scan import first_lane_index, lane_bits, last_lane_index
+from .static_bytes import pack_int_lists, table_bytes, unpack_int_lists
 
 # A nibble has 16 values — this is the lookup-table entry count for
 # shufti/truffle/Teddy masks, NOT a vector width. Scan loops process
@@ -315,6 +316,66 @@ struct AccelSet(Copyable, Movable):
     def any(self) -> Bool:
         """Comptime: does any state carry acceleration data?"""
         return len(self.states) > 0 or len(self.nib_states) > 0
+
+
+def accel_pack(a: AccelSet) -> String:
+    """Comptime: every field of `a` as little-endian `Int64` cells, the
+    form `static_bytes` turns into a literal (see `accel_unpack`)."""
+    var kinds = List[Int](capacity=len(a.nib_kind))
+    for k in a.nib_kind:
+        match k:
+            case .shufti:
+                kinds.append(0)
+            case .truffle:
+                kinds.append(1)
+    var c = List[Int]()
+    pack_int_lists(
+        c,
+        [
+            a.states.copy(),
+            a.exit1.copy(),
+            a.exit2.copy(),
+            a.nib_states.copy(),
+            kinds^,
+            a.nib_t0.copy(),
+            a.nib_t1.copy(),
+        ],
+    )
+    return table_bytes[DType.int64](c, len(c))
+
+
+def accel_unpack(cells: StringLiteral) -> AccelSet:
+    """Comptime: a field-for-field copy of the `AccelSet` that
+    `accel_pack` flattened, for a walker that unrolls over it.
+
+    Each `a.states[i]` / `nibble_table_from(a.nib_t0, i)` in the unrolled
+    skip is a decl-level read, and such a read costs as much as the heap
+    of the evaluation that PRODUCED the value (nfa_light.mojo) — for a
+    set's multi-DFA the whole determinization, 40-90 ms per read. The copy
+    is rebuilt from a literal, in an evaluation with nothing else in its
+    heap. Use at decl level:
+
+        comptime acc = accel_unpack(static_bytes[accel_pack(d.accel)]())
+    """
+    return accel_unpack_from(cells.ptr().unsafe_bitcast[Int64]())
+
+
+def accel_unpack_from[
+    origin: Origin, //
+](p: Pointer[Int64, origin]) -> AccelSet:
+    """The `AccelSet` `accel_pack` flattened, rebuilt from its cells."""
+    var at = 0
+    var f = unpack_int_lists(p, at)
+    var a = AccelSet()
+    a.states = f[0].copy()
+    a.exit1 = f[1].copy()
+    a.exit2 = f[2].copy()
+    a.nib_states = f[3].copy()
+    for k in f[4]:
+        a.nib_kind.append(AccelKind.shufti if k == 0 else AccelKind.truffle)
+    a.nib_t0 = f[5].copy()
+    a.nib_t1 = f[6].copy()
+    return a^
 
 
 # --- Scanners ---------------------------------------------------------------

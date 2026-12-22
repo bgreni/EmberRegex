@@ -91,3 +91,36 @@ def int_arr[
     for i in range(min(n, len(l))):
         a[i] = Scalar[dt](l[i])
     return a^
+
+
+def pack_int_lists(mut cells: List[Int], lists: List[List[Int]]):
+    """Comptime: append `lists` to `cells` — the list count, then each
+    list as its length and its entries. With `unpack_int_lists`, the
+    building block of the light copies (see nfa_light.mojo): a struct
+    flattened to cells, made a literal by `table_bytes[DType.int64]` +
+    `static_bytes`, and rebuilt from the literal in an evaluation with
+    nothing else in its heap."""
+    cells.append(len(lists))
+    for i in range(len(lists)):
+        cells.append(len(lists[i]))
+        for j in range(len(lists[i])):
+            cells.append(lists[i][j])
+
+
+def unpack_int_lists[
+    origin: Origin, //
+](p: Pointer[Int64, origin], mut at: Int) -> List[List[Int]]:
+    """Comptime: the lists `pack_int_lists` wrote at cell `at`; advances
+    `at` past them."""
+    var n = Int(p[unsafe_offset=at])
+    at += 1
+    var out = List[List[Int]](capacity=n)
+    for _ in range(n):
+        var m = Int(p[unsafe_offset=at])
+        at += 1
+        var l = List[Int](capacity=m)
+        for j in range(m):
+            l.append(Int(p[unsafe_offset=at + j]))
+        at += m
+        out.append(l^)
+    return out^

@@ -24,8 +24,21 @@ from emberregex.nfa import (
     split_cycle_flags,
 )
 from emberregex.nfa_light import nfa_pack, nfa_unpack_from
-from emberregex.optimize import extract_required_byte, extract_required_literals
+from emberregex.optimize import (
+    LiteralAlt,
+    extract_required_byte,
+    extract_required_literals,
+    literal_alt_pack,
+    literal_alt_unpack_from,
+)
 from emberregex.parser import parse
+from emberregex.set_literal import LiteralSet, litset_pack, litset_unpack_from
+from emberregex.simd_kernels import (
+    AccelKind,
+    AccelSet,
+    accel_pack,
+    accel_unpack_from,
+)
 from std.testing import (
     assert_equal,
     assert_false,
@@ -749,6 +762,107 @@ def test_light_copy_round_trips_every_field() raises:
     var cells = nfa_pack(nfa)
     var back = nfa_unpack_from(cells.unsafe_ptr().unsafe_bitcast[Int64]())
     _assert_same_nfa(nfa, back, "id lists")
+
+
+def _assert_same_lists(
+    a: List[List[Int]], b: List[List[Int]], what: String
+) raises:
+    assert_equal(len(a), len(b), what)
+    for i in range(len(a)):
+        assert_equal(len(a[i]), len(b[i]), what)
+        for j in range(len(a[i])):
+            assert_equal(a[i][j], b[i][j], what)
+
+
+def test_light_copies_of_the_literal_structs_round_trip() raises:
+    # The Teddy walkers, the literal-set scan and the multi-DFA skip read
+    # these copies instead of the originals (`literal_alt_unpack`,
+    # `litset_unpack`, `accel_unpack`), so a field the pack drops would
+    # change generated code silently. Hand-built, with ragged shapes no
+    # extractor produces, so every length is carried by its own cell.
+    var alt = LiteralAlt()
+    alt.valid = True
+    alt.min_len = 3
+    alt.lits = [[99, 97, 116], [100, 111, 103, 115], []]
+    alt.fold = [[0x20, 0, 0x20], [0, 0, 0, 0x20]]
+    var acells = literal_alt_pack(alt)
+    var alt2 = literal_alt_unpack_from(
+        acells.unsafe_ptr().unsafe_bitcast[Int64]()
+    )
+    assert_equal(alt2.valid, True)
+    assert_equal(alt2.min_len, 3)
+    _assert_same_lists(alt.lits, alt2.lits, "alt.lits")
+    _assert_same_lists(alt.fold, alt2.fold, "alt.fold")
+    var empty_alt = literal_alt_pack(LiteralAlt())
+    var alt3 = literal_alt_unpack_from(
+        empty_alt.unsafe_ptr().unsafe_bitcast[Int64]()
+    )
+    assert_equal(alt3.valid, False)
+    assert_equal(len(alt3.lits), 0)
+    assert_equal(len(alt3.fold), 0)
+
+    var ls = LiteralSet()
+    ls.valid = True
+    ls.min_len = 2
+    ls.walk_pops = 17
+    ls.lits = [[97, 98], [120, 121, 122], [113, 113]]
+    ls.caseless = [[True, False], [False, False, True]]
+    ls.ids = [4, 0, 4, 9]
+    ls.buckets = [[0, 2], [], [1], [], [], [], [], []]
+    var lcells = litset_pack(ls)
+    var ls2 = litset_unpack_from(lcells.unsafe_ptr().unsafe_bitcast[Int64]())
+    assert_equal(ls2.valid, True)
+    assert_equal(ls2.min_len, 2)
+    assert_equal(ls2.walk_pops, 17)
+    _assert_same_lists(ls.lits, ls2.lits, "ls.lits")
+    _assert_same_lists(ls.buckets, ls2.buckets, "ls.buckets")
+    assert_equal(len(ls2.ids), 4)
+    for i in range(4):
+        assert_equal(ls2.ids[i], ls.ids[i])
+    assert_equal(len(ls2.caseless), 2)
+    for i in range(2):
+        assert_equal(len(ls2.caseless[i]), len(ls.caseless[i]))
+        for j in range(len(ls.caseless[i])):
+            assert_equal(ls2.caseless[i][j], ls.caseless[i][j])
+
+    # Two direct-compare states (one and two exits) and one nibble state
+    # of each kind: every list of the set is non-empty.
+    var acc = AccelSet()
+    acc.states = [3, 70]
+    acc.exit1 = [10, 34]
+    acc.exit2 = [-1, 39]
+    acc.nib_states = [5, 129]
+    acc.nib_kind = [AccelKind.truffle, AccelKind.shufti]
+    for k in range(32):
+        acc.nib_t0.append(k * 7 % 251)
+        acc.nib_t1.append(255 - k)
+    var xcells = accel_pack(acc)
+    var acc2 = accel_unpack_from(xcells.unsafe_ptr().unsafe_bitcast[Int64]())
+    _assert_same_lists(
+        [
+            acc.states.copy(),
+            acc.exit1.copy(),
+            acc.exit2.copy(),
+            acc.nib_states.copy(),
+            acc.nib_t0.copy(),
+            acc.nib_t1.copy(),
+        ],
+        [
+            acc2.states.copy(),
+            acc2.exit1.copy(),
+            acc2.exit2.copy(),
+            acc2.nib_states.copy(),
+            acc2.nib_t0.copy(),
+            acc2.nib_t1.copy(),
+        ],
+        "accel",
+    )
+    assert_equal(len(acc2.nib_kind), 2)
+    assert_true(acc2.nib_kind[0] == AccelKind.truffle)
+    assert_true(acc2.nib_kind[1] == AccelKind.shufti)
+    assert_equal(acc2.mask_word(0), acc.mask_word(0))
+    assert_equal(acc2.mask_word(1), acc.mask_word(1))
+    assert_equal(acc2.mask_word(2), acc.mask_word(2))
 
 
 def main() raises:

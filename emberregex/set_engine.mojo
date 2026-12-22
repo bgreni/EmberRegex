@@ -66,7 +66,13 @@ from .set_dfa import (
     mdfa_scan,
     mdfa_slices_arr,
 )
-from .set_literal import extract_literal_set, litset_masks, litset_scan
+from .set_literal import (
+    extract_literal_set,
+    litset_masks,
+    litset_pack,
+    litset_scan,
+    litset_unpack,
+)
 from .set_nfa import build_union_nfa, build_union_subset_nfa, _union_any_unicode
 from .set_pike import utf8_mid_codepoint
 from .set_pike import (
@@ -229,6 +235,12 @@ struct RegexSet[
     )
     comptime _litset = extract_literal_set(Self.nfa, Self.num_patterns)
     comptime _use_litset = Self._litset.valid and HAS_FAST_BYTE_SHUFFLE
+    # What the scan reads: `_litset` again, rebuilt from a literal so its
+    # per-literal, per-byte decl-level reads do not each pay for the union
+    # NFA behind `_litset` (see `litset_unpack`).
+    comptime _litset_rt = litset_unpack(
+        static_bytes[litset_pack(Self._litset)]()
+    )
 
     # --- Aho-Corasick lane: literal sets past LITSET_MAX --------------------
     # Teddy unrolls verification per literal, so it stops at 64 patterns;
@@ -720,7 +732,7 @@ struct RegexSet[
     ](self, input: Span[Byte, origin]) -> List[SetMatch]:
         """The engine ladder itself."""
         comptime if Self._use_litset:
-            return litset_scan[ls=Self._litset](input)
+            return litset_scan[ls=Self._litset_rt](input)
         elif Self._use_ac:
             return ac_scan[
                 v=Self._ac_v,

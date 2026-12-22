@@ -8,6 +8,7 @@ match must start with.
 from .constants import CHAR_NEWLINE
 from .nfa import NFA, NFAStateKind, split_cycle_flags
 from .charset import BITMAP_WIDTH
+from .static_bytes import pack_int_lists, table_bytes, unpack_int_lists
 from std.collections import Array
 
 
@@ -201,6 +202,49 @@ struct LiteralAlt(Copyable, Movable):
         self.lits = List[List[Int]]()
         self.fold = List[List[Int]]()
         self.min_len = 0
+
+
+def literal_alt_pack(alt: LiteralAlt) -> String:
+    """Comptime: every field of `alt` as little-endian `Int64` cells, the
+    form `static_bytes` turns into a literal (see `literal_alt_unpack`)."""
+    var c = List[Int]()
+    c.append(Int(alt.valid))
+    c.append(alt.min_len)
+    pack_int_lists(c, alt.lits)
+    pack_int_lists(c, alt.fold)
+    return table_bytes[DType.int64](c, len(c))
+
+
+def literal_alt_unpack(cells: StringLiteral) -> LiteralAlt:
+    """Comptime: a field-for-field copy of the `LiteralAlt` that
+    `literal_alt_pack` flattened, for the Teddy walkers to read.
+
+    They unroll per literal and per byte (`_lit_at`), each step a
+    decl-level read, and such a read costs as much as the heap of the
+    evaluation that PRODUCED the value (nfa_light.mojo): the extractors
+    take the NFA, so every `lit[j]` paid for the whole NFA again — 25-55 ms
+    each behind a set's union NFA. The copy is rebuilt from a literal, in
+    an evaluation with nothing else in its heap. Use at decl level:
+
+        comptime alt = literal_alt_unpack(
+            static_bytes[literal_alt_pack(alt_full)]()
+        )
+    """
+    return literal_alt_unpack_from(cells.ptr().unsafe_bitcast[Int64]())
+
+
+def literal_alt_unpack_from[
+    origin: Origin, //
+](p: Pointer[Int64, origin]) -> LiteralAlt:
+    """The `LiteralAlt` `literal_alt_pack` flattened, rebuilt from its
+    cells."""
+    var alt = LiteralAlt()
+    alt.valid = p[unsafe_offset=0] != 0
+    alt.min_len = Int(p[unsafe_offset=1])
+    var at = 2
+    alt.lits = unpack_int_lists(p, at)
+    alt.fold = unpack_int_lists(p, at)
+    return alt^
 
 
 def _alt_heads(nfa: NFA) -> List[Int]:
