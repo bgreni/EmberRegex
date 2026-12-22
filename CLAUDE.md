@@ -160,6 +160,21 @@ When you add a new bench, add a corresponding test in
 `test/test_bench_coverage.mojo` (or extend an existing test file if a test
 already covers the same pattern + input + verb).
 
+A row observes its result through a **copy** of the field it names —
+`keep(Bool(r.matched))`, `keep(Int(r.end))` — never `keep(r.matched)`.
+`keep` hides the address of its argument from the optimizer, and since Mojo
+1.3 a field projection passed to it is a pointer into `r`, which pins the
+whole `MatchResult`: the row then also times computing and storing `start`,
+`end` and every capture slot (+0.3-0.4 ns on the sub-2 ns rows, the slot
+copy on capture rows). On 1.1.0 the two spellings were the same.
+
+Rows under ~20 ns/op are layout-sensitive and can flip by 1.5-2x with any
+unrelated edit: the 28-byte Sheng loop runs about one cycle per byte slower
+when it straddles a 64-byte line (`static_realworld_email` reads 8.6-9.3 ns
+inside a line and 14.7-16.5 ns across one, from byte-identical instructions).
+Do not read a change in those rows as a library change without checking the
+loop's address.
+
 ## Comptime cost rules
 
 Compile time is comptime-interpreter time inside the `Regex[...]` field
@@ -185,7 +200,15 @@ loops at 35-70 us per element op, spread over every lane. Rules:
   (linear `c"..."` global) that walkers read through
   `table.ptr().unsafe_bitcast[Scalar[dt]]()` — the same load as
   before, no per-call copy (verified in IR). Arrays under ~2k elements
-  (flags, pools, nibble tables) are fine as `Array`.
+  (flags, pools, nibble tables) are fine as `Array` for TRANSLATION cost,
+  but mind how a walker reads them: on Mojo 1.3.0
+  `materialize[<comptime Array>]()` is an `alloca` plus a store of the
+  whole constant at EVERY size (1.1.0 shared arrays of >= 1024 bytes as one
+  global), 13 ns per call for 1 KB and 57 ns for 4 KB. Read an array that
+  is large, or touched off the per-byte path (the per-report id pools),
+  with `ref a = global_constant[arr]()` (`std.builtin.globals`): static
+  memory, no stack slot. A small table a scan loop reads per byte may stay
+  materialized once per scan — that measured no slower on 16 KB inputs.
 - **Scan rows, not cells.** Byte-column questions (`_start_run_skip_idx`,
   `_pivot_prefilter`, the one-pass accel scan, `_byte_classes`) are lane-wise
   compares (`row.eq(v)`, `.ge`, `.lt` — the operators `==`/`>=` on SIMD are
