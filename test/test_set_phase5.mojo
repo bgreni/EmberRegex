@@ -14,8 +14,8 @@ pin both the (large) region where they agree and the exact divergence.
 """
 
 from emberregex import SetSpan, RegexSet
-from emberregex.set_engine import _SpanCand, _first_start
 from emberregex.set_nfa import build_union_nfa
+from emberregex.set_engine import _SpanCand, _StartMap, _first_start
 from emberregex.set_pike import PikeReverse, set_pike_som_scan
 from std.testing import assert_equal, assert_false, assert_true, TestSuite
 
@@ -419,6 +419,50 @@ def test_scan_spans_one_end_overlapping_several_spans() raises:
         [SetSpan(0, 0, 2), SetSpan(0, 3, 5), SetSpan(0, 6, 8)],
         "ab, ab, ab",
     )
+
+
+def test_start_map_keeps_the_longest_end_per_start() raises:
+    # What `scan_spans` reads once ends overlap a taken span: whatever the
+    # number of ends that share a start, one entry.
+    var map = _StartMap()
+    var bits = List[UInt64](fill=0, length=4)
+
+    def merge(floor: Int, end: Int, starts: List[Int]) {mut map, mut bits}:
+        for p in starts:
+            bits[(p - floor) >> 6] |= UInt64(1) << UInt64((p - floor) & 63)
+        map.merge(200, bits, floor, end)
+
+    merge(3, 150, [5, 64, 149])
+    merge(3, 90, [5, 70, 90])  # shorter: 5 keeps 150
+    merge(3, 199, [64, 130])  # longer: 64 moves to 199
+    for w in bits:
+        assert_true(w == 0, "the shared words are handed back clear")
+    var want: List[Tuple[Int, Int]] = [
+        (5, 150),
+        (64, 199),
+        (70, 90),
+        (90, 90),
+        (130, 199),
+        (149, 150),
+    ]
+    var floor = 3
+    for p in want:
+        map.seek(floor)
+        assert_equal(map.next, p[0])
+        assert_equal(map.longest[map.next], p[1])
+        floor = p[0] + 1
+    map.seek(floor)
+    assert_equal(map.next, Int.max)
+    # A merge after the last start was read, and a fresh id.
+    merge(150, 200, [200])
+    map.seek(150)
+    assert_equal(map.next, 200)
+    map.clear()
+    merge(0, 7, [6])
+    map.seek(0)
+    assert_equal(map.next, 6)
+    map.seek(7)
+    assert_equal(map.next, Int.max)
 
 
 def test_scan_spans_empty_input() raises:

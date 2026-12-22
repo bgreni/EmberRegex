@@ -290,6 +290,84 @@ def _first_start(bits: List[UInt64], c: _SpanCand, floor: Int) -> Int:
     return c.base + (w << 6) + Int(count_trailing_zeros(word))
 
 
+struct _StartMap(Movable):
+    """The starts of one id's matches that `scan_spans` had to ask for,
+    each with its LONGEST end: all the leftmost-longest rule reads, however
+    many ends share a start."""
+
+    var cover: List[UInt64]
+    """Bit `p`: some end asked for has a match starting at `p`."""
+    var longest: List[Int]
+    """For the covered `p`, the longest of those ends."""
+    var next: Int
+    """The first covered start no earlier than the last floor given, or
+    `Int.max`."""
+    var limit: Int
+    """The largest end merged: no covered start is past it."""
+
+    def __init__(out self):
+        self.cover = List[UInt64]()
+        self.longest = List[Int]()
+        self.next = Int.max
+        self.limit = -1
+
+    def clear(mut self):
+        """Forget everything (the next id)."""
+        if self.limit >= 0:
+            for w in range((self.limit >> 6) + 1):
+                self.cover[w] = 0
+        self.next = Int.max
+        self.limit = -1
+
+    def merge(
+        mut self, input_len: Int, mut bits: List[UInt64], floor: Int, end: Int
+    ):
+        """Add the starts of the matches ending at `end`: bit `p - floor`
+        of `bits`, whose words are zeroed again. Every covered start is in
+        play from `floor` on, so `next` must already be `>= floor`."""
+        if len(self.cover) == 0:
+            self.cover.resize((input_len >> 6) + 1, 0)
+            self.longest.resize(unsafe_uninit_length=input_len + 1)
+        if end > self.limit:
+            self.limit = end
+        for w in range(((end - floor) >> 6) + 1):
+            var word = bits[w]
+            if word == 0:
+                continue
+            bits[w] = 0
+            var base = floor + (w << 6)
+            if base + Int(count_trailing_zeros(word)) < self.next:
+                self.next = base + Int(count_trailing_zeros(word))
+            while word != 0:
+                var p = base + Int(count_trailing_zeros(word))
+                word &= word - 1
+                var cw = p >> 6
+                var bit = UInt64(1) << UInt64(p & 63)
+                var seen = self.cover.unsafe_get(cw)
+                if seen & bit == 0:
+                    self.cover.unsafe_set(cw, seen | bit)
+                    self.longest.unsafe_set(p, end)
+                elif self.longest.unsafe_get(p) < end:
+                    self.longest.unsafe_set(p, end)
+
+    def seek(mut self, floor: Int):
+        """Move `next` to the first covered start `>= floor`. Floors only
+        grow, so an id's calls read each word once, plus one per call."""
+        if self.next >= floor:
+            return
+        self.next = Int.max
+        if floor > self.limit:
+            return
+        var w = floor >> 6
+        var word = self.cover[w] & (~UInt64(0) << UInt64(floor & 63))
+        while word == 0:
+            w += 1
+            if w > self.limit >> 6:
+                return
+            word = self.cover[w]
+        self.next = (w << 6) + Int(count_trailing_zeros(word))
+
+
 @always_inline
 def _run_before(runs: List[SetSpan], cur: List[Int], a: Int, b: Int) -> Bool:
     """Heap order of two runs: by their heads' (start, id)."""
@@ -827,12 +905,19 @@ struct RegexSet[
         "x1". Such a candidate is not dropped — that lost the "2", and
         every empty match directly after a non-empty one — but asked for
         ALL its starts from the floor on (`_starts_into`: one reverse
-        walk, kept as a bitmap), and goes back into the queue at the
-        first of them. When a later span claims that start too, the next
-        one is read from the bitmap: an end is walked once however many
-        spans it overlaps. (Walking again per floor was quadratic:
-        `ab|b[^z]*z` over "ab ab ... abz" re-walked the whole input for
-        every "ab", 240 ms at 24 KB.)
+        walk), which go into a map from start to longest end
+        (`_StartMap`); from then on the map answers for that end. An end is
+        walked once however many spans it overlaps. (Walking again per
+        floor was quadratic: `ab|b[^z]*z` over "ab ab ... abz" re-walked
+        the whole input for every "ab", 240 ms at 24 KB. Putting the end
+        back into the queue at its next start was not, but a start shared
+        by many ends was then queued once per end at every span: 16x
+        `scan_som` on `ab|b.*z` over "ab ab ... abzzz...z".)
+
+        A widened id (`_confirm_ids`) cannot use the map: its longest end
+        at a start may be the superset's only, and which ends are real is
+        one exact confirm each. There the bitmap stays with the end, and
+        the end goes back into the queue at its first start that confirms.
         """
         var spans = self.scan_som(input)
         var out = List[SetSpan]()
@@ -862,6 +947,7 @@ struct RegexSet[
         # needs them.
         var moved = List[_SpanCand]()
         var bits = List[UInt64]()
+        var map = _StartMap()
         var rev = PikeReverse()
         var stack_lo = 0
         var stack_hi = 0
@@ -871,6 +957,11 @@ struct RegexSet[
             var top = first[id]
             moved.clear()
             bits.clear()
+            map.clear()
+            var widened = False
+            comptime for k in range(len(Self._confirm_ids)):
+                comptime cid = Self._confirm_ids[k]
+                widened = widened or id == cid
             # The stream is in end order, and an id's leftmost starts
             # rise with its ends except where a later end reaches further
             # back. Those few go to the heap; the rest is already the
@@ -889,37 +980,50 @@ struct RegexSet[
             lo = top
             var floor = 0
             while True:
-                # The first of the next queued candidate and the best
-                # heap one.
-                var c: _SpanCand
-                if next < w:
-                    var m = grouped[next]
-                    if len(moved) > 0 and _span_before(
-                        moved[0].start, moved[0].end, m.start, m.end
-                    ):
-                        c = _cand_pop(moved)
-                    else:
-                        c = _SpanCand(m.start, m.end, -1, 0)
-                        next += 1
-                elif len(moved) > 0:
-                    c = _cand_pop(moved)
-                else:
-                    break
-                if c.start >= floor:
+                # The first queued candidate, from the stream or the heap.
+                var queued = next < w or len(moved) > 0
+                var from_heap = len(moved) > 0 and (
+                    next >= w
+                    or _span_before(
+                        moved[0].start,
+                        moved[0].end,
+                        grouped[next].start,
+                        grouped[next].end,
+                    )
+                )
+                var start = Int.max
+                if from_heap:
+                    start = moved[0].start
+                elif queued:
+                    start = grouped[next].start
+                if start >= floor:
+                    # Nothing queued starts inside the last span, so the
+                    # map holds every end that did.
+                    map.seek(floor)
+                    var end = -1
+                    if map.next <= start:
+                        if map.next == Int.max:
+                            break
+                        end = map.longest[map.next]
+                        comptime if Self._sem_needs_som:
+                            if map.next < start and not self._long_enough(
+                                id, map.next, end
+                            ):
+                                # Its longest match here is too short.
+                                map.seek(map.next + 1)
+                                continue
+                        start = map.next
                     # The LONGEST candidate at this start: the others
                     # follow directly in both sources, and end inside the
                     # span about to be taken.
-                    while next < w and grouped[next].start == c.start:
-                        if grouped[next].end > c.end:
-                            c.end = grouped[next].end
+                    while next < w and grouped[next].start == start:
+                        end = max(end, grouped[next].end)
                         next += 1
-                    while len(moved) > 0 and moved[0].start == c.start:
-                        var o = _cand_pop(moved)
-                        if o.end > c.end:
-                            c.end = o.end
-                    out.append(SetSpan(id, c.start, c.end))
-                    if c.end > c.start:
-                        floor = c.end
+                    while len(moved) > 0 and moved[0].start == start:
+                        end = max(end, _cand_pop(moved).end)
+                    out.append(SetSpan(id, start, end))
+                    if end > start:
+                        floor = end
                         comptime if Self.allow_empty:
                             # An empty match directly after this span
                             # shares its end, and the stream carries one
@@ -943,34 +1047,51 @@ struct RegexSet[
                     else:
                         # An empty match must still advance, or iteration
                         # stalls.
-                        floor = c.start + 1
+                        floor = start + 1
                     continue
-                # `c` starts inside the span just taken. A match ending at
-                # `c.end` can start at or after `floor` only if the end is
-                # past it — or AT it, for an empty match.
+                # The candidate starts inside the span just taken.
+                var c: _SpanCand
+                if from_heap:
+                    c = _cand_pop(moved)
+                else:
+                    c = _SpanCand(start, grouped[next].end, -1, 0)
+                    next += 1
+                # A match ending at `c.end` can start at or after `floor`
+                # only if the end is past it — or AT it, for an empty
+                # match.
                 if c.end < floor or (c.end == floor and not Self.allow_empty):
                     continue
-                if c.bits < 0:
-                    c.bits = len(bits)
-                    c.base = floor
-                    bits.resize(len(bits) + ((c.end - floor) >> 6) + 1, 0)
-                    self._starts_into(
-                        input, id, c.end, floor, bits, c.bits, rev
-                    )
-                var start = _first_start(bits, c, floor)
-                if start < 0:
-                    continue
-                start = self._gate_start(
-                    input, id, start, c.end, stack_lo, stack_hi
+                comptime if Self._needs_confirm:
+                    if widened:
+                        if c.bits < 0:
+                            c.bits = len(bits)
+                            c.base = floor
+                            bits.resize(
+                                len(bits) + ((c.end - floor) >> 6) + 1, 0
+                            )
+                            self._starts_into(
+                                input, id, c.end, floor, bits, c.bits, rev
+                            )
+                        c.start = _first_start(bits, c, floor)
+                        if c.start < 0:
+                            continue
+                        c.start = self._gate_start(
+                            input, id, c.start, c.end, stack_lo, stack_hi
+                        )
+                        # Back into the queue at its new place, now >= floor:
+                        # it is not asked again before a span that claims
+                        # that start is taken, and each question reads the
+                        # bitmap past the one before.
+                        if c.start >= 0:
+                            _cand_push(moved, c)
+                        continue
+                var words = ((c.end - floor) >> 6) + 1
+                if len(bits) < words:
+                    bits.resize(words, 0)
+                self._starts_into(input, id, c.end, floor, bits, 0, rev)
+                map.merge(
+                    input_len=len(input), bits=bits, floor=floor, end=c.end
                 )
-                if start < 0:
-                    continue
-                # Back into the queue at its new place. Its start is now
-                # >= floor, so it is not asked again before a span that
-                # claims that start is taken, and each question reads the
-                # bitmap past the one before.
-                c.start = start
-                _cand_push(moved, c)
             run_end.append(len(out))
         # (start, id) order across ids. Total: one id's spans have
         # strictly increasing starts.
@@ -1040,11 +1161,15 @@ struct RegexSet[
             if start < 0:
                 return -1
         comptime if Self._sem_needs_som:
-            ref sem = global_constant[Self._SEM]()
-            var min_length = Int(sem.unsafe_get(SEM_STRIDE * id + SEM_MIN_LEN))
-            if min_length >= 0 and end - start < min_length:
+            if not self._long_enough(id, start, end):
                 return -1
         return start
+
+    def _long_enough(self, id: Int, start: Int, end: Int) -> Bool:
+        """Does the span pass the pattern's `min_length`?"""
+        ref sem = global_constant[Self._SEM]()
+        var min_length = Int(sem.unsafe_get(SEM_STRIDE * id + SEM_MIN_LEN))
+        return min_length < 0 or end - start >= min_length
 
     def scan[
         origin: Origin, //
