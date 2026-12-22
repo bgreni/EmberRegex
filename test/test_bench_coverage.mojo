@@ -69,6 +69,18 @@ def test_bench_static_nested_groups() raises:
     assert_true(r.matched)
     assert_equal(r.group_str(input, 1), "foo-bar-baz")
     assert_equal(r.group_str(input, 5), "host")
+    # The same pattern searched: its DFA returns to the start state on
+    # `-`, so the pivot prefilter (`@`) must stay off — a backward `\\w`
+    # run from the `@` found "baz@host" (10, 18). CPython values.
+    assert_true(Regex["((\\w+)(-(\\w+))*)@(\\w+)"]._use_dfa_span)
+    assert_true(Regex["((\\w+)(-(\\w+))*)@(\\w+)"]._lf_pivot[0] < 0)
+    var padded = "x foo-bar-baz@host y"
+    var s = re.search(padded)
+    assert_true(s.matched)
+    assert_equal(s.start, 2)
+    assert_equal(s.end, 18)
+    assert_equal(s.group_str(padded, 1), "foo-bar-baz")
+    assert_equal(s.group_str(padded, 4), "baz")
 
 
 def test_bench_search_date_capture() raises:

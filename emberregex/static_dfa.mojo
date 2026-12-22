@@ -2517,9 +2517,10 @@ def _pivot_prefilter(d: EagerDFA) -> Tuple[Int, Int]:
     Qualifying shape — the `[class]+ P …` family (e.g. an email regex's
     `[ident]+@…`): S1 is the run-skip state (uniform start entry plus the
     '\\n' guard, see _start_run_skip_idx); S1 is entered ONLY from the
-    start contexts and only on its own self-loop bytes (so a backward
-    self-loop-byte run from a pivot recovers exactly the possible match
-    starts); some byte P's only live transition in the whole table leaves
+    start contexts and only on its own self-loop bytes, and no transition
+    leads back into those start states (so a backward self-loop-byte run
+    from a pivot recovers exactly the possible match starts); some byte
+    P's only live transition in the whole table leaves
     S1 (so every P consumption happens in state S1); and no accepting
     state is reachable from any start context without consuming P (so
     matches cannot avoid the pivot).
@@ -2549,6 +2550,7 @@ def _pivot_prefilter(d: EagerDFA) -> Tuple[Int, Int]:
     # In-edges of S1: only from start contexts, only on self-loop bytes.
     # `live` counts the live entries per column for the pivot search.
     var live = zero
+    var entering = List[Int]()
     for s in range(n):
         var row = (
             Pointer(to=d.table[s * 256])
@@ -2568,6 +2570,7 @@ def _pivot_prefilter(d: EagerDFA) -> Tuple[Int, Int]:
             return (-1, -1)
         if (enters & ~loops1).reduce_or():
             return (-1, -1)  # start enters S1 on a non-loop byte
+        entering.append(s)
 
     # Pivot byte: the only live P-column entry is from S1, leaving S1.
     # Among qualifying bytes prefer the statistically rarest (background
@@ -2586,6 +2589,23 @@ def _pivot_prefilter(d: EagerDFA) -> Tuple[Int, Int]:
             pivot = b
     if pivot < 0:
         return (-1, -1)
+
+    # The start states that enter S1 must be where the walk BEGAN: nothing
+    # may lead back into them. `(?:\w+,)*\w+;` returns to its start state on
+    # `,`, so the match of "a,b;" reaches the pivot through S0 → S1 → S0
+    # → S1 and starts two runs before it — a backward run from the pivot
+    # found "b;". With no way back, every path to the pivot is the start
+    # state, one loop byte into S1, then S1's self-loop.
+    for e in entering:
+        var ev = SIMD[DType.int64, 256](e)
+        for s in range(n):
+            var row = (
+                Pointer(to=d.table[s * 256])
+                .unsafe_bitcast[Int64]()
+                .unsafe_load[width=256]()
+            )
+            if row.eq(ev).reduce_or():
+                return (-1, -1)
 
     # No accept reachable without consuming the pivot (match ids and any
     # EOL-flagged state both count as accepting-capable).

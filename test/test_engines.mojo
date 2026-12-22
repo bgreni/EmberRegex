@@ -222,6 +222,30 @@ def test_pivot_prefilter_simple_shapes() raises:
     assert_equal(r2.end, 7)
 
 
+def test_pivot_prefilter_needs_a_start_state_nothing_returns_to() raises:
+    # The backward run from a pivot is the match start only when every
+    # path to the pivot is "start state, one loop byte, S1's self-loop".
+    # A list pattern returns to its start state on the separator, so its
+    # match begins several runs before the pivot: with the prefilter on,
+    # "a,b;" was reported as "b;" (2, 4). Expected values are CPython
+    # outputs.
+    comptime S = Regex["(?:[a-z]+,)*[a-z]+;"]
+    assert_true(S._use_lf_dfa)
+    assert_true(S._lf_pivot[0] < 0)
+    # The plain `[class]+ P ...` shape keeps it.
+    assert_true(Regex["[0-9]+:[a-z]+"]._lf_pivot[0] >= 0)
+    var re = S()
+    var r = re.search("x a,bc,d; e")
+    assert_true(r.matched)
+    assert_equal(r.start, 2)
+    assert_equal(r.end, 9)
+    var all = re.findall("a,b; c; d,e,f;")
+    assert_equal(len(all), 3)
+    assert_equal(all[0], "a,b;")
+    assert_equal(all[1], "c;")
+    assert_equal(all[2], "d,e,f;")
+
+
 def test_teddy_prefix_prefilter() raises:
     # An alternation-of-literals *prefix* is Teddy-scanned; the engine
     # verifies at candidates. Expected values are CPython outputs.
