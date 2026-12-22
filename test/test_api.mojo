@@ -123,6 +123,9 @@ def test_replace_g_references() raises:
         re.replace("Jane Doe", "\\g<nope>\\g<3>\\g<last\\g<>"),
         "\\g<nope>\\g<3>\\g<last\\g<>",
     )
+    # The short spelling of a group the pattern does not have obeys the
+    # same rule (`\3` used to expand to nothing beside a literal `\g<3>`).
+    assert_equal(re.replace("Jane Doe", "\\3|\\g<3>|\\2"), "\\3|\\g<3>|Doe")
     # Whole-match reference on a pattern without groups.
     var digits = Regex["\\d+"]()
     assert_equal(digits.replace("a1b22", "<\\g<0>>"), "a<1>b<22>")

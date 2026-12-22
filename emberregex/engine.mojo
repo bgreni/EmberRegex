@@ -4433,8 +4433,8 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         `\\1`-`\\9`, `\\g<N>` (any group number; 0 is the whole match),
         `\\g<name>`, and `\\\\` for one backslash. A group that did not
         participate expands to nothing. Anything else — including a
-        `\\g<...>` that names no group of this pattern — is copied as
-        written: replace() does not raise."""
+        `\\N` or `\\g<...>` that names no group of this pattern — is
+        copied as written: replace() does not raise."""
         var output = String()
         var rep_bytes = replacement.as_bytes()
         var rep_len = replacement.byte_length()
@@ -4443,7 +4443,11 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         while i < rep_len:
             if rep_bytes[i] == CHAR_BACKSLASH and i + 1 < rep_len:
                 var next_ch = rep_bytes[i + 1]
-                if next_ch >= CHAR_ONE and next_ch <= CHAR_NINE:
+                if (
+                    next_ch >= CHAR_ONE
+                    and next_ch <= CHAR_NINE
+                    and Int(next_ch - CHAR_ZERO) <= Self._group_count
+                ):
                     if i > chunk_start:
                         output += StringSpan(
                             unsafe_from_utf8=rep_bytes[chunk_start:i]
