@@ -2047,6 +2047,11 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         not Self._sbt_general_loop
         and _attempts_linear(Self.nfa, Self._lead_loop, Self._first_byte_bitmap)
     )
+    # The reverse-inner prefilter's start goes to that attempt directly
+    # (capture lane; see `_lf_next_match`).
+    comptime _ri_attempt = (
+        Self._use_dfa_span and Self._use_rev_inner and Self._attempts_linear
+    )
     # Backtracker (state, pos) memoization is only sound when a subtree's
     # outcome is a function of (state, pos) — see sbt_memo_ok.
     comptime _sbt_memo_ok = sbt_memo_ok(Self.nfa)
@@ -2526,6 +2531,10 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         else:
             var input_len = len(input)
             var p = pos
+            # The current literal occurrence, and whether the attempts
+            # below take their candidates from it (`_ri_attempt`).
+            var lit_pos = lit_hint
+            var by_lit = False
             comptime if Self._use_rev_literal:
                 # Required-literal prefilter (Rust regex's ReverseSuffix
                 # / ReverseInner): every match at or after `p` contains
@@ -2540,7 +2549,6 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 # its start by walking leftward is the quadratic trap
                 # REV_INNER_MAX_BACKSCAN guards against in Rust; this
                 # design has no leftward walk at all.
-                var lit_pos = lit_hint
                 if lit_pos < 0:
                     lit_pos = simd_find_literal_rare[
                         lit=Self._IL_LIT,
@@ -2573,8 +2581,27 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                         table=Self._PRDFA_TABLE,
                         flags=Self._PRDFA_FLAGS,
                     ](input, lit_pos, p)
+                    var probing = True
+                    comptime if Self._ri_attempt:
+                        # Capture lane: the backtracker's attempt at `st`
+                        # is the confirm and the answer in one, so it runs
+                        # in place of the probe, of the candidate hop
+                        # (which finds `st` again) and of the walk after
+                        # them. A failed one resumes at the next
+                        # occurrence (`_ri_next`), as a failed probe does;
+                        # its work is bounded by `_attempts_linear`
+                        # instead of `min_pre`.
+                        if walk.speculate:
+                            probing = False
+                            if st == -1:
+                                st = self._ri_next(input, lit_pos)
+                                if st == -1:
+                                    return (-1, -1)
+                            if st >= 0:
+                                by_lit = True
+                                p = st
                     var min_pre = p
-                    while True:
+                    while probing:
                         if st >= 0:
                             if st < min_pre:
                                 break
@@ -2621,9 +2648,11 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                             table=Self._PRDFA_TABLE,
                             flags=Self._PRDFA_FLAGS,
                         ](input, lit_pos, floor)
-            var s0 = self._lf_candidate(input, input_len, p)
-            if s0 < 0:
-                return (-1, -1)
+            var s0 = p
+            if not by_lit:
+                s0 = self._lf_candidate(input, input_len, p)
+                if s0 < 0:
+                    return (-1, -1)
             comptime if Self._lf_anchored_classic:
                 # Capture-free only (`_lf_anchored_classic` is off on
                 # the capture lane), so no slots to fill here.
@@ -2641,11 +2670,16 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 if s0 < 0:
                     return (-1, -1)
             elif Self._lf_anchored_sbt:
-                # Capture lane without `fill` (spans): no slots to save, so
-                # the attempt could only replace the reverse walk, and a
-                # quadratic shape (`.*(?:.*=.*)`) spends the whole budget
-                # doing it on every call.
-                if walk.speculate and (fill or not Self._use_dfa_span):
+                # Capture lane without `fill` (spans, split, replace
+                # without group references): no slots to save, so the
+                # attempt can only replace the scan and the reverse walk,
+                # and is made where it is a cheap bet (`_attempts_linear`:
+                # a failed one costs its runs once). A quadratic shape
+                # (`.*(?:.*=.*)`) would spend its whole budget on every
+                # call.
+                if walk.speculate and (
+                    fill or Self._attempts_linear or not Self._use_dfa_span
+                ):
                     # The attempt IS the backtracker's first success from
                     # s0, so its slots are the answer — no confirm.
                     #
@@ -2675,6 +2709,15 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                             break
                         if s0 >= input_len:
                             return (-1, -1)
+                        comptime if Self._ri_attempt:
+                            if by_lit:
+                                var st = self._ri_next(input, lit_pos)
+                                if st == -1:
+                                    return (-1, -1)
+                                if st >= 0:
+                                    s0 = st
+                                    continue
+                                by_lit = False
                         var nxt: Int
                         comptime if Self._lead_loop[0]:
                             nxt = self._lf_retry_candidate(input, s0)
@@ -2717,6 +2760,35 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         return self._lf_candidate(
             input, len(input), self._bt_fail_next(input, failed)
         )
+
+    @no_inline
+    def _ri_next[
+        origin: Origin, //
+    ](self, input: Span[Byte, origin], mut lit_pos: Int) -> Int:
+        """The next start candidate of the reverse-inner prefilter after
+        the literal occurrence `lit_pos`, which moves on with it: the
+        leftmost prefix start of the first later occurrence that has one,
+        -1 when no occurrence is left, or -2 when an occurrence's reverse
+        walk is still alive at the one before it (`rdfa_find_start_lim`):
+        the start cannot be told from here, and the caller scans."""
+        while True:
+            var floor = lit_pos + 1
+            lit_pos = simd_find_literal_rare[
+                lit=Self._IL_LIT,
+                cl=Self._IL_CL,
+                off_a=Self._IL_PROBES[0],
+                off_b=Self._IL_PROBES[1],
+                alt=Self._IL_PROBES[2],
+            ](input, floor)
+            if lit_pos < 0:
+                return -1
+            var st = rdfa_find_start_lim[
+                d=Self._prdfa,
+                table=Self._PRDFA_TABLE,
+                flags=Self._PRDFA_FLAGS,
+            ](input, lit_pos, floor)
+            if st != -1:
+                return st
 
     @no_inline
     def _llf_next_match[

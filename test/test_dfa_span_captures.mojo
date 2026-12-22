@@ -17,6 +17,8 @@ order (see `Regex._span_fill_slots`).
 
 from emberregex import Regex
 from emberregex.engine import (
+    _LFWalk,
+    _SpanPike,
     _attempts_linear,
     _lead_loop_class,
     _steps_to_split,
@@ -25,6 +27,8 @@ from emberregex.nfa import NFA, build_nfa
 from emberregex.optimize import extract_first_byte_bitmap
 from emberregex.parser import parse
 from emberregex.result import MatchResult
+from std.collections import Array
+from std.memory import Pointer
 from std.testing import assert_true, assert_false, assert_equal, TestSuite
 from std.time import perf_counter_ns
 
@@ -368,6 +372,65 @@ def test_failed_attempts_cost_their_run_once() raises:
     _assert_pike_agreement["([a-z]\\w*)=(\\d+)"]("1a=2 9_b1= 77c=;zz=1", "id")
 
 
+def _spans_by_attempt[p: StaticString](input: String) raises -> Bool:
+    """Runs one `fill=False` walk over `input` (what spans() does), checks
+    every span against finditer's, and says whether the backtracker's
+    attempt found them all: only it writes a slot in such a walk."""
+    var re = Regex[p]()
+    var want = re.finditer(input)
+    var pike = _SpanPike[Regex[p]._num_slots, Regex[p]._span_lane]()
+    var walk = _LFWalk(Pointer(to=pike))
+    var pos = 0
+    var by_attempt = True
+    for i in range(len(want)):
+        var slots = Array[Int, Regex[p]._num_slots](fill=-1)
+        var rng = re._lf_next_match(
+            input.as_bytes(), pos, walk, slots, fill=False
+        )
+        assert_equal(rng[0], want[i].start, String(p, " start ", i))
+        assert_equal(rng[1], want[i].end, String(p, " end ", i))
+        by_attempt = by_attempt and slots[0] >= 0
+        pos = rng[1]
+    return by_attempt
+
+
+def test_slot_free_verbs_take_the_attempt() raises:
+    # spans / split / literal replace want no slots: they make the
+    # anchored attempt where a failed one is cheap (`_attempts_linear`)...
+    assert_true(_spans_by_attempt["(\\d+)-(\\d+)"]("12-34 5-x 1- 5-6"))
+    # ...take the two table walks where it is not, whatever finditer does,
+    assert_false(_spans_by_attempt["(a|aa)+c|a+b"]("aac aab"))
+    # ...and give up on a call whose failures used the allowance.
+    assert_false(
+        _spans_by_attempt["(\\d+)-(\\d+)"](String("1-x ") * 40 + "1-2")
+    )
+
+
+def test_reverse_inner_start_is_the_attempt_candidate() raises:
+    # With a required inner literal the capture lane has the prefix's
+    # leftmost start from the reverse walk; the attempt runs there
+    # directly. A hit; a start the `\\b` after the literal refuses, which
+    # resumes at the next occurrence; an occurrence with no start at all;
+    # an occurrence whose reverse walk is still alive at the one before
+    # it (`.comx.com`), which hands the call to the ordinary candidates.
+    comptime R = Regex["(\\w+)@(\\w+)\\.com\\b"]
+    assert_true(R._ri_attempt)
+    assert_true(Regex["(\\w+)@(\\w+)\\.com"]._ri_attempt)
+    assert_true(
+        _spans_by_attempt["(\\w+)@(\\w+)\\.com\\b"](
+            ".com a@b.comx @.com c@d.com e@f.comy zz@y.com"
+        )
+    )
+    _assert_pike_agreement["(\\w+)@(\\w+)\\.com\\b"](
+        ".com a@b.comx @.com c@d.com e@f.comy zz@y.com.com", "inner start"
+    )
+    _assert_pike_agreement["(\\w+)@(\\w+)\\.com\\b"](
+        "a@b.comx.com q@r.com", "alive at the floor"
+    )
+    # Not where an attempt may walk its runs again.
+    assert_false(Regex["(\\S+)://(\\S+)!"]._ri_attempt)
+
+
 def test_lazy_group() raises:
     comptime S_re = Regex["<(.*?)>"]
     assert_true(S_re._use_dfa_span)
@@ -477,6 +540,13 @@ def _assert_pike_agreement[
         _assert_groups(got_f[i], exp_f[i], String(label, " finditer[", i, "]"))
         if exp_f[i].end == exp_f[i].start:
             any_empty = True
+
+    # The same lane without slots.
+    var got_s = re.spans(input)
+    assert_equal(len(got_s), len(exp_f), String(label, " spans len"))
+    for i in range(len(got_s)):
+        assert_equal(got_s[i][0], exp_f[i].start, String(label, " spans ", i))
+        assert_equal(got_s[i][1], exp_f[i].end, String(label, " spans ", i))
 
     var got_a = re.findall(input)
     var exp_a = re._pike_findall(input)
