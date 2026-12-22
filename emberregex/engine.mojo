@@ -3507,6 +3507,124 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 else:
                     return self._pike_match(input, start)
 
+    def match_prefix(
+        mut self, input: String, pos: Int = 0, endpos: Int = Int.max
+    ) -> MatchResult[Self._num_slots]:
+        """The match that starts exactly at `pos`, wherever it ends:
+        Python's `Pattern.match(string, pos, endpos)` (`match` here is
+        Python's `fullmatch`). The window works as in `search`.
+
+        Leftmost-first, like the search verbs: `a|ab` on "ab" is (0, 1).
+        Nothing past the match is looked at, so a miss costs a few bytes
+        where `search` would go on to the end of the input."""
+        return self._match_prefix_in(input.as_bytes(), pos, endpos)
+
+    def match_prefix[
+        origin: Origin, //
+    ](
+        mut self,
+        input: Span[Byte, origin],
+        pos: Int = 0,
+        endpos: Int = Int.max,
+    ) -> MatchResult[Self._num_slots]:
+        """`match_prefix` over a byte span."""
+        return self._match_prefix_in(input, pos, endpos)
+
+    @always_inline
+    def _match_prefix_in[
+        origin: Origin, //
+    ](
+        mut self, whole: Span[Byte, origin], pos: Int, endpos: Int
+    ) -> MatchResult[Self._num_slots]:
+        # No required-byte scan, for match()'s reason.
+        var w = _window(len(whole), pos, endpos)
+        var start = w[0]
+        if start > w[1]:
+            return MatchResult[Self._num_slots].no_match()
+        var input = whole[: w[1]]
+        comptime if Self._strategy.use_simd_literal:
+            var lit = self._simd_lit
+            var end = start + Self._strategy.prefix_len
+            if end <= len(input):
+                var chunk = (
+                    Pointer(input.unsafe_ptr())
+                    .unsafe_offset(start)
+                    .unsafe_load[width=Self._strategy.prefix_len]()
+                )
+                if chunk == lit:
+                    return Self._span_result(start, end)
+            return MatchResult[Self._num_slots].no_match()
+        elif Self._strategy.use_dfa:
+            try:
+                var end = self._dfa_prefix_end(input, start)
+                if end < 0:
+                    return MatchResult[Self._num_slots].no_match()
+                return Self._span_result(start, end)
+            except EngineGaveUp:
+                # See match(): only the lazy DFA can raise here.
+                comptime if Self._use_lazy_dfa:
+                    return self._pike_prefix(input, start)
+                else:
+                    assert False, "eager DFA walker raised"
+                    return MatchResult[Self._num_slots].no_match()
+        else:
+            # Capture patterns stay here even where search() has the DFA
+            # span lane, as in match(): one anchored attempt fills the
+            # slots, and nothing has to be determinized for it.
+            try:
+                var sbt_memo = List[UInt64]()
+                var slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
+                var end = self._bt(input, start, slots, sbt_memo)
+                if end < 0:
+                    return MatchResult[Self._num_slots].no_match()
+                return MatchResult[Self._num_slots](
+                    matched=True, start=start, end=end, slots=slots^
+                )
+            except EngineGaveUp:
+                # See match(): dead for a backreference pattern, gated so
+                # the Pike VM is not elaborated into its binary.
+                comptime if Self._has_backref:
+                    assert False, "backref lane raised"
+                    return MatchResult[Self._num_slots].no_match()
+                else:
+                    return self._pike_prefix(input, start)
+
+    @always_inline
+    def _dfa_prefix_end[
+        origin: Origin, //
+    ](
+        mut self, input: Span[Byte, origin], start: Int
+    ) raises EngineGaveUp -> Int:
+        """Leftmost-first end of the match that starts at `start`, or -1,
+        on whichever DFA (or Teddy) the pattern has.
+
+        The classic table is asked first: it is anchored, so it dies as
+        soon as nothing can start at `start`. Its end is the LONGEST one,
+        so where that can differ from Python's the leftmost-first table
+        walks again. That walk is unanchored, but the leftmost match from
+        `start` is now known to start at `start`, so its end is the one
+        wanted. Asking it alone would be wrong as well as O(n): `abcd|b`
+        on "abcx" has a match, only not at 0."""
+        comptime if Self._strategy.use_teddy:
+            return self._dfa_match_at(input, start)
+        elif Self._strategy.use_eager_dfa:
+            var end = self._edfa_match_at(input, start)
+            comptime if Self._use_lf_dfa and not Self._lf_end_is_dfa_end:
+                if end < 0:
+                    return -1
+                var accel = True
+                return self._lf_find_end(input, start, accel)
+            else:
+                return self._lf_end_at(input, start, end) if end >= 0 else -1
+        else:
+            var end = self._dfa_match_at(input, start)
+            if end < 0:
+                return -1
+            comptime if Self._use_lazy_lf and not Self._lf_end_is_dfa_end:
+                return self._llf_find_end(input, start)[0]
+            else:
+                return self._lf_end_at(input, start, end)
+
     def search(
         mut self, input: String, pos: Int = 0
     ) -> MatchResult[Self._num_slots]:
@@ -5229,6 +5347,18 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         var vm = PikeVM[Self._num_slots](nfa^)
         var bufs = _VMBuffers(num_states, Self._num_slots)
         return vm._execute_with_bufs(input, start, bufs, full=True)
+
+    def _pike_prefix[
+        origin: Origin, //
+    ](self, input: Span[Byte, origin], start: Int) -> MatchResult[
+        Self._num_slots
+    ]:
+        """`match_prefix` on the Pike VM."""
+        var nfa = materialize[Self.nfa]()
+        var num_states = len(nfa.states)
+        var vm = PikeVM[Self._num_slots](nfa^)
+        var bufs = _VMBuffers(num_states, Self._num_slots)
+        return vm._execute_with_bufs(input, start, bufs)
 
     def _pike_search(
         self, input: String, start_pos: Int = 0

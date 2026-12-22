@@ -13,6 +13,7 @@ from emberregex.simd_kernels import HAS_FAST_BYTE_SHUFFLE
 comptime LIT = "ab"
 comptime TEDDY = "foo|foobar"
 comptime LF = "a|ab|[0-9]+"
+comptime LATER = "abc[de]|b"
 comptime SPAN = "(\\w+)@(\\w+)"
 comptime BT = "(?<=a)b|b(?=c)"
 comptime BACKREF = "(\\w)\\1"
@@ -31,6 +32,7 @@ def test_lane_pins() raises:
         assert_true(Regex[TEDDY]._strategy.use_teddy)
         assert_false(Regex[TEDDY]._use_lf_lane)
     assert_true(Regex[LF]._use_lf_dfa)
+    assert_true(Regex[LATER]._use_lf_dfa)
     assert_true(Regex[SPAN]._use_dfa_span)
     assert_false(Regex[BT]._use_lf_lane or Regex[BT]._strategy.use_dfa)
     assert_true(Regex[BACKREF]._has_backref)
@@ -184,6 +186,43 @@ def test_ranged_match_prechecks() raises:
     assert_false(re.match("-" + hole, 1).matched)
     # Shorter than the suffix alone.
     assert_false(re.match("x", 1).matched)
+
+
+def _prefix[p: String](text: String, pos: Int, want: Tuple[Int, Int]) raises:
+    var re = Regex[p]()
+    assert_equal(re.match_prefix(text, pos).span(), want, p)
+    assert_equal(re.match_prefix(text.as_bytes(), pos).span(), want, p)
+
+
+def test_match_prefix() raises:
+    # Python's Pattern.match(text, pos): the leftmost-first end, and only
+    # a match that starts at pos.
+    _prefix[LIT]("abx", 0, (0, 2))
+    _prefix[LIT]("xab", 0, (-1, -1))
+    _prefix[LIT]("xab", 1, (1, 3))
+    _prefix[LIT]("xa", 1, (-1, -1))
+    _prefix[TEDDY]("foobar", 0, (0, 3))
+    _prefix[TEDDY]("xfoo", 0, (-1, -1))
+    # `a|ab`: the classic table alone would say (0, 2).
+    _prefix[LF]("ab", 0, (0, 1))
+    _prefix[LF]("x12y", 1, (1, 3))
+    # A later match must not be taken for one at pos ("abcx" has "b").
+    _prefix[LATER]("abcx", 0, (-1, -1))
+    _prefix[LATER]("abcx", 1, (1, 2))
+    _prefix[LATER]("abcdb", 0, (0, 4))
+    _prefix[SPAN]("a@b c@d", 0, (0, 3))
+    _prefix[SPAN](" c@d", 0, (-1, -1))
+    _prefix[BT]("ab", 1, (1, 2))
+    _prefix[BT]("bb", 0, (-1, -1))
+    _prefix[BACKREF]("xaab", 1, (1, 3))
+    _prefix[SANDWICH]("axbx", 0, (0, 4))
+    _prefix[SANDWICH]("axbx", 1, (-1, -1))
+    _prefix[EMPTY]("ab", 1, (1, 1))
+    var re = Regex[SPAN]()
+    var m = re.match_prefix("ab@cd ef", 1, 4)
+    assert_equal(m.span(), (1, 4))
+    assert_equal(m.group_str("ab@cd ef", 1), "b")
+    assert_equal(m.group_str("ab@cd ef", 2), "c")
 
 
 def test_window_clamping() raises:

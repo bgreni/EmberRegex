@@ -165,6 +165,9 @@ def expected(rx, data, i, j):
     out = {}
     out["M"] = grp(wrap(rx.rx.fullmatch(text, pi, pj)))
     out["S"] = grp(wrap(rx.rx.search(text, pi, pj)))
+    # A start beyond the cut matches nothing. CPython agrees for search,
+    # fullmatch and most of match, but `(?:a|)` "matches" (2, 2) there.
+    out["B"] = grp(wrap(rx.rx.match(text, pi, pj))) if min(max(pi, 0), len(text)) <= max(pj, 0) else "-"
     its = []
     pos = min(max(pi, 0), len(text))
     while pos <= len(text):
@@ -250,6 +253,7 @@ def run[p: StaticString](pid: Int, inputs: List[Inp], lo: Int):
             var line = String(pid) + " " + String(inputs[k].idx) + " " + String(i) + " " + String(j)
             line += " M" + _grp(re.match(inp, i, j))
             line += " S" + _grp(re.search(inp, i, j))
+            line += " B" + _grp(re.match_prefix(inp, i, j))
             line += " I" + _all(re.finditer(inp, i, j))
             var sp = re.spans(inp, i, j)
             var items = List[String]()

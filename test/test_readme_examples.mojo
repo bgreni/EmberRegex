@@ -47,6 +47,14 @@ def test_byte_input_example() raises:
     assert_equal(re.findall("abc 42 7".as_bytes()[4:]), ["42", "7"])
 
 
+def test_match_prefix_example() raises:
+    # README "Matching": `match_prefix`.
+    var re = Regex["\\d+"]()
+    assert_equal(re.match_prefix("123abc").span(), (0, 3))
+    assert_true(not re.match_prefix("x123").matched)
+    assert_equal(re.match_prefix("x123", 1).span(), (1, 4))
+
+
 def test_window_example() raises:
     # README "Searching part of the input: `pos` and `endpos`".
     var re = Regex["\\d+"]()

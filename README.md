@@ -109,6 +109,17 @@ var result2 = re.match("call 555-1234")
 print(result2.matched)  # False (not a full match)
 ```
 
+`match_prefix()` is Python's `re.match`: the match has to start at the
+beginning, and may end anywhere. Its end is Python's too (leftmost-first,
+so `a|ab` on `"ab"` is `(0, 1)`):
+
+```mojo
+var re = Regex["\\d+"]()
+re.match_prefix("123abc").span()    # (0, 3)
+re.match_prefix("x123").matched     # False
+re.match_prefix("x123", 1).span()   # (1, 4): start at offset 1
+```
+
 ### Searching
 
 `search()` finds the **first** occurrence of the pattern anywhere in the input:
@@ -216,8 +227,8 @@ var first = Regex["^b"]()
 first.search("ab", 1).matched                    # False
 ```
 
-`match`, `search`, `finditer`, `findall` and `spans` take the two
-positionally, `replace` and `split` by keyword. Give `pos` whenever you
+`match`, `match_prefix`, `search`, `finditer`, `findall` and `spans` take
+the two positionally, `replace` and `split` by keyword. Give `pos` whenever you
 give `endpos`: `search(input, 0, endpos)`. `replace` keeps the
 text outside the window as it is; `split` returns the pieces of
 `input[pos:endpos]`. Offsets out of range are clamped, and `pos > endpos`
@@ -695,7 +706,7 @@ places where it deliberately does not:
 
 | Here | Python |
 | --- | --- |
-| `match()` must consume the whole input | that is `re.fullmatch`; `re.match` anchors only the start |
+| `match()` must consume the whole input; `match_prefix()` anchors only the start | `re.fullmatch`; `re.match` |
 | `$` (without `(?m)`) matches only at the very end of the input: `^a$` does not match `"a\n"` | `$` also matches before a final newline |
 | After an empty match at `p`, iteration (`finditer`, `findall`, `spans`, `replace`, `split`) resumes at `p + 1`: `a*?` over `"a"` gives `(0, 0)`, `(1, 1)` | retries at `p` for a non-empty match first: `(0, 0)`, `(0, 1)`, `(1, 1)` |
 | `findall()` on a pattern with several groups returns group 1's text only | a tuple of all the groups per match |
