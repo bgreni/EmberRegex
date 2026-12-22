@@ -989,6 +989,10 @@ comptime LF_SBT_ATTEMPT_BUDGET = 2048
 # Regex._lf_candidate).
 comptime LF_SHORT_INPUT = 16
 
+# `search` on an input up to this long probes the required inner literal
+# itself before it sets up the leftmost-first walk (see Regex.search).
+comptime LF_MISS_PROBE_MAX = 256
+
 # Shortest input match() asks the classic table about first when the
 # backtracker would recurse per byte (`Regex._match_dfa_precheck`); below
 # it the table walk is overhead on a walk that is short either way.
@@ -2937,6 +2941,33 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 return MatchResult[Self._num_slots].no_match()
             return Self._span_result(at, at + Self._strategy.prefix_len)
         elif Self._use_lf_lane:
+            comptime if (
+                Self._use_rev_literal
+                and not Self._use_lazy_lf
+                and Self._strategy.start_anchor != AnchorKind.bol
+            ):
+                # Short input (a line): ask the required-literal question
+                # here, before the walk exists. `_lf_next_match` opens
+                # with the same memmem, but it is out of line and its
+                # `mut` arguments travel by value — a miss through it cost
+                # ~380 instructions on a 10-byte line, the memmem 60 of
+                # them. Short inputs only: on a hit the memmem runs twice,
+                # which a long input would pay for.
+                if input.byte_length() <= LF_MISS_PROBE_MAX:
+                    if (
+                        simd_find_literal_rare[
+                            lit=Self._IL_LIT,
+                            cl=Self._IL_CL,
+                            off_a=Self._IL_PROBES[0],
+                            off_b=Self._IL_PROBES[1],
+                            alt=Self._IL_PROBES[2],
+                        ](
+                            input.as_bytes(),
+                            start_pos + Self._inner_lit.min_offset,
+                        )
+                        < 0
+                    ):
+                        return MatchResult[Self._num_slots].no_match()
             # The same two-line prologue opens every leftmost-first lane
             # verb: the walk's state lives in the verb's frame and the
             # walk carries a pointer to it — see `_LFWalk`'s docstring

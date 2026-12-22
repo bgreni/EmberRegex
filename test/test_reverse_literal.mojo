@@ -19,6 +19,7 @@ matches, adjacent matches, matches at 0 and EOF, newlines and bytes >=
 """
 
 from emberregex import Regex
+from emberregex.engine import LF_MISS_PROBE_MAX
 from emberregex.static_bytes import list_arr
 from emberregex.optimize import select_probe_offsets
 from emberregex.simd_scan import LIT_VERIFY_VEC_MIN, simd_find_literal_rare
@@ -431,6 +432,39 @@ def test_memmem_long_literal_vector_verify() raises:
         # The |0x20 fold applies to the caseless (letter) lanes only:
         # NUL | 0x20 is the space, which is an exact position.
         assert_equal(find(lead + "sherlock\x00holmes!!" + pad), -1)
+
+
+def test_search_short_input_literal_probe() raises:
+    # `search` asks the required-literal question itself on inputs up to
+    # LF_MISS_PROBE_MAX bytes, from `pos + min_offset`: every start
+    # position of every short input must still agree with the Pike VM,
+    # the literal present, absent, and present only before `pos`.
+    comptime T = Regex["\\w+\\.txt"]
+    assert_true(T._use_rev_literal)
+    assert_true(LF_MISS_PROBE_MAX >= 64)
+    var re = T()
+    for text in [
+        String(""),
+        String("a.txt"),
+        String(".txt"),
+        String("ab.txt cd.tx"),
+        String("x.txt y.txt"),
+        String("no literal in this line at all"),
+        String("-") * 60 + "log.txt",
+        String("a.txt") + String(" ") * (LF_MISS_PROBE_MAX - 5),
+        String("b.txt") + String(" ") * (LF_MISS_PROBE_MAX - 4),
+    ]:
+        for pos in range(min(text.byte_length(), 70) + 2):
+            var got = re.search(text, pos)
+            var want = re._pike_search(text, pos)
+            if (
+                got.matched != want.matched
+                or got.start != want.start
+                or got.end != want.end
+            ):
+                assert_equal(got.matched, want.matched, String(text, " @", pos))
+                assert_equal(got.start, want.start, String(text, " @", pos))
+                assert_equal(got.end, want.end, String(text, " @", pos))
 
 
 # --- Hand-picked engine semantics -------------------------------------------
