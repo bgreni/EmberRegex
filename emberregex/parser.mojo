@@ -239,6 +239,18 @@ struct Parser[origin: Origin](Movable):
             self.pos += 1
             greedy = False
 
+        # A second quantifier. `*`, `+` and `?` are refused by the next
+        # _parse_atom; a brace repetition is not a quantifier there, and
+        # `a{2}{3}` used to compile as `a{2}` followed by the literal text
+        # "{3}" — a reading no engine has (Python: "multiple repeat";
+        # PCRE repeats the repeat). Braces that are not a repetition
+        # (`a+{x}`) stay literal, as everywhere else.
+        if not self._at_end() and self._peek() == CHAR_LBRACE:
+            var at = self.pos
+            var again = self._try_parse_repetition()
+            if again[0]:
+                raise _regex_error("Quantifier without preceding element", at)
+
         return self.ast.add_node(
             ASTNode.quantifier(atom_idx, min_rep, max_rep, greedy)
         )

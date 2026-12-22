@@ -184,6 +184,18 @@ def test_parse_quantifier_without_operand() raises:
         _err("(+)"),
         "RegexError at position 1: Quantifier without preceding element",
     )
+    # A brace repetition after a quantifier is a second quantifier as
+    # well. It used to compile as literal text: `a{2}{3}` matched "aa{3}".
+    assert_equal(
+        _err("a{2}{3}"),
+        "RegexError at position 4: Quantifier without preceding element",
+    )
+    assert_equal(
+        _err("a+?{2,}"),
+        "RegexError at position 3: Quantifier without preceding element",
+    )
+    # Braces that are not a repetition stay literal after a quantifier too.
+    assert_equal(_err("a+{x}"), "")
 
 
 def test_parse_alternation_dot_and_simple_quantifiers() raises:
