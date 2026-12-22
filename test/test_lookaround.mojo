@@ -270,6 +270,68 @@ def test_pike_lookaround_body_deeper_than_native_stack() raises:
     assert_equal(m.group_str(input, 1), input)
 
 
+def test_pike_lookaround_pathological_body_is_polynomial() raises:
+    # The Pike VM is the engine a pattern lands on BECAUSE it is
+    # pathological, and it decided lookaround bodies on an unbudgeted
+    # backtracker: `(?=(a+)+b)a` on 24 `a`s took 2.5 s per search and
+    # quadrupled every two bytes. The body walk now has a step allowance
+    # (`hbt_look_steps`) and concedes to a nested Pike simulation
+    # (`PikeVM._look_pike`). Each vector below needs > 2^40 steps on the
+    # old code; the expected values are the leftmost-first ones.
+    # Runtime-built NFAs, driven directly: no comptime instantiation, no
+    # lane pin.
+    var a40 = String("a") * 40
+    # Positive lookahead whose first arm re-explores and fails; the
+    # second arm's captures must come back through the nested run.
+    var nfa = _build_static_nfa("(?=(?:a|a)*c|(a+)(b))a")
+    var num_states = len(nfa.states)
+    var vm = PikeVM[4](nfa^)
+    var bufs = _VMBuffers(num_states, 4)
+    var input = a40 + "b"
+    var m = vm._execute_with_bufs(input.as_bytes(), 0, bufs, unanchored=True)
+    assert_true(m.matched)
+    assert_equal(m.start, 0)
+    assert_equal(m.end, 1)
+    assert_equal(m.group_span(1)[0], 0)
+    assert_equal(m.group_span(1)[1], 40)
+    assert_equal(m.group_span(2)[0], 40)
+    assert_equal(m.group_span(2)[1], 41)
+    # Negative lookahead: the body fails only after the whole blowup.
+    var nfa2 = _build_static_nfa("x(?!(?:a|a)*b)")
+    var num_states2 = len(nfa2.states)
+    var vm2 = PikeVM[0](nfa2^)
+    var bufs2 = _VMBuffers(num_states2, 0)
+    var in2 = "x" + a40
+    var m2 = vm2._execute_with_bufs(in2.as_bytes(), 0, bufs2, unanchored=True)
+    assert_true(m2.matched)
+    assert_equal(m2.start, 0)
+    assert_equal(m2.end, 1)
+    var in3 = "x" + a40 + "b"
+    assert_false(
+        vm2._execute_with_bufs(
+            in3.as_bytes(), 0, bufs2, unanchored=True
+        ).matched
+    )
+    # Lookbehind: the nested run is pinned to end where the assertion
+    # stands. The first arm's 2^12 paths trip the allowance; the second
+    # arm matches.
+    var nfa3 = _build_static_nfa("(?<=(?:a|a){12}x|a{12}b)c")
+    var num_states3 = len(nfa3.states)
+    var vm3 = PikeVM[0](nfa3^)
+    var bufs3 = _VMBuffers(num_states3, 0)
+    var in4 = String("a") * 12 + "bc"
+    var m4 = vm3._execute_with_bufs(in4.as_bytes(), 0, bufs3, unanchored=True)
+    assert_true(m4.matched)
+    assert_equal(m4.start, 13)
+    assert_equal(m4.end, 14)
+    var in5 = String("a") * 12 + "yc"
+    assert_false(
+        vm3._execute_with_bufs(
+            in5.as_bytes(), 0, bufs3, unanchored=True
+        ).matched
+    )
+
+
 def test_lookbehind_with_nested_lookahead() raises:
     # Nested lookaround is zero-width, so the lookbehind stays fixed at 3.
     # Python: (?<=\d{3}(?!999))foo on '123foo' -> (3,6); on '999foo' also

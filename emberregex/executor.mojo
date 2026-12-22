@@ -121,6 +121,7 @@ struct PikeVM[num_slots: Int](Copyable):
         full: Bool = False,
         unanchored: Bool = False,
         end_at: Int = -1,
+        start_state: Int = -1,
     ) -> MatchResult[Self.num_slots]:
         """Core NFA simulation using pre-allocated buffers.
 
@@ -137,6 +138,11 @@ struct PikeVM[num_slots: Int](Copyable):
         hold there and leave `\b` no byte after it, which is wrong for
         the DFA-span capture lane (engine.mojo `_span_fill_slots`), whose
         span ends mid-input.
+
+        `start_state >= 0` runs a sub-automaton — a lookaround body
+        (`_look_pike`) — from that state instead of the pattern's start,
+        and seeds its thread with the capture slots the caller left in
+        `bufs.init_slots` rather than with -1s.
         """
         var input_len = len(input)
         # Where the simulation stops and fullmatch-style acceptance
@@ -163,7 +169,7 @@ struct PikeVM[num_slots: Int](Copyable):
             bufs.current_slot_data,
             bufs.gen,
             curr_gen,
-            self.nfa.start,
+            start_state if start_state >= 0 else self.nfa.start,
             bufs.init_slots,
             input,
             input_len,
@@ -402,26 +408,28 @@ struct PikeVM[num_slots: Int](Copyable):
                     gen.unsafe_set(state_idx, gen_val)
                     var matched = False
                     var sub_slots = slots.copy()
-                    if kind == NFAStateKind.lookahead:
-                        matched = (
-                            _bt_try_match(
-                                self.nfa, input, state.sub_start, pos, sub_slots
-                            )
-                            >= 0
+                    var is_ahead = kind == NFAStateKind.lookahead
+                    var sub_pos = (
+                        pos if is_ahead else pos - state.lookbehind_len
+                    )
+                    if sub_pos >= 0:
+                        var sub_end = _bt_try_match(
+                            self.nfa, input, state.sub_start, sub_pos, sub_slots
                         )
-                    else:
-                        var lb_len = state.lookbehind_len
-                        if pos >= lb_len:
-                            matched = (
-                                _bt_try_match(
-                                    self.nfa,
-                                    input,
-                                    state.sub_start,
-                                    pos - lb_len,
-                                    sub_slots,
-                                )
-                                == pos
+                        if sub_end == HBT_GAVE_UP:
+                            # The body is re-exploring (state, position)
+                            # pairs: decide it in polynomial time instead.
+                            # The abandoned walk left its SAVE writes in
+                            # `sub_slots`, so start from the thread's again.
+                            sub_slots = slots.copy()
+                            sub_end = self._look_pike(
+                                input,
+                                state.sub_start,
+                                sub_pos,
+                                -1 if is_ahead else pos,
+                                sub_slots,
                             )
+                        matched = sub_end >= 0 if is_ahead else sub_end == pos
                     if matched != state.negated:
                         if matched:
                             # Successful POSITIVE assertion: the continuation
@@ -455,6 +463,75 @@ struct PikeVM[num_slots: Int](Copyable):
                         slot_data.append(slots.unsafe_get(s))
                     return
 
+    @no_inline
+    def _look_pike[
+        origin: Origin, //
+    ](
+        self,
+        input: Span[Byte, origin],
+        sub_start: Int,
+        sub_pos: Int,
+        end_at: Int,
+        mut sub_slots: List[Int],
+    ) -> Int:
+        """A lookaround body decided by a nested Pike simulation: the
+        polynomial fallback of `_bt_try_match`, reached only when that
+        walk exhausted its step allowance (`hbt_look_steps`).
+
+        Runs the body's sub-automaton from `sub_start` at `sub_pos`,
+        anchored there, seeded with the thread's capture slots, and
+        returns the leftmost-first match end (or -1) with the winning
+        thread's slots written back to `sub_slots` — what the heap-stack
+        walk returns, in O(states * bytes) instead of exponential time.
+        `end_at >= 0` pins the end (a lookbehind body must end where the
+        assertion stands).
+
+        Its buffers are allocated per call. That is deliberate: this is
+        the pathological lane, entered after a walk that already spent a
+        budget proportional to the remaining input, and it recurses once
+        per nesting level of the PATTERN (a lookaround inside the body
+        lands in `_add_state` again), never per input byte.
+        """
+        var bufs = _VMBuffers(len(self.nfa.states), Self.num_slots)
+        for i in range(Self.num_slots):
+            bufs.init_slots.unsafe_set(i, sub_slots.unsafe_get(i))
+        var r = self._execute_with_bufs(
+            input, sub_pos, bufs, end_at=end_at, start_state=sub_start
+        )
+        if not r.matched:
+            return -1
+        for i in range(Self.num_slots):
+            sub_slots.unsafe_set(i, r.slots[i])
+        return r.end
+
+
+# `_heapbt_core`'s answer when it ran out of its step allowance: neither
+# a match end (>= 0) nor a refutation (-1).
+comptime HBT_GAVE_UP = -2
+
+
+@always_inline
+def hbt_look_steps(remaining: Int) -> Int:
+    """SPLIT visits a lookaround body's heap-stack walk may spend before
+    the Pike VM decides the body with a nested simulation instead
+    (`PikeVM._look_pike`).
+
+    The walk is the fast path — no buffers to allocate — and every body
+    that is not pathological stays on it: `(?=.*x)` visits one SPLIT per
+    remaining byte, a body with a nested loop one or two. The allowance
+    is linear in the bytes the body can see, so a walk that trips it has
+    cost about what the simulation that replaces it costs (O(states) per
+    byte), and the total stays polynomial. Without it the fallback engine
+    itself was exponential: `(?=(a+)+b)a` on 24 `a`s took 2.5 s per
+    search, quadrupling every two bytes (0.4 ms now).
+
+    4 per byte, not more: every position of a search pays for the
+    abandoned walk before the simulation runs. On 5000 `a`s that pattern
+    measured 1.0-2.1 s with no walk at all, 1.6-3.1 s at 4 per byte and
+    3.3-7.5 s at 16 (a shared core; minima are the comparison).
+    """
+    return 4 * (remaining + 1) + 256
+
 
 def _bt_try_match[
     origin: Origin, //
@@ -467,7 +544,10 @@ def _bt_try_match[
 ) -> Int:
     """The backtracking sub-match the Pike VM runs for a lookaround body:
     the heap-stack walk (`_heapbt_core`) over the thread's slot row,
-    unanchored, MATCH accepting anywhere.
+    unanchored, MATCH accepting anywhere. Returns the match end, -1, or
+    `HBT_GAVE_UP` when the walk spent `hbt_look_steps` without an answer
+    — the caller then decides the body with `PikeVM._look_pike`, and
+    `slots` hold whatever the abandoned walk last wrote.
 
     This used to be its own recursive walker with a silent
     `depth > 10000 -> -1` cap — a WRONG answer on a body longer than
@@ -475,8 +555,9 @@ def _bt_try_match[
     the cap (`(?:ab)+c` over 6000 iterations). `slots` is a Pike thread's
     row: the capture slots plus the trailing start slot, which no state
     ever indexes, so passing the whole row is harmless."""
+    var steps = hbt_look_steps(len(input) - pos)
     return _heapbt_core(
-        nfa, input, state_idx, pos, Int(slots.unsafe_ptr()), len(slots)
+        nfa, input, state_idx, pos, Int(slots.unsafe_ptr()), len(slots), steps
     )
 
 
@@ -519,7 +600,9 @@ def heapbt_match[
     heap-allocated stack, on a `Regex` verb's `Array` slots. See
     `_heapbt_core` for the walk; this is the entry `_sbt_run` continues
     a backreference pattern on when the specialized walk's stack guard
-    trips. Returns the match end, or -1."""
+    trips. Returns the match end, or -1. Unbudgeted: there is no engine
+    behind it to concede to."""
+    var steps = Int.max
     return _heapbt_core(
         nfa,
         input,
@@ -527,6 +610,7 @@ def heapbt_match[
         start_pos,
         Int(slots.unsafe_ptr()),
         num_slots,
+        steps,
         anchored_end,
         end_at,
     )
@@ -541,11 +625,16 @@ def _heapbt_core[
     start_pos: Int,
     slots_addr: Int,
     num_slots: Int,
+    mut steps: Int,
     anchored_end: Bool = False,
     end_at: Int = -1,
 ) -> Int:
     """Leftmost-first backtracking over the runtime NFA with an explicit,
-    heap-allocated stack. Returns the match end, or -1. The slots live at
+    heap-allocated stack. Returns the match end, or -1 — or `HBT_GAVE_UP`
+    once the walk (lookaround sub-walks included: they draw on the same
+    counter) has visited more SPLITs than `steps` allowed, with the slots
+    left as the walk last wrote them. A caller with no engine to concede
+    to passes `Int.max`. The slots live at
     `slots_addr` (`num_slots` Ints) — an address rather than a container
     so the same walk serves a verb's `Array` (`heapbt_match`) and a
     Pike thread's `List` row (`_bt_try_match`) without a copy.
@@ -555,7 +644,8 @@ def _heapbt_core[
     its capture writes until its continuation fails, MATCH accepting only
     at `end_at`/end of input when `anchored_end` — with its frames on a
     `List` instead of the native stack, so it is bounded by memory rather
-    than by the thread's stack, and it is unbudgeted. It is the engine a
+    than by the thread's stack, and by `steps` only when the caller sets
+    one. It is the engine a
     backreference pattern continues on when the specialized walk's stack
     guard trips: the Pike VM cannot run a BACKREF (a thread's own
     captures decide the match, so threads cannot be merged by state) and
@@ -643,6 +733,12 @@ def _heapbt_core[
                     if entry_pos[s] == pos:
                         # Re-entered without consuming: an empty iteration.
                         break
+                    # Every unbounded stretch of the walk passes a SPLIT
+                    # (the states between two are a straight chain), so
+                    # this one counter bounds all of it.
+                    steps -= 1
+                    if steps < 0:
+                        return HBT_GAVE_UP
                     stack.append(.leave(s, entry_pos[s]))
                     entry_pos[s] = pos
                     stack.append(.try_(state.out2, pos))
@@ -667,32 +763,23 @@ def _heapbt_core[
                     for i in range(num_slots):
                         sub.append(sl[unsafe_offset=i])
                     var matched = False
-                    if kind == NFAStateKind.lookahead:
-                        matched = (
-                            _heapbt_core(
-                                nfa,
-                                input,
-                                state.sub_start,
-                                pos,
-                                Int(sub.unsafe_ptr()),
-                                num_slots,
-                            )
-                            >= 0
+                    var is_ahead = kind == NFAStateKind.lookahead
+                    var sub_pos = (
+                        pos if is_ahead else pos - state.lookbehind_len
+                    )
+                    if sub_pos >= 0:
+                        var sub_end = _heapbt_core(
+                            nfa,
+                            input,
+                            state.sub_start,
+                            sub_pos,
+                            Int(sub.unsafe_ptr()),
+                            num_slots,
+                            steps,
                         )
-                    else:
-                        var lb = state.lookbehind_len
-                        if pos >= lb:
-                            matched = (
-                                _heapbt_core(
-                                    nfa,
-                                    input,
-                                    state.sub_start,
-                                    pos - lb,
-                                    Int(sub.unsafe_ptr()),
-                                    num_slots,
-                                )
-                                == pos
-                            )
+                        if sub_end == HBT_GAVE_UP:
+                            return HBT_GAVE_UP
+                        matched = sub_end >= 0 if is_ahead else sub_end == pos
                     if matched == state.negated:
                         break
                     if matched:
