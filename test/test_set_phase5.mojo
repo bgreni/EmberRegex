@@ -262,6 +262,44 @@ def test_scan_spans_non_overlapping() raises:
     )
 
 
+def test_scan_spans_resumes_inside_an_overlapping_match() raises:
+    # "x1" is the leftmost-longest span at 0. The next one is "2", but the
+    # all-ends stream gives end 3 the start of its LEFTMOST match, "12" at
+    # 1 — inside "x1". scan_spans used to drop the candidate there and
+    # lose the "2"; it now asks for end 3's leftmost start from 2 on.
+    comptime S = RegexSet[["x\\d|\\d+"]]
+    comptime use_rdfa = S._use_rdfa
+    assert_true(use_rdfa)
+    var db = RegexSet[["x\\d|\\d+"]]()
+    assert_spans(
+        db.scan_som("x12"), [SetSpan(0, 0, 2), SetSpan(0, 1, 3)], "stream"
+    )
+    assert_spans(
+        db.scan_spans("x12"), [SetSpan(0, 0, 2), SetSpan(0, 2, 3)], "x1 then 2"
+    )
+    # Same shape on the lane without a reverse automaton (`\b`), where
+    # the start comes from a windowed run of the SOM-carrying Pike.
+    comptime P = RegexSet[["\\bab|b+"]]
+    comptime pike_som = not P._use_rdfa
+    assert_true(pike_som)
+    var wb = RegexSet[["\\bab|b+"]]()
+    assert_spans(
+        wb.scan_spans("abb b"),
+        [SetSpan(0, 0, 2), SetSpan(0, 2, 3), SetSpan(0, 4, 5)],
+        "ab, b, b",
+    )
+    # An empty match directly after a span shares that span's end, so the
+    # stream (one start per end) cannot carry it: re.finditer("a*", "aab")
+    # is (0,2), (2,2), (3,3), and the (2,2) used to be missing while the
+    # (3,3) was reported.
+    var star = RegexSet[["a*"], True]()
+    assert_spans(
+        star.scan_spans("aab"),
+        [SetSpan(0, 0, 2), SetSpan(0, 2, 2), SetSpan(0, 3, 3)],
+        "aa, then empty at 2 and 3",
+    )
+
+
 def test_scan_spans_empty_input() raises:
     var db = RegexSet[["a+"]]()
     assert_spans(db.scan_spans(""), List[SetSpan](), "spans empty")

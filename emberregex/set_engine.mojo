@@ -45,6 +45,7 @@ Engine ladder (MULTIPATTERN_PLAN.md), fastest first:
 `scan` is non-mutating by design — keep it that way.
 """
 
+from std.builtin.globals import global_constant
 from std.math import max
 from std.os import abort
 
@@ -97,7 +98,6 @@ from .set_rose import (
 )
 from .set_reverse import (
     build_reverse_dfa,
-    leftmost_nonoverlapping,
     rdfa_slices_arr,
     rdfa_view,
     reverse_som,
@@ -110,6 +110,8 @@ from .set_combine import (
 from .set_prefilter import confirm_span
 from .set_semantics import (
     EXT_STRIDE,
+    SEM_MIN_LEN,
+    SEM_STRIDE,
     ExprInfo,
     apply_semantics,
     apply_semantics_spans,
@@ -205,6 +207,23 @@ def _build_residual_nfa(
         return build_union_subset_nfa(patterns, sel, allow_empty, ext)
     except e:
         abort(String("RegexSet residual: ", e))
+
+
+@always_inline
+def _span_worse(a: SetSpan, b: SetSpan) -> Bool:
+    """`scan_spans` queue order: worst candidate first, so the list pops
+    in (start asc, end desc) order — the first survivor at a start is the
+    longest one there."""
+    return a.start > b.start or (a.start == b.start and a.end < b.end)
+
+
+def _requeue_span(mut queue: List[SetSpan], span: SetSpan):
+    """Insert `span` into a `_span_worse`-ordered queue."""
+    var k = len(queue)
+    queue.append(span)
+    while k > 0 and _span_worse(queue[k], queue[k - 1]):
+        queue.swap_elements(k, k - 1)
+        k -= 1
 
 
 struct RegexSet[
@@ -633,12 +652,118 @@ struct RegexSet[
         """Per-id leftmost NON-OVERLAPPING `(start, end)` spans, ordered
         by (start, id) — the friendly iteration API.
 
-        This filters the all-ends stream rather than adding a contract:
-        see `leftmost_nonoverlapping` for the precise semantics, notably
-        that it is leftmost-LONGEST where CPython's `re.finditer` is
-        leftmost-first.
+        Per id independently: take the leftmost start, and at that start
+        the LONGEST end (POSIX leftmost-longest), then resume from that
+        end.
+
+        **This is leftmost-longest, NOT CPython's leftmost-first.** They
+        coincide for greedy patterns with no ambiguity at a start, which is
+        most of them, but `ab|abc` on "abc" yields "abc" here where
+        `re.finditer` yields "ab", and a lazy `a+?` yields the long match
+        here where Python yields the short one. Matching Python exactly
+        needs a priority-aware walk from each start, which needs a runtime
+        NFA on every instance — the baked lanes deliberately hold zero
+        per-instance state, so that trade is refused here and documented
+        instead.
+
+        The candidates are the all-ends SOM stream, whose start per end is
+        the LEFTMOST one. That is exact for an id's first span. After it,
+        the bytes before `floor` are taken, and an end whose leftmost
+        start lies inside the taken span may still close a match that
+        starts at or after `floor`: `x\\d|\\d+` on "x12" is "x1" then "2",
+        but the leftmost match ending at 3 is "12", which starts inside
+        "x1". Such a candidate is asked again with the floor (`_som_from`)
+        instead of being dropped, which is what this did before — it lost
+        the "2", and every empty match directly after a non-empty one.
+        Only candidates that overlap a taken span are re-asked, one bounded
+        reverse walk (or windowed Pike scan) each.
         """
-        return leftmost_nonoverlapping(self.scan_som(input), Self.num_patterns)
+        var spans = self.scan_som(input)
+
+        @always_inline
+        def start_then_id(a: SetSpan, b: SetSpan) -> Bool:
+            return a.start < b.start or (a.start == b.start and a.id < b.id)
+
+        var out = List[SetSpan]()
+        for id in range(Self.num_patterns):
+            var mine = List[SetSpan]()
+            for s in spans:
+                if s.id == id and s.start >= 0:
+                    mine.append(s)
+            sort(mine, _span_worse)
+            var floor = 0
+            while len(mine) > 0:
+                var c = mine.pop()
+                if c.start >= floor:
+                    out.append(c)
+                    if c.end > c.start:
+                        floor = c.end
+                        comptime if Self.allow_empty:
+                            # An empty match directly after this span
+                            # shares its end, and the stream carries one
+                            # start per end — this span's.
+                            if self._som_from(input, id, floor, floor) >= 0:
+                                _requeue_span(mine, SetSpan(id, floor, floor))
+                    else:
+                        # An empty match must still advance, or iteration
+                        # stalls.
+                        floor = c.start + 1
+                    continue
+                # `c` starts inside the span just taken. A match ending at
+                # `c.end` can start at or after `floor` only if the end is
+                # past it — or AT it, for an empty match.
+                if c.end < floor or (c.end == floor and not Self.allow_empty):
+                    continue
+                var start = self._som_from(input, id, c.end, floor)
+                if start < 0:
+                    continue
+                # Back into the queue at its new place. Its start is now
+                # >= floor, so it is not asked again before the next span
+                # is taken, and every span taken moves the floor right.
+                _requeue_span(mine, SetSpan(id, start, c.end))
+        # (start, id) order across ids. Total: one id's spans have
+        # strictly increasing starts.
+        sort(out, start_then_id)
+        return out^
+
+    def _som_from[
+        origin: Origin, //
+    ](self, input: Span[Byte, origin], id: Int, end: Int, floor: Int) -> Int:
+        """The leftmost start `>= floor` of a match of `id` ending at
+        `end`, or -1: the start `scan_som` reports for `(id, end)` when the
+        bytes before `floor` are not available to start in. Goes through
+        the same exact confirm and `min_length` gate as the stream."""
+        var start = -1
+        comptime if Self._use_rdfa:
+            var starts = List[Int](fill=-1, length=Self.num_patterns)
+            reverse_som[
+                d=Self._rdfa_v,
+                table=Self._RD_TABLE,
+                pool=Self._RD_POOL,
+                slices=Self._RD_SLICES,
+                bounded=True,
+            ](input, end, Self.num_patterns, starts, floor)
+            start = starts[id]
+        else:
+            for sp in set_pike_som_scan(self._nfa, input, floor, end):
+                if sp.id == id and sp.end == end:
+                    start = sp.start
+        if start < 0:
+            return -1
+        comptime if Self._needs_confirm:
+            comptime for k in range(len(Self._confirm_ids)):
+                comptime cid = Self._confirm_ids[k]
+                comptime cpat = Self.patterns[cid]
+                if id == cid:
+                    start = confirm_span[pattern=cpat](input, start, end)
+            if start < 0:
+                return -1
+        comptime if Self._sem_needs_som:
+            ref sem = global_constant[Self._SEM]()
+            var min_length = Int(sem.unsafe_get(SEM_STRIDE * id + SEM_MIN_LEN))
+            if min_length >= 0 and end - start < min_length:
+                return -1
+        return start
 
     def scan[
         origin: Origin, //

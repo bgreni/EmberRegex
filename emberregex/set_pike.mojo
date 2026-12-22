@@ -338,11 +338,18 @@ def _flush[
 
 def _pike_scan[
     origin: Origin, //, som: Bool
-](nfa: NFA, input: Span[Byte, origin]) -> List[_PikeOut[som]]:
+](nfa: NFA, input: Span[Byte, origin], lo: Int = 0, hi: Int = -1) -> List[
+    _PikeOut[som]
+]:
     """The all-match scan behind `set_pike_scan` (som=False) and
     `set_pike_som_scan` (som=True). The SOM lane carries a start per
     thread and per report in lists parallel to `current` / `ids`; the
     plain lane instantiates none of that bookkeeping.
+
+    `lo` / `hi` restrict the scan to matches that START at or after `lo`
+    and END at or before `hi` (the whole input by default). The bytes
+    outside the window are still context: anchors resolve against the
+    full input.
 
     Threads are expanded in nondecreasing start order — the previous list
     is walked in order and the start closure re-seeded last — so the
@@ -369,6 +376,7 @@ def _pike_scan[
         current_som.reserve(num_states)
         next_som.reserve(num_states)
 
+    var stop = input_len if hi < 0 or hi > input_len else hi
     gen_counter += 1
     _pike_add[som](
         nfa,
@@ -377,17 +385,17 @@ def _pike_scan[
         gen,
         gen_counter,
         nfa.start,
-        0,
+        lo,
         input,
         input_len,
-        0,
+        lo,
         ids,
         id_som,
     )
-    _flush[som](ids, id_som, 0, out)
+    _flush[som](ids, id_som, lo, out)
 
-    var pos = 0
-    while pos < input_len:
+    var pos = lo
+    while pos < stop:
         var ch = UInt32(input.unsafe_get(pos))
         gen_counter += 1
         next_states.clear()
@@ -483,10 +491,14 @@ def set_pike_scan[
 @always_inline
 def set_pike_som_scan[
     origin: Origin, //
-](nfa: NFA, input: Span[Byte, origin]) -> List[SetSpan]:
+](nfa: NFA, input: Span[Byte, origin], lo: Int = 0, hi: Int = -1) -> List[
+    SetSpan
+]:
     """All-ends scan carrying start-of-match, for sets the reverse DFA
     cannot build (word boundaries, cap blowups).
 
     Same contract as `set_pike_scan` plus a leftmost `start` per report.
+    `lo` / `hi` window the scan (see `_pike_scan`): the starts are then
+    the leftmost ones that are `>= lo`.
     """
-    return _pike_scan[som=True](nfa, input)
+    return _pike_scan[som=True](nfa, input, lo, hi)

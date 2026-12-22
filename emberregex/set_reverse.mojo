@@ -894,58 +894,6 @@ struct ReverseView(Copyable, Movable):
 # --- Runtime walker ----------------------------------------------------------
 
 
-def leftmost_nonoverlapping(
-    spans: List[SetSpan], num_patterns: Int
-) -> List[SetSpan]:
-    """Filter an all-ends SOM stream down to per-id leftmost
-    non-overlapping spans — the `scan_spans` contract.
-
-    Per id independently: take the leftmost start, and at that start the
-    LONGEST end (POSIX leftmost-longest), then resume from that end.
-
-    **This is leftmost-longest, NOT CPython's leftmost-first.** They
-    coincide for greedy patterns with no ambiguity at a start, which is
-    most of them, but `ab|abc` on "abc" yields "abc" here where
-    `re.finditer` yields "ab", and a lazy `a+?` yields the long match
-    here where Python yields the short one. Matching Python exactly needs
-    a priority-aware walk from each start, which needs a runtime NFA on
-    every instance — the baked lanes deliberately hold zero per-instance
-    state, so that trade is refused here and documented instead.
-
-    Output is ordered by (start, id).
-    """
-
-    # Both orders are total over their inputs: one id reports each end
-    # once, and one id's survivors have strictly increasing starts.
-    @always_inline
-    def start_then_longest(a: SetSpan, b: SetSpan) -> Bool:
-        return a.start < b.start or (a.start == b.start and a.end > b.end)
-
-    @always_inline
-    def start_then_id(a: SetSpan, b: SetSpan) -> Bool:
-        return a.start < b.start or (a.start == b.start and a.id < b.id)
-
-    var out = List[SetSpan]()
-    for id in range(num_patterns):
-        # (start asc, end desc) so the first survivor at a start is the
-        # longest one there.
-        var mine = List[SetSpan]()
-        for s in spans:
-            if s.id == id and s.start >= 0:
-                mine.append(s)
-        sort(mine, start_then_longest)
-        var next_allowed = 0
-        for s in mine:
-            if s.start < next_allowed:
-                continue
-            out.append(s)
-            # An empty match must still advance, or iteration stalls.
-            next_allowed = s.end if s.end > s.start else s.start + 1
-    # (start, id) order across ids.
-    sort(out, start_then_id)
-    return out^
-
-
 @always_inline
 def _record[
     pn: Int, //, pool: Array[Int32, pn]
@@ -968,16 +916,23 @@ def reverse_som[
     table: StringLiteral,
     pool: Array[Int32, pn],
     slices: Array[Int32, sn],
+    bounded: Bool = False,
 ](
     input: Span[Byte, origin],
     end: Int,
     num_patterns: Int,
     mut starts: List[Int],
+    floor: Int = 0,
 ):
     """Fill `starts[id]` with the leftmost start of a match of `id` ending
     at `end`, or leave it -1 when no match of `id` ends there.
 
     `starts` must be `num_patterns` long; the caller resets it per end.
+
+    `bounded` (comptime) stops the walk at `floor`: the start is then the
+    leftmost one that is `>= floor`, which is what `scan_spans` needs once
+    an earlier span has claimed the bytes before `floor`. The unbounded
+    walk compiles without the extra compare.
     """
     # Comptime arrays bound to the binary's constant data (no copy).
     var tbl = table.ptr().unsafe_bitcast[Int32]()
@@ -1015,6 +970,9 @@ def reverse_som[
                 pos,
                 starts,
             )
+        comptime if bounded:
+            if pos <= floor:
+                return
         var nxt = Int(
             tbl[unsafe_offset=cur * 256 + Int(input.unsafe_get(pos - 1))]
         )
