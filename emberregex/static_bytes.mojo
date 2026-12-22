@@ -86,10 +86,13 @@ def list_arr[
 def int_arr[
     dt: DType, n: Int
 ](l: List[Int], fill: Scalar[dt]) -> Array[Scalar[dt], n]:
-    """Comptime: `list_arr` narrowing each entry to `dt`."""
+    """Comptime: `list_arr` narrowing each entry to `dt`. The list is read
+    through a raw pointer (~0.5 us an entry in the comptime interpreter,
+    `l[i]` ~50)."""
     var a = Array[Scalar[dt], n](fill=fill)
+    var lp = l.unsafe_ptr()
     for i in range(min(n, len(l))):
-        a[i] = Scalar[dt](l[i])
+        a[i] = Scalar[dt](lp[unsafe_offset=i])
     return a^
 
 

@@ -214,27 +214,20 @@ def _bs_eq(a: _StateBits, b: _StateBits) -> Bool:
     return (a ^ b).reduce_or() == 0
 
 
-# Distinct odd multiplier per lane so identical words in different lanes
-# hash differently.
-comptime _BS_SALT = (2 * iota[DType.uint64, 64]() + 1) * 0x9E3779B97F4A7C15
-
-
-@always_inline
-def _bs_hash(b: _StateBits) -> UInt64:
-    return (b * _BS_SALT).reduce_add()
-
-
 comptime _BS_SALT_K: UInt64 = 0x9E3779B97F4A7C15
 
 
 @always_inline
 def _bs_hash_w(b: _StateBits, nw: Int) -> UInt64:
-    """`_bs_hash(b)` for a set whose words past the first `nw` are zero —
-    `nw = _bs_words(n)` for a set of states of an `n`-state NFA — as a
-    scalar sum over those words. Same value; the vector form's
-    `reduce_add` alone costs ~210 us in the comptime interpreter (a
-    shuffle tree over 64 lanes), a word here ~6 us, and most NFAs fit one
-    or two words."""
+    """Hash of a state set whose words past the first `nw` are zero (`nw =
+    _bs_words(n)` for states of an `n`-state NFA): each word times a
+    distinct odd multiplier per lane, so identical words in different
+    lanes hash differently, summed.
+
+    A scalar loop over the words that can be set, not `(b *
+    salts).reduce_add()` over all 64 lanes: that `reduce_add` alone costs
+    the comptime interpreter ~210 us, a word here ~6 us, and most NFAs
+    fit one or two words. The value is the vector form's."""
     var h = UInt64(0)
     for l in range(nw):
         h += b[l] * (UInt64(2 * l + 1) * _BS_SALT_K)
@@ -1096,7 +1089,9 @@ def _class_bounds(reps: List[Int]) -> List[Int]:
 def _class_bounds_of(
     rep_lo: SIMD[DType.int32, 256], nclasses: Int
 ) -> List[Int]:
-    """`_class_bounds` from the `_class_ranges` vectors."""
+    """Comptime: the classes' first bytes as a List, for the passes that
+    are handed the `_class_ranges` vectors and read a first byte per
+    (state, class) through a pointer."""
     var b = List[Int](capacity=nclasses + 1)
     for c in range(nclasses):
         b.append(Int(rep_lo[c]))
@@ -1458,10 +1453,7 @@ def _minimize(
             if t < 0:
                 continue  # dead: this class's cells stay -1
             _cells_fill(
-                new_cells.unsafe_offset(nb * 256),
-                lo,
-                bounds_p[unsafe_offset=c + 1] - 1,
-                remap[t],
+                new_cells.unsafe_offset(nb * 256), lo, Int(rep_hi[c]), remap[t]
             )
         new_flags.append(flags.unsafe_get(r))
     for i in range(len(starts)):
@@ -1936,7 +1928,7 @@ def _edfa_finish(
                 _cells_fill(
                     new_cells.unsafe_offset(ps * 256),
                     lo,
-                    bounds_p[unsafe_offset=c + 1] - 1,
+                    Int(rep_hi[c]),
                     perm[t],
                 )
         new_flags[ps] = flags.unsafe_get(s)
@@ -1958,25 +1950,42 @@ def _edfa_finish(
         if not dup:
             members.append(sid)
     if len(members) >= 2:
-        var land = List[Int](fill=-1, length=256)
+        # Cells and members through raw pointers: the List form read a
+        # 1 KB row out of `new_rows` per member per byte, ~50 ms per table
+        # in the comptime interpreter for every pattern with a `\\b` or
+        # line anchor at its start.
+        var land = List[Int](unsafe_uninit_length=256)
+        var land_p = land.unsafe_ptr()
+        var members_p = members.unsafe_ptr()
+        var nmem = len(members)
+        var m0 = members_p[unsafe_offset=0] * 256
         var exits = List[Int]()
         for byte in range(256):
-            var t = Int(new_rows[members[0]][byte])
+            var t = Int(new_cells[unsafe_offset=m0 + byte])
             var ok = t >= 0
             if ok:
                 var inside = False
-                for m in members:
-                    if m == t:
+                for mi in range(nmem):
+                    if members_p[unsafe_offset=mi] == t:
                         inside = True
                 ok = inside
             if ok:
-                for mi in range(1, len(members)):
-                    if Int(new_rows[members[mi]][byte]) != t:
+                for mi in range(1, nmem):
+                    if (
+                        Int(
+                            new_cells[
+                                unsafe_offset=members_p[unsafe_offset=mi] * 256
+                                + byte
+                            ]
+                        )
+                        != t
+                    ):
                         ok = False
                         break
             if ok:
-                land[byte] = t
+                land_p[unsafe_offset=byte] = t
             else:
+                land_p[unsafe_offset=byte] = -1
                 exits.append(byte)
         # Sparse exit sets only: the scan is re-entered after every
         # candidate, and with a dense set it rarely skips anything.
@@ -2291,68 +2300,90 @@ def edfa_ladders(d: EagerDFA) -> EdfaLadders:
         ok[s] = False
     for s in d.region_states:
         ok[s] = False
+    var nplain = 0
     for s in range(n):
         if s < d.num_match_states + d.num_cond_states or d.flags[s] != 0:
             ok[s] = False
+        if ok[s]:
+            nplain += 1
+    if nplain < LADDER_MIN:
+        # A ladder is LADDER_MIN plain states at least: most tables have
+        # none to offer, and this function runs three times per table
+        # (`_edfa_accel_beyond` is asked per walker family).
+        return res^
+    # Past that gate the table has at least LADDER_MIN plain states, and
+    # the passes below read it — and their own per-state arrays — through
+    # raw pointers: ~0.5 us an access in the comptime interpreter, where
+    # `list[i]` is ~50 and a fresh `seen` list per chain start was n fills.
+    var rows = d.table.unsafe_ptr().unsafe_bitcast[Int64]()
+    var ok_p = ok.unsafe_ptr()
+    var at_p = res.at.unsafe_ptr()
+    var nxt = List[Int](length=n, fill=-1)
+    var nxt_p = nxt.unsafe_ptr()
+    # `seen[s] == stamp`: s is on the chain being grown.
+    var seen = List[Int](length=n, fill=0)
+    var seen_p = seen.unsafe_ptr()
+    var stamp = 0
     for pi in range(4):
         var probe = Int(LADDER_PROBES[pi])
-        var nxt = List[Int](length=n, fill=-1)
         var cls = List[SIMD[DType.bool, 256]]()
         for s in range(n):
-            var row = (
-                Pointer(to=d.table[s * 256])
-                .unsafe_bitcast[Int64]()
-                .unsafe_load[width=256]()
-            )
+            var row = rows.unsafe_offset(s * 256).unsafe_load[width=256]()
             var t = Int(row[probe])
-            nxt[s] = t
+            nxt_p[unsafe_offset=s] = t
             cls.append(row.eq(SIMD[DType.int64, 256](Int64(t))))
         # A link s -> nxt[s] continues a chain through t when t is a
         # free plain state leaving on the same class.
         var linked = List[Bool](length=n, fill=False)
+        var linked_p = linked.unsafe_ptr()
         for s in range(n):
-            var t = nxt[s]
+            var t = nxt_p[unsafe_offset=s]
             if (
-                ok[s]
-                and res.at[s] < 0
+                ok_p[unsafe_offset=s]
+                and at_p[unsafe_offset=s] < 0
                 and t >= 0
                 and t != s
-                and ok[t]
-                and res.at[t] < 0
+                and ok_p[unsafe_offset=t]
+                and at_p[unsafe_offset=t] < 0
                 and cls[s].eq(cls[t]).reduce_and()
             ):
-                linked[t] = True
+                linked_p[unsafe_offset=t] = True
         for s0 in range(n):
-            if not ok[s0] or res.at[s0] >= 0 or linked[s0]:
+            if (
+                not ok_p[unsafe_offset=s0]
+                or at_p[unsafe_offset=s0] >= 0
+                or linked_p[unsafe_offset=s0]
+            ):
                 continue
-            var chain: List[Int] = [s0]
-            var seen = List[Bool](length=n, fill=False)
-            seen[s0] = True
+            var chain = List[Int]()
+            chain.append(s0)
+            stamp += 1
+            seen_p[unsafe_offset=s0] = stamp
             var cur = s0
             while len(chain) < 255:
-                var t = nxt[cur]
+                var t = nxt_p[unsafe_offset=cur]
                 if (
                     t < 0
                     or t == cur
-                    or seen[t]
-                    or not ok[t]
-                    or res.at[t] >= 0
+                    or seen_p[unsafe_offset=t] == stamp
+                    or not ok_p[unsafe_offset=t]
+                    or at_p[unsafe_offset=t] >= 0
                     or not cls[cur].eq(cls[t]).reduce_and()
                 ):
                     break
                 chain.append(t)
-                seen[t] = True
+                seen_p[unsafe_offset=t] = stamp
                 cur = t
             if len(chain) < LADDER_MIN:
                 continue
             var c = len(res.chains)
             for i in range(len(chain)):
-                res.at[chain[i]] = (c << 8) | i
+                at_p[unsafe_offset=chain[i]] = (c << 8) | i
             var exits = List[Int]()
             for b in range(256):
                 if not cls[s0][b]:
                     exits.append(b)
-            chain.append(nxt[cur])
+            chain.append(nxt_p[unsafe_offset=cur])
             res.chains.append(chain^)
             res.exits.append(exits^)
     return res^

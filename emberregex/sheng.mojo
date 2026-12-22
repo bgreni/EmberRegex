@@ -120,27 +120,17 @@ def sheng_masks_str[cap: Int](d: EagerDFA, enabled: Bool) -> String:
     if not enabled:
         return out^
     var p = out.unsafe_ptr_mut()
-    # The masks are the table transposed (byte-major). Build them CHUNK
-    # bytes at a time in one wide vector — lane inserts on a <= 1 KB
-    # vector cost ~1-3 us in the comptime interpreter, where the
-    # cell-by-cell form paid a List read plus an Array write
-    # (~100 us) per (byte, state): a 63-state table went ~1.6 s -> ~50 ms.
-    comptime CHUNK = 16
-    comptime WIDE = CHUNK * cap
-    var deadv = SIMD[DType.uint8, 256](dead)
-    var zero = SIMD[DType.int64, 256](0)
-    for c in range(256 // CHUNK):
-        var wide = SIMD[DType.uint8, WIDE](dead)
-        for s in range(d.num_states):
-            var row = (
-                Pointer(to=d.table[s * 256])
-                .unsafe_bitcast[Int64]()
-                .unsafe_load[width=256]()
-            )
-            var nxt = row.lt(zero).select(deadv, row.cast[DType.uint8]())
-            for j in range(CHUNK):
-                wide[j * cap + s] = nxt[c * CHUNK + j]
-        Pointer(to=p[unsafe_offset=c * WIDE]).unsafe_store(wide)
+    # The masks are the table transposed (byte-major): each live cell is
+    # read and written through a raw pointer, ~2 us a cell in the comptime
+    # interpreter. (The lane form this replaces paid a ~12 us lane write
+    # per cell into a 256-lane vector, plus sixteen loads of every row.)
+    var tp = d.table.unsafe_ptr()
+    for s in range(d.num_states):
+        var base = s * 256
+        for b in range(256):
+            var t = tp[unsafe_offset=base + b]
+            if t >= 0:
+                p[unsafe_offset=b * cap + s] = UInt8(t)
     return out^
 
 
