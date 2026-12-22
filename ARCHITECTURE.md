@@ -619,6 +619,21 @@ SOM-carrying Pike instead.
 It is leftmost-**longest**, not CPython's leftmost-first; they agree for
 greedy unambiguous patterns, which is most of them.
 
+### Windows and early exit (`scan(input, pos, endpos)`, `is_match`, `matched_ids`)
+
+A match looks at one byte to its left at most (lookbehind is not in the
+union), so a scan from `pos` is the same lane over `input[pos:]` when no
+member has a left anchor, and over `input[pos - 1:]` otherwise, where the
+reverse automaton — with `pos` as its floor — drops what only a match
+starting at `pos - 1` reports. Sets without one use the Pike VM. The floor
+also bounds the confirm and `min_length`.
+
+`is_match` and `matched_ids` run the same lane loops with a `ReportGate`
+that takes the reports as they come and may stop the scan; `scan` passes
+one that never does, and every use sits behind a `comptime if`. Teddy has a
+second loop for it. Where a report is only a candidate (a widened id,
+`min_length`) the scan completes and the reverse walks and confirms stop.
+
 ### Streaming (`SetStream`)
 
 `set_stream.mojo`. Runs on the bit-parallel NFA regardless of which lane
@@ -653,15 +668,18 @@ superset you confirm yourself) or the separate Chimera library
    lookaround (zero-width and purely restrictive, so dropping only admits
    more), and replace a backreference with a non-capturing *copy* of the
    referenced group's body (the captured text is always in that group's
-   language).
+   language). The copy keeps the group's flags, is closed under case if the
+   reference ignores it, and has no anchors; inside its own group a
+   reference becomes a run of what the group's leaves match. Widened ids
+   stay out of Rose's factor group, which builds DFAs of exact patterns.
 2. **Confirm** each candidate on the exact specialized backtracker, anchored
    at the superset's start-of-match and pinned to the candidate end. A
    backreference confirm is exact all the way down: it runs unbudgeted and,
    when the walk exhausts the stack bound, continues on the heap-stack
    backtracker (`heapbt_match`) with the same pin — the single-pattern
    lane's policy, since the Pike VM cannot execute a backreference. A
-   lookaround-only confirm that exhausts its work budget keeps the
-   candidate instead (a superset report, never a missing one).
+   lookaround-only confirm that exhausts its work budget is finished by the
+   Pike VM.
 
 The pin matters: the engine sees the **whole input** with an `end_at`
 target rather than a truncated slice, because truncating would hide the

@@ -46,7 +46,7 @@ from .ast import AnchorKind
 from .constants import CHAR_NEWLINE
 from .nfa import NFA, NFAStateKind
 from .set_dfa import _pool_slice, _sorted_dedup
-from .set_pike import SetMatch
+from .set_pike import KeepScanning, ReportGate, SetMatch
 
 comptime BITNFA_POS_CAP = 512
 
@@ -621,6 +621,36 @@ def bitnfa_scan[
     """Scan the whole input, reporting every (id, end) per the set
     contract. Non-mutating; O(n * lanes) with exception work only when
     exception bits actually fire."""
+    var gate = KeepScanning()
+    return bitnfa_scan_until[
+        d=d,
+        reach=reach,
+        ex_data=ex_data,
+        ex_idx=ex_idx,
+        pool=pool,
+        slices=slices,
+    ](input, gate)
+
+
+@always_inline
+def bitnfa_scan_until[
+    origin: Origin,
+    rn: Int,
+    xn: Int,
+    pn: Int,
+    pln: Int,
+    sn: Int,
+    G: ReportGate,
+    //,
+    d: BitNFA,
+    reach: Array[UInt64, rn],
+    ex_data: Array[UInt64, xn],
+    ex_idx: Array[Int16, pn],
+    pool: Array[Int32, pln],
+    slices: Array[Int32, sn],
+](input: Span[Byte, origin], mut gate: G) -> List[SetMatch]:
+    """`bitnfa_scan`, stopping when `gate` has enough (`ReportGate`); what is
+    left in the result is for the caller to hand to `gate`."""
     comptime K = d.lanes
     comptime accept_v = _bitvec[K](d.accept_union)
     comptime entry_v = _bitvec[K](d.entry)
@@ -653,6 +683,9 @@ def bitnfa_scan[
             _emit_bits[d=d, pool=pool, slices=slices, K=K](
                 acc, b, pos + 1, nb, ids, out
             )
+            comptime if G.EARLY:
+                if gate.enough(out):
+                    return out^
 
         _bn_advance[d=d](exd, exi, b, consumed, active, gated)
         pos += 1

@@ -23,6 +23,9 @@ def test_quickstart_scan() raises:
     assert_true(r[2] == SetMatch(2, 17), "GET /a")
     assert_true(r[3] == SetMatch(2, 18), "GET /ap")
     assert_true(r[4] == SetMatch(2, 19), "GET /api")
+    # The two verbs that stop early, from the block after it.
+    assert_true(db.is_match("x 42ms GET /a"))
+    assert_equal(db.matched_ids("x 42ms GET /a"), [1, 2])
 
 
 def test_backref_lookaround_example() raises:

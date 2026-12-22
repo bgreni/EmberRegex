@@ -685,6 +685,18 @@ match of that pattern ends, ordered by end then id. That is why id 2 reports
 three times above — `GET /a`, `GET /ap`, and `GET /api` each end somewhere.
 Note this is **not** `re.finditer` — `ab|a` on `"ab"` reports end 1 *and* end 2.
 
+When the offsets do not matter, ask for less and the scan stops early:
+
+```mojo
+db.is_match("x 42ms GET /a")       # True - stops at the first match
+db.matched_ids("x 42ms GET /a")    # [1, 2] - ascending, stops once every id has matched
+```
+
+Both answer for exactly what `scan` would report: a `QUIET` id never counts, and
+offset and length limits apply. In a set with backreferences, lookaround or a
+`min_length` a report is only a candidate until it is confirmed, so there the scan
+runs to the end and what stops early is the confirming.
+
 Two build-time notes: a pattern that can match the empty string is a compile
 error unless you opt in with `RegexSet[patterns, True]()` (`allow_empty`); and
 large sets that do NOT decompose into literal factors determinize in the
@@ -709,7 +721,7 @@ db.scan(input, 100)         # matches that start at or after byte 100
 db.scan(input, 100, 200)    # ... in the input cut at byte 200
 ```
 
-`scan`, `scan_som`, `scan_spans` and `scan_combined` take Python's `pos` and
+Every scan verb, `is_match` and `matched_ids` included, takes Python's `pos` and
 `endpos`. Offsets stay relative to the whole input. The bytes before `pos` are
 not matched but `^`, `\b` and lookbehind still see them, so `^` does not match
 at `pos`; `endpos` is the end of the input as far as `$` and lookahead are

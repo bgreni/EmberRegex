@@ -37,7 +37,7 @@ from .ast import AnchorKind
 from .constants import CHAR_NEWLINE
 from .dfa import _epsilon_closure
 from .nfa import NFA, NFAStateKind
-from .set_pike import SetMatch
+from .set_pike import KeepScanning, ReportGate, SetMatch
 from .simd_kernels import (
     AccelSet,
     _class_contains,
@@ -1092,13 +1092,14 @@ def _mdfa_scan_impl[
     origin: Origin,
     pn: Int,
     sn: Int,
+    G: ReportGate,
     //,
     d: MultiDFA,
     table: StringLiteral,
     pool: Array[Int32, pn],
     slices: Array[Int32, sn],
     accel: Bool,
-](input: Span[Byte, origin], mut out: List[SetMatch]):
+](input: Span[Byte, origin], mut out: List[SetMatch], mut gate: G):
     # Comptime arrays bound to the binary's constant data (no copy).
     var tbl = table.ptr().unsafe_bitcast[Int16]()
     ref pl = global_constant[pool]()
@@ -1129,6 +1130,9 @@ def _mdfa_scan_impl[
             else:
                 for i in range(n_len):
                     out.append(SetMatch(Int(pl.unsafe_get(n_off + i)), pos))
+            comptime if G.EARLY:
+                if gate.enough(out):
+                    return
         if pos >= input_len:
             return
         comptime if accel:
@@ -1161,15 +1165,35 @@ def mdfa_scan[
     refuses (`name.size() <= maxLength` assertion). Inlined, no symbol
     is emitted; the callers (`_scan_ladder`, the bench's phase-2 helper)
     each have exactly one call."""
+    var gate = KeepScanning()
+    return mdfa_scan_until[d=d, table=table, pool=pool, slices=slices](
+        input, gate
+    )
+
+
+@always_inline
+def mdfa_scan_until[
+    origin: Origin,
+    pn: Int,
+    sn: Int,
+    G: ReportGate,
+    //,
+    d: MultiDFA,
+    table: StringLiteral,
+    pool: Array[Int32, pn],
+    slices: Array[Int32, sn],
+](input: Span[Byte, origin], mut gate: G) -> List[SetMatch]:
+    """`mdfa_scan`, stopping when `gate` has enough (`ReportGate`); what is
+    left in the result is for the caller to hand to `gate`."""
     var out = List[SetMatch]()
     comptime if d.accel.any():
         comptime W = simd_width_of[DType.uint8]()
         if len(input) >= W:
             _mdfa_scan_impl[
                 d=d, table=table, pool=pool, slices=slices, accel=True
-            ](input, out)
+            ](input, out, gate)
             return out^
     _mdfa_scan_impl[d=d, table=table, pool=pool, slices=slices, accel=False](
-        input, out
+        input, out, gate
     )
     return out^

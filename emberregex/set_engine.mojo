@@ -55,34 +55,37 @@ from .nfa import NFA, NFAStateKind
 from .static_bytes import int_arr, list_arr, static_bytes, table_bytes
 from .set_ac import (
     ac_rep_arr,
-    ac_scan,
+    ac_scan_until,
     ac_table_str,
     ac_view,
     build_ac,
 )
 from .set_bitnfa import (
-    bitnfa_scan,
+    bitnfa_scan_until,
     build_bitnfa,
 )
 from .set_dfa import (
     build_multi_dfa,
-    mdfa_scan,
+    mdfa_scan_until,
     mdfa_slices_arr,
 )
 from .set_literal import (
     extract_literal_set,
     litset_masks,
     litset_pack,
-    litset_scan,
+    litset_scan_until,
     litset_unpack,
 )
 from .set_nfa import build_union_nfa, build_union_subset_nfa, _union_any_unicode
 from .set_pike import utf8_mid_codepoint
 from .set_pike import (
+    KeepScanning,
     PikeReverse,
+    ReportGate,
     SetMatch,
     SetSpan,
     set_pike_scan,
+    set_pike_scan_until,
     set_pike_som_scan,
 )
 from .set_rose import (
@@ -96,7 +99,7 @@ from .set_rose import (
     rose_look_arr,
     rose_look_len,
     rose_meta_len,
-    rose_scan,
+    rose_scan_until,
     rose_view,
 )
 from .set_reverse import (
@@ -115,8 +118,12 @@ from .backtrack import sbt_stack_bounds
 from .set_prefilter import confirm_guarded, confirm_span
 from .set_semantics import (
     EXT_STRIDE,
+    SEM_FLAG,
+    SEM_MAX_OFF,
+    SEM_MIN_OFF,
     SEM_MIN_LEN,
     SEM_STRIDE,
+    SetFlags,
     ExprInfo,
     apply_semantics,
     apply_semantics_spans,
@@ -438,6 +445,95 @@ def _merge_span_runs(
     return out^
 
 
+struct _WantedIds[
+    origin: ImmOrigin,
+    n: Int,
+    //,
+    num_patterns: Int,
+    sem: Array[Int32, n],
+    has_sem: Bool,
+    unicode: Array[Bool, num_patterns],
+    any_unicode: Bool,
+](ReportGate):
+    """The ids `is_match` / `matched_ids` have seen, through the filters
+    of `scan` that look at an id and an end."""
+
+    comptime EARLY = True
+
+    var input: Span[Byte, Self.origin]
+    """The input the ends are in once `base` is added."""
+    var base: Int
+    var seen: Array[Bool, Self.num_patterns]
+    var left: Int
+    """How many more ids are wanted."""
+
+    def __init__(out self, input: Span[Byte, Self.origin], all: Bool):
+        self.input = input
+        self.base = 0
+        self.seen = Array[Bool, Self.num_patterns](fill=False)
+        self.left = 0
+        ref t = global_constant[Self.sem]()
+        for id in range(Self.num_patterns):
+            var f = Int(t.unsafe_get(SEM_STRIDE * id + SEM_FLAG))
+            if (f & SetFlags.QUIET) == 0:
+                self.left += 1
+        if not all:
+            self.left = min(self.left, 1)
+
+    @always_inline
+    def open(self, id: Int, end: Int) -> Bool:
+        """Would a report of `id` at `end` (an offset into `input`) tell
+        something new?"""
+        if self.seen.unsafe_get(id):
+            return False
+        comptime if Self.any_unicode:
+            if global_constant[Self.unicode]().unsafe_get(
+                id
+            ) and utf8_mid_codepoint(self.input, end):
+                return False
+        comptime if Self.has_sem:
+            ref t = global_constant[Self.sem]()
+            var b = SEM_STRIDE * id
+            if (Int(t.unsafe_get(b + SEM_FLAG)) & SetFlags.QUIET) != 0:
+                return False
+            if end < Int(t.unsafe_get(b + SEM_MIN_OFF)):
+                return False
+            var hi = Int(t.unsafe_get(b + SEM_MAX_OFF))
+            if hi >= 0 and end > hi:
+                return False
+        return True
+
+    @always_inline
+    def take(mut self, id: Int) -> Bool:
+        """Record `id`; True when no more ids are wanted."""
+        self.seen.unsafe_get(id) = True
+        self.left -= 1
+        return self.left <= 0
+
+    def enough(mut self, mut out: List[SetMatch]) -> Bool:
+        for m in out:
+            if self.open(m.id, m.end + self.base) and self.take(m.id):
+                return True
+        out.clear()
+        return self.left <= 0
+
+
+def _seen_ids[n: Int](seen: Array[Bool, n]) -> List[Int]:
+    var ids = List[Int]()
+    for id in range(n):
+        if seen[id]:
+            ids.append(id)
+    return ids^
+
+
+def _unicode_arr[n: Int](nfa: NFA) -> Array[Bool, n]:
+    """Comptime: which ids are in UTF-8 mode."""
+    var arr = Array[Bool, n](fill=False)
+    for i in range(min(n, len(nfa.pattern_unicode))):
+        arr[i] = nfa.pattern_unicode[i]
+    return arr^
+
+
 def _ends_of(spans: List[SetSpan]) -> List[SetMatch]:
     """The spans without their starts: `scan`'s form of a SOM stream."""
     var out = List[SetMatch](capacity=len(spans))
@@ -730,6 +826,14 @@ struct RegexSet[
     comptime _SEM = sem_table_arr[sem_table_len(Self.num_patterns)](
         Self.flags, Self.ext, Self.num_patterns
     )
+    comptime _Wanted[origin: ImmOrigin] = _WantedIds[
+        origin=origin,
+        num_patterns=Self.num_patterns,
+        sem=Self._SEM,
+        has_sem=Self._has_sem,
+        unicode=_unicode_arr[Self.num_patterns](Self.nfa),
+        any_unicode=_union_any_unicode(Self.nfa),
+    ]
 
     # Runtime NFA copy: the Pike lanes need it, and so does SOM whenever the
     # reverse automaton could not build (word boundaries, cap blowups) and it
@@ -885,28 +989,28 @@ struct RegexSet[
         return out^
 
     def _scan_residual[
-        origin: Origin, //
-    ](self, input: Span[Byte, origin]) -> List[SetMatch]:
+        origin: Origin, G: ReportGate, //
+    ](self, input: Span[Byte, origin], mut gate: G) -> List[SetMatch]:
         """Reports for the patterns the Rose lane left resident."""
         comptime if Self._use_res_mdfa:
-            return mdfa_scan[
+            return mdfa_scan_until[
                 d=Self._res_mdfa,
                 table=Self._RES_TABLE,
                 pool=Self._RES_POOL,
                 slices=Self._RES_SLICES,
-            ](input)
+            ](input, gate)
         elif Self._use_res_bitnfa:
-            return bitnfa_scan[
+            return bitnfa_scan_until[
                 d=Self._res_bitnfa,
                 reach=Self._RES_BN_REACH,
                 ex_data=Self._RES_BN_EX,
                 ex_idx=Self._RES_BN_EXIDX,
                 pool=Self._RES_BN_POOL,
                 slices=Self._RES_BN_SLICES,
-            ](input)
+            ](input, gate)
         else:
             ref nfa = rebind[NFA](self._res_pike_nfa)
-            return set_pike_scan(nfa, input)
+            return set_pike_scan_until(nfa, input, gate)
 
     def scan_combined(self, input: String) -> List[SetMatch]:
         """Evaluate the `combos` expressions over the report stream."""
@@ -1338,6 +1442,145 @@ struct RegexSet[
             return List[SetMatch]()
         return self._scan_from[ranged=True](input[: w[1]], w[0])
 
+    def is_match(self, input: String) -> Bool:
+        """Whether `scan(input)` would report anything; stops at the first
+        match."""
+        return self.is_match(input.as_bytes())
+
+    def is_match[origin: Origin, //](self, input: Span[Byte, origin]) -> Bool:
+        """Span overload of is_match()."""
+        var bytes = Span[Byte, ImmOrigin(origin)](input)
+        var want = Self._Wanted[ImmOrigin(origin)](bytes, all=False)
+        return self._want[ranged=False](bytes, 0, want)
+
+    def is_match(self, input: String, pos: Int, endpos: Int = Int.max) -> Bool:
+        """`is_match` over the window `[pos, endpos)` (see `scan`)."""
+        return self.is_match(input.as_bytes(), pos, endpos)
+
+    def is_match[
+        origin: Origin, //
+    ](self, input: Span[Byte, origin], pos: Int, endpos: Int = Int.max) -> Bool:
+        """`is_match` over the window `[pos, endpos)` (see `scan`)."""
+        var w = _window(len(input), pos, endpos)
+        if w[0] > w[1]:
+            return False
+        var cut = Span[Byte, ImmOrigin(origin)](input)[: w[1]]
+        var want = Self._Wanted[ImmOrigin(origin)](cut, all=False)
+        return self._want[ranged=True](cut, w[0], want)
+
+    def matched_ids(self, input: String) -> List[Int]:
+        """The ids `scan(input)` would report, each once, ascending; stops
+        once every id has matched."""
+        return self.matched_ids(input.as_bytes())
+
+    def matched_ids[
+        origin: Origin, //
+    ](self, input: Span[Byte, origin]) -> List[Int]:
+        """Span overload of matched_ids()."""
+        var bytes = Span[Byte, ImmOrigin(origin)](input)
+        var want = Self._Wanted[ImmOrigin(origin)](bytes, all=True)
+        _ = self._want[ranged=False](bytes, 0, want)
+        return _seen_ids(want.seen)
+
+    def matched_ids(
+        self, input: String, pos: Int, endpos: Int = Int.max
+    ) -> List[Int]:
+        """`matched_ids` over the window `[pos, endpos)` (see `scan`)."""
+        return self.matched_ids(input.as_bytes(), pos, endpos)
+
+    def matched_ids[
+        origin: Origin, //
+    ](self, input: Span[Byte, origin], pos: Int, endpos: Int = Int.max) -> List[
+        Int
+    ]:
+        """`matched_ids` over the window `[pos, endpos)` (see `scan`)."""
+        var w = _window(len(input), pos, endpos)
+        if w[0] > w[1]:
+            return List[Int]()
+        var cut = Span[Byte, ImmOrigin(origin)](input)[: w[1]]
+        var want = Self._Wanted[ImmOrigin(origin)](cut, all=True)
+        _ = self._want[ranged=True](cut, w[0], want)
+        return _seen_ids(want.seen)
+
+    def _want[
+        origin: ImmOrigin, //, ranged: Bool
+    ](
+        self, input: Span[Byte, origin], lo: Int, mut want: Self._Wanted[origin]
+    ) -> Bool:
+        """Feed `want` the reports of the matches that start at or after
+        `lo` until it has every id it wants; whether it got there. The scan
+        itself stops, except where a report is only a candidate (a widened
+        id, `min_length`, a window with left context): those take a full
+        scan, and stop at the reverse walks and confirms, which are what is
+        expensive there."""
+        if want.left <= 0:
+            return False  # every id is QUIET
+        comptime if Self._needs_confirm or Self._sem_needs_som:
+            return self._want_confirmed[ranged=ranged](input, lo, want)
+        else:
+            comptime if ranged and Self._left_ctx != 0:
+                if lo > 0 and not self._starts_fresh(input, lo):
+                    comptime if Self._use_rdfa:
+                        return self._want_confirmed[ranged=ranged](
+                            input, lo, want
+                        )
+                    else:
+                        var rest = set_pike_scan_until(
+                            self._nfa, input, want, lo
+                        )
+                        return want.enough(rest)
+            want.base = lo
+            var rest = self._scan_ladder_until(input[lo:], want)
+            return want.left <= 0 or want.enough(rest)
+
+    def _want_confirmed[
+        origin: ImmOrigin, //, ranged: Bool
+    ](
+        self, input: Span[Byte, origin], lo: Int, mut want: Self._Wanted[origin]
+    ) -> Bool:
+        """`_want` over candidates: start-of-match and the exact confirm
+        for one id at a time, and only for ids still wanted."""
+        var stack_lo = 0
+        var stack_hi = 0
+        comptime if Self._use_rdfa:
+            var reports = self._scan_raw_from[ranged=ranged](input, lo)
+            var starts = List[Int](fill=-1, length=Self.num_patterns)
+            var walked = -1
+            for m in reports:
+                if not want.open(m.id, m.end):
+                    continue
+                if walked != m.end:
+                    # One walk serves every id reporting at this end.
+                    walked = m.end
+                    for k in range(Self.num_patterns):
+                        starts[k] = -1
+                    reverse_som[
+                        d=Self._rdfa_v,
+                        table=Self._RD_TABLE,
+                        pool=Self._RD_POOL,
+                        slices=Self._RD_SLICES,
+                        bounded=ranged,
+                    ](input, m.end, Self.num_patterns, starts, lo)
+                var start = starts[m.id]
+                if start >= lo:
+                    start = self._gate_start(
+                        input, m.id, start, m.end, stack_lo, stack_hi
+                    )
+                if start >= lo and want.take(m.id):
+                    return True
+        else:
+            for sp in set_pike_som_scan(self._nfa, input, lo):
+                if (
+                    want.open(sp.id, sp.end)
+                    and self._gate_start(
+                        input, sp.id, sp.start, sp.end, stack_lo, stack_hi
+                    )
+                    >= 0
+                    and want.take(sp.id)
+                ):
+                    return True
+        return False
+
     def _scan_from[
         origin: Origin, //, ranged: Bool
     ](self, input: Span[Byte, origin], lo: Int) -> List[SetMatch]:
@@ -1422,15 +1665,9 @@ struct RegexSet[
         comptime if not ranged:
             return self._scan_raw(input)
         else:
-            comptime context = Self._left_ctx
-            # Where nothing left of a match start can matter — or all that
-            # can is a newline, and there is one — `input[lo:]` is an
-            # input like any other.
             var cut = lo
-            comptime if context != 0:
-                if lo > 0 and not (
-                    context == 1 and input.unsafe_get(lo - 1) == CHAR_NEWLINE
-                ):
+            comptime if Self._left_ctx != 0:
+                if lo > 0 and not self._starts_fresh(input, lo):
                     comptime if Self._use_rdfa:
                         # One byte of context is all an anchor looks at.
                         cut = lo - 1
@@ -1440,6 +1677,18 @@ struct RegexSet[
             for i in range(len(reports)):
                 reports[i].end += cut
             return self._at_boundaries(input, reports^)
+
+    @always_inline
+    def _starts_fresh[
+        origin: Origin, //
+    ](self, input: Span[Byte, origin], lo: Int) -> Bool:
+        """Whether `input[lo:]` (`lo > 0`) is an input like any other:
+        nothing left of a match start can matter to this set, or all that
+        can is a newline and there is one."""
+        comptime if Self._left_ctx == 1:
+            return input.unsafe_get(lo - 1) == CHAR_NEWLINE
+        else:
+            return Self._left_ctx == 0
 
     def _scan_raw[
         origin: Origin, //
@@ -1492,18 +1741,28 @@ struct RegexSet[
         origin: Origin, //
     ](self, input: Span[Byte, origin]) -> List[SetMatch]:
         """The engine ladder itself."""
+        var gate = KeepScanning()
+        return self._scan_ladder_until(input, gate)
+
+    @always_inline
+    def _scan_ladder_until[
+        origin: Origin, G: ReportGate, //
+    ](self, input: Span[Byte, origin], mut gate: G) -> List[SetMatch]:
+        """The engine ladder, stopping when `gate` has enough: what is
+        left in the result is then still for `gate` to take, unsorted and
+        with duplicates."""
         comptime if Self._use_litset:
-            return litset_scan[ls=Self._litset_rt](input)
+            return litset_scan_until[ls=Self._litset_rt](input, gate)
         elif Self._use_ac:
-            return ac_scan[
+            return ac_scan_until[
                 v=Self._ac_v,
                 table=Self._AC_TABLE,
                 cls=Self._AC_CLS,
                 rep=Self._AC_REP,
                 pool=Self._AC_POOL,
-            ](input)
+            ](input, gate)
         elif Self._use_rose:
-            var reports = rose_scan[
+            var reports = rose_scan_until[
                 r=Self._rose_v,
                 table=Self._ROSE_TABLE,
                 flags=Self._ROSE_FLAGS,
@@ -1512,26 +1771,30 @@ struct RegexSet[
                 bcls=Self._ROSE_BCLS,
                 look=Self._ROSE_LOOK,
                 masks=Self._ROSE_MASKS,
-            ](input)
+            ](input, gate)
             comptime if Self._has_residual:
-                return merge_reports(reports^, self._scan_residual(input))
+                comptime if G.EARLY:
+                    if gate.enough(reports):
+                        return reports^
+                    return self._scan_residual(input, gate)
+                return merge_reports(reports^, self._scan_residual(input, gate))
             else:
                 return reports^
         elif Self._use_mdfa:
-            return mdfa_scan[
+            return mdfa_scan_until[
                 d=Self._mdfa,
                 table=Self._MDFA_TABLE,
                 pool=Self._MDFA_POOL,
                 slices=Self._MDFA_SLICES,
-            ](input)
+            ](input, gate)
         elif Self._use_bitnfa:
-            return bitnfa_scan[
+            return bitnfa_scan_until[
                 d=Self._bitnfa,
                 reach=Self._BN_REACH,
                 ex_data=Self._BN_EX,
                 ex_idx=Self._BN_EXIDX,
                 pool=Self._BN_POOL,
                 slices=Self._BN_SLICES,
-            ](input)
+            ](input, gate)
         else:
-            return set_pike_scan(self._nfa, input)
+            return set_pike_scan_until(self._nfa, input, gate)

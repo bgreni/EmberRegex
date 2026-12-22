@@ -69,6 +69,32 @@ struct SetSpan(Equatable, TrivialRegisterPassable, Writable):
         )
 
 
+trait ReportGate:
+    """Whether a scan may stop. `scan` never does (`KeepScanning`);
+    `RegexSet.is_match` and `matched_ids` stop as soon as they have seen
+    what they are asked for (`_WantedIds`, set_engine.mojo)."""
+
+    comptime EARLY: Bool
+    """Every use sits behind `comptime if G.EARLY`, so the scan loops of
+    the ordinary verbs carry no trace of it."""
+
+    def enough(mut self, mut out: List[SetMatch]) -> Bool:
+        """Take the reports made since the last call out of `out`, in any
+        order and with duplicates; True to stop. Called where every report
+        in `out` is a real one of the engine's patterns."""
+        ...
+
+
+struct KeepScanning(ReportGate, TrivialRegisterPassable):
+    comptime EARLY = False
+
+    def __init__(out self):
+        pass
+
+    def enough(mut self, mut out: List[SetMatch]) -> Bool:
+        return False
+
+
 # Capacity a scan's report list reserves at its first report. Grown from
 # empty, a dense 16 KB scan (~500 reports) spent ~0.5 us of ~4 in ten
 # reallocations; reserved up front instead, a scan that finds nothing paid
@@ -376,10 +402,10 @@ def _flush[
 
 
 def _pike_scan[
-    origin: Origin, //, som: Bool
-](nfa: NFA, input: Span[Byte, origin], lo: Int = 0, hi: Int = -1) -> List[
-    _PikeOut[som]
-]:
+    origin: Origin, G: ReportGate, //, som: Bool
+](
+    nfa: NFA, input: Span[Byte, origin], mut gate: G, lo: Int = 0, hi: Int = -1
+) -> List[_PikeOut[som]]:
     """The all-match scan behind `set_pike_scan` (som=False) and
     `set_pike_som_scan` (som=True). The SOM lane carries a start per
     thread and per report in lists parallel to `current` / `ids`; the
@@ -512,6 +538,9 @@ def _pike_scan[
         if _mid_codepoint(nfa, input, pos):
             _drop_unicode_ids(nfa, ids, id_som)
         _flush[som](ids, id_som, pos, out)
+        comptime if G.EARLY and not som:
+            if len(ids) > 0 and gate.enough(rebind[List[SetMatch]](out)):
+                return out^
 
     return out^
 
@@ -522,7 +551,19 @@ def set_pike_scan[
 ](nfa: NFA, input: Span[Byte, origin], lo: Int = 0) -> List[SetMatch]:
     """Scan the whole input, reporting every (id, end) per the contract —
     of the matches that start at or after `lo` (see `_pike_scan`)."""
-    return _pike_scan[som=False](nfa, input, lo)
+    var gate = KeepScanning()
+    return _pike_scan[som=False](nfa, input, gate, lo)
+
+
+@always_inline
+def set_pike_scan_until[
+    origin: Origin, G: ReportGate, //
+](nfa: NFA, input: Span[Byte, origin], mut gate: G, lo: Int = 0) -> List[
+    SetMatch
+]:
+    """`set_pike_scan`, stopping when `gate` has enough. What is left in
+    the result is for the caller to hand to `gate`."""
+    return _pike_scan[som=False](nfa, input, gate, lo)
 
 
 @always_inline
@@ -538,7 +579,8 @@ def set_pike_som_scan[
     `lo` / `hi` window the scan (see `_pike_scan`): the starts are then
     the leftmost ones that are `>= lo`.
     """
-    return _pike_scan[som=True](nfa, input, lo, hi)
+    var gate = KeepScanning()
+    return _pike_scan[som=True](nfa, input, gate, lo, hi)
 
 
 struct PikeReverse(Movable):

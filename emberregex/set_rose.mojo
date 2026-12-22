@@ -89,8 +89,11 @@ from .set_literal import (
     _assign_buckets,
     _folds,
     teddy_front_end,
+    teddy_front_end_until,
 )
 from .set_pike import (
+    KeepScanning,
+    ReportGate,
     SetMatch,
     _before,
     dedup_reports,
@@ -1554,22 +1557,78 @@ def rose_scan[
 
     Non-mutating; buffers are local.
     """
+    var gate = KeepScanning()
+    return rose_scan_until[
+        r=r,
+        table=table,
+        flags=flags,
+        meta=meta,
+        lits=lits,
+        bcls=bcls,
+        look=look,
+        masks=masks,
+    ](input, gate)
+
+
+@always_inline
+def rose_scan_until[
+    origin: Origin,
+    mn: Int,
+    ln: Int,
+    bn: Int,
+    kn: Int,
+    G: ReportGate,
+    //,
+    r: RoseView,
+    table: StringLiteral,
+    flags: StringLiteral,
+    meta: Array[Int32, mn],
+    lits: Array[Int32, ln],
+    bcls: Array[Int32, bn],
+    look: Array[Int32, kn],
+    masks: TeddyMasks,
+](input: Span[Byte, origin], mut gate: G) -> List[SetMatch]:
+    """`rose_scan`, stopping when `gate` has enough (`ReportGate`). With a
+    `gate` that can stop, the reports come unsorted and with duplicates;
+    what is left in the result is for the caller to hand to `gate`."""
     var out = List[SetMatch]()
     var inp = Span[Byte, ImmOrigin(origin)](input)
 
-    @always_inline
-    def verify(at: Int, bucket_mask: UInt8) {mut out, imm inp}:
-        _rose_verify_at[
-            r=r,
-            table=table,
-            flags=flags,
-            meta=meta,
-            lits=lits,
-            bcls=bcls,
-            look=look,
-        ](inp, at, bucket_mask, out)
+    comptime if G.EARLY:
 
-    teddy_front_end[min_len=r.min_len, masks=masks](inp, verify)
-    sort_reports(out)
-    dedup_reports(out)
+        @always_inline
+        def verify_or_stop(
+            at: Int, bucket_mask: UInt8
+        ) {mut out, mut gate, imm inp} -> Bool:
+            _rose_verify_at[
+                r=r,
+                table=table,
+                flags=flags,
+                meta=meta,
+                lits=lits,
+                bcls=bcls,
+                look=look,
+            ](inp, at, bucket_mask, out)
+            return len(out) > 0 and gate.enough(out)
+
+        teddy_front_end_until[min_len=r.min_len, masks=masks](
+            inp, verify_or_stop
+        )
+    else:
+
+        @always_inline
+        def verify(at: Int, bucket_mask: UInt8) {mut out, imm inp}:
+            _rose_verify_at[
+                r=r,
+                table=table,
+                flags=flags,
+                meta=meta,
+                lits=lits,
+                bcls=bcls,
+                look=look,
+            ](inp, at, bucket_mask, out)
+
+        teddy_front_end[min_len=r.min_len, masks=masks](inp, verify)
+        sort_reports(out)
+        dedup_reports(out)
     return out^

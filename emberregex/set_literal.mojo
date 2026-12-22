@@ -26,6 +26,8 @@ from std.sys import simd_width_of
 from .nfa import NFA, NFAStateKind
 from .optimize import _charset_filter_byte
 from .set_pike import (
+    KeepScanning,
+    ReportGate,
     SetMatch,
     dedup_reports,
     push_report,
@@ -633,6 +635,41 @@ def teddy_front_end[
         _teddy_emit[k](cand, lane_bits(cand.ne(0)), at, verify)
 
 
+@always_inline
+def teddy_front_end_until[
+    origin: ImmOrigin,
+    F: def(Int, UInt8) -> Bool,
+    //,
+    min_len: Int,
+    masks: TeddyMasks,
+](input: Span[Byte, origin], verify: F):
+    """`teddy_front_end` for a scan that may stop: `verify` says so by
+    returning True. A loop of its own because that one's body does not
+    take another condition."""
+    comptime W = _TW
+    comptime k = min(3, min_len)
+
+    var input_len = len(input)
+    var p0 = _TVec(0)
+    var p1 = _TVec(0)
+    var cand = _TVec(0)
+    var pos = 0
+    while pos < input_len:
+        pos = _teddy_skip[k, masks](input, pos, p0, p1, cand)
+        var at = pos
+        if pos + W > input_len:
+            if pos >= input_len:
+                return
+            cand = _teddy_tail[k, masks](input, pos, p0, p1, at)
+        var bits = lane_bits(cand.ne(0))
+        while bits != 0:
+            var lane = first_lane_index(bits)
+            if verify(at + lane - (k - 1), cand[lane]):
+                return
+            bits = clear_first_lane(bits)
+        pos += W
+
+
 def _folds(cl: List[Bool]) -> List[Int]:
     """Comptime: caseless flags as `_lit_at` fold bits."""
     var f = List[Int]()
@@ -677,17 +714,42 @@ def litset_scan[
 ](input: Span[Byte, origin]) -> List[SetMatch]:
     """Scan the whole input, reporting every (id, end) per the set
     contract. Non-mutating; buffers are local."""
+    var gate = KeepScanning()
+    return litset_scan_until[ls=ls](input, gate)
+
+
+@always_inline
+def litset_scan_until[
+    origin: Origin, G: ReportGate, //, ls: LiteralSet
+](input: Span[Byte, origin], mut gate: G) -> List[SetMatch]:
+    """`litset_scan`, stopping when `gate` has enough (`ReportGate`). With a
+    `gate` that can stop, the reports come unsorted and with duplicates;
+    what is left in the result is for the caller to hand to `gate`."""
     var out = List[SetMatch]()
     var inp = Span[Byte, ImmOrigin(origin)](input)
 
-    @always_inline
-    def verify(at: Int, bucket_mask: UInt8) {mut out, imm inp}:
-        _litset_verify_at[ls=ls](inp, at, bucket_mask, out)
+    comptime if G.EARLY:
 
-    teddy_front_end[min_len=ls.min_len, masks=litset_masks(ls)](inp, verify)
+        @always_inline
+        def verify_or_stop(
+            at: Int, bucket_mask: UInt8
+        ) {mut out, mut gate, imm inp} -> Bool:
+            _litset_verify_at[ls=ls](inp, at, bucket_mask, out)
+            return len(out) > 0 and gate.enough(out)
 
-    sort_reports(out)
-    # Same-id arms of an in-pattern alternation (`ab|ab`-style) can hit at
-    # the same end.
-    dedup_reports(out)
+        teddy_front_end_until[min_len=ls.min_len, masks=litset_masks(ls)](
+            inp, verify_or_stop
+        )
+    else:
+
+        @always_inline
+        def verify(at: Int, bucket_mask: UInt8) {mut out, imm inp}:
+            _litset_verify_at[ls=ls](inp, at, bucket_mask, out)
+
+        teddy_front_end[min_len=ls.min_len, masks=litset_masks(ls)](inp, verify)
+
+        sort_reports(out)
+        # Same-id arms of an in-pattern alternation (`ab|ab`-style) can hit
+        # at the same end.
+        dedup_reports(out)
     return out^

@@ -66,7 +66,7 @@ from std.collections import Array
 from .static_bytes import filled_string
 from .nfa import NFA
 from .set_literal import extract_literal_chains
-from .set_pike import SetMatch
+from .set_pike import KeepScanning, ReportGate, SetMatch
 from .simd_kernels import (
     AccelKind,
     NIBBLE_TABLE_SIZE,
@@ -586,6 +586,27 @@ def ac_scan[
     scan, and each state's slice is sorted ascending and deduped at build
     time.
     """
+    var gate = KeepScanning()
+    return ac_scan_until[v=v, table=table, cls=cls, rep=rep, pool=pool](
+        input, gate
+    )
+
+
+@always_inline
+def ac_scan_until[
+    origin: Origin,
+    rn: Int,
+    pn: Int,
+    G: ReportGate,
+    //,
+    v: ACView,
+    table: StringLiteral,
+    cls: Array[UInt8, 256],
+    rep: Array[Int32, rn],
+    pool: Array[Int32, pn],
+](input: Span[Byte, origin], mut gate: G) -> List[SetMatch]:
+    """`ac_scan`, stopping when `gate` has enough (`ReportGate`); what is
+    left in the result is for the caller to hand to `gate`."""
     comptime NC = v.num_classes
     var out = List[SetMatch]()
     var tbl = table.ptr().unsafe_bitcast[UInt16]()
@@ -611,4 +632,7 @@ def ac_scan[
         var n_rep = Int(rp.unsafe_get(2 * cur + 1))
         if n_rep != 0:
             _ac_emit[pool=pool](Int(rp.unsafe_get(2 * cur)), n_rep, pos, out)
+            comptime if G.EARLY:
+                if gate.enough(out):
+                    return out^
     return out^
