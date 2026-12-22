@@ -188,6 +188,17 @@ def test_pike_unicode_ignorecase_leaves_shorthands_alone() raises:
     var mixed = _pike_search[0]("(?iu)[\\da-z]+", "1\u017fS\u212a!")
     assert_equal(mixed.start, 0)
     assert_equal(mixed.end, 7)
+    # A property in the same class folds (é through É) and moves the
+    # ranges of the shorthand beside it, which still must not.
+    var prop = _pike_search[0]("(?iu)[\\W\\p{Lu}]+", "_\u00e9_")
+    assert_equal(prop.start, 1)
+    assert_equal(prop.end, 3)
+    assert_false(_pike_search[0]("(?iu)[\\W\\p{Sc}]", "skis").matched)
+    # (*UCP) sets and (?V1) operands: U+0345 folds to the iotas, which
+    # are letters, and must not make them non-word characters.
+    for p in ["(*UCP)(*UTF8)(?i)[\\W]", "(?iuV1)[\\W--[é]]"]:
+        assert_false(_pike_search[0](String(p), "sk").matched)
+    assert_false(_pike_search[0]("(*UCP)(*UTF8)(?i)[\\W]", "\u03b9").matched)
 
 
 def test_pike_nullable_loop_iterations() raises:

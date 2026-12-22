@@ -326,6 +326,16 @@ def _merge_span_runs(
     A heap of run heads rather than `sort`: on a sorted list with a few
     elements out of place (one pattern matching once among thousands of
     spans of another) the library sort measured quadratic."""
+    # At most one non-empty run is the common case, and is in order as it
+    # stands: answered before anything is allocated.
+    var filled = 0
+    var prev = 0
+    for k in range(len(run_end)):
+        if run_end[k] > prev:
+            filled += 1
+        prev = run_end[k]
+    if filled <= 1:
+        return runs^
     var cur = List[Int](capacity=len(run_end))
     var heap = List[Int]()
     var lo = 0
@@ -335,8 +345,6 @@ def _merge_span_runs(
             heap.append(k)
         lo = run_end[k]
     var n = len(heap)
-    if n <= 1:
-        return runs^
     for k in range((n >> 1) - 1, -1, -1):
         _run_sift(runs, cur, heap, n, k)
     var out = List[SetSpan](capacity=len(runs))

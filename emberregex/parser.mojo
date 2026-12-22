@@ -107,6 +107,9 @@ comptime CHAR_G_UPPER = Byte(71)
 comptime CHAR_X_UPPER = Byte(88)
 comptime CHAR_AMPERSAND = Byte(38)
 comptime CC_NONE = UInt32(0xFFFFFFFF)
+# Where `_parse_int` clamps, and the first repeat count that is an error
+# (Python's bound: its MAXREPEAT).
+comptime INT_CLAMP = 0xFFFFFFFF
 """`_parse_cc_codepoint`'s "no member here": only `\\Q` / `\\E` marks stood
 before the end of the class."""
 
@@ -275,6 +278,9 @@ struct Parser[origin: Origin](Movable):
         self.bare_group = False
         var atom_idx = self._parse_atom()
         var bare = self.bare_group
+        # Read once: a group whose last atom is a comment (`(a|(?#c))`) is
+        # an operand all the same, so the flag must not outlive this atom.
+        self.bare_group = False
 
         # A `\E` here ends the literal run the atom came from, so a
         # quantifier repeats its last character (`\Qab\E+` is `ab+`); an
@@ -420,6 +426,7 @@ struct Parser[origin: Origin](Movable):
                 self.pos = save_pos
                 return (False, 0, 0)
             # {n} — exact
+            self._check_repeat(min_val, save_pos)
             self.pos += 1
             return (True, min_val, min_val)
         elif next_ch == CHAR_COMMA:
@@ -429,6 +436,7 @@ struct Parser[origin: Origin](Movable):
                 return (False, 0, 0)
             if self._peek() == CHAR_RBRACE:
                 # {n,} — unbounded
+                self._check_repeat(min_val, save_pos)
                 self.pos += 1
                 return (True, min_val, -1)
             elif self._is_digit(self._peek()):
@@ -437,6 +445,7 @@ struct Parser[origin: Origin](Movable):
                 if self._at_end() or self._peek() != CHAR_RBRACE:
                     self.pos = save_pos
                     return (False, 0, 0)
+                self._check_repeat(max(min_val, max_val), save_pos)
                 self.pos += 1  # consume '}'
                 if max_val < min_val:
                     raise _regex_error(
@@ -455,11 +464,18 @@ struct Parser[origin: Origin](Movable):
             self.pos = save_pos
             return (False, 0, 0)
 
+    @staticmethod
+    def _check_repeat(count: Int, at: Int) raises:
+        if count >= INT_CLAMP:
+            raise _regex_error("The repetition number is too large", at)
+
     def _parse_int(mut self) -> Int:
-        """Parse a decimal integer from the current position."""
+        """Parse a decimal integer from the current position, clamped to
+        `INT_CLAMP`: a longer run of digits wrapped, so `a{2**64 + 1}`
+        was read as `a{1}`."""
         var result = 0
         while not self._at_end() and self._is_digit(self._peek()):
-            result = result * 10 + Int(self._peek() - CHAR_ZERO)
+            result = min(result * 10 + Int(self._peek() - CHAR_ZERO), INT_CLAMP)
             self.pos += 1
         return result
 
@@ -732,7 +748,10 @@ struct Parser[origin: Origin](Movable):
             else:
                 raise _unsupported(
                     "(*" + name + ")",
-                    "a PCRE verb; only a leading (*UTF8) or (*UTF) is read",
+                    (
+                        "a PCRE verb; only a leading (*UTF8), (*UTF) or (*UCP)"
+                        " is read"
+                    ),
                     self.pos,
                 )
 
@@ -753,6 +772,16 @@ struct Parser[origin: Origin](Movable):
             ):
                 close += 1
             if close < len(self.pattern):
+                var verb = StringSpan(
+                    unsafe_from_utf8=self.pattern[self.pos + 1 : close]
+                )
+                if verb == "UTF8" or verb == "UTF" or verb == "UCP":
+                    raise _regex_error(
+                        "(*"
+                        + String(verb)
+                        + ") must come first in the pattern",
+                        self.pos - 1,
+                    )
                 raise _unsupported(
                     String(
                         unsafe_from_utf8=self.pattern[self.pos - 1 : close + 1]
@@ -997,10 +1026,10 @@ struct Parser[origin: Origin](Movable):
         removal via '-'.
 
         Returns (add_flags, remove_flags) for the flags that have a bit.
-        Two do not: `a` (Python's ASCII flag) is accepted and changes
-        nothing — \\d \\w \\s \\b are ASCII already — and `U` switches
-        `self.ungreedy` here, on or off; the caller restores it at the
-        end of a scoped group.
+        Two do not: `a` (Python's ASCII flag) switches (*UCP) off, and
+        is otherwise accepted without effect — \\d \\w \\s \\b are ASCII
+        already; `U` switches `self.ungreedy` here, on or off, and the
+        caller restores it at the end of a scoped group.
         """
         var add_val = 0
         var remove_val = 0
@@ -1009,6 +1038,8 @@ struct Parser[origin: Origin](Movable):
         while not self._at_end():
             if self._peek() == CHAR_A_LOWER:
                 self.pos += 1
+                if self.inline_flags.ucp():
+                    remove_val |= RegexFlags.UCP
                 continue
             if self._peek() == CHAR_U_UPPER:
                 self.pos += 1
@@ -1029,9 +1060,10 @@ struct Parser[origin: Origin](Movable):
                     # 'a', 'u' and 'L'").
                     raise _regex_error(
                         (
-                            "(?-a) is not supported: \\d \\w \\s \\b are"
-                            " always ASCII; use \\p{...} under (?u) for"
-                            " the Unicode classes"
+                            "(?-a) is not supported: \\d \\w \\s are ASCII"
+                            " unless the pattern starts with"
+                            " (*UCP)(*UTF8); \\p{...} names one Unicode"
+                            " class"
                         ),
                         self.pos,
                     )
@@ -1923,6 +1955,18 @@ struct Parser[origin: Origin](Movable):
                 raise _regex_error(
                     "Unknown POSIX class '[:" + name + ":]'", start
                 )
+            if self.inline_flags.unicode():
+                # Over every codepoint, as `[^[:alpha:]]` and `[\D]` are:
+                # a byte complement stopped at U+00FF, so `[[:^alpha:]]`
+                # did not match α.
+                var flat = List[Int]()
+                for r in tmp.ranges:
+                    flat.append(Int(r.lo))
+                    flat.append(Int(r.hi))
+                flat = negate_ranges(flat)
+                for i in range(len(flat) // 2):
+                    cs.add_range(UInt32(flat[2 * i]), UInt32(flat[2 * i + 1]))
+                return True
             tmp.build_bitmap()
             for b in range(256):
                 if not tmp.contains(UInt32(b)):
@@ -1953,7 +1997,7 @@ struct Parser[origin: Origin](Movable):
         """The set operator at the cursor, as its `RANGES_*` truth table
         (0 when there is none). An operator is a doubled character; a
         single `|`, `~`, `&` or `-` is the character."""
-        if self.pos + 1 >= len(self.pattern):
+        if self.in_quote or self.pos + 1 >= len(self.pattern):
             return 0
         var c = Int(self.pattern.unsafe_get(self.pos))
         if Int(self.pattern.unsafe_get(self.pos + 1)) != c:
@@ -1969,9 +2013,11 @@ struct Parser[origin: Origin](Movable):
         return 0
 
     def _v1_fold(self, ranges: List[Int]) -> List[Int]:
-        """`ranges` closed under the case folding the NFA builder applies
-        to a class under (?i): the CPython orbits in UTF-8 mode, the ASCII
-        letter pairs in byte mode."""
+        """`ranges` as they are without (?i), else closed under the case
+        folding the NFA builder applies to a class: the CPython orbits in
+        UTF-8 mode, the ASCII letter pairs in byte mode."""
+        if not self.inline_flags.ignorecase():
+            return ranges.copy()
         if self.inline_flags.unicode():
             return case_fold_ranges(ranges)
         var upper = ranges_combine(ranges, [0x41, 0x5A], RANGES_INTERSECT)
@@ -1989,25 +2035,20 @@ struct Parser[origin: Origin](Movable):
         3 `--`, 4 the implicit union of juxtaposed members."""
         if level == 4:
             # The first member is unconditional — that is what makes a
-            # leading ']' a literal, here as in `[]a]`.
+            # leading ']' a literal, here as in `[]a]`. `\Q` / `\E`
+            # marks are consumed between members, so neither ']' nor an
+            # operator is looked for inside a literal run.
+            _ = self._quote_marks()
             var acc = self._v1_member()
             while True:
+                _ = self._quote_marks()
                 if self._at_end():
                     raise _regex_error("Unterminated character class", self.pos)
-                if self._peek() == CHAR_RBRACKET or self._v1_at_op() != 0:
+                if not self.in_quote and (
+                    self._peek() == CHAR_RBRACKET or self._v1_at_op() != 0
+                ):
                     break
                 acc = ranges_combine(acc, self._v1_member(), RANGES_UNION)
-            # Under (?i) a member matches a character when any case
-            # variant of the character is in it (the `regex` module's
-            # rule, and Python's for a plain class), so folding happens
-            # HERE, before an operator or a negation sees the set:
-            # `(?i)[a-z--[aeiou]]` is the consonants in both cases, where
-            # folding the difference would give them back their vowels'
-            # other case. Everything built from folded sets is closed
-            # under folding, so the fold the NFA builder still applies to
-            # the finished class changes nothing.
-            if self.inline_flags.ignorecase():
-                acc = self._v1_fold(acc)
             return acc^
         var op = RANGES_UNION
         if level == 1:
@@ -2024,20 +2065,41 @@ struct Parser[origin: Origin](Movable):
 
     def _v1_member(mut self) raises -> List[Int]:
         """One member of a V1 set: an item, or a `lo-hi` range of two
-        single characters."""
+        single characters — already case-folded under (?i).
+
+        A member matches a character when any case variant of the
+        character is in it (the `regex` module's rule, and Python's for
+        a plain class), so folding happens HERE, before an operator or a
+        negation sees the set: `(?i)[a-z--[aeiou]]` is the consonants in
+        both cases, where folding the difference would give them back
+        their vowels' other case. The shorthand escapes are fixed sets
+        and are not folded (`CharSet.plain`), nor is a nested set, whose
+        own members were."""
         var is_char = False
         var lo = UInt32(0)
         var item = self._v1_item(is_char, lo)
-        if not is_char or self._at_end() or self._peek() != CHAR_MINUS:
+        if not is_char:
             return item^
+        # A `\E` that ends no run is nothing: `[a\E-z]` is [a-z].
+        _ = self._quote_marks()
+        if self.in_quote or self._at_end() or self._peek() != CHAR_MINUS:
+            return self._v1_fold(item)
         if self.pos + 1 < len(self.pattern):
             var after = self.pattern.unsafe_get(self.pos + 1)
             if after == CHAR_MINUS:
-                return item^  # `--`, the difference operator
-            if after == CHAR_RBRACKET:
-                self.pos += 1  # a '-' before the closing bracket is literal
-                return ranges_combine(item, [0x2D, 0x2D], RANGES_UNION)
+                # `--`, the difference operator
+                return self._v1_fold(item)
         self.pos += 1  # consume '-'
+        _ = self._quote_marks()
+        if (
+            not self.in_quote
+            and not self._at_end()
+            and self._peek() == CHAR_RBRACKET
+        ):
+            # A '-' before the closing bracket is literal.
+            return ranges_combine(
+                self._v1_fold(item), [0x2D, 0x2D], RANGES_UNION
+            )
         var at = self.pos
         var hi_is_char = False
         var hi = UInt32(0)
@@ -2051,32 +2113,37 @@ struct Parser[origin: Origin](Movable):
             )
         if hi < lo:
             raise _regex_error("Invalid character range", self.pos - 2)
-        return [Int(lo), Int(hi)]
+        return self._v1_fold([Int(lo), Int(hi)])
 
     def _v1_item(
         mut self, mut is_char: Bool, mut cp: UInt32
     ) raises -> List[Int]:
         """One item of a V1 set as its ranges: a nested set, a POSIX
         class, a class escape (`\\d`, `\\p{..}`, ...), or a single
-        character — then `is_char` is set and `cp` is the character."""
+        character — then `is_char` is set, `cp` is the character, and
+        folding is left to `_v1_member` (it may be the end of a range)."""
         is_char = False
         if self._at_end():
             raise _regex_error("Unterminated character class", self.pos)
         var ch = self._peek()
-        if ch == CHAR_LBRACKET:
+        if ch == CHAR_LBRACKET and not self.in_quote:
             var posix = CharSet()
             var uposix = List[Int]()
             if self._try_posix_class(posix, uposix):
                 if len(uposix) > 0 or self._ucp_active():
-                    return uposix^
+                    return self._v1_fold(uposix)
                 var flat = List[Int]()
                 for r in posix.ranges:
                     flat.append(Int(r.lo))
                     flat.append(Int(r.hi))
-                return normalize_ranges(flat)
+                return self._v1_fold(normalize_ranges(flat))
             self.pos += 1  # consume '['
             var negated = False
-            if not self._at_end() and self._peek() == CHAR_CARET:
+            if (
+                not self._quote_marks()
+                and not self._at_end()
+                and self._peek() == CHAR_CARET
+            ):
                 negated = True
                 self.pos += 1
             var inner = self._v1_expr(0)
@@ -2086,7 +2153,11 @@ struct Parser[origin: Origin](Movable):
             if negated:
                 inner = negate_ranges(inner)
             return inner^
-        if ch == CHAR_BACKSLASH and self.pos + 1 < len(self.pattern):
+        if (
+            ch == CHAR_BACKSLASH
+            and not self.in_quote
+            and self.pos + 1 < len(self.pattern)
+        ):
             var esc = self.pattern.unsafe_get(self.pos + 1)
             if (
                 esc == CHAR_D_LOWER
@@ -2104,6 +2175,8 @@ struct Parser[origin: Origin](Movable):
             ):
                 var set = List[Int]()
                 self._class_property(set)
+                if esc == CHAR_P_LOWER or esc == CHAR_P_UPPER:
+                    return self._v1_fold(set)
                 return set^
         cp = self._parse_cc_codepoint()
         is_char = True
@@ -2113,7 +2186,11 @@ struct Parser[origin: Origin](Movable):
         """A bracket class under (?V1), at its '['."""
         self.pos += 1  # consume '['
         var negated = False
-        if not self._at_end() and self._peek() == CHAR_CARET:
+        if (
+            not self._quote_marks()
+            and not self._at_end()
+            and self._peek() == CHAR_CARET
+        ):
             negated = True
             self.pos += 1
         var ranges = self._v1_expr(0)
@@ -2125,6 +2202,9 @@ struct Parser[origin: Origin](Movable):
             cs.ranges.append(
                 CharRange(UInt32(ranges[2 * i]), UInt32(ranges[2 * i + 1]))
             )
+        # Every member that folds was folded before its operator ran; the
+        # NFA builder must not fold the result again (`plain`).
+        cs.mark_plain(0)
         if negated:
             cs.negate()
         var cs_idx = self.ast.add_charset(cs^)
@@ -2135,29 +2215,40 @@ struct Parser[origin: Origin](Movable):
         if self.inline_flags.version1():
             return self._parse_set_v1()
         self.pos += 1  # consume '['
+        # A `\Q` / `\E` mark is not a member, before the '^' included
+        # (PCRE): `[\Q\E^a]` is `[^a]`, `[\Q\E]` is `[]`, whose `]` is a
+        # literal.
         var negated = False
-        if not self._at_end() and self._peek() == CHAR_CARET:
+        if (
+            not self._quote_marks()
+            and not self._at_end()
+            and self._peek() == CHAR_CARET
+        ):
             negated = True
             self.pos += 1
 
         var cs = CharSet()
         # Property members (`\\p{..}`), kept apart as one sorted disjoint
-        # range list and merged into `cs` after the loop: see below.
+        # range list and merged into `cs` after the loop: see below. The
+        # (*UCP) shorthands have their own list, because (?i) folds a
+        # property and not a shorthand (`CharSet.plain`).
         var props = List[Int]()
+        var plain_props = List[Int]()
 
-        # A `\Q` / `\E` mark is not a member: `[\Q\E]` is `[]`, whose `]`
-        # is the literal below (PCRE).
+        # A ']' that comes first is a member like any other — the start of
+        # a range too: `[]-a]` is ']' to 'a' (Python, PCRE).
         _ = self._quote_marks()
-        # Handle ']' as first character in class (literal)
-        if not self._at_end() and self._peek() == CHAR_RBRACKET:
-            cs.add_range(UInt32(CHAR_RBRACKET), UInt32(CHAR_RBRACKET))
-            self.pos += 1
-
-        # `in_quote`: between \Q and \E (the marks themselves are read by
-        # _parse_cc_codepoint) a `]`, a `-` and a backslash are members.
+        var leading = True
+        # `in_quote`: between \Q and \E a `]`, a `-` and a backslash are
+        # members.
         while not self._at_end() and (
-            self.in_quote or self._peek() != CHAR_RBRACKET
+            self.in_quote or leading or self._peek() != CHAR_RBRACKET
         ):
+            leading = False
+            var at = self.pos
+            _ = self._quote_marks()
+            if self.pos != at:
+                continue
             # POSIX bracket expressions: [[:alpha:]], [[:^digit:]].
             if self._try_posix_class(cs, props):
                 continue
@@ -2179,7 +2270,7 @@ struct Parser[origin: Origin](Movable):
                 ):
                     # (*UCP): the Unicode set, taken from the atom arm
                     # like a \\p member.
-                    self._class_property(props)
+                    self._class_property(plain_props)
                     continue
                 elif esc == CHAR_D_LOWER:
                     self.pos += 2
@@ -2270,6 +2361,8 @@ struct Parser[origin: Origin](Movable):
             var lo = self._parse_cc_codepoint()
             if lo == CC_NONE:
                 continue
+            # A `\E` that ends no run is nothing: `[a\E-z]` is [a-z].
+            _ = self._quote_marks()
 
             # Check for range: lo-hi
             if (
@@ -2325,30 +2418,59 @@ struct Parser[origin: Origin](Movable):
             raise _regex_error("Unterminated character class", self.pos)
         self.pos += 1  # consume ']'
 
-        if len(props) > 0:
+        if len(props) > 0 or len(plain_props) > 0:
             # A property is hundreds of ranges (684 for `\\p{L}`) and the
             # UTF-8 lowering wants them sorted: appended after or before
             # the other members they would be insertion-sorted there, one
-            # shift of the whole list per out-of-order range. One linear
-            # merge here hands it a sorted disjoint list instead.
-            if len(cs.ranges) > 0:
-                var plain = List[Int]()
-                for r in cs.ranges:
-                    plain.append(Int(r.lo))
-                    plain.append(Int(r.hi))
+            # shift of the whole list per out-of-order range. Linear
+            # merges here hand it sorted disjoint lists instead: one, or
+            # under (?i) one of what folds followed by one of what does
+            # not, which is what `plain` then says.
+            var split = self.inline_flags.ignorecase()
+            var folds = List[Int]()
+            var fixed = List[Int]()
+            var span = 0
+            for i in range(len(cs.ranges)):
+                while span < len(cs.plain) and i >= cs.plain[span + 1]:
+                    span += 2
+                var r = cs.ranges[i]
+                if split and span < len(cs.plain) and i >= cs.plain[span]:
+                    fixed.append(Int(r.lo))
+                    fixed.append(Int(r.hi))
+                else:
+                    folds.append(Int(r.lo))
+                    folds.append(Int(r.hi))
+            if len(folds) > 0:
                 props = ranges_combine(
-                    props, normalize_ranges(plain), RANGES_UNION
+                    props, normalize_ranges(folds), RANGES_UNION
                 )
-            var n = len(props) // 2
+            if len(fixed) > 0:
+                plain_props = ranges_combine(
+                    plain_props, normalize_ranges(fixed), RANGES_UNION
+                )
+            if not split and len(plain_props) > 0:
+                props = ranges_combine(props, plain_props, RANGES_UNION)
+                plain_props = List[Int]()
+            var nf = len(props) // 2
+            var n = nf + len(plain_props) // 2
             var merged = List[CharRange](unsafe_uninit_length=n)
             var src = props.unsafe_ptr()
+            var fsrc = plain_props.unsafe_ptr()
             var dst = merged.unsafe_ptr()
-            for i in range(n):
+            for i in range(nf):
                 dst[unsafe_offset=i] = CharRange(
                     UInt32(src[unsafe_offset=2 * i]),
                     UInt32(src[unsafe_offset=2 * i + 1]),
                 )
+            for i in range(n - nf):
+                dst[unsafe_offset=nf + i] = CharRange(
+                    UInt32(fsrc[unsafe_offset=2 * i]),
+                    UInt32(fsrc[unsafe_offset=2 * i + 1]),
+                )
             cs.ranges = merged^
+            cs.plain = List[Int]()
+            if n > nf:
+                cs.mark_plain(nf)
 
         if negated:
             cs.negate()

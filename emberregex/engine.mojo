@@ -996,6 +996,11 @@ comptime LF_SBT_ATTEMPT_BUDGET = 2048
 # Regex._lf_candidate).
 comptime LF_SHORT_INPUT = 16
 
+# Empty matches inside a UTF-8 character that one leftmost-first scan
+# refuses, each at the price of a walk, before the Pike VM takes the call
+# over (see Regex._lf_scan_match).
+comptime LF_MID_CHAR_REFUSALS = 32
+
 # Shortest input match() asks the classic table about first when the
 # backtracker would recurse per byte (`Regex._match_dfa_precheck`); below
 # it the table walk is overhead on a walk that is short either way.
@@ -2656,7 +2661,14 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             # it (the scan is leftmost) and nothing but an empty match
             # can start on a continuation byte. The scan's own first
             # position is the caller's and is taken as given.
+            #
+            # Each refusal walks the input again from the next character,
+            # and a higher-priority thread that stays alive (`[^b]*z|\B`)
+            # makes every such walk reach the end: 2 s on 64 KB. After
+            # LF_MID_CHAR_REFUSALS of them the Pike VM, which starts at
+            # character boundaries only, finishes the call in one pass.
             var from_ = s0
+            var refused = 0
             while (
                 start == end
                 and start > from_
@@ -2664,6 +2676,22 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 and (input.unsafe_get(start) & 0xC0) == 0x80
             ):
                 from_ = _scan_bump[True](input, start)
+                refused += 1
+                if refused > LF_MID_CHAR_REFUSALS:
+                    var nfa = materialize[Self.nfa]()
+                    var num_states = len(nfa.states)
+                    var vm = PikeVM[Self._num_slots](nfa^)
+                    var bufs = _VMBuffers(num_states, Self._num_slots)
+                    var r = vm._execute_with_bufs(
+                        input, from_, bufs, unanchored=True
+                    )
+                    if not r.matched:
+                        return (-1, -1)
+                    comptime if Self._use_dfa_span:
+                        if fill:
+                            for k in range(Self._num_slots):
+                                slots[k] = r.slots[k]
+                    return (r.start, r.end)
                 end = self._lf_find_end(input, from_, accel)
                 if end < 0:
                     return (-1, -1)
@@ -4597,7 +4625,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         """Comptime: the text of `explain()`. Mirrors the `comptime if`
         chains of `match()` and `search()` and the candidate scanners —
         when a lane is added or reordered there, change it here (the
-        `explain()` pins in test_engine_paths fail otherwise)."""
+        `explain()` pins in test_explain fail otherwise)."""
         var out = String("pattern: ")
         # One line whatever the pattern holds: the newlines and tabs of a
         # (?x) pattern are written as escapes.

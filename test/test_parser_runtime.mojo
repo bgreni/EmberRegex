@@ -225,6 +225,17 @@ def test_parse_quantifier_without_operand() raises:
         _err("a|(?#c)+"),
         "RegexError at position 7: Quantifier without preceding element",
     )
+    # But a GROUP that ends in one is an operand like any other: the flag
+    # leaked out, and `(?:a|(?#c)){2}` read as the group and a text "{2}".
+    assert_equal(_err("(a|(?#c))*"), "")
+    var g = parse("(?:a|(?#c)){2}")
+    assert_equal(_kind(g, g.root), ASTNodeKind.quantifier)
+    # A count past Int wrapped: `a{2**64 + 1}` compiled as `a{1}`.
+    for count in ["{18446744073709551617}", "{4294967295,}", "{1,99999999999}"]:
+        assert_equal(
+            _err("a" + String(count)),
+            "RegexError at position 1: The repetition number is too large",
+        )
 
 
 def test_parse_alternation_dot_and_simple_quantifiers() raises:
@@ -673,6 +684,20 @@ def test_parse_quote_runs_in_classes() raises:
     _assert_class(a, a.root, [97, 98], [69, 92])
     a = parse("[a-\\Q\\E]")
     _assert_class(a, a.root, [97, 45], [98])
+    # ...a stray `\E` does not break a range, a mark before `^` does not
+    # hide the negation, and a quoted `]` starts a range (all PCRE).
+    a = parse("[a\\E-z]")
+    _assert_class(a, a.root, [97, 109, 122], [45])
+    a = parse("[\\Q\\E^a]")
+    assert_true(a.charsets[0].negated)
+    _assert_class(a, a.root, [94, 98], [97])
+    a = parse("[\\Q]\\E-a]")
+    _assert_class(a, a.root, [93, 95, 97], [45, 98])
+    a = parse("[\\w\\E\\s]")
+    _assert_class(a, a.root, [97, 32], [45, 33])
+    # (?V1) sets read the marks too: no operator inside a run.
+    a = parse("(?V1)[\\Qa&&]\\E]")
+    _assert_class(a, _after_flags(a), [97, 38, 93], [98])
     # ...so `[\Q\E]` is `[]`, whose `]` is a literal: unterminated.
     assert_equal(
         _err("[\\Q\\E]"),
@@ -807,9 +832,9 @@ def test_parse_ungreedy_and_ascii_flags() raises:
     assert_equal(
         _err("(?-a)\\w"),
         (
-            "RegexError at position 3: (?-a) is not supported: \\d \\w \\s \\b"
-            " are always ASCII; use \\p{...} under (?u) for the Unicode"
-            " classes"
+            "RegexError at position 3: (?-a) is not supported: \\d \\w \\s"
+            " are ASCII unless the pattern starts with (*UCP)(*UTF8);"
+            " \\p{...} names one Unicode class"
         ),
     )
     # Like every bare flag group, (?U) is legal only before any content.
@@ -902,8 +927,8 @@ def test_parse_unsupported_constructs_are_named() raises:
         at(
             0,
             (
-                "(*ANYCRLF) (a PCRE verb; only a leading (*UTF8) or (*UTF) is"
-                " read)"
+                "(*ANYCRLF) (a PCRE verb; only a leading (*UTF8), (*UTF) or"
+                " (*UCP) is read)"
             ),
         ),
     )
@@ -1308,7 +1333,7 @@ def test_parse_verbs() raises:
         _err("(*FOO)a"),
         (
             "RegexError at position 0: (*FOO) (a PCRE verb; only a leading"
-            " (*UTF8) or (*UTF) is read) is not supported"
+            " (*UTF8), (*UTF) or (*UCP) is read) is not supported"
         ),
     )
     # An unclosed verb is left to the grammar: a group starting with '*'.
@@ -1319,6 +1344,15 @@ def test_parse_verbs() raises:
 
 
 def test_parse_ucp_classes() raises:
+    # (?a) turns (*UCP) off, everywhere or in its scope.
+    var off = parse("(*UCP)(*UTF8)(?a)\\w")
+    _assert_class(off, _after_flags(off), [97, 95], [0xE9])
+    assert_equal(_err("(*UCP)(*UTF8)(?a:\\b)x"), "")
+    assert_equal(
+        _err("(?i)(*UCP)a"),
+        "RegexError at position 4: (*UCP) must come first in the pattern",
+    )
+
     # Under (*UCP) the shorthands are Python's `str`-pattern sets:
     # \\d = Nd, \\w = L | N | '_' (no marks), \\s = White_Space plus the
     # four information separators U+001C-001F.
@@ -1444,6 +1478,10 @@ def test_parse_utf8_class_members() raises:
 
 
 def test_parse_class_items() raises:
+    # A leading ']' starts a range like any member (Python, PCRE): this
+    # was the three characters `]`, `-`, `a`.
+    var r = parse("[]-a]")
+    _assert_class(r, r.root, [93, 95, 97], [45, 98])
     var a = parse("[]a]")  # ']' first is literal
     assert_equal(_nranges(a, a.root), 2)
     _assert_class(a, a.root, [93, 97], [91, 98])
@@ -1571,6 +1609,9 @@ def test_parse_posix_class_negated_and_fallbacks() raises:
         _err("[[:^foo:]]"),
         "RegexError at position 1: Unknown POSIX class '[:foo:]'",
     )
+    # In UTF-8 mode the complement is over codepoints, as [^[:alpha:]] is.
+    a = parse("(*UTF8)[[:^alpha:]]")
+    _assert_class(a, a.root, [53, 255, 0x3B1, 0x10FFFF], [97, 65])
     # Not closed by ':]' -> '[' is a literal and the rest parses as
     # ordinary members.
     a = parse("[[:alpha]")

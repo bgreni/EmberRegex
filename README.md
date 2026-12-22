@@ -242,7 +242,7 @@ re4.match("a\nb").matched  # True
 | `RegexFlags.VERBOSE` | `(?x)` | whitespace and `#` comments in the pattern are ignored |
 | `RegexFlags.UNICODE` | `(?u)`, `(*UTF8)` | UTF-8 mode: `.` and classes match one codepoint (see below) |
 | — | `(?U)` | ungreedy mode (PCRE, Rust): quantifiers are lazy and a trailing `?` makes them greedy — `(?U)<.+>` is `<.+?>` |
-| — | `(?a)` | Python's ASCII flag, accepted and without effect: `\d` `\w` `\s` `\b` are ASCII already. `(?-a)` is a compile error |
+| — | `(?a)` | Python's ASCII flag: switches `(*UCP)` off, whole pattern or scoped (`(?a:\w)`); without `(*UCP)` it has no effect, `\d` `\w` `\s` are ASCII already. `(?-a)` is a compile error |
 | `RegexFlags.UCP` | `(*UCP)` | with UTF-8 mode: `\d \w \s` and the POSIX classes mean their Unicode sets (see below); no inline letter, as in PCRE |
 | `RegexFlags.VERSION1` | `(?V1)` | bracket classes take nested sets and the set operators `\|\|` `~~` `&&` `--` (see Class set operations); global only |
 
@@ -397,7 +397,7 @@ participate. For groups by name see Named Groups above.
 | `\h`, `\H` | Horizontal whitespace `[ \t]` / negation |
 | `\v`, `\V` | Vertical whitespace `[\n\x0b\f\r]` / negation (PCRE reading, **not** Python's vertical-tab character) |
 | `[[:alpha:]]` | POSIX class (also `digit alnum upper lower space blank punct xdigit word cntrl print graph ascii`) |
-| `[[:^alpha:]]` | Negated POSIX class |
+| `[[:^alpha:]]` | Negated POSIX class (over every codepoint in UTF-8 mode) |
 | `[abc]` | Character class |
 | `[a-z]` | Character range |
 | `[^abc]` | Negated class |
@@ -408,7 +408,9 @@ participate. For groups by name see Named Groups above.
 first. PCRE makes it an atomic group — once it has taken `\r\n` it never
 gives the `\n` back — and this library has no atomic groups yet, so the
 two differ when what follows `\R` can only match that `\n`: `\R\n`
-matches `"\r\n"` here and does not in PCRE. Without `(?u)` the byte 0x85
+matches `"\r\n"` here and does not in PCRE, and `\R{2}` or `\R\R` match a
+single `"\r\n"` as two breaks — for a blank line write
+`(?:\r\n|\n){2}` with the endings you expect. Without `(?u)` the byte 0x85
 is not a line break (in PCRE's 8-bit mode it is): the input is normally
 UTF-8, where 0x85 is the second byte of other characters.
 
@@ -456,7 +458,8 @@ default. A class cannot end a range: `[a-[b]]` and `[a-\d]` are errors
 classes match one **codepoint** rather than one byte. Offsets stay byte
 offsets, which is the library's contract everywhere, but a match starts
 and ends on a character boundary: no verb reports an empty match between
-the bytes of a character (`(?u)\B` finds nothing inside `é`).
+the bytes of a character (`(?u)\B` finds nothing inside `é`) unless the
+start position passed to `search` is itself inside one.
 
 ```mojo
 var re = Regex["(?u)\\p{Greek}+"]()
@@ -477,7 +480,7 @@ without `(?u)` does not compile.
 | Script | `\p{Latin}` `\p{Greek}` `\p{Han}` `\p{Devanagari}` …: every script of Unicode 17.0, by name or ISO 15924 code (`\p{Grek}`), plus `Common`, `Inherited` and `Unknown` |
 | Script extensions | `\p{scx=Hiragana}` `\p{Script_Extensions=Han}`: also the shared characters a script is written with (`、` is `Common` by script and Han, Hiragana, … by extension) |
 | Block | `\p{InGreek}` `\p{InBasic_Latin}` `\p{Block=Cyrillic}` `\p{blk=Arrows}`: a contiguous range, unassigned codepoints included |
-| Binary property | `\p{Alphabetic}` `\p{White_Space}` `\p{Uppercase}` `\p{Lowercase}` `\p{Emoji}` `\p{Emoji_Presentation}` `\p{Extended_Pictographic}` `\p{XID_Start}` `\p{XID_Continue}` `\p{ID_Start}` `\p{ID_Continue}` `\p{Hex_Digit}` `\p{Dash}` `\p{Math}` `\p{Cased}` `\p{Ideographic}` … (the 63 UCD binary properties the `regex` module carries, with their aliases: `\p{Upper}`, `\p{XIDS}`, `\p{ExtPict}`); `\p{Alphabetic=No}` is the complement |
+| Binary property | `\p{Alphabetic}` `\p{White_Space}` `\p{Uppercase}` `\p{Lowercase}` `\p{Emoji}` `\p{Emoji_Presentation}` `\p{Extended_Pictographic}` `\p{XID_Start}` `\p{XID_Continue}` `\p{ID_Start}` `\p{ID_Continue}` `\p{Hex_Digit}` `\p{Dash}` `\p{Math}` `\p{Cased}` `\p{Ideographic}` … (the UCD binary properties the `regex` module carries, with their aliases: `\p{Upper}`, `\p{XIDS}`, `\p{ExtPict}`); `\p{Alphabetic=No}` is the complement |
 | Shorthand | `\p{Any}` `\p{Assigned}` `\p{ASCII}` `\p{Digit}` (`Nd`) `\p{Punct}` (`P`) `\p{Space}` (`White_Space`) `\p{XDigit}` `\p{Blank}` `\p{Graph}` `\p{Print}`, and this library's own `\p{Alpha}` (`L`), `\p{Alnum}` (`L` or `N`), `\p{Word}` (`L`, `N`, `Mn` or `_`) |
 | Keyed | `\p{gc=Lu}` `\p{General_Category=Letter}` `\p{sc=Greek}` `\p{Script=Greek}` `\p{scx=Greek}` `\p{blk=Greek}` (`:` works as `=`); the key restricts the lookup |
 | `Is` / `In` prefix | `\p{IsGreek}` `\p{IsL}` `\p{IsLu}` `\p{IsAlphabetic}`; `\p{InGreek}` is the block |
@@ -544,10 +547,9 @@ The sets are computed from the Unicode 17.0 tables by Python's
 definitions; CPython 3.13 itself carries Unicode 15.1, so the two differ
 exactly on codepoints assigned since. `(*UCP)` needs UTF-8 mode (a
 compile error without `(*UTF8)` or `(?u)`), and a `\w` under it costs
-what `\p{L}` costs to compile. Under `(?i)` the sets are case-folded like
-any other class, which adds one codepoint to `\w`: U+0345 (a combining
-mark whose case partners are the Greek iotas); Python tests the
-lowercased character instead and leaves it out.
+what `\p{L}` costs to compile. Under `(?i)` `\d`, `\w` and
+`\s` are not case-folded (they are sets, not listed characters), as in
+Python; `\p{...}` and the POSIX classes are.
 
 **`\b` and `\B` are a compile error under `(*UCP)`.** Every engine
 tests a word boundary against the ASCII word characters; pairing that

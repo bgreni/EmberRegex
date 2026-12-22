@@ -307,21 +307,32 @@ def _pike_add[
 def _flush_spans(
     ids: List[Int], som: List[Int], end: Int, mut out: List[SetSpan]
 ):
-    """Emit this position's reports in ascending id order (ids are unique
-    per position: one MATCH state per pattern, visited once)."""
+    """Emit this position's reports in ascending id order, one per id
+    with its leftmost start. An exact pattern has one MATCH state and so
+    one entry; an approximate one can reach the MATCH of several layers
+    at once, each with a start of its own."""
     var base = len(out)
     for i in range(len(ids)):
         out.append(SetSpan(ids[i], som[i], end))
 
     @always_inline
     def by_id(a: SetSpan, b: SetSpan) -> Bool:
-        return a.id < b.id
+        return a.id < b.id or (a.id == b.id and a.start < b.start)
 
+    if len(ids) < 2:
+        return
     sort(Span(out)[base:], by_id)
+    var w = base + 1
+    for i in range(base + 1, len(out)):
+        if out[i].id != out[w - 1].id:
+            out[w] = out[i]
+            w += 1
+    out.shrink(w)
 
 
 def _flush_reports(mut ids: List[Int], end: Int, mut out: List[SetMatch]):
-    """Emit this position's reports in ascending id order."""
+    """Emit this position's reports in ascending id order, one per id
+    (see `_flush_spans`)."""
     for i in range(1, len(ids)):
         var key = ids[i]
         var j = i - 1
@@ -330,7 +341,8 @@ def _flush_reports(mut ids: List[Int], end: Int, mut out: List[SetMatch]):
             j -= 1
         ids[j + 1] = key
     for i in range(len(ids)):
-        out.append(SetMatch(ids[i], end))
+        if i == 0 or ids[i] != ids[i - 1]:
+            out.append(SetMatch(ids[i], end))
 
 
 @always_inline
@@ -538,7 +550,11 @@ struct PikeReverse(Movable):
     var ready: Bool
     var pred_off: List[Int]
     var pred: List[Int]
+    # The MATCH states of each id, chained: `match_of[id]`, then
+    # `match_next[s]` until -1. An exact pattern has one; an approximate
+    # one has a MATCH per layer (set_approx.mojo), and each accepts.
     var match_of: List[Int]
+    var match_next: List[Int]
     var gen: List[Int]
     var gen_val: Int
     var cur: List[Int]
@@ -549,6 +565,7 @@ struct PikeReverse(Movable):
         self.pred_off = List[Int]()
         self.pred = List[Int]()
         self.match_of = List[Int]()
+        self.match_next = List[Int]()
         self.gen = List[Int]()
         self.gen_val = 0
         self.cur = List[Int]()
@@ -556,15 +573,17 @@ struct PikeReverse(Movable):
 
     def _prepare(mut self, nfa: NFA):
         """Predecessors of every state (flat: counted, then filled) and
-        the MATCH state of every id. LOOKAHEAD/LOOKBEHIND/BACKREF never
+        the MATCH states of every id. LOOKAHEAD/LOOKBEHIND/BACKREF never
         reach a union NFA (set_prefilter.mojo widens them away)."""
         var n = len(nfa.states)
         self.match_of = List[Int](fill=-1, length=len(nfa.pattern_starts))
+        self.match_next = List[Int](fill=-1, length=n)
         self.pred_off = List[Int](fill=0, length=n + 1)
         for s in range(n):
             ref st = nfa.states.unsafe_get(s)
             if st.kind == NFAStateKind.match:
                 if st.report_id >= 0 and st.report_id < len(self.match_of):
+                    self.match_next[s] = self.match_of[st.report_id]
                     self.match_of[st.report_id] = s
                 continue
             if st.out1 >= 0 and st.out1 < n:
@@ -613,7 +632,10 @@ struct PikeReverse(Movable):
         var entry = nfa.pattern_starts[id]
         var input_len = len(input)
         self.work.clear()
-        self.work.append(self.match_of[id])
+        var accept = self.match_of[id]
+        while accept >= 0:
+            self.work.append(accept)
+            accept = self.match_next[accept]
         var pos = end
         while True:
             # Reverse epsilon closure at `pos`.

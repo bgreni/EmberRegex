@@ -13,6 +13,7 @@ preserves length (substitutions only), edit distance does not.
 from emberregex import SetMatch, SetSpan, RegexSet
 from emberregex.set_approx import approx_nfa, approx_supported
 from emberregex.set_nfa import build_union_nfa
+from emberregex.set_pike import PikeReverse, set_pike_som_scan
 from emberregex.set_semantics import SetFlags
 from std.testing import assert_equal, assert_false, assert_true, TestSuite
 
@@ -296,6 +297,25 @@ def test_min_length_filters_on_the_fuzzy_span() raises:
         ],
         "min_length 3 @ edit<=1",
     )
+
+
+def test_pike_lane_sees_every_layer() raises:
+    # An approximate pattern has one MATCH state per layer. The Pike lane
+    # reported such an id once per layer reached at an end, each with its
+    # own start, and its leftward walk began from the last layer alone,
+    # which lost every start only a lower layer has: scan_spans("qaq")
+    # dropped (2, 3).
+    var h2: List[Int] = [-1, -1, -1, -1, 2]
+    var nfa = build_union_nfa(["a?b"], False, h2)
+    var got = set_pike_som_scan(nfa, String("qaq").as_bytes())
+    assert_equal(len(got), 3)
+    assert_true(got[0] == SetSpan(0, 0, 1))
+    assert_true(got[1] == SetSpan(0, 0, 2))
+    assert_true(got[2] == SetSpan(0, 1, 3))
+    var rev = PikeReverse()
+    var bits = List[UInt64](fill=0, length=1)
+    rev.starts(nfa, String("qaq").as_bytes(), 0, 3, 0, bits, 0)
+    assert_equal(Int(bits[0]), 0b110)
 
 
 def main() raises:
