@@ -201,31 +201,36 @@ def extract_literal_chains(
     # rather than refused: a diamond in the epsilon region is legitimate
     # (it just yields a duplicate head), while a real cycle always puts a
     # two-way SPLIT on some chain, and the chain walk below refuses that.
+    # States through a raw pointer: this walk and the chain walks below
+    # touch every state of the union several times, and `nfa.states[s]` is
+    # ~50 us a read in the comptime interpreter (a pointer read ~0.5).
+    var sp = nfa.states.unsafe_ptr()
     var heads = List[Int]()
     var stack: List[Int] = [nfa.start]
     var seen = List[Bool](fill=False, length=num_states)
+    var seen_p = seen.unsafe_ptr()
     while len(stack) > 0:
         result.walk_pops += 1
         var s = stack.pop()
         if s < 0 or s >= num_states:
             return result^
-        if seen[s]:
+        if seen_p[unsafe_offset=s]:
             continue
-        seen[s] = True
-        var kind = nfa.states[s].kind
-        match kind:
+        seen_p[unsafe_offset=s] = True
+        ref st = sp[unsafe_offset=s]
+        match st.kind:
             case .split:
-                if nfa.states[s].out2 == -1:
-                    stack.append(nfa.states[s].out1)
+                if st.out2 == -1:
+                    stack.append(st.out1)
                 else:
-                    stack.append(nfa.states[s].out2)
-                    stack.append(nfa.states[s].out1)
+                    stack.append(st.out2)
+                    stack.append(st.out1)
             case .save:
-                stack.append(nfa.states[s].out1)
+                stack.append(st.out1)
             case .char:
                 heads.append(s)
             case .charset if (
-                _charset_filter_byte(nfa, nfa.states[s].charset_index)[0] >= 0
+                _charset_filter_byte(nfa, st.charset_index)[0] >= 0
             ):
                 heads.append(s)
             case _:
@@ -246,30 +251,28 @@ def extract_literal_chains(
             steps += 1
             if steps > num_states or s < 0 or s >= num_states:
                 return result^
-            var kind = nfa.states[s].kind
-            match kind:
+            ref st = sp[unsafe_offset=s]
+            match st.kind:
                 case .char:
-                    var cv = nfa.states[s].char_value
+                    var cv = st.char_value
                     if cv >= 256:
                         return result^
                     bytes.append(Int(cv))
                     cl.append(False)
-                    s = nfa.states[s].out1
+                    s = st.out1
                 case .charset:
-                    var fb = _charset_filter_byte(
-                        nfa, nfa.states[s].charset_index
-                    )
+                    var fb = _charset_filter_byte(nfa, st.charset_index)
                     if fb[0] < 0:
                         return result^
                     bytes.append(fb[0])
                     cl.append(fb[1])
-                    s = nfa.states[s].out1
+                    s = st.out1
                 case .save:
-                    s = nfa.states[s].out1
-                case .split if nfa.states[s].out2 == -1:
-                    s = nfa.states[s].out1
+                    s = st.out1
+                case .split if st.out2 == -1:
+                    s = st.out1
                 case .match:
-                    id = nfa.states[s].report_id
+                    id = st.report_id
                     break
                 case _:
                     return result^

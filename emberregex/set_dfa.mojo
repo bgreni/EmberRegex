@@ -52,10 +52,13 @@ from .static_dfa import (
     _FlatNFA,
     _StateBits,
     _bs_eq,
-    _bs_hash,
+    _bs_hash_w,
     _bs_members,
+    _bs_words,
     _byte_classes,
-    _class_ranges,
+    _cells_fill,
+    _class_bounds,
+    _row_cells,
     _find_exit2,
     _flat_closure,
     WbMode,
@@ -122,10 +125,15 @@ def _sorted_dedup(var ids: List[Int]) -> List[Int]:
 def _norm_report_ids(nfa: NFA, states: List[Int]) -> List[Int]:
     """Report ids of MATCH states in the closed set."""
     var ids = List[Int]()
-    for s in states:
-        if nfa.states[s].kind == NFAStateKind.match:
-            if nfa.states[s].report_id >= 0:
-                ids.append(nfa.states[s].report_id)
+    # Raw pointers: this runs per DFA state over its members, and in the
+    # comptime interpreter `nfa.states[s].kind` is ~50 us a read.
+    var sp = nfa.states.unsafe_ptr()
+    var mp = states.unsafe_ptr()
+    for i in range(len(states)):
+        ref st = sp[unsafe_offset=mp[unsafe_offset=i]]
+        if st.kind == NFAStateKind.match:
+            if st.report_id >= 0:
+                ids.append(st.report_id)
     return _sorted_dedup(ids^)
 
 
@@ -144,11 +152,14 @@ def _eol_report_ids(
     """
     var ids = List[Int]()
     var num_states = len(nfa.states)
-    for s0 in states:
-        if nfa.states[s0].kind != NFAStateKind.anchor:
+    var sp = nfa.states.unsafe_ptr()
+    var mp = states.unsafe_ptr()
+    for mi in range(len(states)):
+        var s0 = mp[unsafe_offset=mi]
+        if sp[unsafe_offset=s0].kind != NFAStateKind.anchor:
             continue
         var applicable = False
-        match nfa.states[s0].anchor_type:
+        match sp[unsafe_offset=s0].anchor_type:
             case .eol:
                 applicable = at_end
             case .eol_multiline:
@@ -221,8 +232,16 @@ comptime _SET_INDEX_MASK = _SET_INDEX_SIZE - 1
 
 
 def new_set_index() -> List[Int]:
-    """A fresh interning index. Each slot holds `set_index + 1`; 0 is empty."""
-    return List[Int](fill=0, length=_SET_INDEX_SIZE)
+    """A fresh interning index. Each slot holds `set_index + 1`; 0 is empty.
+
+    Zeroed by vector stores: `fill=` costs the comptime interpreter ~5 us
+    per element, 10 ms per determinization for this table alone."""
+    var index = List[Int](unsafe_uninit_length=_SET_INDEX_SIZE)
+    var p = index.unsafe_ptr().unsafe_bitcast[Int64]()
+    var zero = SIMD[DType.int64, 256](0)
+    for i in range(0, _SET_INDEX_SIZE, 256):
+        p.unsafe_offset(i).unsafe_store(zero)
+    return index^
 
 
 def _find_or_add_set(
@@ -315,9 +334,6 @@ def build_multi_dfa(nfa: NFA, enabled: Bool) -> MultiDFA:
     ref cls_mask = flat.cls_mask
     ref consuming_bits = flat.consuming_bits
     var has_bol_ml = flat.has_bol_ml
-    var rep_lo = SIMD[DType.int32, 256](0)
-    var rep_hi = SIMD[DType.int32, 256](0)
-    _class_ranges(flat.reps, rep_lo, rep_hi)
 
     # --- The folded unanchored restart, precomputed per context. ---
     var start_o = _flat_closure(
@@ -328,10 +344,23 @@ def build_multi_dfa(nfa: NFA, enabled: Bool) -> MultiDFA:
     )
 
     # --- Continuation closures, memoized by target state. ---
+    # Read and written through raw pointers, like every List in the loops
+    # below (~0.5 us an access in the comptime interpreter; `unsafe_get`
+    # ~26, `list[i] = x` ~47); pointers to Lists that grow are re-taken
+    # after each append.
+    var nw = _bs_words(n)
+    var ncw = (nclasses + 63) >> 6
     var tslot = List[Int](fill=-1, length=n)
     var gslot = List[Int](fill=-1, length=n)
     var gval_o = List[_StateBits]()
     var gval_n = List[_StateBits]()
+    var tslot_p = tslot.unsafe_ptr()
+    var gslot_p = gslot.unsafe_ptr()
+    var gvo_p = gval_o.unsafe_ptr()
+    var gvn_p = gval_n.unsafe_ptr()
+    var ngval = 0
+    var out1_p = out1s.unsafe_ptr()
+    var cm_p = cls_mask.unsafe_ptr()
 
     # --- Set interning: bitsets + hash + the open-addressed index. ---
     var sets_bits = List[_StateBits]()
@@ -342,30 +371,36 @@ def build_multi_dfa(nfa: NFA, enabled: Bool) -> MultiDFA:
     var entry = _flat_closure(
         kinds, out1s, out2s, anchors, nfa.start, True, True, WbMode.drop
     )
-    var s0 = _bs_find_or_add(entry, sets_bits, hashes, index)
+    var s0 = _bs_find_or_add(entry, sets_bits, hashes, index, nw)
 
     var rows = List[SIMD[DType.int32, 256]]()
-    var accu = List[_StateBits](fill=_StateBits(0), length=256)
-    var accu_gen = SIMD[DType.int32, 256](-1)
+    var accu = List[_StateBits](fill=_StateBits(0), length=nclasses)
+    var accu_gen = List[Int](fill=-1, length=nclasses)
+    var accu_p = accu.unsafe_ptr()
+    var agen_p = accu_gen.unsafe_ptr()
+    var bounds = _class_bounds(flat.reps)
+    var bounds_p = bounds.unsafe_ptr()
     var gen = 0
     var cur = 0
     while cur < len(sets_bits):
         if len(sets_bits) > MDFA_STATE_CAP:
             return result^  # state blowup: fall down the ladder
 
-        var cur_bits = sets_bits.unsafe_get(cur) & consuming_bits
+        var cur_bits = (
+            sets_bits.unsafe_ptr()[unsafe_offset=cur] & consuming_bits
+        )
         gen += 1
-        for l in range(64):
+        for l in range(nw):
             var w = cur_bits[l]
             while w != 0:
                 var s = 64 * l + Int(count_trailing_zeros(w))
                 w &= w - 1
-                var slot = gslot.unsafe_get(s)
+                var slot = gslot_p[unsafe_offset=s]
                 if slot < 0:
-                    var t = out1s.unsafe_get(s)
+                    var t = out1_p[unsafe_offset=s]
                     if t < 0:
                         continue  # dangling out — accepts into nothing
-                    slot = tslot.unsafe_get(t)
+                    slot = tslot_p[unsafe_offset=t]
                     if slot < 0:
                         var c_o = _flat_closure(
                             kinds,
@@ -391,35 +426,46 @@ def build_multi_dfa(nfa: NFA, enabled: Bool) -> MultiDFA:
                             )
                         gval_o.append(c_o)
                         gval_n.append(c_n)
-                        slot = len(gval_o) - 1
-                        tslot[t] = slot
-                    gslot[s] = slot
-                var g_o = gval_o.unsafe_get(slot)
-                var cm = cls_mask.unsafe_get(s)
-                for cw in range(4):
+                        gvo_p = gval_o.unsafe_ptr()
+                        gvn_p = gval_n.unsafe_ptr()
+                        slot = ngval
+                        ngval += 1
+                        tslot_p[unsafe_offset=t] = slot
+                    gslot_p[unsafe_offset=s] = slot
+                var g_o = gvo_p[unsafe_offset=slot]
+                var cm = cm_p[unsafe_offset=s]
+                for cw in range(ncw):
                     var cwbits = cm[cw]
                     while cwbits != 0:
                         var ci = 64 * cw + Int(count_trailing_zeros(cwbits))
                         cwbits &= cwbits - 1
                         var gv = g_o
                         if ci == nl_class and has_bol_ml:
-                            gv = gval_n.unsafe_get(slot)
-                        if Int(accu_gen[ci]) == gen:
-                            accu[ci] = accu[ci] | gv
+                            gv = gvn_p[unsafe_offset=slot]
+                        if agen_p[unsafe_offset=ci] == gen:
+                            accu_p[unsafe_offset=ci] = (
+                                accu_p[unsafe_offset=ci] | gv
+                            )
                         else:
-                            accu_gen[ci] = Int32(gen)
-                            accu[ci] = gv
+                            agen_p[unsafe_offset=ci] = gen
+                            accu_p[unsafe_offset=ci] = gv
 
         # Every transition is live: the restart seeds join every target.
-        var row = SIMD[DType.int32, 256](0)
+        # The row is written in place, a class's span at a time (see
+        # static_dfa `_cells_fill`).
+        rows.append(SIMD[DType.int32, 256](0))
+        var row = _row_cells(rows.unsafe_ptr()).unsafe_offset(cur * 256)
         for ci in range(nclasses):
             var closed = start_n if ci == nl_class else start_o
-            if Int(accu_gen[ci]) == gen:
-                closed = closed | accu.unsafe_get(ci)
-            var tid = _bs_find_or_add(closed, sets_bits, hashes, index)
-            for b in range(Int(rep_lo[ci]), Int(rep_hi[ci]) + 1):
-                row[b] = Int32(tid)
-        rows.append(row)
+            if agen_p[unsafe_offset=ci] == gen:
+                closed = closed | accu_p[unsafe_offset=ci]
+            var tid = _bs_find_or_add(closed, sets_bits, hashes, index, nw)
+            _cells_fill(
+                row,
+                bounds_p[unsafe_offset=ci],
+                bounds_p[unsafe_offset=ci + 1] - 1,
+                Int32(tid),
+            )
         cur += 1
 
     # Materialize member lists (ascending, matching the sorted closures of
@@ -427,7 +473,7 @@ def build_multi_dfa(nfa: NFA, enabled: Bool) -> MultiDFA:
     var n_sets = len(sets_bits)
     var sets = List[List[Int]]()
     for si in range(n_sets):
-        sets.append(_bs_members(sets_bits.unsafe_get(si)))
+        sets.append(_bs_members(sets_bits.unsafe_get(si), nw))
 
     return _mdfa_finish(nfa, sets, rows^, s0, result^)
 
@@ -437,24 +483,33 @@ def _bs_find_or_add(
     mut sets_bits: List[_StateBits],
     mut hashes: List[UInt64],
     mut index: List[Int],
+    nw: Int = 64,
 ) -> Int:
     """Intern a bitset state set via the open-addressed index.
 
     Same insertion-order contract as `_find_or_add_set`, so state
     numbering is unchanged; only the fingerprint function differs, which
-    the numbering never depends on.
+    the numbering never depends on. `nw` is the number of words the sets
+    can occupy (`_bs_words`), for the hash; the index, the hashes and the
+    sets are read through raw pointers (~0.5 us a read in the comptime
+    interpreter, `list[i]` ~50).
     """
-    var h = _bs_hash(closed)
+    var h = _bs_hash_w(closed, nw)
     var slot = Int(h & UInt64(_SET_INDEX_MASK))
+    var index_p = index.unsafe_ptr()
+    var hashes_p = hashes.unsafe_ptr()
+    var sets_p = sets_bits.unsafe_ptr()
     while True:
-        var packed = index[slot]
+        var packed = index_p[unsafe_offset=slot]
         if packed == 0:
             hashes.append(h)
             sets_bits.append(closed)
-            index[slot] = len(sets_bits)  # store id + 1
+            index_p[unsafe_offset=slot] = len(sets_bits)  # store id + 1
             return len(sets_bits) - 1
         var k = packed - 1
-        if hashes[k] == h and _bs_eq(sets_bits.unsafe_get(k), closed):
+        if hashes_p[unsafe_offset=k] == h and _bs_eq(
+            sets_p[unsafe_offset=k], closed
+        ):
             return k
         slot = (slot + 1) & _SET_INDEX_MASK
 
@@ -498,19 +553,22 @@ def _mdfa_finish(
             perm[s] = next_id
             next_id += 1
 
-    # MDFA_STATE_CAP < 1024, so the permutation fits SIMD lanes.
-    var perm_v = SIMD[DType.int32, 1024](-1)
-    for s in range(n):
-        perm_v[s] = Int32(perm[s])
+    # Renumber cell by cell through raw pointers: ~1 us a cell in the
+    # comptime interpreter, where the lane form paid a ~12 us lane write
+    # per cell (and ~150 us per write of the 1024-lane permutation).
     var new_rows = List[SIMD[DType.int32, 256]](
         fill=SIMD[DType.int32, 256](0), length=n
     )
+    var perm_p = perm.unsafe_ptr()
+    var old_cells = _row_cells(rows.unsafe_ptr())
+    var new_cells = _row_cells(new_rows.unsafe_ptr())
     for s in range(n):
-        var row = rows.unsafe_get(s)
-        var row2 = SIMD[DType.int32, 256](0)
+        var src = old_cells.unsafe_offset(s * 256)
+        var dst = new_cells.unsafe_offset(perm_p[unsafe_offset=s] * 256)
         for byte in range(256):
-            row2[byte] = perm_v[Int(row[byte])]
-        new_rows[Int(perm_v[s])] = row2
+            dst[unsafe_offset=byte] = Int32(
+                perm_p[unsafe_offset=Int(src[unsafe_offset=byte])]
+            )
 
     result.pool = List[Int]()
     result.norm_off = List[Int](fill=0, length=n)
@@ -545,11 +603,14 @@ def _mdfa_finish(
             s, new_rows.unsafe_get(s).ne(SIMD[DType.int32, 256](Int32(s)))
         )
 
-    # One 256-lane vector store per row (see static_dfa `_edfa_finish`).
-    var new_table = List[Int](fill=-1, length=n * 256)
+    # One 256-lane vector store per row, into a table allocated without a
+    # `fill=` (see static_dfa `_edfa_finish`): every row is stored whole.
+    var new_table = List[Int](unsafe_uninit_length=n * 256)
+    var table_p = new_table.unsafe_ptr().unsafe_bitcast[Int64]()
+    var new_rows_p = new_rows.unsafe_ptr()
     for s in range(n):
-        Pointer(to=new_table[s * 256]).unsafe_bitcast[Int64]().unsafe_store(
-            new_rows.unsafe_get(s).cast[DType.int64]()
+        table_p.unsafe_offset(s * 256).unsafe_store(
+            new_rows_p[unsafe_offset=s].cast[DType.int64]()
         )
 
     result.valid = True

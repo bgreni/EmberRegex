@@ -265,30 +265,49 @@ def build_ac(
 
     # --- Flatten the entries: byte in bits 0-7, caseless in bit 8. -------
     # Nested-list indexing copies the inner list, so each entry is read
-    # exactly once here and everything below runs off flat lists.
+    # exactly once here and everything below runs off flat lists — walked
+    # through raw pointers: a pointer access is ~0.5 us in the comptime
+    # interpreter where `list[i]` is ~50, and a thousand-literal set makes
+    # several passes over every byte.
     var flat = List[Int]()
     var starts = List[Int]()
     var lens = List[Int]()
+    var max_len = 0
     for i in range(n_entries):
         var bytes = ls.lits[i].copy()
         var cl = ls.caseless[i].copy()
+        var bp = bytes.unsafe_ptr()
+        var clp = cl.unsafe_ptr()
         starts.append(len(flat))
         lens.append(len(bytes))
+        if len(bytes) > max_len:
+            max_len = len(bytes)
         for j in range(len(bytes)):
-            flat.append(bytes[j] | (_CASELESS_BIT if cl[j] else 0))
+            flat.append(
+                bp[unsafe_offset=j]
+                | (_CASELESS_BIT if clp[unsafe_offset=j] else 0)
+            )
+    var nflat = len(flat)
+    var flat_p = flat.unsafe_ptr()
+    var starts_p = starts.unsafe_ptr()
+    var lens_p = lens.unsafe_ptr()
+    var ids_p = ls.ids.unsafe_ptr()
 
     # --- Which case pairs can collapse into one class? ------------------
     # A pair collapses when no literal needs its two bytes distinguished:
     # then the automaton may treat them as the same symbol everywhere.
     var exact_used = List[Bool](fill=False, length=256)
     var fold_used = List[Bool](fill=False, length=256)
-    for k in range(len(flat)):
-        var v = flat[k]
+    var exact_p = exact_used.unsafe_ptr()
+    var fold_p = fold_used.unsafe_ptr()
+    for k in range(nflat):
+        var v = flat_p[unsafe_offset=k]
         if (v & _CASELESS_BIT) != 0:
-            fold_used[v & 0xFF] = True
+            fold_p[unsafe_offset=v & 0xFF] = True
         else:
-            exact_used[v & 0xFF] = True
+            exact_p[unsafe_offset=v & 0xFF] = True
     var collapsed = List[Bool](fill=False, length=256)
+    var collapsed_p = collapsed.unsafe_ptr()
     # Caseless entries always store the LOWERCASE byte of an ASCII letter
     # pair (_charset_filter_byte guarantees it); the range test says so
     # out loud rather than relying on that invariant holding forever.
@@ -301,88 +320,102 @@ def build_ac(
     # collapse; refuse early rather than building a huge trie.
     for i in range(n_entries):
         var k = 0
-        for j in range(lens[i]):
-            var v = flat[starts[i] + j]
-            if (v & _CASELESS_BIT) != 0 and not collapsed[v & 0xFF]:
+        var base = starts_p[unsafe_offset=i]
+        for j in range(lens_p[unsafe_offset=i]):
+            var v = flat_p[unsafe_offset=base + j]
+            if (v & _CASELESS_BIT) != 0 and not collapsed_p[
+                unsafe_offset=v & 0xFF
+            ]:
                 k += 1
         if k > AC_CASELESS_POS_MAX:
             return result^
 
     # --- Byte classes ---------------------------------------------------
     var class_of = List[Int](fill=0, length=256)
+    var class_p = class_of.unsafe_ptr()
     var nclasses = 1  # class 0: every byte no literal ever mentions
-    for k in range(len(flat)):
-        var v = flat[k]
+    for k in range(nflat):
+        var v = flat_p[unsafe_offset=k]
         var b = v & 0xFF
-        if (v & _CASELESS_BIT) != 0 and collapsed[b]:
-            if class_of[b] == 0:
-                class_of[b] = nclasses
-                class_of[b - 32] = nclasses
+        if (v & _CASELESS_BIT) != 0 and collapsed_p[unsafe_offset=b]:
+            if class_p[unsafe_offset=b] == 0:
+                class_p[unsafe_offset=b] = nclasses
+                class_p[unsafe_offset=b - 32] = nclasses
                 nclasses += 1
         else:
-            if class_of[b] == 0:
-                class_of[b] = nclasses
+            if class_p[unsafe_offset=b] == 0:
+                class_p[unsafe_offset=b] = nclasses
                 nclasses += 1
             if (v & _CASELESS_BIT) != 0:
-                if class_of[b - 32] == 0:
-                    class_of[b - 32] = nclasses
+                if class_p[unsafe_offset=b - 32] == 0:
+                    class_p[unsafe_offset=b - 32] = nclasses
                     nclasses += 1
         if nclasses > AC_CLASS_MAX:
             return result^
 
     # --- Trie -----------------------------------------------------------
+    # A node's row is read and written a cell at a time through
+    # `cells` (re-taken when `rows` grows): reading the 512-byte row out
+    # of the List, writing a lane and storing it back was ~100 us per
+    # trie step.
     var rows: List[_Row] = [_Row(0)]
+    var cells = rows.unsafe_ptr().unsafe_bitcast[UInt16]()
+    var nrows = 1
     var own = List[Int](fill=0, length=1)  # per node: report-list index
     var lists = List[List[Int]]()
     lists.append(List[Int]())  # index 0 is the empty list
     var list_lens: List[Int] = [0]
+    # Per position of the entry being inserted: its class, and for a
+    # caseless position that stayed split the alternative class and its
+    # bit in the expansion counter.
+    var sc_lo = List[Int](unsafe_uninit_length=max_len + 1)
+    var sc_hi = List[Int](unsafe_uninit_length=max_len + 1)
+    var sc_alt = List[Int](unsafe_uninit_length=max_len + 1)
+    var cls_lo = sc_lo.unsafe_ptr()
+    var cls_hi = sc_hi.unsafe_ptr()
+    var alt_bit = sc_alt.unsafe_ptr()
 
     for i in range(n_entries):
-        var L = lens[i]
-        var base = starts[i]
-        var rid = ls.ids[i]
-        # Per-position class, plus the alternative class (and its bit in
-        # the expansion counter) for a caseless position that stayed split.
-        var cls_lo = List[Int]()
-        var cls_hi = List[Int]()
-        var alt_bit = List[Int]()
+        var L = lens_p[unsafe_offset=i]
+        var base = starts_p[unsafe_offset=i]
+        var rid = ids_p[unsafe_offset=i]
         var n_alt = 0
         for j in range(L):
-            var v = flat[base + j]
+            var v = flat_p[unsafe_offset=base + j]
             var b = v & 0xFF
-            cls_lo.append(class_of[b])
-            if (v & _CASELESS_BIT) != 0 and not collapsed[b]:
-                cls_hi.append(class_of[b - 32])
-                alt_bit.append(n_alt)
+            cls_lo[unsafe_offset=j] = class_p[unsafe_offset=b]
+            if (v & _CASELESS_BIT) != 0 and not collapsed_p[unsafe_offset=b]:
+                cls_hi[unsafe_offset=j] = class_p[unsafe_offset=b - 32]
+                alt_bit[unsafe_offset=j] = n_alt
                 n_alt += 1
             else:
-                cls_hi.append(0)
-                alt_bit.append(-1)
+                cls_hi[unsafe_offset=j] = 0
+                alt_bit[unsafe_offset=j] = -1
 
         for m in range(1 << n_alt):
             var cur = 0
             for j in range(L):
-                var c = cls_lo[j]
-                var t = alt_bit[j]
+                var c = cls_lo[unsafe_offset=j]
+                var t = alt_bit[unsafe_offset=j]
                 if t >= 0 and ((m >> t) & 1) != 0:
-                    c = cls_hi[j]
-                var row = rows[cur]
-                var nxt = Int(row[c])
+                    c = cls_hi[unsafe_offset=j]
+                var nxt = Int(cells[unsafe_offset=cur * 256 + c])
                 if nxt == 0:
-                    nxt = len(rows)
+                    nxt = nrows
                     # Both caps are checked per node rather than after the
                     # trie: a set that will decline should not build the
                     # whole automaton first.
                     if nxt >= AC_NODE_CAP or (nxt + 1) * nclasses > table_cap:
                         return result^
                     rows.append(_Row(0))
+                    cells = rows.unsafe_ptr().unsafe_bitcast[UInt16]()
+                    nrows += 1
                     own.append(0)
-                    row[c] = UInt16(nxt)
-                    rows[cur] = row
+                    cells[unsafe_offset=cur * 256 + c] = UInt16(nxt)
                 cur = nxt
             own[cur] = _merge_id(lists, list_lens, own[cur], rid)
 
-    var num_states = len(rows)
+    var num_states = nrows
 
     # --- Failure links, goto completion, folded output links ------------
     # Breadth-first, so a node's failure node is finished before the node
@@ -390,46 +423,62 @@ def build_ac(
     # select) and its finished report list merges into this one.
     var fail = List[Int](fill=0, length=num_states)
     var fin = List[Int](fill=0, length=num_states)
-    var queue = List[Int]()
-    var root = rows[0]
+    var fail_p = fail.unsafe_ptr()
+    var fin_p = fin.unsafe_ptr()
+    var own_p = own.unsafe_ptr()
+    var rows_p = rows.unsafe_ptr()
+    # Every node but the root enters the queue exactly once.
+    var queue = List[Int](unsafe_uninit_length=num_states + 1)
+    var queue_p = queue.unsafe_ptr()
+    var qn = 0
     for c in range(1, nclasses):
-        var v = Int(root[c])
+        var v = Int(cells[unsafe_offset=c])
         if v != 0:
-            queue.append(v)
-    fin[0] = own[0]
+            queue_p[unsafe_offset=qn] = v
+            qn += 1
+    fin_p[unsafe_offset=0] = own_p[unsafe_offset=0]
     var qi = 0
-    while qi < len(queue):
-        var u = queue[qi]
+    while qi < qn:
+        var u = queue_p[unsafe_offset=qi]
         qi += 1
-        var fu = fail[u]
-        var frow = rows[fu]
-        var urow = rows[u]
+        var fu = fail_p[unsafe_offset=u]
+        var ubase = u * 256
+        var fbase = fu * 256
         for c in range(1, nclasses):
-            var v = Int(urow[c])
+            var v = Int(cells[unsafe_offset=ubase + c])
             if v != 0:
-                fail[v] = Int(frow[c])
-                queue.append(v)
-        rows[u] = urow.ne(0).select(urow, frow)
-        fin[u] = _merge_lists(lists, list_lens, own[u], fin[fu])
+                fail_p[unsafe_offset=v] = Int(cells[unsafe_offset=fbase + c])
+                queue_p[unsafe_offset=qn] = v
+                qn += 1
+        var urow = rows_p[unsafe_offset=u]
+        rows_p[unsafe_offset=u] = urow.ne(0).select(
+            urow, rows_p[unsafe_offset=fu]
+        )
+        fin_p[unsafe_offset=u] = _merge_lists(
+            lists, list_lens, own_p[unsafe_offset=u], fin_p[unsafe_offset=fu]
+        )
 
     # --- Flat report pool, sharing storage between equal slices ---------
     var pool = List[Int]()
     var list_off = List[Int](fill=-1, length=len(lists))
     var rep_off = List[Int](fill=0, length=num_states)
     var rep_len = List[Int](fill=0, length=num_states)
+    var loff_p = list_off.unsafe_ptr()
+    var roff_p = rep_off.unsafe_ptr()
+    var rlen_p = rep_len.unsafe_ptr()
     for s in range(num_states):
-        var k = fin[s]
+        var k = fin_p[unsafe_offset=s]
         if k == 0:
             continue
-        if list_off[k] < 0:
-            list_off[k] = len(pool)
+        if loff_p[unsafe_offset=k] < 0:
+            loff_p[unsafe_offset=k] = len(pool)
             var ids = lists[k].copy()
             for id in ids:
                 pool.append(id)
             if len(pool) > pool_cap:
                 return result^  # suffix-chained literals: O(n^2) pool
-        rep_off[s] = list_off[k]
-        rep_len[s] = list_lens[k]
+        roff_p[unsafe_offset=s] = loff_p[unsafe_offset=k]
+        rlen_p[unsafe_offset=s] = list_lens[k]
     if len(pool) == 0:
         return result^  # no literal ever reports: nothing to run
 

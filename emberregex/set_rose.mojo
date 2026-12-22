@@ -71,8 +71,10 @@ accept state that also carries an EOL slice) and collapse in the final
 sort+dedup.
 """
 
+from std.bit import pop_count
 from std.builtin.globals import global_constant
 from std.collections import Array
+from std.memory import pack_bits
 
 from .charset import BITMAP_WIDTH
 from .constants import CHAR_NEWLINE
@@ -853,68 +855,109 @@ def _conf_cycle_bytes(d: EagerDFA) -> List[Bool]:
     `GET /[a-z]+` survives as just its `[a-z]` loop state, so 'G' is not
     a cycle byte; `aa+b` survives as its `a` loop state, so 'a' is.
     """
+    # Shaped for the comptime interpreter: the table and every scratch
+    # array are walked through raw pointers (~0.5 us an access, where
+    # `d.table[i]` is ~50 and a nested `preds[t].append(s)` more), which is
+    # what the four passes over n x 256 cells need — the List form spent
+    # 50-100 ms per confirm state here, the bulk of `build_rose`.
     var n = d.num_states
-    var preds = List[List[Int]]()
-    for _ in range(n):
-        preds.append(List[Int]())
+    var tp = d.table.unsafe_ptr()
     var outdeg = List[Int](fill=0, length=n)
+    var od = outdeg.unsafe_ptr()
+    # In-edges as one flat list (one entry per edge, i.e. per byte) with
+    # per-target offsets.
+    var pred_off = List[Int](fill=0, length=n + 1)
+    var po = pred_off.unsafe_ptr()
     for s in range(n):
+        var base = s * 256
+        var deg = 0
         for b in range(256):
-            var t = d.table[s * 256 + b]
+            var t = tp[unsafe_offset=base + b]
             if t >= 0:
-                outdeg[s] += 1
-                preds[t].append(s)
+                deg += 1
+                po[unsafe_offset=t + 1] = po[unsafe_offset=t + 1] + 1
+        od[unsafe_offset=s] = deg
+    for t in range(n):
+        po[unsafe_offset=t + 1] = po[unsafe_offset=t + 1] + po[unsafe_offset=t]
+    var fill_at = pred_off.copy()
+    var fa = fill_at.unsafe_ptr()
+    var pred_data = List[Int](unsafe_uninit_length=po[unsafe_offset=n] + 1)
+    var pd = pred_data.unsafe_ptr()
+    for s in range(n):
+        var base = s * 256
+        for b in range(256):
+            var t = tp[unsafe_offset=base + b]
+            if t >= 0:
+                pd[unsafe_offset=fa[unsafe_offset=t]] = s
+                fa[unsafe_offset=t] = fa[unsafe_offset=t] + 1
 
     # Forward peel: a state with no live out-edge cannot reach a cycle.
+    # Each state is pushed at most once per peel (when its degree reaches
+    # zero), so `n` slots hold the stack.
     var live = List[Bool](fill=True, length=n)
-    var stack = List[Int]()
+    var lv = live.unsafe_ptr()
+    var stack = List[Int](unsafe_uninit_length=n + 1)
+    var sp = stack.unsafe_ptr()
+    var top = 0
     for s in range(n):
-        if outdeg[s] == 0:
-            stack.append(s)
-    while len(stack) > 0:
-        var s = stack.pop()
-        if not live[s]:
+        if od[unsafe_offset=s] == 0:
+            sp[unsafe_offset=top] = s
+            top += 1
+    while top > 0:
+        top -= 1
+        var s = sp[unsafe_offset=top]
+        if not lv[unsafe_offset=s]:
             continue
-        live[s] = False
-        for p in preds[s]:
-            if live[p]:
-                outdeg[p] -= 1
-                if outdeg[p] == 0:
-                    stack.append(p)
+        lv[unsafe_offset=s] = False
+        for k in range(po[unsafe_offset=s], po[unsafe_offset=s + 1]):
+            var p = pd[unsafe_offset=k]
+            if lv[unsafe_offset=p]:
+                od[unsafe_offset=p] = od[unsafe_offset=p] - 1
+                if od[unsafe_offset=p] == 0:
+                    sp[unsafe_offset=top] = p
+                    top += 1
 
     # Reverse peel over the survivors: a state with no in-edge from a
     # survivor is not reachable from a cycle.
     var indeg = List[Int](fill=0, length=n)
+    var ind = indeg.unsafe_ptr()
     for s in range(n):
-        if not live[s]:
+        if not lv[unsafe_offset=s]:
             continue
+        var base = s * 256
         for b in range(256):
-            var t = d.table[s * 256 + b]
-            if t >= 0 and live[t]:
-                indeg[t] += 1
+            var t = tp[unsafe_offset=base + b]
+            if t >= 0 and lv[unsafe_offset=t]:
+                ind[unsafe_offset=t] = ind[unsafe_offset=t] + 1
     for s in range(n):
-        if live[s] and indeg[s] == 0:
-            stack.append(s)
-    while len(stack) > 0:
-        var s = stack.pop()
-        if not live[s]:
+        if lv[unsafe_offset=s] and ind[unsafe_offset=s] == 0:
+            sp[unsafe_offset=top] = s
+            top += 1
+    while top > 0:
+        top -= 1
+        var s = sp[unsafe_offset=top]
+        if not lv[unsafe_offset=s]:
             continue
-        live[s] = False
+        lv[unsafe_offset=s] = False
+        var base = s * 256
         for b in range(256):
-            var t = d.table[s * 256 + b]
-            if t >= 0 and live[t]:
-                indeg[t] -= 1
-                if indeg[t] == 0:
-                    stack.append(t)
+            var t = tp[unsafe_offset=base + b]
+            if t >= 0 and lv[unsafe_offset=t]:
+                ind[unsafe_offset=t] = ind[unsafe_offset=t] - 1
+                if ind[unsafe_offset=t] == 0:
+                    sp[unsafe_offset=top] = t
+                    top += 1
 
     var out = List[Bool](fill=False, length=256)
+    var op = out.unsafe_ptr()
     for s in range(n):
-        if not live[s]:
+        if not lv[unsafe_offset=s]:
             continue
+        var base = s * 256
         for b in range(256):
-            var t = d.table[s * 256 + b]
-            if t >= 0 and live[t]:
-                out[b] = True
+            var t = tp[unsafe_offset=base + b]
+            if t >= 0 and lv[unsafe_offset=t]:
+                op[unsafe_offset=b] = True
     return out^
 
 
@@ -927,11 +970,20 @@ def _conf_dfa_ok(d: EagerDFA) -> Bool:
     linear. Those patterns belong on the residual lane, which pays for
     them exactly once.
     """
+    # A row at a time: one load, one compare, one `pack_bits` (256 List
+    # reads per state cost the comptime interpreter ~13 ms).
+    var rows = d.table.unsafe_ptr().unsafe_bitcast[Int64]()
     for s in range(d.num_states):
-        var loops = 0
-        for b in range(256):
-            if d.table[s * 256 + b] == s:
-                loops += 1
+        var row = rows.unsafe_offset(s * 256).unsafe_load[width=256]()
+        var m = pack_bits[dtype=DType.uint64, width=4](
+            row.eq(SIMD[DType.int64, 256](Int64(s)))
+        )
+        var loops = Int(
+            pop_count(m[0])
+            + pop_count(m[1])
+            + pop_count(m[2])
+            + pop_count(m[3])
+        )
         if loops > ROSE_MAX_SELFLOOP:
             return False
     return True
@@ -1034,7 +1086,7 @@ def build_rose(
     var covered = List[Int]()
     var residual = List[Int]()
 
-    var conf_table = List[Int]()
+    var conf_rows = List[SIMD[DType.int64, 256]]()
     var conf_flags = List[Int]()
     var starts0 = List[Int]()
     var starts_nl = List[Int]()
@@ -1107,21 +1159,17 @@ def build_rose(
         var base = len(conf_flags)
         # Rows re-based as 256-lane vectors: one load, one select, one
         # store per state instead of 256 List reads + appends.
-        var off = len(conf_table)
-        conf_table.resize(off + edfa.num_states * 256, -1)
+        # Rows re-based as 256-lane vectors and kept as rows until the
+        # end: growing the flat table here (`resize`) cost the comptime
+        # interpreter ~17 us per cell, 4 ms per confirm state.
         var zero = SIMD[DType.int64, 256](0)
         var basev = SIMD[DType.int64, 256](base)
         var deadv = SIMD[DType.int64, 256](-1)
+        var erows = edfa.table.unsafe_ptr().unsafe_bitcast[Int64]()
         for s in range(edfa.num_states):
             conf_flags.append(edfa.flags[s])
-            var row = (
-                Pointer(to=edfa.table[s * 256])
-                .unsafe_bitcast[Int64]()
-                .unsafe_load[width=256]()
-            )
-            Pointer(to=conf_table[off + s * 256]).unsafe_bitcast[
-                Int64
-            ]().unsafe_store(row.ge(zero).select(row + basev, deadv))
+            var row = erows.unsafe_offset(s * 256).unsafe_load[width=256]()
+            conf_rows.append(row.ge(zero).select(row + basev, deadv))
         starts0.append(base + edfa.start_at_0)
         starts_nl.append(base + edfa.start_after_nl)
         starts_other.append(base + edfa.start_other)
@@ -1176,6 +1224,12 @@ def build_rose(
     result.skip_state = skip_state^
     result.back_classes = back_classes^
     result.looks = looks^
+    # The flat confirm table: one vector store per row.
+    var conf_table = List[Int](unsafe_uninit_length=len(conf_rows) * 256)
+    var conf_p = conf_table.unsafe_ptr().unsafe_bitcast[Int64]()
+    var conf_rows_p = conf_rows.unsafe_ptr()
+    for s in range(len(conf_rows)):
+        conf_p.unsafe_offset(s * 256).unsafe_store(conf_rows_p[unsafe_offset=s])
     result.conf_table = conf_table^
     result.conf_flags = conf_flags^
     result.num_conf_states = len(result.conf_flags)

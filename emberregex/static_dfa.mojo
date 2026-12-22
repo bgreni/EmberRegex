@@ -1139,10 +1139,11 @@ def _eol_ok_bits(
             _bs_set(eol_nl_ok, s)
 
 
-def _bs_members(bits: _StateBits) -> List[Int]:
-    """Comptime: the members of a bitset, ascending."""
+def _bs_members(bits: _StateBits, nw: Int = 64) -> List[Int]:
+    """Comptime: the members of a bitset, ascending. `nw` bounds the words
+    walked (`_bs_words`) when the caller knows the set's universe."""
     var members = List[Int]()
-    for l in range(64):
+    for l in range(nw):
         var w = bits[l]
         while w != 0:
             members.append(64 * l + Int(count_trailing_zeros(w)))
