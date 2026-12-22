@@ -804,7 +804,7 @@ places where it deliberately does not:
 | A group that did not participate reads `""` from `group_str()` and `groupdict()`; `group_matched()` tells it from an empty capture | `None` |
 | A mistake in a `replace()` template — a reference to a group the pattern does not have included — is copied as written; `replace[template]` and `check_template()` reject it. `\n` stays a backslash and an `n`, and there are no octal escapes | an exception; `\n` is a newline, `\0` and `\101` are characters |
 | A repeated group whose body holds a backreference and can match empty keeps RE2's captures (see Quantifiers) | an empty iteration ends the repetition |
-| `^*a` and a backreference to a still-open group (`(a\1?)`) compile; a brace with nothing to repeat is text (`{2}`, `x\|{2}`, as in PCRE) | all are errors |
+| `^*a` and a backreference inside the group it names (`(?:(a\|b\1)c)+`) compile; the reference means the group's last completed capture, as in PCRE and Perl; a brace with nothing to repeat is text (`{2}`, `x\|{2}`, as in PCRE) | all are errors |
 | Possessive quantifiers, atomic groups and conditionals are compile errors (see Not supported) | supported |
 
 `RegexSet.scan_spans` differs further (leftmost-longest per pattern); see

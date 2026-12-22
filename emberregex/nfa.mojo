@@ -106,7 +106,10 @@ struct NFAState(Copyable, Movable):
     var sub_start: Int  # For LOOKAHEAD/LOOKBEHIND: sub-pattern start
     var negated: Bool  # For LOOKAHEAD/LOOKBEHIND: positive vs negative
     var lookbehind_len: Int  # For LOOKBEHIND: fixed length to look back
-    var backref_group: Int  # For BACKREF: group index (1-based)
+    var backref_group: Int
+    """For BACKREF: group index (1-based). For the closing SAVE of a group
+    that a backreference inside it reads: the hidden slot holding the
+    start of the capture being closed (see `NFA.hidden_slots`)."""
     var icase: Bool  # For BACKREF: case-insensitive comparison (baked in at construction)
     var icase_unicode: Bool  # For BACKREF under (?iu): codepoint-wise lowercase compare
     var report_id: Int  # For MATCH in union NFAs: pattern id (-1 = single-pattern)
@@ -253,6 +256,16 @@ struct NFA(Copyable):
     report id. Empty for single-pattern NFAs. Start-of-match needs it —
     the reverse automaton accepts for pattern i exactly when i's fragment
     entry is live, and the shared SPLIT chain hides that."""
+    var hidden_slots: Int
+    """Slots past the `2 * group_count` capture slots, one per group with
+    a backreference to it INSIDE it (`(?:(a|b\\1)c)+`). Such a reference
+    reads the group's last COMPLETED capture (Perl's and Rust
+    fancy-regex's rule), so the pair in the capture slots has to stay
+    whole while the group is open again: the opening SAVE writes the
+    hidden slot, and the closing one moves it into the start slot
+    together with its own write of the end. Only the two backtrackers
+    run a backreference, so only they know (`_sbt_try_match` and
+    `heapbt_match` widen the caller's slots)."""
     var pattern_unicode: List[Bool]
     """Union NFAs only: True for report ids compiled in UTF-8 mode
     ((?u)/(*UTF8)), indexed by report id. The set Pike drops those ids'
@@ -273,6 +286,7 @@ struct NFA(Copyable):
         self.start_after_leading_anchor = -1
         self.pattern_starts = List[Int]()
         self.confirm_ids = List[Int]()
+        self.hidden_slots = 0
         self.pattern_unicode = List[Bool]()
 
     def add_state(mut self, var state: NFAState) -> Int:
@@ -309,6 +323,7 @@ def build_nfa(var ast: AST, flags: RegexFlags = RegexFlags()) raises -> NFA:
     nfa.charsets = ast.charsets^
     ast.charsets = []
     nfa.group_count = ast.group_count
+    nfa.hidden_slots = len(ast.open_refs)
     nfa.is_unicode = flags.unicode()
 
     if ast.root == -1:
@@ -1118,6 +1133,12 @@ def _build_fragment(
 
             var save_open_idx = nfa.add_state(NFAState.save_state(open_slot))
             var save_close_idx = nfa.add_state(NFAState.save_state(close_slot))
+            for k in range(len(ast.open_refs)):
+                if ast.open_refs[k] == gi:
+                    # Read from inside: see `NFA.hidden_slots`.
+                    var hidden = 2 * nfa.group_count + k
+                    nfa.states[save_open_idx].save_slot = hidden
+                    nfa.states[save_close_idx].backref_group = hidden
 
             # Chain: save_open -> body -> save_close
             nfa.states[save_open_idx].out1 = body.start

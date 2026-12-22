@@ -903,8 +903,27 @@ def heapbt_match[
     `_heapbt_core` for the walk; this is the entry `_sbt_run` continues
     a backreference pattern on when the specialized walk's stack guard
     trips. Returns the match end, or -1. Unbudgeted: there is no engine
-    behind it to concede to."""
+    behind it to concede to. An NFA with hidden slots
+    (`NFA.hidden_slots`) walks a wider copy of `slots`."""
     var steps = Int.max
+    if nfa.hidden_slots > 0:
+        var wide = List[Int](length=num_slots + nfa.hidden_slots, fill=-1)
+        for i in range(num_slots):
+            wide[i] = slots[i]
+        var r = _heapbt_core(
+            nfa,
+            input,
+            start_state,
+            start_pos,
+            Int(wide.unsafe_ptr()),
+            len(wide),
+            steps,
+            anchored_end,
+            end_at,
+        )
+        for i in range(num_slots):
+            slots[i] = wide[i]
+        return r
     return _heapbt_core(
         nfa,
         input,
@@ -1048,6 +1067,17 @@ def _heapbt_core[
                 case .save:
                     var slot = state.save_slot
                     if slot >= 0 and slot < num_slots:
+                        var hidden = state.backref_group
+                        if hidden >= 0 and hidden < num_slots:
+                            # Closes a group read from inside itself: its
+                            # start leaves the hidden slot together with
+                            # the write of its end.
+                            stack.append(
+                                .restore(slot - 1, sl[unsafe_offset=slot - 1])
+                            )
+                            sl[unsafe_offset=slot - 1] = sl[
+                                unsafe_offset=hidden
+                            ]
                         stack.append(.restore(slot, sl[unsafe_offset=slot]))
                         sl[unsafe_offset=slot] = pos
                     s = state.out1

@@ -1098,6 +1098,23 @@ struct Parser[origin: Origin](Movable):
         self.ast.group_names[name^] = self.ast.group_count
         return self.ast.group_count
 
+    def _backreference(mut self, group_index: Int) -> Int:
+        """The node of a reference to a group that exists. Whether that
+        group is still open here is a property of the pattern text; a
+        GROUP node is added when its group closes, so an open one has
+        none yet."""
+        var open = True
+        for i in range(len(self.ast.nodes)):
+            if (
+                self.ast.nodes[i].kind == ASTNodeKind.group
+                and self.ast.nodes[i].group_index == group_index
+            ):
+                open = False
+                break
+        if open and group_index not in self.ast.open_refs:
+            self.ast.open_refs.append(group_index)
+        return self.ast.add_node(ASTNode.backreference(group_index))
+
     def _parse_named_backref(mut self, term: Byte, form: String) raises -> Int:
         """A backreference by name, with the position at the name: reads
         it through the closing delimiter `term`. `form` spells the
@@ -1107,7 +1124,7 @@ struct Parser[origin: Origin](Movable):
         var name = self._parse_group_name(term)
         self._expect(term)
         if case .some(idx) = self.ast.group_names.get(name):
-            return self.ast.add_node(ASTNode.backreference(idx))
+            return self._backreference(idx)
         raise _regex_error(
             "Unknown group name '" + name + "' in " + form, name_pos
         )
@@ -1167,15 +1184,13 @@ struct Parser[origin: Origin](Movable):
                     + " group(s) open to its left",
                     at,
                 )
-            return self.ast.add_node(
-                ASTNode.backreference(self.ast.group_count - n + 1)
-            )
+            return self._backreference(self.ast.group_count - n + 1)
         if n < 1 or n > self.ast.group_count:
             raise _regex_error(
                 "Invalid backreference " + written + ": group does not exist",
                 self.pos - 1,
             )
-        return self.ast.add_node(ASTNode.backreference(n))
+        return self._backreference(n)
 
     def _parse_group_name(
         mut self, term: Byte = CHAR_GREATER_THAN
@@ -1424,7 +1439,7 @@ struct Parser[origin: Origin](Movable):
                     + ": group does not exist",
                     self.pos - 2,
                 )
-            return self.ast.add_node(ASTNode.backreference(group_index))
+            return self._backreference(group_index)
 
         # Backreferences by number, relative number or name: \g<...>,
         # \g{...}, \gN.

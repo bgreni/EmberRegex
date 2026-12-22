@@ -237,6 +237,10 @@ struct AST(Movable):
     var group_count: Int
     var group_names: Dict[String, Int]
     var flags: RegexFlags  # Inline flags extracted from the pattern (e.g. (?i), (?m), (?s))
+    var open_refs: List[Int]
+    """Groups with a backreference to them INSIDE them (`(a|b\\1)`): the
+    reference means the group's last completed capture, so the NFA keeps
+    the start of the capture being made apart (`NFA.hidden_slots`)."""
 
     def __init__(out self):
         self.nodes = List[ASTNode]()
@@ -245,6 +249,7 @@ struct AST(Movable):
         self.group_count = 0
         self.group_names = Dict[String, Int]()
         self.flags = RegexFlags()
+        self.open_refs = List[Int]()
 
     def add_node(mut self, var node: ASTNode) -> Int:
         """Add a node to the pool and return its index."""

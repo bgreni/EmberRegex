@@ -2672,6 +2672,7 @@ struct _SbtPlanOf[pattern: String]:
     comptime fvs = Self.depth.splits_are_fvs
     comptime eager = sbt_saves_eagerly(Self.nfa)
     comptime n = len(Self.nfa.states)
+    comptime hidden = Self.nfa.hidden_slots
     comptime top = _sp_top(Self.n)
     comptime plan = static_bytes[
         sbt_state_plan(Self.nfa, Self.cyclic, Self.needs_guard)
@@ -2917,7 +2918,33 @@ def _sbt_try_match[
     `slots` must be all -1 on entry unless the pattern has a BACKREF or a
     lookaround (`sbt_saves_eagerly`): the walk then writes a slot only on
     the way out of a successful match, and only where it still reads -1.
-    A failed attempt leaves `slots` as it found them either way."""
+    A failed attempt leaves `slots` as it found them either way.
+
+    A pattern with hidden slots (`NFA.hidden_slots`) walks a wider copy
+    of `slots`, handed back at the end."""
+    comptime HIDDEN = _SbtPlanOf[pattern].hidden
+    comptime if HIDDEN > 0:
+        var wide = Array[Int, num_slots + HIDDEN](fill=-1)
+        for i in range(num_slots):
+            wide[i] = slots[i]
+        var r = _sbt_walk[
+            pattern=pattern,
+            state_idx=state_idx,
+            num_slots=num_slots + HIDDEN,
+            anchored_end=anchored_end,
+            memo_on=memo_on,
+        ](
+            input,
+            pos,
+            Int(wide.unsafe_ptr()),
+            budget,
+            memo_addr,
+            stack_floor,
+            end_at,
+        )
+        for i in range(num_slots):
+            slots[i] = wide[i]
+        return r
     # No slots, no address: taking one would pin an empty array in the
     # caller's frame for a walk that never reads it.
     var slots_addr = 0
@@ -3713,7 +3740,38 @@ def _sbt_walk[
             comptime slot = state.save_slot
             # Once per pattern.
             comptime EAGER = _SbtPlanOf[pattern].eager
-            comptime if slot >= 0 and EAGER:
+            comptime HIDDEN_SLOT = state.backref_group
+            comptime if HIDDEN_SLOT >= 0:
+                # Closing a group that is read from inside itself: its
+                # start comes out of the hidden slot, in one step with
+                # the end (see `NFA.hidden_slots`).
+                var sl = Pointer[Int, MutAnyOrigin](
+                    unsafe_from_address=slots_addr
+                )
+                var old_start = sl[unsafe_offset=slot - 1]
+                var old_end = sl[unsafe_offset=slot]
+                sl[unsafe_offset=slot - 1] = sl[unsafe_offset=HIDDEN_SLOT]
+                sl[unsafe_offset=slot] = pos
+                var result = _sbt_walk[
+                    pattern=pattern,
+                    state_idx=state.out1,
+                    num_slots=num_slots,
+                    anchored_end=anchored_end,
+                    memo_on=memo_on,
+                ](
+                    input,
+                    pos,
+                    slots_addr,
+                    budget,
+                    memo_addr,
+                    stack_floor,
+                    end_at,
+                )
+                if result < 0:
+                    sl[unsafe_offset=slot - 1] = old_start
+                    sl[unsafe_offset=slot] = old_end
+                return result
+            elif slot >= 0 and EAGER:
                 # A BACKREF or a lookaround reads the slots while the walk
                 # is still running, so the slot is written before the
                 # continuation and put back if it fails.

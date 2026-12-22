@@ -43,7 +43,7 @@ from .charset import BITMAP_WIDTH, CharRange, CharSet
 from .nfa import NFA, NFAState, NFAStateKind
 from .static_bytes import table_bytes
 
-comptime _HEADER_CELLS = 13
+comptime _HEADER_CELLS = 14
 comptime _STATE_CELLS = 15
 # negated, bitmap_valid, range count, then the bitmap one byte per cell.
 comptime _CHARSET_FIXED_CELLS = 3 + BITMAP_WIDTH
@@ -131,6 +131,7 @@ def nfa_pack(nfa: NFA) -> String:
     p[unsafe_offset=10] = len(nfa.confirm_ids)
     p[unsafe_offset=11] = len(nfa.pattern_starts)
     p[unsafe_offset=12] = len(nfa.pattern_unicode)
+    p[unsafe_offset=13] = nfa.hidden_slots
     var at = _HEADER_CELLS
     for i in range(ns):
         ref st = sp[unsafe_offset=i]
@@ -194,6 +195,7 @@ def nfa_unpack_from[origin: Origin, //](p: Pointer[Int64, origin]) -> NFA:
     var n_confirm = Int(p[unsafe_offset=10])
     var n_starts = Int(p[unsafe_offset=11])
     var n_unicode = Int(p[unsafe_offset=12])
+    nfa.hidden_slots = Int(p[unsafe_offset=13])
     var i = _HEADER_CELLS
     nfa.states.reserve(ns)
     for _ in range(ns):

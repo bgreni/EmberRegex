@@ -760,12 +760,18 @@ def test_backref_state_bakes_icase() raises:
     assert_true(icase.states[4].icase)
 
     # A backref to its own (still open) group is accepted and wires to
-    # the group's closing SAVE.
+    # the group's closing SAVE. The opening SAVE writes the hidden slot
+    # and the closing one takes the start from it, so the capture pair
+    # stays the last completed one while the group is open.
     var open_ = _nfa("(a\\1)")
     assert_equal(len(open_.states), 5)
     _assert_state(open_, 1, NFAStateKind.backref, 3, -1)
     assert_equal(open_.states[1].backref_group, 1)
     assert_equal(open_.states[3].save_slot, 1)
+    assert_equal(plain.hidden_slots, 0)
+    assert_equal(open_.hidden_slots, 1)
+    assert_equal(open_.states[2].save_slot, 2)
+    assert_equal(open_.states[3].backref_group, 2)
 
 
 # --- Cycle analysis on hand-built graphs -------------------------------------

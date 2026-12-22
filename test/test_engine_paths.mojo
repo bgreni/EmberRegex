@@ -128,6 +128,47 @@ def test_heapbt_backreferences() raises:
     assert_equal(_hbt[0]("(a)\\1", "aa", s0), -1)
 
 
+def test_backreference_inside_its_own_group() raises:
+    # A reference to a group that is still open reads the group's last
+    # COMPLETED capture (PCRE2, Rust's fancy-regex and Perl agree on these
+    # rows; Python refuses the patterns). The open start used to be paired
+    # with the previous end: a negative length walked the match backwards,
+    # `(?:(a|bc\\1)c)+` gave (0, 4) and `(?:(x?\\1*)y)+` on "yy" never
+    # ended.
+    var s = Array[Int, 2](fill=-1)
+    assert_equal(_hbt[2]("(?:(a|bc\\1)c)+", "acbc", s), 2)
+    assert_equal(s[0], 0)
+    assert_equal(s[1], 1)
+    assert_equal(_hbt[2]("(?:(a|b\\1))+", "aba", s), 3)
+    assert_equal(s[0], 1)
+    assert_equal(s[1], 3)
+    s = Array[Int, 2](fill=-1)
+    assert_equal(_hbt[2]("(?:(x?\\1*)y)+", "yy", s), 2)
+    s = Array[Int, 2](fill=-1)
+    # Never completed: the reference fails, as for any unset group, and
+    # the failed attempt leaves the slots alone.
+    assert_equal(_hbt[2]("(a\\1)", "aa", s), -1)
+    assert_equal(s[0], -1)
+    assert_equal(s[1], -1)
+
+    # The specialized walk, then the same input long enough to finish on
+    # the heap walk.
+    var re = Regex["(?i)(?:(a|b\\1)c)+"]()
+    assert_true(re._has_backref)
+    var r = re.search("acBAc")
+    assert_equal(r.start, 0)
+    assert_equal(r.end, 5)
+    assert_equal(r.slots[0], 2)
+    assert_equal(r.slots[1], 4)
+    var long = String("ac") * 40000 + "bac"
+    r = re.search(long)
+    assert_equal(r.start, 0)
+    assert_equal(r.end, 80003)
+    assert_equal(r.slots[0], 80000)
+    assert_equal(r.slots[1], 80002)
+    assert_false(re.match("acbbc").matched)
+
+
 # --- Pike VM, driven directly -----------------------------------------------
 
 
