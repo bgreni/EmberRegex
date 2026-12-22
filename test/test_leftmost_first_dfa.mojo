@@ -935,5 +935,38 @@ def test_rare_first_byte_class_stops_the_walk() raises:
     assert_equal(ms[2].end, 87)
 
 
+def test_restart_stop_needs_the_start_state_of_its_context() raises:
+    # With a start state per look-behind context, "the walk is in a start
+    # state" does not mean "nothing is live": minimization merges the
+    # state after the `a` of " ac" (the `a*` thread alive, behind a word
+    # byte) into the after-non-word start, because both loop on `a` and
+    # match on `c`. The walk stopped there, the scan resumed at `c` from
+    # the after-WORD start, and the match was lost. A stop now requires
+    # the state a fresh walk at that position would take.
+    # Python spans.
+    comptime S = Regex["\\ba*c"]
+    assert_true(S._use_lf_dfa)
+    assert_true(S._lf_restart_stops[0] >= 0)
+    comptime nonword = S._lfdfa.start_other
+    comptime word = S._lfdfa.start_other_word
+    assert_true(nonword != word)
+    # The merge itself: `a` from the after-non-word start stays there.
+    comptime a_step = S._lfdfa.table[nonword * 256 + 97]
+    assert_equal(a_step, nonword)
+    var re = S()
+    var r = re.search(" ac")
+    assert_true(r.matched)
+    assert_equal(r.start, 1)
+    assert_equal(r.end, 3)
+    var ms = re.finditer("x ac aac c bc")
+    assert_equal(len(ms), 3)
+    assert_equal(ms[0].start, 2)
+    assert_equal(ms[0].end, 4)
+    assert_equal(ms[1].start, 5)
+    assert_equal(ms[1].end, 8)
+    assert_equal(ms[2].start, 9)
+    assert_equal(ms[2].end, 10)
+
+
 def main() raises:
     TestSuite.discover_tests[__functions_in_module()]().run()

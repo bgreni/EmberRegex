@@ -2770,6 +2770,40 @@ def edfa_full_match[
 
 
 @always_inline
+def _edfa_is_fresh_start[
+    origin: Origin, //, d: EagerDFA, stops: SIMD[DType.int32, 4]
+](input: Span[Byte, origin], pos: Int, id: Int) -> Bool:
+    """Is `id` — already known to be one of `stops` — the state a fresh
+    walk at `pos` (> 0) would start in?
+
+    That, not "is a start state", is what lets a walk stop and resume
+    from the caller's next candidate: the resumed walk picks its start
+    state from the byte before the candidate. When every context shares
+    one start state the two questions are the same and this folds to
+    True. When they differ (a `\\b` or `(?m)^` pattern) minimization can
+    merge a state with a LIVE thread into the start state of another
+    context: in `\\ba*c` the state after the `a` of " ac" is equivalent
+    to the after-non-word start (both step to the match on `c`, loop on
+    `a`), so the walk sat in a "stop" one byte before the match, and the
+    resumed walk — started after a word byte — could not match at all."""
+    comptime same = (
+        (stops[1] < 0 or stops[1] == stops[0])
+        and (stops[2] < 0 or stops[2] == stops[0])
+        and (stops[3] < 0 or stops[3] == stops[0])
+    )
+    comptime if same:
+        return True
+    else:
+        var prev = input.unsafe_get(pos - 1)
+        if prev == CHAR_NEWLINE:
+            return id == d.start_after_nl
+        comptime if d.start_other_word != d.start_other:
+            if is_word_byte(prev):
+                return id == d.start_other_word
+        return id == d.start_other
+
+
+@always_inline
 def _edfa_walk_impl[
     origin: Origin,
     ns: Int,
@@ -2952,10 +2986,18 @@ def _edfa_walk_from[
                                             last_match = pos
                                         comptime if stops[0] >= 0:
                                             if last_match < 0:
+                                                var lad_stop = False
                                                 comptime for k in range(4):
                                                     comptime if stops[k] >= 0:
                                                         if nid == Int(stops[k]):
-                                                            return -2 - pos
+                                                            lad_stop = True
+                                                if (
+                                                    lad_stop
+                                                    and _edfa_is_fresh_start[
+                                                        d=d, stops=stops
+                                                    ](input, pos, nid)
+                                                ):
+                                                    return -2 - pos
                             lad_skipped += pos
                             if (
                                 lad_visits >= ACCEL_PROBATION
@@ -3026,7 +3068,9 @@ def _edfa_walk_from[
                             comptime if stops[k] >= 0:
                                 if cur == Int(stops[k]) << SH:
                                     at_stop = True
-                        if at_stop:
+                        if at_stop and _edfa_is_fresh_start[d=d, stops=stops](
+                            input, pos, cur >> SH
+                        ):
                             return -2 - pos
     comptime if d.any_eol_end:
         if (flg.unsafe_get(cur >> SH) & EDFA_EOL_AT_END) != 0:
