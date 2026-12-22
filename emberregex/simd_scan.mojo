@@ -41,9 +41,14 @@ comptime LANE_BIT_SHIFT = 2 if _NIBBLE_MASK else 0
 # bytes (8 lanes lost to the byte loop on 10-byte inputs).
 #
 # Each scan hands such an input to its own out-of-line `*_narrow`
-# function before anything else: written into the scan itself, the narrow
-# code cost the LONG path 0.5-1.8 ns per call (LLVM hoists the setup of
-# every width to the function's entry).
+# function: written into the scan itself, the narrow code cost the LONG
+# path 0.5-1.8 ns per call (LLVM hoists the setup of every width to the
+# function's entry). And it does so FIRST, as an arm that returns before
+# any chunk code. Tested last (after the chunk loops and the tail), the
+# call sat on a path the long scan reaches: the chunk constants a caller
+# hoists were set up before the call and again after it on a short
+# input, and the long scan's loop index became a phi (see
+# `simd_find_byte`).
 comptime _NATIVE_W = simd_width_of[DType.uint8]()
 comptime NARROW_MIN = 16
 # Bytes `find_in_class` still tests one at a time on such an input before
@@ -162,6 +167,24 @@ def simd_find_byte[
 
     var target = SIMD[DType.uint8, W](byte_val)
 
+    # An input shorter than a chunk leaves first, before any chunk code:
+    # at the end of the scan instead (first chunk, loops, tail, then
+    # this), the narrow scan's call was on a path the long scan reaches,
+    # and `i` entered the loops as a phi the optimizer computes as
+    # `(length >= W) << 6` — every load address of a long scan then
+    # waited on that flag and, through `setge`, on whatever last wrote
+    # the flag's register: in a loop of searches, the previous search's
+    # result (13.3 -> 16.3 ns to find the '-' of a date in 410 bytes).
+    if length < W:
+        comptime if NARROW_STEPS > 0 and narrow:
+            if length >= NARROW_MIN:
+                return _find_byte_narrow(input, byte_val, i)
+        while i < length:
+            if UInt8(ptr[unsafe_offset=i]) == byte_val:
+                return i
+            i += 1
+        return -1
+
     # SIMD scan W bytes at a time. The miss check (xor + `any_zero_lane`,
     # a min-reduce on NEON) is deliberately separate from the hit-index
     # extraction: it measures faster than deriving both from one movemask
@@ -173,41 +196,33 @@ def simd_find_byte[
         if any_zero_lane(chunk ^ target):
             return i + first_lane_index(lane_bits(chunk.eq(target)))
         i += W
-    while i + 4 * W <= length:
-        var x0 = ptr.unsafe_offset(i).unsafe_load[width=W]() ^ target
-        var x1 = ptr.unsafe_offset(i + W).unsafe_load[width=W]() ^ target
-        var x2 = ptr.unsafe_offset(i + 2 * W).unsafe_load[width=W]() ^ target
-        var x3 = ptr.unsafe_offset(i + 3 * W).unsafe_load[width=W]() ^ target
-        if any_zero_lane(min(min(x0, x1), min(x2, x3))):
-            break
-        i += 4 * W
-    while i + W <= length:
-        var chunk = ptr.unsafe_offset(i).unsafe_load[width=W]()
-        if any_zero_lane(chunk ^ target):
-            var bits = lane_bits(chunk.eq(target))
-            return i + first_lane_index(bits)
-        i += W
-
+        while i + 4 * W <= length:
+            var x0 = ptr.unsafe_offset(i).unsafe_load[width=W]() ^ target
+            var x1 = ptr.unsafe_offset(i + W).unsafe_load[width=W]() ^ target
+            var x2 = (
+                ptr.unsafe_offset(i + 2 * W).unsafe_load[width=W]() ^ target
+            )
+            var x3 = (
+                ptr.unsafe_offset(i + 3 * W).unsafe_load[width=W]() ^ target
+            )
+            if any_zero_lane(min(min(x0, x1), min(x2, x3))):
+                break
+            i += 4 * W
+        while i + W <= length:
+            var c = ptr.unsafe_offset(i).unsafe_load[width=W]()
+            if any_zero_lane(c ^ target):
+                return i + first_lane_index(lane_bits(c.eq(target)))
+            i += W
     if i >= length:
         return -1
-    if length >= W:
-        var base = length - W
-        var m = ptr.unsafe_offset(base).unsafe_load[width=W]().eq(
-            target
-        ) & iota[DType.uint8, W]().ge(UInt8(i - base))
-        var bits = lane_bits(m)
-        return base + first_lane_index(bits) if bits != 0 else -1
-
-    comptime if NARROW_STEPS > 0 and narrow:
-        if length >= NARROW_MIN:
-            return _find_byte_narrow(input, byte_val, i)
-
-    while i < length:
-        if UInt8(ptr[unsafe_offset=i]) == byte_val:
-            return i
-        i += 1
-
-    return -1
+    # Less than a chunk left: the chunk that ends at the input's end, the
+    # lanes before `i` masked off.
+    var base = length - W
+    var m = ptr.unsafe_offset(base).unsafe_load[width=W]().eq(target) & iota[
+        DType.uint8, W
+    ]().ge(UInt8(i - base))
+    var bits = lane_bits(m)
+    return base + first_lane_index(bits) if bits != 0 else -1
 
 
 @no_inline
@@ -269,6 +284,18 @@ def simd_find_any[
             m = m | chunk.eq(V(targets[k]))
         return m
 
+    if length < W:
+        # Shorter than a chunk (see `simd_find_byte`).
+        comptime if NARROW_STEPS > 0:
+            if length >= NARROW_MIN:
+                return _find_any_narrow[n=n, targets=targets](input, i)
+        while i < length:
+            var c = UInt8(ptr[unsafe_offset=i])
+            comptime for k in range(n):
+                if c == targets[k]:
+                    return i
+            i += 1
+        return -1
     while i + 4 * W <= length:
         var a = hits(ptr.unsafe_offset(i).unsafe_load[width=W]())
         var b = hits(ptr.unsafe_offset(i + W).unsafe_load[width=W]())
@@ -294,26 +321,15 @@ def simd_find_any[
         i += W
     if i >= length:
         return -1
-    if length >= W:
-        # The tail as one chunk ending at the input's end, overlapping
-        # the last with the lanes before `i` masked off: short inputs
-        # (grep's per-line calls) end on a vector compare, not a byte loop.
-        var base = length - W
-        var a = hits(ptr.unsafe_offset(base).unsafe_load[width=W]()) & iota[
-            DType.uint8, W
-        ]().ge(UInt8(i - base))
-        var ba = lane_bits(a)
-        return base + first_lane_index(ba) if ba != 0 else -1
-    comptime if NARROW_STEPS > 0:
-        if length >= NARROW_MIN:
-            return _find_any_narrow[n=n, targets=targets](input, i)
-    while i < length:
-        var c = UInt8(ptr[unsafe_offset=i])
-        comptime for k in range(n):
-            if c == targets[k]:
-                return i
-        i += 1
-    return -1
+    # The tail as one chunk ending at the input's end, overlapping the
+    # last with the lanes before `i` masked off: short inputs (grep's
+    # per-line calls) end on a vector compare, not a byte loop.
+    var base = length - W
+    var a = hits(ptr.unsafe_offset(base).unsafe_load[width=W]()) & iota[
+        DType.uint8, W
+    ]().ge(UInt8(i - base))
+    var ba = lane_bits(a)
+    return base + first_lane_index(ba) if ba != 0 else -1
 
 
 @always_inline
@@ -581,6 +597,16 @@ def _rare_scan[
     var input_len = len(input)
     var ptr = Pointer(input.unsafe_ptr())
     var pos = start
+    comptime if NARROW_STEPS > 0:
+        # Shorter than a native chunk of candidates: leave before any
+        # chunk code (see `simd_find_byte`), for a narrower vector when
+        # the input holds one.
+        if input_len < W + last_off:
+            if input_len >= NARROW_MIN + last_off:
+                return _rare_scan_narrow[
+                    lit=lit, cl=cl, off_a=off_a, off_b=off_b
+                ](input, pos)
+            return _rare_scan_hop[lit=lit, cl=cl](input, pos)
     var gate_misses = 0
     var e0 = SIMD[DType.bool, W](fill=False)
     var e1 = e0
@@ -706,13 +732,6 @@ def _rare_scan[
             lit=lit, cl=cl, off_a=off_a, off_b=off_b
         ](input, base, mask)
 
-    comptime if NARROW_STEPS > 0:
-        # Shorter than a native chunk of candidates, long enough for a
-        # narrower one.
-        if input_len >= NARROW_MIN + last_off:
-            return _rare_scan_narrow[lit=lit, cl=cl, off_a=off_a, off_b=off_b](
-                input, pos
-            )
     return _rare_scan_hop[lit=lit, cl=cl](input, pos)
 
 
