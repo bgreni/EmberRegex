@@ -1454,7 +1454,11 @@ def _lower_atomics(mut nfa: NFA):
                 nfa, st.out2, True, stamp_l, mark + 1, stack_l
             )
             mark += 2
-            keep = not (h[0] and l[0]) or (h[1] & l[1]).reduce_or() != 0
+            keep = (
+                not (h[0] and l[0])
+                or (h[1] & l[1]).reduce_or() != 0
+                or (h[2] and l[2])
+            )
         drop[unsafe_offset=a] = not keep
         drop[unsafe_offset=cut] = not keep
         left = left or keep
@@ -1500,13 +1504,15 @@ def _atomic_first_bytes(
     mut stamp_l: List[Int],
     mark: Int,
     mut stack_l: List[Int],
-) -> Tuple[Bool, SIMD[DType.uint8, BITMAP_WIDTH]]:
+) -> Tuple[Bool, SIMD[DType.uint8, BITMAP_WIDTH], Bool]:
     """For `_lower_atomics`: the bytes the arm at `start` can consume
     first, and whether it must consume one before it can reach anything
     else that matters: MATCH, a lookaround, a backreference, and, unless
     `past_cut`, the end of an atomic group. `stamp_l` is the visited list,
-    `mark` this call's mark, `stack_l` a buffer."""
-    var none = (False, SIMD[DType.uint8, BITMAP_WIDTH](0xFF))
+    `mark` this call's mark, `stack_l` a buffer. Last: a `$` stands on the
+    way, so the arm can also be live at the end of input, without a byte."""
+    var none = (False, SIMD[DType.uint8, BITMAP_WIDTH](0xFF), True)
+    var at_end = False
     var n = len(nfa.states)
     var sp = nfa.states.unsafe_ptr()
     var stamp = stamp_l.unsafe_ptr()
@@ -1554,7 +1560,7 @@ def _atomic_first_bytes(
             case .anchor:
                 match st.anchor_type:
                     case .eol:
-                        pass
+                        at_end = True
                     case .eol_multiline:
                         bits[1] = bits[1] | 0x04
                     case .bol | .bol_multiline | .none:
@@ -1565,7 +1571,7 @@ def _atomic_first_bytes(
                         top += 1
             case .match | .lookahead | .lookbehind | .backref:
                 return none
-    return (True, bits)
+    return (True, bits, at_end)
 
 
 # Groups the conditionals of one pattern may test: between a group and the
@@ -1925,7 +1931,9 @@ def _ast_nullable(ast: AST, node_idx: Int, depth: Int = 0) -> Bool:
         case .anchor | .lookahead | .lookbehind:
             return True
         case .backreference:
-            if depth >= 8:
+            if depth >= 8 or node.group_index in ast.open_refs:
+                # (A group that refers to itself: following it would visit
+                # its body once per path of references.)
                 return True
             for i in range(len(ast.nodes)):
                 if (
