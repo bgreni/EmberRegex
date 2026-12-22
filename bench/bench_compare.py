@@ -265,7 +265,9 @@ def run_python_benchmarks() -> dict[str, float]:
     bench(py, "pathological_dotstar_anchored_5K",
           lambda t=text, p=pat: p.match(t), number=NUMBER // 10)
     pat = re.compile(".*x")
-    text = "a" * 5000
+    # Ends in 'x' behind a newline: a miss that survives a literal-suffix
+    # fast-fail, so every engine walks to the newline.
+    text = "a" * 4998 + "\nx"
     bench(py, "pathological_dotstar_miss_5K",
           lambda t=text, p=pat: p.match(t), number=NUMBER // 10)
     pat = re.compile(r"(\w+)\s\1\s\1")

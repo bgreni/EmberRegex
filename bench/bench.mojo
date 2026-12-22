@@ -1741,7 +1741,11 @@ def bench_pathological_dotstar_anchored(mut b: Bench) raises:
 
 def bench_pathological_dotstar_miss(mut b: Bench) raises:
     var re = Regex[".*x"]()
-    var input = "a" * 5000
+    # Ends in `x`, so match()'s O(1) literal-suffix check passes and the
+    # row times the walk: `.` stops at the newline two bytes from the
+    # end. Over 5000 `a`s the row measured that one byte compare (0.7 to
+    # 8 ns by code layout).
+    var input = "a" * 4998 + "\nx"
 
     @always_inline
     def go(mut bench: Bencher) raises {mut re, imm input}:

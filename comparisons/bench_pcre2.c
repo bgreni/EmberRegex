@@ -258,7 +258,7 @@ int main(void) {
     char *in_dots_500    = repeat_char('a', 500, NULL);
     char *in_replace_50  = repeat_word("42", " text ", 50);
     char *in_dotstar_5K  = repeat_char('a', 5000, "x");
-    char *in_dotstar_miss_5K = repeat_char('a', 5000, NULL);
+    char *in_dotstar_miss_5K = repeat_char('a', 4998, "\nx");
     char *in_alt4_search_2KB = make_lines_plus(80, " delta");
     char *in_email_search_2KB = make_lines_plus(
         80, " contact us at first.last@example.com today");

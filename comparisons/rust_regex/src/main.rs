@@ -203,7 +203,7 @@ fn bench_cases() -> Vec<Case> {
         case("split_100_parts", "[,;|]+", Split, repeat_with_sep("word", ",", 100)),
         case("pathological_optional_16", "a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?aaaaaaaaaaaaaaaa", Match, rep("a", 16)),
         case("pathological_dotstar_anchored_5K", "^.*x$", Match, rep("a", 5000) + "x"),
-        case("pathological_dotstar_miss_5K", ".*x", Match, rep("a", 5000)),
+        case("pathological_dotstar_miss_5K", ".*x", Match, rep("a", 4998) + "\nx"),
         case("pathological_triple_backref", r"(\w+)\s\1\s\1", Match, "hello hello hello"),
         case("pathological_nested_quantifier_miss", "([a-z]+[0-9]+)+x", Match, rep("a1", 800) + "ax"),
         case("memo_ambiguous_plus_miss_1500", "(a|aa)+b", Search, rep("a", 1500) + "c"),

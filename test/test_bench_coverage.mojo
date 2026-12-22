@@ -384,9 +384,16 @@ def test_bench_pathological_dotstar_anchored() raises:
 
 
 def test_bench_pathological_dotstar_miss() raises:
+    # The bench's input: a miss that passes match()'s literal-suffix
+    # check (it ends in `x`), so the row times the walk to the newline.
     var re = Regex[".*x"]()
-    var input = "a" * 100
+    var input = "a" * 4998 + "\nx"
+    comptime suffix_len = len(Regex[".*x"]._match_suffix)
+    comptime suffix_byte = Int(Regex[".*x"]._match_suffix[0])
+    assert_equal(suffix_len, 1)
+    assert_equal(suffix_byte, ord("x"))
     assert_false(re.match(input).matched)
+    assert_true(re.match("a" * 4999 + "x").matched)
 
 
 def test_bench_pathological_triple_backref() raises:
