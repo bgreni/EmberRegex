@@ -1571,6 +1571,22 @@ def _compute_strategy(
     )
 
 
+def _strategy_of[pattern: String, flags: RegexFlags]() -> MatchStrategy:
+    """`Regex[pattern, flags]._strategy_expr` behind a call.
+
+    A struct's comptime field is not a value to the compiler but the
+    expression it was declared with: every use substitutes it, fields
+    inside it included, down to `_build_static_nfa(pattern, flags)`. The
+    strategy's arguments name the DFA tables several times each and those
+    their own guards, so the tree behind one `Self._strategy.x` ran to
+    several hundred calls, and it stands in the types of four `Regex`
+    fields and in nearly every `comptime if`. Behind this function it is one call on
+    two small operands, evaluated once: that took a fifth off the compile
+    time of a program with one `Regex` in it (executed blocks of the
+    compiler, 2160 M to 1843 M)."""
+    return materialize[Regex[pattern, flags]._strategy_expr]()
+
+
 @always_inline
 def _llf_step[
     origin: Origin, //
@@ -1931,7 +1947,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     # the backtracker there), so a program that only calls match() on
     # capture patterns does not determinize — the tables elaborate when
     # a search verb reads `_use_dfa_span`.
-    comptime _strategy = _compute_strategy(
+    comptime _strategy_expr = _compute_strategy(
         Self.nfa,
         Self._prefix,
         Self._first_byte_bitmap,
@@ -1960,6 +1976,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         and Self._lfdfa.valid
         and Self._rdfa.valid,
     )
+    comptime _strategy = _strategy_of[Self.pattern, Self.flags]()
     # The search-family lane (see MatchStrategy's docstring for why it is
     # not a strategy field). Referenced by the search verbs only.
     #
