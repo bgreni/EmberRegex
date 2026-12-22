@@ -421,7 +421,7 @@ places where it deliberately does not:
 | `split()` returns only the pieces between matches | also inserts every capture group's text |
 | `replace()` templates know `\1`-`\9`, `\g<N>`, `\g<name>` and `\\`; anything else — a reference to a group the pattern does not have included — is copied as written (`\n` stays a backslash and an `n`, `\10` is group 1 then `0`) and no template raises | processes string escapes, reads `\10` as group 10, and raises on a bad reference |
 | A repeated group whose body holds a backreference and can match empty keeps RE2's captures (see Quantifiers) | an empty iteration ends the repetition |
-| `^*a` and a backreference to a still-open group (`(a\1?)`) compile | both are errors |
+| `^*a` and a backreference to a still-open group (`(a\1?)`) compile; a brace with nothing to repeat is text (`{2}`, `x\|{2}`, as in PCRE) | all are errors |
 | `\p{...}` is an atom only, not a member of a `[...]` class | `re` has no `\p` at all |
 
 `RegexSet.scan_spans` differs further (leftmost-longest per pattern); see
