@@ -1686,7 +1686,7 @@ def _sbt_slots_alive[n: Int](a: Array[Int, n]):
 # state. `_SbtSeg` then cuts that string into a radix-4 tree of literals, each
 # sliced from its parent, so the read that reaches a state's record
 # (`_SbtSt[pattern, i].info`) only ever takes a small operand: one decode of
-# 272 bytes plus ~1.3 slices per state, whatever the NFA's size. Struct
+# 280 bytes plus ~1.3 slices per state, whatever the NFA's size. Struct
 # comptime members are evaluated once per instantiation of the struct, so every
 # walker variant of a state (`anchored_end`, `memo_on`) shares them.
 # ---------------------------------------------------------------------------
@@ -1728,10 +1728,11 @@ comptime _SPC_RUN_OFF = 21
 # Measured against the unrolled chain over four code layouts: the byte
 # compare is faster from 16 states on (a 21-byte literal 69-77 -> 63 ns
 # per search, a 41-byte one 9.4 -> 4.3-6.2 ns per match), while the class
-# loop costs 3-5 % (`[0-9a-f]{32}` 34 -> 35.5 ns per search) — one loop
-# branch where the chain had a branch per position — so a class run pays
-# that only once it is long enough for the chain's compile time to matter
-# (~40 ms per state, and more than linear).
+# loop goes both ways: 0.7-0.9x the chain on a hex run of 40-128 that
+# matches, 1.05-1.19x on `\w{48}`, 1.1-1.3x on a run that fails at its
+# last byte. So a class run takes the loop only once it is long enough
+# for the chain's compile time to matter (~40 ms per state, and more than
+# linear).
 comptime SBT_RUN_MIN = 16
 comptime SBT_RUN_MIN_SETS = 32
 # `SbtInfo.run_kind`, how the run's bytes are tested. UNIFORM: every state

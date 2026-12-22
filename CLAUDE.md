@@ -85,9 +85,7 @@ It is **not** flattened into a single function, and `_sbt_walk` itself is delibe
 
 A counted repetition (`x{n,m}`) whose body is a single ANY/CHAR/CHARSET gets the same treatment one level up: `_sbt_counted_shape` (`backtrack.mojo`) recognises the required-copies + star-loop / `?`-ladder chain `_build_repetition` emits and compiles it to one bounded loop, so `a{1,2000}` costs one instantiation and one frame instead of ~4000 and 2000. The NFA keeps the expansion for the DFA lanes. Two exclusions matter: fixed chains (`hi == lo`) are already tail calls and are not counted loops, and NFAs where `_sbt_needs_depth_guard` is true are refused outright — the counted loop's exit call is not in tail position, and trading free frames for real ones inside a walk that recurses per input byte overflows the stack.
 
-A long fixed run is a loop of its own kind (the run branch of `_sbt_walk`, `SbtInfo.run_len` / `run_kind`): consuming states at consecutive indices, each the next one's `out1`, none after the first a counted chain's head. 16 or more CHAR states are compared as bytes (eight at a time; `SBT_RUN_MIN`), 32 or more class states by one loop over a set per position or over the one class (`SBT_RUN_MIN_SETS`), and the state after the run is called in tail position with the budget charged what the chain charged. Shorter runs keep one instantiation per state. This is a compile-time measure first — LLVM's cost for the inlined chain grows faster than its length (28 s for `a{400}`; `a{1000}` did not finish) — and the byte compare is also 10-50 % faster than the chain, while the class loop costs ~4 %, hence the two thresholds.
-
-A pattern whose counted repetitions expand past `NFA_MAX_COMPTIME_STATES` (10000) NFA states is a compile error from `_build_static_nfa` (`a{0,65535}` used to compile forever); `build_nfa` itself has no limit.
+A long fixed run is a loop of its own kind (the run branch of `_sbt_walk`, `SbtInfo.run_len` / `run_kind`): consuming states at consecutive indices, each the next one's `out1`, none after the first a counted chain's head. 16 or more CHAR states are compared as bytes (eight at a time; `SBT_RUN_MIN`), 32 or more class states by one loop over a set per position or over the one class (`SBT_RUN_MIN_SETS`), and the state after the run is called in tail position with the budget charged what the chain charged. Shorter runs keep one instantiation per state. This is a compile-time measure first — LLVM's cost for the inlined chain grows faster than its length (28 s for `a{400}`; `a{1000}` did not finish) — and the byte compare is also 10-50 % faster than the chain, while the class loop is 0.7-0.9x the chain on a run that matches and 1.05-1.3x on one that fails late (four layouts), hence the two thresholds.
 
 ### 5. Result (`result.mojo`)
 `MatchResult` stores capture-group offsets in `slots: Array[Int, num_slots]` (`num_slots = 2 * group_count`), pairs of `[start, end]` byte offsets for groups 1..N — a stack value, not a heap allocation. Group 0 (the full match) lives in `start`/`end` on the struct itself, not in `slots`. `group_str(input, n)` slices the input using the group's slot offsets.
@@ -280,7 +278,7 @@ loops at 35-70 us per element op, spread over every lane. Rules:
   `ElaborateGenerators` — it is invisible in `--elaboration-stats`
   interpreter seconds. Measured: 400 instantiations each reading
   `nfa.states[i]` from a 1600-state light NFA, 16 s; the same reads from
-  a 192 KB literal, 16 s; from a 272-byte literal, 0.6 s whatever the
+  a 192 KB literal, 16 s; from a 280-byte literal, 0.6 s whatever the
   NFA's size. A cache HIT with the same big operand is ~free (800 hits:
   +1.3 s), and so is a struct comptime member read (`X[pattern].field`)
   or a field of a comptime struct value. So a per-instantiation read
@@ -421,6 +419,8 @@ loops at 35-70 us per element op, spread over every lane. Rules:
 
 ## Non-goals
 
+- **No compile-size limit** (owner decision, 2026-12-22): a pattern that
+  compiles slowly is a compile-time problem to fix, not an error to raise.
 - **Runtime-compiled patterns will never be added** (owner decision,
   2026-12-22): no `Regex` or `RegexSet` built from a string known only at
   run time, no `DynRegex`. Every pattern is a comptime parameter. Do not

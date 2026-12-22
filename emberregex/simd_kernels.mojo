@@ -563,48 +563,46 @@ def find_in_class[
     var ptr = Pointer(input.unsafe_ptr())
     var input_len = len(input)
     var pos = start
-    if input_len < W:
-        # Shorter than a native chunk: leave before any chunk code (see
-        # `simd_find_byte`, simd_scan.mojo).
-        comptime if NARROW_STEPS > 0:
-            if input_len >= NARROW_MIN:
-                # A few bytes one at a time first: a class scan is
-                # usually for a pattern's first byte, and on a line with
-                # a match every few bytes (`\\s+` over words) the next
-                # one is closer than a call and a vector test cost. Past
-                # them, the narrower vectors.
-                var near = min(pos + NARROW_NEAR, input_len)
-                while pos < near:
-                    if _class_contains[kind, t0, t1](input.unsafe_get(pos)):
-                        return pos
-                    pos += 1
-                if pos >= input_len:
-                    return input_len
-                return _find_in_class_narrow[kind=kind, t0=t0, t1=t1](
-                    input, pos
-                )
-        while pos < input_len:
-            if _class_contains[kind, t0, t1](input.unsafe_get(pos)):
-                return pos
-            pos += 1
-        return input_len
     while pos + W <= input_len:
         var v = ptr.unsafe_offset(pos).unsafe_load[width=W]()
         var bits = lane_bits(_class_hit[kind=kind, t0=t0, t1=t1](v))
         if bits != 0:
             return pos + first_lane_index(bits)
         pos += W
-    if pos >= input_len:
-        return input_len
-    # The tail as one chunk overlapping the last, lanes before `pos`
-    # masked off.
-    var base = input_len - W
-    var v = ptr.unsafe_offset(base).unsafe_load[width=W]()
-    var bits = lane_bits(
-        _class_hit[kind=kind, t0=t0, t1=t1](v)
-        & iota[DType.uint8, W]().ge(UInt8(pos - base))
-    )
-    return base + first_lane_index(bits) if bits != 0 else input_len
+    if pos < input_len and input_len >= W:
+        # The tail as one chunk overlapping the last, lanes before `pos`
+        # masked off.
+        var base = input_len - W
+        var v = ptr.unsafe_offset(base).unsafe_load[width=W]()
+        var bits = lane_bits(
+            _class_hit[kind=kind, t0=t0, t1=t1](v)
+            & iota[DType.uint8, W]().ge(UInt8(pos - base))
+        )
+        return base + first_lane_index(bits) if bits != 0 else input_len
+    comptime if NARROW_STEPS > 0:
+        if input_len >= NARROW_MIN:
+            # Shorter than a native chunk — tested for last, unlike in
+            # simd_scan.mojo's scans: this one is inlined into loops of
+            # near hits, and with the short arm first the clamp below was
+            # computed on the LONG path (98 -> 108 instructions for a hit
+            # in the first chunk, findall of `\\w+` over 200 bytes
+            # +12-20 % in four layouts). A few bytes one at a time first: a class scan is usually for a pattern's first byte,
+            # and on a line with a match every few bytes (`\\s+` over
+            # words) the next one is closer than a call and a vector test
+            # cost. Past them, the narrower vectors.
+            var near = min(pos + NARROW_NEAR, input_len)
+            while pos < near:
+                if _class_contains[kind, t0, t1](input.unsafe_get(pos)):
+                    return pos
+                pos += 1
+            if pos >= input_len:
+                return input_len
+            return _find_in_class_narrow[kind=kind, t0=t0, t1=t1](input, pos)
+    while pos < input_len:
+        if _class_contains[kind, t0, t1](input.unsafe_get(pos)):
+            return pos
+        pos += 1
+    return input_len
 
 
 @no_inline
