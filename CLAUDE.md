@@ -186,6 +186,50 @@ costs 1.2 s, the first pattern in a file ~4.4 s more, each further pattern
 ~0.1-0.2 s (wide NFAs excepted), and none of that is one big builder — it is 256-wide per-cell List
 loops at 35-70 us per element op, spread over every lane. Rules:
 
+- **What the interpreter charges (Mojo 1.3.0, measured 2026-12-22 with
+  one-op loops under `--elaboration-stats`; a loop iteration itself is
+  ~1.5 us).** Raw pointer read or write, `p[unsafe_offset=i]`: ~0.5 us
+  for an `Int` (a 512-byte SIMD element: about the same to write, ~3 us
+  to read); a vector store through a pointer ~1 us at 16 or 256 lanes
+  alike. `list.unsafe_get(i)`: ~26 us. `list[i]`:
+  ~50. `list[i] = x`: ~47. `append`: ~16 (35-42 for a 1 KB element).
+  `pop`: ~46. `List(fill=, length=)`: ~5 us PER ELEMENT. A one-element
+  list literal: ~110. A call: ~1 us, ~6 with a List argument; returning
+  an `EagerDFA` by value: ~2.3 ms. SIMD lane read: ~2.5 us at any width.
+  Lane WRITE: proportional to the lane COUNT, not the bytes — ~5 us at 64
+  lanes, ~12 at 256, ~18 at 512, ~150 at 4096 (the same for `int8` and
+  `int32`). A whole-vector op on dense values: ~3 us at 64 lanes, ~14 at
+  256 (and ~0 when every operand is a splat — do not benchmark with
+  splats). `reduce_or`: ~13 us. `reduce_add` on 64 lanes: ~210 us.
+  Slicing 64 boolean lanes out of 256 and OR-reducing them: ~180 us;
+  `pack_bits[dtype=DType.uint64, width=4](mask)`: ~5. `pop_count` /
+  `count_trailing_zeros`: ~10 each.
+- **In an interpreted loop, reach List elements through a raw pointer.**
+  `var p = l.unsafe_ptr()` once, `p[unsafe_offset=i]` per access, and
+  re-take the pointer after any `append` (the buffer may move). That is
+  50-100x cheaper than `l[i]` and is what the determinizers
+  (`build_eager_dfa`, `build_lf_dfa`, both reverse builders,
+  `build_multi_dfa`, `build_ac`), `_FlatNFA`, the closures, `_minimize`,
+  the Rose confirm analyses and the UTF-8 trie builder now do. Structs:
+  `ref st = nfa.states.unsafe_ptr()[unsafe_offset=i]`, then fields. A
+  pointer cannot check bounds or take a negative index — keep the range
+  test the List read was relying on. Scratch arrays are
+  `List[T](unsafe_uninit_length=n)` (no per-element `fill=`) when every
+  entry is written before it is read; a table that needs a fill value
+  gets it from 256-lane vector stores. A DFS stack is a List used as a
+  buffer with its own `top` (`_flat_closure`), not `append`/`pop`.
+- **Transition rows live in List memory and are written a class span at a
+  time** (`_row_cells`, `_cells_fill`, static_dfa.mojo): splat stores for
+  wide spans, cell writes for the rest. Not lane writes (a row with every
+  byte live was 3 ms), not a compare-and-select per class (~55 us each),
+  and never a `resize` (~17 us per cell).
+- **Lane masks become words with `pack_bits`, sums stay scalar.** A state
+  set's hash is a scalar sum over the words the NFA can set
+  (`_bs_hash_w`, `_bs_words`), per-member loops walk those words rather
+  than all 64 lanes, and a determinizer finds an interned set through an
+  open-addressing index (`_HTab`), not by comparing hashes state by
+  state.
+
 - **Never touch a table cell by cell.** A DFA row is a `SIMD[int32, 256]`;
   move it with one vector op: `Pointer(to=list[s * 256]).unsafe_bitcast[
   Int64]().unsafe_load[width=256]()` / `.unsafe_store(vec)` (a `List[Int]`
@@ -237,7 +281,12 @@ loops at 35-70 us per element op, spread over every lane. Rules:
   literal: the NFA through `nfa_unpack(static_bytes[nfa_pack(nfa)]())`
   (nfa_light.mojo — a field-for-field copy, round-tripped by
   `test_nfa_runtime`), `sbt_last_bytes` through `sbt_last_bytes_pack` and
-  the `_lb_*` readers. On `(?u)(\p{Lu})(\p{Ll}+)` that took interpreter
+  the `_lb_*` readers. The same goes for anything a walker unrolls over
+  with `comptime for`: the Teddy and literal-set verifiers read
+  `literal_alt_unpack` / `litset_unpack` copies (`Regex._lit_alt_rt`,
+  `RegexSet._litset_rt`), the multi-DFA skip an `accel_unpack` copy — the
+  per-byte `lit[j]` reads behind a union NFA were 20-55 ms each, 24 s of
+  one set test file. On `(?u)(\p{Lu})(\p{Ll}+)` that took interpreter
   time from 220 s to 20 s. Cache hits are free, so whole-NFA analyses that
   are already memoized on the original (`split_cycle_flags`,
   `sbt_depth_plan`) keep taking the original. `mojo build
@@ -274,21 +323,26 @@ loops at 35-70 us per element op, spread over every lane. Rules:
   The `@always_inline` walkers are safe; `_sbt_try_match` and the `_sbt_run*`
   wrappers take `pattern: String` and re-derive the NFA through the memoized
   `_build_static_nfa(pattern)` for exactly this reason (props_case 63→51 s).
-- **Per-state analysis passes run on SIMD columns, not Lists.** Read the
-  state fields once into `SIMD[DType.int32, W]` columns (`kind`, `out1`,
-  `out2`, ...) and keep the pass's own arrays and stacks as lanes: a lane
-  read is free at any width, a lane write costs ~15 us at 256 lanes and
-  ~50 us at 4096, while every `List` element read or write costs 35-70 us.
-  `split_cycle_flags`, `sbt_depth_plan` and `_lf_end_deterministic` dispatch
-  on `len(nfa.states)` to the narrowest width (256/1024/2048/4096) and keep
-  the List version for wider NFAs. `StaticTuple` is NOT the tool: its
-  dynamic-index reads scale with the tuple (15 us at 64, 155 us at 1024,
-  580 us at 4096 elements), so it only beats a List when tiny.
-- **The SIMD passes are interpreter-only.** Compiled for the CPU, their
-  4096-lane locals with dynamic lane writes cost LLVM ~45 s per binary
+- **Per-state analysis passes run over raw pointers.** `split_cycle_flags`
+  and `sbt_depth_plan` keep the pass's arrays in Lists allocated with
+  `unsafe_uninit_length`, read the states through
+  `nfa.states.unsafe_ptr()`, and keep each stack as a buffer with its own
+  top (`_split_cycle_flags_ptr`, `_sbt_depth_plan_ptr`): one
+  implementation for every NFA size. They used to be SIMD columns
+  dispatched by width (256/1024/2048/4096 lanes), which paid a lane write
+  in proportion to the width — the ~4000 states of `(x)a{1,2000}b` cost
+  6.7 s per pass, a 458-state property NFA 0.28 s where the pointer form
+  takes 0.03. `_lf_end_deterministic` is still the SIMD form (its
+  per-state bitmaps are four `UInt64` columns it mostly reads).
+  `StaticTuple` is NOT the tool: its dynamic-index reads scale with the
+  tuple (15 us at 64, 155 us at 1024, 580 us at 4096 elements), so it
+  only beats a List when tiny.
+- **The SIMD pass is interpreter-only.** Compiled for the CPU, a
+  4096-lane local with dynamic lane writes costs LLVM ~45 s per binary
   (test_lf_end_safe went 4.7 → 49 s). Anything that runs an analysis on a
   runtime-built NFA passes `fast=False` (`split_cycle_flags[fast=False]`,
-  `_dfa_end_is_leftmost_first[fast=False]`, `sbt_depth_plan[fast=False]`).
+  `_dfa_end_is_leftmost_first[fast=False]`, `sbt_depth_plan[fast=False]`)
+  and gets the List reference version.
 - **The classic determinization attempt is work-budgeted; the others
   are only state-capped.** `EDFA_WORK_BUDGET` (static_dfa.mojo) bounds
   the classic attempt in member-class visits; a counted ladder that blows
