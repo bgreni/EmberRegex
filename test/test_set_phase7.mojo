@@ -232,6 +232,25 @@ def test_backref_multi_byte_group() raises:
     )
 
 
+def test_backref_with_literal_factor_is_not_a_rose_pattern() raises:
+    # `foo` is a factor Rose would take, and its per-pattern confirm DFA
+    # is built from the exact pattern, where a backreference is a dead
+    # state: every match was lost. A widened id belongs to the residual
+    # group, whose union holds the widened form.
+    comptime RB: List[String] = ["foo(\\d)\\1", "bar[0-9]"]
+    comptime S = RegexSet[RB]
+    comptime rose = S._use_rose
+    comptime residual = S._rose.residual
+    assert_true(rose, "bar[0-9] keeps the factor lane")
+    assert_equal(materialize[residual](), [0])
+    var db = RegexSet[RB]()
+    var spans = db.scan_som("foo11 foo12 bar7 foo22")
+    assert_equal(len(spans), 3)
+    assert_true(spans[0] == SetSpan(0, 0, 5), "foo11")
+    assert_true(spans[1] == SetSpan(1, 12, 16), "bar7")
+    assert_true(spans[2] == SetSpan(0, 17, 22), "foo22")
+
+
 def test_backref_quantified_group_all_ends() raises:
     # `(a+)\1` on "aaaa" ends at 2, 3 AND 4 — the all-ends contract, and
     # a case where one start yields several ends.

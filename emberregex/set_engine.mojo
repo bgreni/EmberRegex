@@ -422,6 +422,7 @@ struct RegexSet[
         Self.num_patterns,
         not Self._use_litset and not Self._use_ac,
         Self.ext,
+        Self._confirm_ids,
     )
     comptime _use_rose = Self._rose.valid
     comptime _ROSE_TABLE = static_bytes[Self._ROSE_TABLE_S]()

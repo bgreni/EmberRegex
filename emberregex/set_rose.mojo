@@ -1060,10 +1060,19 @@ def build_rose(
     num_patterns: Int,
     enabled: Bool,
     ext: List[Int] = List[Int](),
+    confirm_ids: List[Int] = List[Int](),
 ) -> RoseSet:
     """Comptime: split a set into a literal-factor group and a residual
     group, building the front end and the confirm automata for the
     former.
+
+    `confirm_ids` are the ids the union builder widened
+    (`NFA.confirm_ids`, set_prefilter.mojo). They always go to the
+    residual group: this function parses each pattern again and would
+    build a confirm DFA of the EXACT pattern, which no DFA can represent
+    — a backreference state is a dead end there, so `foo(\\d)\\1` never
+    reported — while the residual union holds the widened form whose
+    candidates `RegexSet._confirm` then checks.
 
     Returns an invalid placeholder when disabled, when no pattern has a
     usable factor, or when coverage is too thin to pay for the extra
@@ -1104,6 +1113,9 @@ def build_rose(
             ext_of(ext, i, EXT_EDIT_DISTANCE) > 0
             or ext_of(ext, i, EXT_HAMMING_DISTANCE) > 0
         ):
+            residual.append(i)
+            continue
+        if i in confirm_ids:
             residual.append(i)
             continue
         var ok = False
