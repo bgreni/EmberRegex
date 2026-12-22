@@ -1596,8 +1596,13 @@ def select_probe_offsets(
     """Comptime: offsets of the two rarest prefix positions for the
     two-byte candidate filter, per PROBE_RANKS. A caseless position
     matches both cases, so its rank is the sum of both cases' frequencies.
-    Ties prefer later offsets (larger spread rejects repeated-byte runs
-    sooner). Requires len(prefix) >= 2; returns (gate, second, alt):
+    Ties: the gate takes the later offset, the second probe the offset
+    FARTHEST from the gate. The spread is what rejects a run of a repeated
+    byte: with both probes at the end of `aaaa...` (n - 1 and n - 2, what
+    "the later offset" gave twice), each of the n - 2 positions before a
+    real occurrence passes both and is verified in vain — 62 of them for
+    a 64-byte run, most of a 2 KB search for it.
+    Requires len(prefix) >= 2; returns (gate, second, alt):
     the rarest offset (the kernel's gate probe), the second rarest, and
     the rarest offset whose byte is neither probe byte — the gate the
     kernel falls back to when the static ranks guessed wrong for the
@@ -1618,7 +1623,9 @@ def select_probe_offsets(
     for i in range(n):
         if i == best1:
             continue
-        if pr[i] <= pr[best2]:
+        if pr[i] < pr[best2] or (
+            pr[i] == pr[best2] and abs(i - best1) > abs(best2 - best1)
+        ):
             best2 = i
     var alt = -1
     for i in range(n):

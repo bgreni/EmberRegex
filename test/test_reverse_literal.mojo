@@ -20,6 +20,7 @@ matches, adjacent matches, matches at 0 and EOF, newlines and bytes >=
 
 from emberregex import Regex
 from emberregex.static_bytes import list_arr
+from emberregex.optimize import select_probe_offsets
 from emberregex.simd_scan import simd_find_literal_rare
 from std.benchmark import keep
 from std.testing import assert_true, assert_false, assert_equal, TestSuite
@@ -322,6 +323,25 @@ def test_memmem_caseless_positions() raises:
     assert_equal(find_ab("aB"), -1)
     assert_equal(find_ab("xxAbxx"), 2)
     assert_equal(find_ab(String("qA") * 40 + "Ab"), 80)
+
+
+def test_probe_ties_take_the_widest_spread() raises:
+    # A run literal: every rank ties, so the gate is the last offset and
+    # the second probe the one farthest from it. Two probes at the end
+    # (7 and 6) would pass at each of the 6 positions before a real
+    # occurrence in "....aaaaaaaa".
+    var run = List[UInt8](fill=UInt8(ord("a")), length=8)
+    var exact = List[Bool](fill=False, length=8)
+    var pr = select_probe_offsets(run, exact)
+    assert_equal(pr[0], 7)
+    assert_equal(pr[1], 0)
+    assert_equal(pr[2], -1)
+    # "aaab": whichever byte ranks rarer, the second probe is an 'a' tied
+    # with the others, and offset 0 is the farthest from either gate.
+    var aaab: List[UInt8] = [0x61, 0x61, 0x61, 0x62]
+    assert_equal(
+        select_probe_offsets(aaab, List[Bool](fill=False, length=4))[1], 0
+    )
 
 
 # --- Hand-picked engine semantics -------------------------------------------
