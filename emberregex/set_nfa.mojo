@@ -69,14 +69,29 @@ def matches_empty_buffer(nfa: NFA, start: Int) -> Bool:
     position 0 of empty input (BOL/BOL_MULTILINE/EOL/EOL_MULTILINE hold,
     \\B holds, \\b fails); consuming states end the path.
     """
+    var seen = List[Int](length=len(nfa.states), fill=0)
+    return _matches_empty(nfa, start, seen, 1)
+
+
+def _matches_empty(
+    nfa: NFA, start: Int, mut seen: List[Int], mark: Int
+) -> Bool:
+    """`matches_empty_buffer` over a visited list the caller owns: one
+    entry per state, `seen[s] == mark` meaning "visited by THIS walk".
+
+    The union builder asks once per pattern, and a fresh visited list
+    there is one fill of the whole union so far per pattern — quadratic
+    in the set (measured in the comptime interpreter: 21 s of the 32 s a
+    1000-literal union took, 1.3 s of 4.1 s at 250). It keeps one list,
+    grows it with the pool and passes a new `mark` per pattern instead.
+    """
     var num_states = len(nfa.states)
-    var visited = List[Bool](length=num_states, fill=False)
     var stack: List[Int] = [start]
     while len(stack) > 0:
         var s = stack.pop()
-        if s < 0 or s >= num_states or visited[s]:
+        if s < 0 or s >= num_states or seen[s] == mark:
             continue
-        visited[s] = True
+        seen[s] = mark
         var kind = nfa.states[s].kind
         match kind:
             case .match:
@@ -94,6 +109,13 @@ def matches_empty_buffer(nfa: NFA, start: Int) -> Bool:
                 pass
         # CHAR/CHARSET/ANY/BACKREF consume — path cannot match empty
     return False
+
+
+def _grow_seen(mut seen: List[Int], n: Int):
+    """Extend a `_matches_empty` visited list to `n` states (0 is never a
+    mark: marks start at 1)."""
+    while len(seen) < n:
+        seen.append(0)
 
 
 def _union_any_unicode(nfa: NFA) -> Bool:
@@ -154,9 +176,14 @@ def build_union_subset_nfa(
     nfa.pattern_unicode = List[Bool](length=len(patterns), fill=False)
     var starts = List[Int]()
     var confirm = List[Int]()
+    # Visited list of the per-pattern vacuity check and the mark of the
+    # pattern being built (see `_matches_empty`).
+    var seen = List[Int]()
+    var seen_mark = 0
 
     for j in range(len(sel)):
         var i = sel[j]
+        seen_mark += 1
         var ast = _parse_pattern(patterns, i)
         var widened = False
         _widen_unsupported(ast, i, widened)
@@ -195,13 +222,15 @@ def build_union_subset_nfa(
             for si in range(mark, len(nfa.states)):
                 if nfa.states[si].kind == NFAStateKind.match:
                     nfa.states[si].report_id = i
-            if not allow_empty and matches_empty_buffer(nfa, spliced):
-                raise Error(
-                    "pattern "
-                    + String(i)
-                    + " matches the empty buffer at this edit distance"
-                    " (set allow_empty to permit)"
-                )
+            if not allow_empty:
+                _grow_seen(seen, len(nfa.states))
+                if _matches_empty(nfa, spliced, seen, seen_mark):
+                    raise Error(
+                        "pattern "
+                        + String(i)
+                        + " matches the empty buffer at this edit distance"
+                        " (set allow_empty to permit)"
+                    )
             starts.append(spliced)
             continue
 
@@ -225,12 +254,14 @@ def build_union_subset_nfa(
         nfa.patch(frag, match_idx)
         var frag_start = frag.start
 
-        if not allow_empty and matches_empty_buffer(nfa, frag_start):
-            raise Error(
-                "pattern "
-                + String(i)
-                + " matches the empty buffer (set allow_empty to permit)"
-            )
+        if not allow_empty:
+            _grow_seen(seen, len(nfa.states))
+            if _matches_empty(nfa, frag_start, seen, seen_mark):
+                raise Error(
+                    "pattern "
+                    + String(i)
+                    + " matches the empty buffer (set allow_empty to permit)"
+                )
         starts.append(frag_start)
 
     # Per-pattern fragment entries, indexed by report id (sparse ids from a
