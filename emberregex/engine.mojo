@@ -54,6 +54,7 @@ from .optimize import (
     is_pure_literal,
     literal_alt_pack,
     literal_alt_unpack,
+    loop_body_bitmap,
     prefix_nfa,
     rev_inner_safe,
     select_probe_offsets,
@@ -81,7 +82,9 @@ from .backtrack import (
     sbt_stack_floor,
     SBT_BUDGET,
     SBT_MEMO_BITS,
+    SbtGiveback,
     _sbt_is_simple_body,
+    _sbt_loop_filter,
     _sbt_try_match,
     sbt_memo_budget,
     sbt_memo_ok,
@@ -443,56 +446,171 @@ def _bitmap_within_words(bitmap: SIMD[DType.uint8, BITMAP_WIDTH]) -> Bool:
     return True
 
 
+def _skip_saves(nfa: NFA, start: Int) -> Int:
+    """Comptime: the first state from `start` that is neither a SAVE nor
+    the one-armed SPLIT a flag group leaves behind, or -1."""
+    var n = len(nfa.states)
+    var sp = nfa.states.unsafe_ptr()
+    var s = start
+    while s >= 0 and s < n:
+        ref st = sp[unsafe_offset=s]
+        match st.kind:
+            case .save:
+                s = st.out1
+            case .split if st.out2 < 0:
+                s = st.out1
+            case _:
+                return s
+    return -1
+
+
+# States `_lead_loop_class` follows before the loop (`\\w{8,}=` has seven).
+comptime LEAD_CHAIN_MAX = 32
+# Bytes of a leading run skipped one at a time before the vector scan.
+comptime LEAD_SKIP_SCALAR = 16
+
+
 def _lead_loop_class(
     nfa: NFA,
-) -> Tuple[Bool, SIMD[DType.uint8, BITMAP_WIDTH]]:
-    """Comptime: (True, C) when every match opens (through SAVEs) with a
-    greedy loop over the one-byte class C — `C+` or `C*` — and no
-    backreference makes an attempt depend on where it started. Then an
-    attempt that fails at p fails from every later start inside p's run
-    of C bytes: the loop from there reaches the same run end and only a
-    subset of the continuation positions p's attempt tried."""
-    var none = (False, SIMD[DType.uint8, BITMAP_WIDTH](0))
+) -> Tuple[Bool, SIMD[DType.uint8, BITMAP_WIDTH], Bool]:
+    """Comptime: (True, C, same) when every match opens (through SAVEs)
+    with a loop over the one-byte class C, after at most one byte of a
+    class A inside C and any number of bytes of C itself — `C+`, `C*`,
+    `[a-z_]\\w*`, `\\w{3,}`, `<.*?` — and no backreference makes an
+    attempt depend on where it started. `same` is A == C.
+
+    Then an attempt that fails at p, where p holds a byte of A, fails
+    from every later start p' inside p's run of C bytes: with k states
+    before the loop, p' reaches the loop's exit at p' + k .. run end,
+    and p's attempt, whose own k bytes are in the run too, tried the
+    same continuation at every one of those."""
+    var none = (False, SIMD[DType.uint8, BITMAP_WIDTH](0), False)
     if _nfa_has_backref(nfa):
         return none
     var n = len(nfa.states)
+    var sp = nfa.states.unsafe_ptr()
     var s = nfa.start
-    while s >= 0 and s < n and nfa.states[s].kind == NFAStateKind.save:
-        s = nfa.states[s].out1
-    if s < 0 or s >= n:
-        return none
-    var body = -1
-    if nfa.states[s].kind == NFAStateKind.split:
-        var b = nfa.states[s].out1
-        if nfa.states[s].greedy and b >= 0 and nfa.states[b].out1 == s:
-            body = b  # C*
-    else:
-        var sp = nfa.states[s].out1
-        if (
-            sp >= 0
-            and nfa.states[sp].kind == NFAStateKind.split
-            and nfa.states[sp].greedy
-            and nfa.states[sp].out1 == s
-        ):
-            body = s  # C+
-    if body < 0:
-        return none
-    var kind = nfa.states[body].kind
-    var c = SIMD[DType.uint8, BITMAP_WIDTH](0)
-    match kind:
-        case .char if nfa.states[body].char_value < 256:
-            var v = Int(nfa.states[body].char_value)
-            c[v >> 3] = UInt8(1) << UInt8(v & 7)
-        case .charset:
-            c = nfa.charsets[nfa.states[body].charset_index].bitmap
-            if nfa.charsets[nfa.states[body].charset_index].negated:
-                c = ~c
-        case .any:
-            c = ~c
-            c[1] = c[1] & ~UInt8(1 << 2)  # not `\\n` (byte 10)
-        case _:
+    # The first state's class, and the class every later one must have.
+    var first = SIMD[DType.uint8, BITMAP_WIDTH](0)
+    var rest = SIMD[DType.uint8, BITMAP_WIDTH](0)
+    for k in range(LEAD_CHAIN_MAX):
+        s = _skip_saves(nfa, s)
+        if s < 0:
             return none
-    return (True, c)
+        ref st = sp[unsafe_offset=s]
+        match st.kind:
+            case .split:
+                var b = st.out1 if st.greedy else st.out2
+                if b < 0 or b >= n or sp[unsafe_offset=b].out1 != s:
+                    return none
+                var c = loop_body_bitmap(nfa, b)
+                # Empty: the body is not one consuming state.
+                if (
+                    c.reduce_or() == 0
+                    or (k >= 1 and (first & ~c).reduce_or() != 0)
+                    or (k >= 2 and rest.ne(c).reduce_or())
+                ):
+                    return none
+                return (True, c, k == 0 or not first.ne(c).reduce_or())
+            case .char | .charset | .any:
+                var c = loop_body_bitmap(nfa, s)
+                if k == 0:
+                    first = c
+                elif k == 1:
+                    rest = c
+                elif rest.ne(c).reduce_or():
+                    return none
+                s = st.out1
+            case _:
+                return none
+    return none
+
+
+def _steps_to_split(nfa: NFA) -> Int:
+    """Comptime: the backtracker steps an attempt can spend before it
+    enters a loop: the states from the start to the first SPLIT, a run of
+    equal classes counted once (`\\w{3,}` is one step of the walk). An
+    attempt that failed within them did a constant amount of work."""
+    var n = len(nfa.states)
+    var sp = nfa.states.unsafe_ptr()
+    var s = nfa.start
+    var steps = 0
+    var prev = SIMD[DType.uint8, BITMAP_WIDTH](0)
+    while s >= 0 and s < n and steps < LEAD_CHAIN_MAX:
+        ref st = sp[unsafe_offset=s]
+        match st.kind:
+            case .char | .charset | .any:
+                var c = loop_body_bitmap(nfa, s)
+                if c.ne(prev).reduce_or():
+                    steps += 1
+                prev = c
+            case .save | .anchor:
+                steps += 1
+            case .split if st.out2 < 0:
+                steps += 1
+            case _:
+                return steps
+        s = st.out1
+    return steps
+
+
+def _attempts_linear(
+    nfa: NFA,
+    lead: Tuple[Bool, SIMD[DType.uint8, BITMAP_WIDTH], Bool],
+    first: SIMD[DType.uint8, BITMAP_WIDTH],
+) -> Bool:
+    """Comptime: do the anchored attempts of one search cost linear time
+    together, when each failed one is followed by the next candidate past
+    its leading run (`Regex._bt_fail_next`)?
+
+    One attempt must take each of its simple loops once: the loop is
+    possessive (`_sbt_loop_filter`), or its exit reaches MATCH through
+    SAVEs, or through one byte and SAVEs (`<(.*?)>`: the first position
+    that byte is at decides). And no byte may be in the loops of an
+    unbounded number of attempts: either a loop's class holds no byte a
+    match can start with (`first`), so its runs hold no candidate, or it
+    is inside the leading loop's class C, whose runs hold one candidate
+    each; an attempt crosses at most as many runs as the pattern has
+    loops. `(\\w+)=(\\d+);`, `(\\w+)\\s+(\\w+)`, `"([^"]*)": (\\d+)` and any
+    fixed-length pattern pass; `(\\w+)=(.*);` (every attempt walks the
+    rest of the line) and `(\\w*)a(b|c)` (one attempt gives the run back
+    a byte at a time) do not."""
+    var n = len(nfa.states)
+    if n > LINEAR_MAX_STATES:
+        return False
+    var sp = nfa.states.unsafe_ptr()
+    var arms = 0
+    for i in range(n):
+        ref st = sp[unsafe_offset=i]
+        if st.kind != NFAStateKind.split or st.out2 < 0:
+            continue
+        var body = st.out1 if st.greedy else st.out2
+        var e = st.out2 if st.greedy else st.out1
+        if not _sbt_is_simple_body(nfa, i, body):
+            arms += 1
+            if arms > LINEAR_MAX_ARMS:
+                return False
+            continue
+        var c = loop_body_bitmap(nfa, body)
+        if (c & first).reduce_or() != 0 and not (
+            lead[0] and (c & ~lead[1]).reduce_or() == 0
+        ):
+            return False
+        var x = _skip_saves(nfa, e)
+        if x < 0:
+            return False
+        match sp[unsafe_offset=x].kind:
+            case .`match`:
+                continue
+            case .char | .charset | .any:
+                x = _skip_saves(nfa, sp[unsafe_offset=x].out1)
+                if x >= 0 and sp[unsafe_offset=x].kind == NFAStateKind.match:
+                    continue
+            case _:
+                pass
+        if _sbt_loop_filter(nfa, body, e).mode != SbtGiveback.possessive:
+            return False
+    return True
 
 
 # A first-byte class resumes the leftmost-first walk from its scan (the
@@ -1039,6 +1157,24 @@ comptime ALL_NEG_ONES[Size: Int] = Array[Int, Size](fill=-1)
 # unanchored scan is the cheaper judge, so the attempt concedes (-2) and
 # the lane stops speculating for the rest of the walk.
 comptime LF_SBT_ATTEMPT_BUDGET = 2048
+
+# What the attempts that FAIL may cost one call before the unanchored
+# scan takes over (capture lane, see Regex._lf_next_match): each is
+# charged its backtracker steps plus LF_FAIL_CHARGE for the setup and the
+# candidate hop. A simple loop takes a whole run in one step, so where the
+# next attempts can walk the same bytes again (`_attempts_linear` is
+# False) one that got into a loop is charged LF_FAIL_CHARGE_RESCAN more,
+# and that again when the next candidate is less than LF_FAIL_DENSE bytes
+# on: `(\\w+)=(.*);` on `a=a=a=...` walks to the end of the line each time,
+# and steps alone allowed it 400 of those walks.
+comptime LF_FAIL_ALLOWANCE = 256
+comptime LF_FAIL_CHARGE = 16
+comptime LF_FAIL_CHARGE_RESCAN = 48
+comptime LF_FAIL_DENSE = 8
+# Largest NFA `_attempts_linear` analyses, and the most alternation or
+# optional SPLITs it lets through (each can double an attempt's work).
+comptime LINEAR_MAX_STATES = 256
+comptime LINEAR_MAX_ARMS = 6
 
 # Capture lane: an input this short skips the pivot prefilter hop when
 # the byte at the candidate position can start a match (see
@@ -1899,6 +2035,18 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     comptime _lf_anchored_sbt = Self._use_dfa_span or (
         Self.nfa.has_lazy and not Self._sbt_general_loop
     )
+    # The run a failed attempt rules out (see `_bt_fail_next`). UTF-8
+    # mode: only for an ASCII class, whose run ends between characters.
+    comptime _lead_class = _lead_loop_class(Self.nfa)
+    comptime _lead_loop = Self._lead_class if (
+        not Self._is_unicode
+        or Self._lead_class[1].slice[16, offset=16]().reduce_or() == 0
+    ) else (False, SIMD[DType.uint8, BITMAP_WIDTH](0), False)
+    comptime _steps_to_split = _steps_to_split(Self.nfa)
+    comptime _attempts_linear = (
+        not Self._sbt_general_loop
+        and _attempts_linear(Self.nfa, Self._lead_loop, Self._first_byte_bitmap)
+    )
     # Backtracker (state, pos) memoization is only sound when a subtree's
     # outcome is a function of (state, pos) — see sbt_memo_ok.
     comptime _sbt_memo_ok = sbt_memo_ok(Self.nfa)
@@ -2527,21 +2675,48 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                             break
                         if s0 >= input_len:
                             return (-1, -1)
-                        s0 = self._lf_candidate(
-                            input,
-                            input_len,
-                            _scan_bump[Self._is_unicode](input, s0),
-                        )
-                        if s0 < 0:
+                        var nxt: Int
+                        comptime if Self._lead_loop[0]:
+                            nxt = self._lf_retry_candidate(input, s0)
+                        else:
+                            nxt = self._lf_candidate(
+                                input,
+                                input_len,
+                                _scan_bump[Self._is_unicode](input, s0),
+                            )
+                        if nxt < 0:
                             return (-1, -1)
                         comptime if Self._use_dfa_span:
-                            spent += LF_SBT_ATTEMPT_BUDGET - budget
-                            if spent < LF_SBT_ATTEMPT_BUDGET:
+                            var steps = LF_SBT_ATTEMPT_BUDGET - budget
+                            spent += steps
+                            if steps > Self._steps_to_split:
+                                spent += LF_FAIL_CHARGE
+                                comptime if not Self._attempts_linear:
+                                    spent += LF_FAIL_CHARGE_RESCAN
+                                    if nxt - s0 < LF_FAIL_DENSE:
+                                        spent += LF_FAIL_CHARGE_RESCAN
+                            s0 = nxt
+                            if spent < LF_FAIL_ALLOWANCE:
                                 continue
+                        else:
+                            s0 = nxt
                         break
             return self._lf_scan_match(
                 input, s0, walk.pike, slots, fill, walk.accel
             )
+
+    @no_inline
+    def _lf_retry_candidate[
+        origin: Origin, //
+    ](self, input: Span[Byte, origin], failed: Int) -> Int:
+        """`_lf_candidate` past the attempt that failed at `failed` and
+        the run it rules out (`_lead_loop` patterns). Out of line: inlined,
+        its scans' constants and bounds are set up on every call of
+        `_lf_next_match`, whose first attempt mostly succeeds (+29
+        instructions per match)."""
+        return self._lf_candidate(
+            input, len(input), self._bt_fail_next(input, failed)
+        )
 
     @no_inline
     def _llf_next_match[
@@ -4458,11 +4633,32 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         when it has one (`_lead_loop_class` — every later start in the run
         fails too; `(?m)\\w+$` tries each word once, not each letter),
         else the next position."""
-        comptime lead = _lead_loop_class(Self.nfa)
-        comptime if lead[0] and not Self._is_unicode:
+        comptime lead = Self._lead_loop
+        comptime if lead[0]:
+            comptime if not lead[2]:
+                # The loop is behind a narrower first byte: the skip needs
+                # an attempt that got past it (`[a-z]\\w*=` on `1a=`).
+                if pos >= len(input) or not self._first_byte_hit(
+                    input.unsafe_get(pos)
+                ):
+                    return _scan_bump[Self._is_unicode](input, pos)
             comptime km = build_class_masks(stops_from_bitmap(~lead[1]))
-            var r = find_in_class[kind=km[0], t0=km[1], t1=km[2]](input, pos)
-            return max(r, pos + 1)
+            # A byte at a time first: the walk of a short run is a chain
+            # of predicted branches, and the next attempt starts on it,
+            # where the vector scan's answer is waited for (finditer of
+            # `(\\w+) (\\w+)` over short words +30 %).
+            var n = len(input)
+            var p = pos
+            var near = min(pos + LEAD_SKIP_SCALAR, n)
+            while p < near and not _class_contains[
+                kind=km[0], t0=km[1], t1=km[2]
+            ](input.unsafe_get(p)):
+                p += 1
+            if p == pos:
+                return _scan_bump[Self._is_unicode](input, pos)
+            if p < near or p >= n:
+                return p
+            return find_in_class[kind=km[0], t0=km[1], t1=km[2]](input, p)
         else:
             return _scan_bump[Self._is_unicode](input, pos)
 

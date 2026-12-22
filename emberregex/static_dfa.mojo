@@ -33,6 +33,7 @@ from .simd_kernels import (
     _sheng_step,
     build_class_masks,
     find_in_class,
+    rfind_in_class,
     nibble_table_from,
 )
 
@@ -3314,6 +3315,11 @@ def edfa_match_at_adaptive[
     ](input, start, accel_ok)
 
 
+# Bytes of the class run before a pivot that are walked back one at a time
+# before `rfind_in_class` takes the rest.
+comptime PIVOT_BACK_SCALAR = 32
+
+
 @always_inline
 def pivot_first_candidate[
     origin: Origin, //, d: EagerDFA
@@ -3338,6 +3344,12 @@ def pivot_first_candidate[
     comptime pt1 = nibble_table_from(d.accel.nib_t1, pv[0])
     comptime pivot_byte = UInt8(pv[1])
     comptime fchain = _pivot_forced_chain(d, pv)
+    # S1 is the only state the pivot leaves. Unless it is a start state
+    # itself (`\\w*=`), a pivot with no class byte before it is in no match.
+    comptime s1 = d.accel.nib_states[pv[0]]
+    comptime needs_run = (
+        d.start_other != s1 and d.start_after_nl != s1 and d.start_at_0 != s1
+    )
     var input_len = len(input)
     var ppos = start
     while True:
@@ -3357,9 +3369,17 @@ def pivot_first_candidate[
                 ppos = p + 1
                 continue
         # The accel tables encode S1's EXIT set; loop set = complement.
+        # A byte at a time over an ordinary word, vectors past that.
         var s = p
-        while s > start and not _class_contains[kind=pk, t0=pt0, t1=pt1](
+        var near = max(start, p - PIVOT_BACK_SCALAR)
+        while s > near and not _class_contains[kind=pk, t0=pt0, t1=pt1](
             input.unsafe_get(s - 1)
         ):
             s -= 1
+        if s == near and s > start:
+            s = rfind_in_class[kind=pk, t0=pt0, t1=pt1](input, s, start)
+        comptime if needs_run:
+            if s == p:
+                ppos = p + 1
+                continue
         return s

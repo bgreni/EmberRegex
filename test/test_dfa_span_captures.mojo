@@ -16,6 +16,14 @@ order (see `Regex._span_fill_slots`).
 """
 
 from emberregex import Regex
+from emberregex.engine import (
+    _attempts_linear,
+    _lead_loop_class,
+    _steps_to_split,
+)
+from emberregex.nfa import NFA, build_nfa
+from emberregex.optimize import extract_first_byte_bitmap
+from emberregex.parser import parse
 from emberregex.result import MatchResult
 from std.testing import assert_true, assert_false, assert_equal, TestSuite
 from std.time import perf_counter_ns
@@ -291,6 +299,73 @@ def test_anchored_first_attempt_paths() raises:
     assert_equal(tail.byte_length(), 16)
     assert_equal(kv.replace(tail, "<\\2>"), "x <cd> <ghijk>")
     assert_equal(len(kv.findall("abcdefghijklmnop")), 0)
+
+
+def _nfa(pattern: String) raises -> NFA:
+    var ast = parse(pattern)
+    var flags = ast.flags
+    return build_nfa(ast^, flags)
+
+
+def _linear(pattern: String) raises -> Bool:
+    var nfa = _nfa(pattern)
+    return _attempts_linear(
+        nfa, _lead_loop_class(nfa), extract_first_byte_bitmap(nfa)
+    )
+
+
+def test_failed_attempts_cost_their_run_once() raises:
+    # `(\\w+)=(\\d+);` on a long word that is no match re-tried the word at
+    # each of its letters. What a failed attempt rules out, by shape:
+    # (has a leading loop, the first byte has the loop's class).
+    def lead(pattern: String) raises -> Tuple[Bool, Bool]:
+        var l = _lead_loop_class(_nfa(pattern))
+        return (l[0], l[2])
+
+    assert_equal(lead("(\\w+)=(\\d+)"), (True, True))
+    assert_equal(lead("(\\w*?)=x"), (True, True))
+    assert_equal(lead("(\\w{3,})=x"), (True, True))
+    assert_equal(lead("([a-z]\\w*)=x"), (True, False))
+    assert_equal(lead("<(.*?)>"), (True, False))
+    # The second byte is narrower than the loop too: a later start can
+    # pass where this one failed (`aa1=`).
+    assert_equal(lead("([a-z][0-9]\\w*)=x"), (False, False))
+    assert_equal(lead("(\\w{1,3})=x"), (False, False))
+    assert_equal(lead("([^a]\\w*)=x"), (False, False))
+    assert_equal(lead("\\b(\\w+)=x"), (False, False))
+    # Whether the attempts of one call add up to linear time.
+    for p in [
+        "(\\w+)=(\\d+);",
+        "(\\w+)\\s+(\\w+)",
+        '"([^"]*)": (\\d+)',
+        "<(.*?)>",
+        "(\\d{4})-(\\d{2})",
+    ]:
+        assert_true(_linear(p), p)
+    for p in [
+        "(\\w+)=(.*);",  # every attempt walks the rest of the line
+        "(\\w*)a(b|c)",  # one attempt gives the run back byte by byte
+        "b-(\\w+)=",  # a candidate can lie inside the run
+        "(\\s*)(\\d+)x",  # ...as any digit can start this one
+    ]:
+        assert_false(_linear(p), p)
+    # Steps that cannot have entered a loop yet.
+    assert_equal(_steps_to_split(_nfa("<(\\w+)[^>]*>")), 3)
+    assert_equal(_steps_to_split(_nfa("<\\w{3,}>")), 2)
+    # The candidate after a failed attempt: past the word, scalar and
+    # vector arm, and one byte on from a byte outside the class.
+    var kv = Regex["(\\w+)=(\\w+)"]()
+    var text = String("k") * 9 + "=; " + "k" * 90 + "=;x=y"
+    assert_equal(kv._lf_retry_candidate(text.as_bytes(), 0), 12)
+    assert_equal(kv._lf_retry_candidate(text.as_bytes(), 12), 104)
+    assert_equal(kv._bt_fail_next(text.as_bytes(), 9), 10)
+    # Past a narrower first byte only when the attempt got by it.
+    comptime Id = Regex["([a-z]\\w*)=(\\d+)"]
+    assert_true(Id._use_dfa_span and Id._lead_loop[0])
+    var id = Id()
+    assert_equal(id._bt_fail_next("1ab=x".as_bytes(), 0), 1)
+    assert_equal(id._bt_fail_next("1ab=x".as_bytes(), 1), 3)
+    _assert_pike_agreement["([a-z]\\w*)=(\\d+)"]("1a=2 9_b1= 77c=;zz=1", "id")
 
 
 def test_lazy_group() raises:
