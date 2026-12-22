@@ -53,6 +53,9 @@ def test_match_prefix_example() raises:
     assert_equal(re.match_prefix("123abc").span(), (0, 3))
     assert_true(not re.match_prefix("x123").matched)
     assert_equal(re.match_prefix("x123", 1).span(), (1, 4))
+    # "Searching": `is_match`, `count`.
+    assert_true(re.is_match("abc 42"))
+    assert_equal(re.count("1 22 333"), 3)
 
 
 def test_limits_and_groups_examples() raises:

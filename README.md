@@ -131,6 +131,16 @@ if result:
     print(result.start, result.end)  # 4 6
 ```
 
+`is_match()` answers whether there is a match, and skips the work that
+only the match's position needs. `count()` is the number of matches
+`finditer()` would return:
+
+```mojo
+var re = Regex["\\d+"]()
+re.is_match("abc 42")     # True
+re.count("1 22 333")      # 3
+```
+
 ### Find All
 
 `findall()` returns all non-overlapping matches as a list of strings. If the pattern has a capture group, it returns group 1's text instead of the full match, and `""` for a match in which group 1 did not participate (as Python does for a one-group pattern):

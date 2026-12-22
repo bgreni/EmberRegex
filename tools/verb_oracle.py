@@ -178,6 +178,8 @@ def expected(rx, data, i, j):
         pos = m.end() if m.end() > m.start() else m.start() + 1
     out["I"] = ro.fold(["[" + grp(m) + "]" for m in its])
     out["N"] = ro.fold(["[%d,%d]" % m.spans[0] for m in its])
+    out["C"] = str(len(its))
+    out["E"] = str(bool(its))
     out["A"] = ro.fold(["[" + ro.fnv(m.text(data, 1 if ng else 0)) + "]" for m in its])
     lo = min(max(i, 0), len(data))
     hi = max(min(j, len(data)), 0)
@@ -264,6 +266,7 @@ def run[p: StaticString](pid: Int, inputs: List[Inp], lo: Int):
             for x in range(len(sp)):
                 items.append("[" + String(sp[x][0]) + "," + String(sp[x][1]) + "]")
             line += " N" + _fold(items)
+            line += " C" + String(re.count(inp, i, j)) + " E" + String(re.is_match(inp, i, j))
             line += " A" + _pieces(re.findall(inp, i, j))
             line += " R" + _ck(re.replace(inp, "<#>", pos=i, endpos=j))
             line += " T" + _ck(re.replace(inp, String("<\\g<0>|\\g<") + String(ng) + ">>", pos=i, endpos=j))

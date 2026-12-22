@@ -3508,7 +3508,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                     return self._pike_match(input, start)
 
     def match_prefix(
-        mut self, input: String, pos: Int = 0, endpos: Int = Int.max
+        mut self, input: String, pos: Int = 0
     ) -> MatchResult[Self._num_slots]:
         """The match that starts exactly at `pos`, wherever it ends:
         Python's `Pattern.match(string, pos, endpos)` (`match` here is
@@ -3517,31 +3517,44 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         Leftmost-first, like the search verbs: `a|ab` on "ab" is (0, 1).
         Nothing past the match is looked at, so a miss costs a few bytes
         where `search` would go on to the end of the input."""
-        return self._match_prefix_in(input.as_bytes(), pos, endpos)
+        return self._match_prefix_in[False](input.as_bytes(), pos, Int.max)
+
+    def match_prefix[
+        origin: Origin, //
+    ](mut self, input: Span[Byte, origin], pos: Int = 0) -> MatchResult[
+        Self._num_slots
+    ]:
+        """`match_prefix` over a byte span."""
+        return self._match_prefix_in[False](input, pos, Int.max)
+
+    def match_prefix(
+        mut self, input: String, pos: Int, endpos: Int
+    ) -> MatchResult[Self._num_slots]:
+        """`match_prefix` in a window of the input (see `search`)."""
+        return self._match_prefix_in[True](input.as_bytes(), pos, endpos)
 
     def match_prefix[
         origin: Origin, //
     ](
-        mut self,
-        input: Span[Byte, origin],
-        pos: Int = 0,
-        endpos: Int = Int.max,
+        mut self, input: Span[Byte, origin], pos: Int, endpos: Int
     ) -> MatchResult[Self._num_slots]:
-        """`match_prefix` over a byte span."""
-        return self._match_prefix_in(input, pos, endpos)
+        """`match_prefix` in a window of a byte span."""
+        return self._match_prefix_in[True](input, pos, endpos)
 
     @always_inline
     def _match_prefix_in[
-        origin: Origin, //
+        origin: Origin, //, windowed: Bool
     ](
         mut self, whole: Span[Byte, origin], pos: Int, endpos: Int
     ) -> MatchResult[Self._num_slots]:
         # No required-byte scan, for match()'s reason.
-        var w = _window(len(whole), pos, endpos)
-        var start = w[0]
-        if start > w[1]:
-            return MatchResult[Self._num_slots].no_match()
-        var input = whole[: w[1]]
+        var input = whole
+        var start = min(max(pos, 0), len(whole))
+        comptime if windowed:
+            var w = _window(len(whole), pos, endpos)
+            if start > w[1]:
+                return MatchResult[Self._num_slots].no_match()
+            input = whole[: w[1]]
         comptime if Self._strategy.use_simd_literal:
             var lit = self._simd_lit
             var end = start + Self._strategy.prefix_len
@@ -3888,12 +3901,14 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
 
     @always_inline
     def _dfa_next[
-        origin: Origin, //
+        origin: Origin, //, want_end: Bool = True
     ](
         mut self, input: Span[Byte, origin], start_pos: Int
     ) raises EngineGaveUp -> Tuple[Int, Int]:
         """The leftmost-first match starting at or after `start_pos` on the
-        Teddy / LazyDFA lane, as (start, end), or (-1, -1)."""
+        Teddy / LazyDFA lane, as (start, end), or (-1, -1). Without
+        `want_end` the LazyDFA's longest end stands in for Python's,
+        which it takes a backtracker run to find."""
         var input_len = len(input)
         # BOL anchor: matches can only start at position 0, so one
         # anchored attempt replaces the whole scan.
@@ -3902,7 +3917,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 return (-1, -1)
             var match_end = self._dfa_match_at(input, 0)
             if match_end >= 0:
-                return (0, self._lf_end_at(input, 0, match_end))
+                return (0, self._lf_end_at[want_end](input, 0, match_end))
             return (-1, -1)
 
         # BOL_MULTILINE: matches start only at position 0 or right after a
@@ -3912,7 +3927,10 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             while pos <= input_len:
                 var match_end = self._dfa_match_at(input, pos)
                 if match_end >= 0:
-                    return (pos, self._lf_end_at(input, pos, match_end))
+                    return (
+                        pos,
+                        self._lf_end_at[want_end](input, pos, match_end),
+                    )
                 var nl = simd_find_byte(input, CHAR_NEWLINE, pos)
                 if nl < 0:
                     break
@@ -3931,14 +3949,20 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                         break
                     var match_end = self._dfa_match_at(input, pos)
                     if match_end >= 0:
-                        return (pos, self._lf_end_at(input, pos, match_end))
+                        return (
+                            pos,
+                            self._lf_end_at[want_end](input, pos, match_end),
+                        )
                     pos = _scan_bump[Self._is_unicode](input, pos)
                 return (-1, -1)
             else:
                 var rng = self._dfa_search_forward(input, start_pos)
                 if rng[0] < 0:
                     return (-1, -1)
-                return (rng[0], self._lf_end_at(input, rng[0], rng[1]))
+                return (
+                    rng[0],
+                    self._lf_end_at[want_end](input, rng[0], rng[1]),
+                )
 
     @always_inline
     def _each_match[
@@ -4055,6 +4079,178 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                     assert False, "backref lane raised"
                 else:
                     self._pike_each(input, pos, f)
+
+    def is_match(mut self, input: String, pos: Int = 0) -> Bool:
+        """Is there a match anywhere in the window? `search(...).matched`,
+        without the work that only the match's position needs: no reverse
+        walk for the start and no capture slots on the DFA lanes, no
+        verified end on the lazy DFA.
+
+        The literal, Teddy and backtracker lanes stop at the first match.
+        The DFA lanes still walk to that match's END, which for a pattern
+        that ends in a greedy loop (`ERROR.*`) is further than the verdict
+        needs."""
+        return self._is_match_in[False](input.as_bytes(), pos, Int.max)
+
+    def is_match[
+        origin: Origin, //
+    ](mut self, input: Span[Byte, origin], pos: Int = 0) -> Bool:
+        """`is_match` over a byte span."""
+        return self._is_match_in[False](input, pos, Int.max)
+
+    def is_match(mut self, input: String, pos: Int, endpos: Int) -> Bool:
+        """`is_match` in a window of the input (see `search`)."""
+        return self._is_match_in[True](input.as_bytes(), pos, endpos)
+
+    def is_match[
+        origin: Origin, //
+    ](mut self, input: Span[Byte, origin], pos: Int, endpos: Int) -> Bool:
+        """`is_match` in a window of a byte span."""
+        return self._is_match_in[True](input, pos, endpos)
+
+    @always_inline
+    def _is_match_in[
+        origin: Origin, //, windowed: Bool
+    ](mut self, whole: Span[Byte, origin], pos: Int, endpos: Int) -> Bool:
+        var input = whole
+        var start = min(max(pos, 0), len(whole))
+        comptime if windowed:
+            var w = _window(len(whole), pos, endpos)
+            if start > w[1]:
+                return False
+            input = whole[: w[1]]
+        comptime if Self._strategy.use_simd_literal:
+            return self._lit_find(input, self._simd_lit, start) >= 0
+        elif Self._use_lf_lane:
+            if self._required_byte_absent(input, start):
+                return False
+            return self._lf_is_match(input, start)
+        elif Self._strategy.use_teddy or Self._use_lazy_dfa:
+            comptime if Self._strategy.use_teddy:
+                return (
+                    teddy_search_forward[alt=Self._lit_alt_rt, want_end=False](
+                        input, start
+                    )[0]
+                    >= 0
+                )
+            else:
+                if self._required_byte_absent(input, start):
+                    return False
+                try:
+                    return self._dfa_next[want_end=False](input, start)[0] >= 0
+                except EngineGaveUp:
+                    return self._pike_search(input, start).matched
+        else:
+            return self._search_in[False](input, start, Int.max).matched
+
+    @always_inline
+    def _lf_is_match[
+        origin: Origin, //
+    ](mut self, input: Span[Byte, origin], start: Int) -> Bool:
+        """The leftmost-first lane's verdict: its forward walk finds an end
+        exactly when there is a match, so the walk from the first
+        candidate is the whole answer.
+
+        Where `_lf_next_match` does better than that walk, or must do
+        something else, it is asked instead (with `fill`, see `_count_in`):
+        a reverse-inner pattern scans from the word before its literal, and
+        a UTF-8 pattern with `\\B` has to refuse empty matches inside a
+        character (see `_lf_scan_match`)."""
+        var lit_pos = -1
+        comptime if (
+            Self._use_rev_literal
+            and not Self._use_lazy_lf
+            and Self._strategy.start_anchor != AnchorKind.bol
+        ):
+            # Every match holds the literal, at least `min_offset` bytes
+            # in; asked first, as in search().
+            lit_pos = simd_find_literal_rare[
+                lit=Self._IL_LIT,
+                cl=Self._IL_CL,
+                off_a=Self._IL_PROBES[0],
+                off_b=Self._IL_PROBES[1],
+                alt=Self._IL_PROBES[2],
+            ](input, start + Self._inner_lit.min_offset)
+            if lit_pos < 0:
+                return False
+        comptime if Self._use_rev_inner or (
+            Self._is_unicode and Self.nfa.has_word_boundary
+        ):
+            var pike = _SpanPike[Self._num_slots, Self._span_lane]()
+            var walk = _LFWalk(Pointer(to=pike))
+            var slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
+            return (
+                self._lf_next_match(
+                    input, start, walk, slots, fill=True, lit_hint=lit_pos
+                )[0]
+                >= 0
+            )
+        elif Self._use_lazy_lf:
+            var p = self._llf_candidate(input, len(input), start)
+            if p < 0:
+                return False
+            try:
+                return self._llf_find_end(input, p)[0] >= 0
+            except EngineGaveUp:
+                return self._pike_search(input, start).matched
+        else:
+            var p = start
+            comptime if Self._strategy.start_anchor == AnchorKind.bol:
+                if start > 0:
+                    return False
+            else:
+                comptime if Self._use_rev_literal and (
+                    Self._inner_lit.max_offset >= 0
+                ):
+                    p = max(p, lit_pos - Self._inner_lit.max_offset)
+                p = self._lf_candidate(input, len(input), p)
+                if p < 0:
+                    return False
+                comptime if Self._use_dfa_span:
+                    # As in `_lf_next_match`: on short dense matches one
+                    # anchored attempt is half the price of the scan, and
+                    # a failed one is bounded.
+                    if self._sbt_match_at(input, p) >= 0:
+                        return True
+            var accel = True
+            return self._lf_find_end(input, p, accel) >= 0
+
+    def count(
+        mut self, input: String, pos: Int = 0, endpos: Int = Int.max
+    ) -> Int:
+        """How many matches `finditer` would return, without building
+        them."""
+        return self._count_in(input.as_bytes(), pos, endpos)
+
+    def count[
+        origin: Origin, //
+    ](
+        mut self,
+        input: Span[Byte, origin],
+        pos: Int = 0,
+        endpos: Int = Int.max,
+    ) -> Int:
+        """`count` over a byte span."""
+        return self._count_in(input, pos, endpos)
+
+    @always_inline
+    def _count_in[
+        origin: Origin, //
+    ](mut self, input: Span[Byte, origin], pos: Int, endpos: Int) -> Int:
+        var n = 0
+
+        @always_inline
+        def add(
+            start: Int, end: Int, var slots: Array[Int, Self._num_slots]
+        ) {mut n} -> Bool:
+            n += 1
+            return True
+
+        # The slots are asked for although nobody reads them: they are
+        # what lets the capture lane try its anchored attempt, without
+        # which short dense matches take twice the time of finditer().
+        self._each_in[True](input, pos, endpos, True, add)
+        return n
 
     @always_inline
     def _each_in[
@@ -5462,7 +5658,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         return output^
 
     def _lf_end_at[
-        origin: Origin, //
+        origin: Origin, //, wanted: Bool = True
     ](self, input: Span[Byte, origin], start: Int, dfa_end: Int) -> Int:
         """Resolve the leftmost-first (Python re) end of the match at `start`.
 
@@ -5483,9 +5679,12 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         When the pattern's shape guarantees leftmost-longest ==
         leftmost-first (single greedy loop, branch-free suffix — see
         _dfa_end_is_leftmost_first), the re-run is skipped at compile time
-        and the DFA's end is returned directly.
+        and the DFA's end is returned directly; so it is when the caller
+        has no use for the end (`wanted` False, is_match()).
         """
-        comptime if Self._lf_end_is_dfa_end or Self._strategy.use_teddy:
+        comptime if (
+            not wanted or Self._lf_end_is_dfa_end or Self._strategy.use_teddy
+        ):
             # Teddy's end is the first literal in pattern order that
             # matches: leftmost-first already (teddy_match_at).
             return dfa_end

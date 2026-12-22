@@ -66,6 +66,8 @@ def _check_span[p: String](text: String, matches: Int) raises:
         for g in range(1, a[i].group_count + 1):
             assert_equal(a[i].group_span(g), b[i].group_span(g), p)
     assert_equal(re.findall(sp), re.findall(text), p)
+    assert_equal(re.is_match(sp), matches > 0, p)
+    assert_equal(re.count(sp), matches, p)
     assert_equal(re.replace(sp, "<\\0>"), re.replace(text, "<\\0>"), p)
     assert_equal(re.split(sp), re.split(text), p)
 
@@ -110,6 +112,8 @@ def _window[p: String](text: String, i: Int, j: Int, want: String) raises:
     assert_equal(got, want, String(p, " ", i, " ", j))
     var first = re.search(text, i, j)
     assert_equal(first.span(), spans[0] if len(spans) > 0 else (-1, -1))
+    assert_equal(re.is_match(text, i, j), len(spans) > 0)
+    assert_equal(re.count(text, i, j), len(spans))
     var all = re.finditer(text, i, j)
     var texts = re.findall(text, i, j)
     assert_equal(len(all), len(spans))

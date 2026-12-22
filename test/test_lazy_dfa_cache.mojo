@@ -185,6 +185,10 @@ def test_hostile_search_still_matches_pike() raises:
     assert_equal(got.start, want.start)
     assert_equal(got.end, want.end)
     assert_equal(rebind[LazyLF](re._llf).fwd.clears, LLF_MIN_CLEARS)
+    # The verbs with a walk of their own hand over the same way.
+    assert_true(re.is_match(input))
+    var prefix = re.match_prefix(input, want.start)
+    assert_equal(prefix.span(), want.span())
 
 
 def test_lazy_lf_search_across_a_clear_matches_pike() raises:

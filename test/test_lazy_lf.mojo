@@ -105,6 +105,15 @@ def test_single_class_repeat_takes_its_start_from_the_walk() raises:
     assert_equal(sp[3][1], 171)
     assert_equal(sp[4][0], 172)
     assert_equal(sp[4][1], 175)
+    # The window, the anchored verbs and the verdicts on this lane.
+    assert_equal(re.match(s, 5, 155).span(), (5, 155))
+    assert_false(re.match(s, 5, 156).matched)
+    assert_equal(re.match_prefix(s, 6, 9).span(), (6, 9))
+    assert_false(re.match_prefix(s, 4).matched)
+    assert_equal(re.spans(s, 156, 170), [(156, 165), (168, 170)])
+    assert_equal(re.count(s, 156, 170), 2)
+    assert_true(re.is_match(s, 164, 170))
+    assert_false(re.is_match(s, 164, 168))
 
 
 def test_start_from_the_walk_skips_a_truncated_sequence() raises:
