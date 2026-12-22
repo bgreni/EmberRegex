@@ -124,6 +124,12 @@ def test_min_length_uses_som() raises:
         [SetMatch(0, 2), SetMatch(1, 3), SetMatch(1, 5), SetMatch(0, 8)],
         "min_length 2 on id 0",
     )
+    # From an offset the width counts from there: "a" at 1, not "aa" at 0.
+    assert_reports(
+        db.scan(INPUT, 1),
+        [SetMatch(1, 3), SetMatch(1, 5), SetMatch(0, 8)],
+        "min_length 2 from 1",
+    )
 
 
 def test_flags_compose() raises:
@@ -340,6 +346,8 @@ def test_lookbehind() raises:
         [SetMatch(0, 2), SetMatch(0, 5), SetMatch(0, 6)],
         "(?<=a)b+",
     )
+    # The byte before the window is still there to look at.
+    assert_reports(db.scan("ab xb", 1), [SetMatch(0, 2)], "(?<=a)b+ from 1")
 
 
 def test_confirm_mixes_with_plain_patterns() raises:
@@ -377,6 +385,14 @@ def test_confirm_carries_start_of_match() raises:
     assert_equal(len(doubled), 2)
     assert_true(doubled[0] == SetSpan(0, 0, 2), "aa at 0")
     assert_true(doubled[1] == SetSpan(0, 1, 3), "aa at 1, not aaa at 0")
+    # From an offset the confirm never looks left of it: "aaaa" doubles
+    # from 0, and from 1 on only "aa" does.
+    var from1 = db2.scan_som("aaaa", 1)
+    assert_equal(len(from1), 2)
+    assert_true(from1[0] == SetSpan(0, 1, 3), "aa at 1")
+    assert_true(from1[1] == SetSpan(0, 2, 4), "aa at 2, not aaaa at 0")
+    assert_equal(len(db2.scan("aaaa", 3)), 0)
+    assert_equal(len(db2.scan("aaaa", 0, 1)), 0)
 
 
 def test_no_confirm_costs_nothing() raises:
@@ -415,6 +431,10 @@ def test_combination_not_latches_at_zero() raises:
     comptime C: List[String] = ["!2"]
     var db = RegexSet[CP, False, List[Int](), List[Int](), C]()
     assert_reports(db.scan_combined("all healthy"), [SetMatch(0, 0)], "!2")
+    # From an offset it holds where the scan starts.
+    assert_reports(
+        db.scan_combined("all healthy", 2), [SetMatch(0, 2)], "!2 from 2"
+    )
 
 
 def test_combination_precedence() raises:

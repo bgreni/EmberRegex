@@ -199,9 +199,9 @@ def _eval[
 
 def evaluate_combinations[
     n: Int, //, rpn: Array[Int32, n], num_combos: Int, num_patterns: Int
-](reports: List[SetMatch]) -> List[SetMatch]:
+](reports: List[SetMatch], start: Int = 0) -> List[SetMatch]:
     """Emit `(combo_index, end)` where each combination first becomes
-    true.
+    true, for a scan from offset `start`.
 
     Reports arrive in nondecreasing end order, so the stream is walked
     once: absorb every report at a position, then re-evaluate. The
@@ -213,8 +213,8 @@ def evaluate_combinations[
     var fired = List[Bool](fill=False, length=num_combos)
     var i = 0
     # An expression over only negated terms (`!2`) can be true before any
-    # report exists, so evaluate once at offset 0 first.
-    var pos = 0
+    # report exists, so evaluate once where the scan starts.
+    var pos = start
     while True:
         while i < len(reports) and reports[i].end == pos:
             if reports[i].id < num_patterns:

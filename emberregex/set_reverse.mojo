@@ -1060,16 +1060,22 @@ def reverse_som[
     table: StringLiteral,
     pool: Array[Int32, pn],
     slices: Array[Int32, sn],
+    bounded: Bool = False,
 ](
     input: Span[Byte, origin],
     end: Int,
     num_patterns: Int,
     mut starts: List[Int],
+    floor: Int = 0,
 ):
     """Fill `starts[id]` with the leftmost start of a match of `id` ending
     at `end`, or leave it -1 when no match of `id` ends there.
 
     `starts` must be `num_patterns` long; the caller resets it per end.
+
+    `bounded` (comptime) stops at `floor`, for a scan from an offset: the
+    leftmost start is then the leftmost one that is `>= floor`. The byte
+    before `floor` is still read, as the context of a match starting there.
     """
     # Comptime arrays bound to the binary's constant data (no copy).
     var tbl = table.ptr().unsafe_bitcast[Int32]()
@@ -1107,6 +1113,9 @@ def reverse_som[
                 pos,
                 starts,
             )
+        comptime if bounded:
+            if pos <= floor:
+                return
         var nxt = Int(
             tbl[unsafe_offset=cur * 256 + Int(input.unsafe_get(pos - 1))]
         )

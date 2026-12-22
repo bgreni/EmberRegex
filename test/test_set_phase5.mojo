@@ -268,6 +268,76 @@ def test_starts_from_every_floor() raises:
     )
 
 
+# --- Scanning a window -------------------------------------------------------
+
+
+def _assert_windows_agree[
+    patterns: List[String], allow_empty: Bool = False
+](inputs: List[String], label: String) raises:
+    """`scan` / `scan_som` over every `[pos, endpos)`, out-of-range ones
+    included, against the SOM-carrying Pike started at `pos` on the input
+    cut at `endpos`."""
+    var db = RegexSet[patterns, allow_empty]()
+    for inp in inputs:
+        var data = inp.as_bytes()
+        var n = len(data)
+        for pos in range(-1, n + 2):
+            for endpos in range(-1, n + 2):
+                var lo = min(max(pos, 0), n)
+                var hi = min(max(endpos, 0), n)
+                var want = List[SetSpan]()
+                if lo <= hi:
+                    want = set_pike_som_scan(db._nfa, data[:hi], lo)
+                var tag = String(label, " ", repr(inp), " ", pos, " ", endpos)
+                assert_spans(db.scan_som(inp, pos, endpos), want, tag)
+                var ends = db.scan(inp, pos, endpos)
+                assert_equal(len(ends), len(want), tag)
+                for i in range(len(want)):
+                    assert_equal(ends[i].id, want[i].id, tag)
+                    assert_equal(ends[i].end, want[i].end, tag)
+
+
+def test_window_sees_what_is_before_it() raises:
+    # Four ways a scan starts in the middle: `input[pos:]` as it is (no
+    # anchor looks left, or only `(?m)^` and a newline is there), with one
+    # byte of context and the reverse DFA to drop what starts on it, and
+    # the Pike VM.
+    comptime F: List[String] = ["ERROR", "\\d+ms", "GET /[a-z]+"]
+    comptime A: List[String] = ["^ab+", "(?m)^cd"]
+    comptime L: List[String] = ["a\\n+(?m:^)b"]
+    comptime W: List[String] = ["\\bab|b+"]
+    comptime ctx = [
+        RegexSet[F]._left_ctx,
+        RegexSet[L]._left_ctx,
+        RegexSet[A]._left_ctx,
+        RegexSet[W]._left_ctx,
+    ]
+    assert_equal(materialize[ctx](), [0, 1, 2, 2])
+    comptime a_rdfa = RegexSet[A]._use_rdfa
+    comptime w_rdfa = RegexSet[W]._use_rdfa
+    assert_true(a_rdfa)
+    assert_false(w_rdfa)
+    _assert_windows_agree[F](["17ms ERROR GET /ab"], "free")
+    _assert_windows_agree[L](["a\n\nb\na\nb"], "(?m)^ only")
+    _assert_windows_agree[A](["abb\ncd\nabcd", "cdab"], "^ and (?m)^")
+    _assert_windows_agree[W](["abb b ab"], "word boundary")
+    # The byte of context has a place for an empty match in front of it.
+    comptime E: List[String] = ["^a|b*"]
+    comptime e_rdfa = RegexSet[E, True]._use_rdfa
+    assert_true(e_rdfa)
+    _assert_windows_agree[E, True](["abba"], "empty before the window")
+    # The spans resume from the first one in the window.
+    var db = RegexSet[["ab|b[^z]*z"]]()
+    assert_spans(
+        db.scan_spans("ab ab bz", 1),
+        [SetSpan(0, 1, 8)],
+        "the long match from its first b",
+    )
+    assert_spans(
+        db.scan_spans("ab ab bz", 2, 7), [SetSpan(0, 3, 5)], "cut before z"
+    )
+
+
 # --- Fallback lane ----------------------------------------------------------
 
 

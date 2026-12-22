@@ -262,6 +262,21 @@ def _keep_id_at(nfa: NFA, id: Int) -> Bool:
     return id >= len(nfa.pattern_unicode) or not nfa.pattern_unicode[id]
 
 
+def _drop_unicode_ids(nfa: NFA, mut ids: List[Int], mut id_som: List[Int]):
+    """Drop the UTF-8-mode ids from one position's reports (and their
+    starts, on the SOM lane)."""
+    var w = 0
+    for i in range(len(ids)):
+        if _keep_id_at(nfa, ids[i]):
+            ids[w] = ids[i]
+            if len(id_som) > 0:
+                id_som[w] = id_som[i]
+            w += 1
+    ids.shrink(w)
+    if len(id_som) > w:
+        id_som.shrink(w)
+
+
 comptime _PikeOut[som: Bool] = SetSpan if som else SetMatch
 
 
@@ -418,6 +433,8 @@ def _pike_scan[
         id_som,
         work,
     )
+    if _mid_codepoint(nfa, input, lo):
+        _drop_unicode_ids(nfa, ids, id_som)
     _flush[som](ids, id_som, lo, out)
 
     var pos = lo
@@ -493,16 +510,7 @@ def _pike_scan[
             next_som = tmp2^
         pos += 1
         if _mid_codepoint(nfa, input, pos):
-            var kept = List[Int]()
-            var kept_som = List[Int]()
-            for i in range(len(ids)):
-                if _keep_id_at(nfa, ids[i]):
-                    kept.append(ids[i])
-                    comptime if som:
-                        kept_som.append(id_som[i])
-            ids = kept^
-            comptime if som:
-                id_som = kept_som^
+            _drop_unicode_ids(nfa, ids, id_som)
         _flush[som](ids, id_som, pos, out)
 
     return out^
@@ -511,9 +519,10 @@ def _pike_scan[
 @always_inline
 def set_pike_scan[
     origin: Origin, //
-](nfa: NFA, input: Span[Byte, origin]) -> List[SetMatch]:
-    """Scan the whole input, reporting every (id, end) per the contract."""
-    return _pike_scan[som=False](nfa, input)
+](nfa: NFA, input: Span[Byte, origin], lo: Int = 0) -> List[SetMatch]:
+    """Scan the whole input, reporting every (id, end) per the contract —
+    of the matches that start at or after `lo` (see `_pike_scan`)."""
+    return _pike_scan[som=False](nfa, input, lo)
 
 
 @always_inline

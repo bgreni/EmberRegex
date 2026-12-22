@@ -47,10 +47,11 @@ Engine ladder (MULTIPATTERN_PLAN.md), fastest first:
 
 from std.bit import count_trailing_zeros
 from std.builtin.globals import global_constant
-from std.math import max
+from std.math import max, min
 from std.os import abort
 
-from .nfa import NFA
+from .constants import CHAR_NEWLINE
+from .nfa import NFA, NFAStateKind
 from .static_bytes import int_arr, list_arr, static_bytes, table_bytes
 from .set_ac import (
     ac_rep_arr,
@@ -437,6 +438,40 @@ def _merge_span_runs(
     return out^
 
 
+def _ends_of(spans: List[SetSpan]) -> List[SetMatch]:
+    """The spans without their starts: `scan`'s form of a SOM stream."""
+    var out = List[SetMatch](capacity=len(spans))
+    for s in spans:
+        out.append(SetMatch(s.id, s.end))
+    return out^
+
+
+def _left_context(nfa: NFA) -> Int:
+    """Comptime: what the matches of a union can depend on to the left of
+    where they start: 0 nothing, 1 only whether the byte before is a
+    newline (`(?m)^`), 2 anything else (`^`, `\\b`, `\\B`). A lookbehind is
+    not in the union (set_prefilter.mojo); the exact confirm resolves it."""
+    var context = 0
+    for i in range(len(nfa.states)):
+        if nfa.states[i].kind != NFAStateKind.anchor:
+            continue
+        match nfa.states[i].anchor_type:
+            case .bol_multiline:
+                context = max(context, 1)
+            case .bol | .word_boundary | .not_word_boundary:
+                return 2
+            case _:
+                pass
+    return context
+
+
+@always_inline
+def _window(length: Int, pos: Int, endpos: Int) -> Tuple[Int, Int]:
+    """Python's `pos` / `endpos`: each clamped to `[0, length]`. A `pos`
+    past `endpos` is kept as it is, and leaves no match at all."""
+    return (min(max(pos, 0), length), min(max(endpos, 0), length))
+
+
 struct RegexSet[
     patterns: List[String],
     allow_empty: Bool = False,
@@ -670,6 +705,9 @@ struct RegexSet[
     )
     comptime _RD_SLICES = rdfa_slices_arr[6 * Self._rdfa.num_states](Self._rdfa)
 
+    # What a scan from an offset may slice away (`_scan_raw_from`).
+    comptime _left_ctx = _left_context(Self.nfa)
+
     # --- Exact backrefs / lookaround (phase 7) -----------------------------
     # These are widened into a superset at build time (set_prefilter.mojo);
     # their reports are candidates until the exact backtracker agrees.
@@ -757,16 +795,43 @@ struct RegexSet[
         leftward reverse-automaton walk per distinct end on top of the
         scan, so it is a separate entry point rather than the default.
         """
+        return self._scan_som_from[ranged=False](input, 0)
+
+    def scan_som(
+        self, input: String, pos: Int, endpos: Int = Int.max
+    ) -> List[SetSpan]:
+        """`scan_som` over the window `[pos, endpos)` (see the Span
+        overload)."""
+        return self.scan_som(input.as_bytes(), pos, endpos)
+
+    def scan_som[
+        origin: Origin, //
+    ](self, input: Span[Byte, origin], pos: Int, endpos: Int = Int.max) -> List[
+        SetSpan
+    ]:
+        """`scan_som` over the window `[pos, endpos)`, as `scan` defines
+        it: each start is the leftmost one that is `>= pos`."""
+        var w = _window(len(input), pos, endpos)
+        if w[0] > w[1]:
+            return List[SetSpan]()
+        return self._scan_som_from[ranged=True](input[: w[1]], w[0])
+
+    def _scan_som_from[
+        origin: Origin, //, ranged: Bool
+    ](self, input: Span[Byte, origin], lo: Int) -> List[SetSpan]:
+        """`scan_som` of the matches that start at or after `lo`. `ranged`
+        (comptime) is False where `lo` is always 0, which keeps what only
+        an offset needs out of those binaries."""
         comptime if Self._has_sem:
             return apply_semantics_spans[
                 tbl=Self._SEM, num_patterns=Self.num_patterns
-            ](self._scan_som_confirmed(input))
+            ](self._scan_som_confirmed[ranged=ranged](input, lo))
         else:
-            return self._scan_som_confirmed(input)
+            return self._scan_som_confirmed[ranged=ranged](input, lo)
 
     def _scan_som_confirmed[
-        origin: Origin, //
-    ](self, input: Span[Byte, origin]) -> List[SetSpan]:
+        origin: Origin, //, ranged: Bool = False
+    ](self, input: Span[Byte, origin], lo: Int = 0) -> List[SetSpan]:
         """Spans after start-of-match recovery and exact confirmation,
         but BEFORE the semantic post-filter.
 
@@ -776,28 +841,48 @@ struct RegexSet[
         before QUIET is applied.
         """
         comptime if Self._use_rdfa:
-            var reports = self._scan_raw(input)
-            var out = List[SetSpan](capacity=len(reports))
-            var starts = List[Int](fill=-1, length=Self.num_patterns)
-            var i = 0
-            while i < len(reports):
-                var end = reports[i].end
-                # One walk serves every id reporting at this end.
-                for k in range(Self.num_patterns):
-                    starts[k] = -1
-                reverse_som[
-                    d=Self._rdfa_v,
-                    table=Self._RD_TABLE,
-                    pool=Self._RD_POOL,
-                    slices=Self._RD_SLICES,
-                ](input, end, Self.num_patterns, starts)
-                while i < len(reports) and reports[i].end == end:
-                    var id = reports[i].id
-                    out.append(SetSpan(id, starts[id], end))
-                    i += 1
-            return self._confirm(input, out^)
+            return self._confirm(
+                input,
+                self._with_starts[ranged=ranged](
+                    input, lo, self._scan_raw_from[ranged=ranged](input, lo)
+                ),
+            )
         else:
-            return self._confirm(input, set_pike_som_scan(self._nfa, input))
+            return self._confirm(input, set_pike_som_scan(self._nfa, input, lo))
+
+    def _with_starts[
+        origin: Origin, //, ranged: Bool
+    ](
+        self, input: Span[Byte, origin], lo: Int, reports: List[SetMatch]
+    ) -> List[SetSpan]:
+        """The reports with their leftmost start `>= lo`, from the reverse
+        DFA (sets with `_use_rdfa`). From an offset, a report no match that
+        starts there or later has is dropped (`_scan_raw_from`)."""
+        var out = List[SetSpan](capacity=len(reports))
+        var starts = List[Int](fill=-1, length=Self.num_patterns)
+        var i = 0
+        while i < len(reports):
+            var end = reports[i].end
+            # One walk serves every id reporting at this end.
+            for k in range(Self.num_patterns):
+                starts[k] = -1
+            reverse_som[
+                d=Self._rdfa_v,
+                table=Self._RD_TABLE,
+                pool=Self._RD_POOL,
+                slices=Self._RD_SLICES,
+                bounded=ranged,
+            ](input, end, Self.num_patterns, starts, lo)
+            while i < len(reports) and reports[i].end == end:
+                var id = reports[i].id
+                i += 1
+                comptime if ranged:
+                    # None (-1), or an empty match before the window: the
+                    # walk looks at `end` itself even when it is `lo - 1`.
+                    if starts[id] < lo:
+                        continue
+                out.append(SetSpan(id, starts[id], end))
+        return out^
 
     def _scan_residual[
         origin: Origin, //
@@ -841,11 +926,34 @@ struct RegexSet[
             rpn=Self._COMBO_RPN,
             num_combos=Self._num_combos,
             num_patterns=Self.num_patterns,
-        ](self._scan_for_combos(input))
+        ](self._scan_for_combos[ranged=False](input, 0))
+
+    def scan_combined(
+        self, input: String, pos: Int, endpos: Int = Int.max
+    ) -> List[SetMatch]:
+        """`scan_combined` over the window `[pos, endpos)` (see `scan`)."""
+        return self.scan_combined(input.as_bytes(), pos, endpos)
+
+    def scan_combined[
+        origin: Origin, //
+    ](self, input: Span[Byte, origin], pos: Int, endpos: Int = Int.max) -> List[
+        SetMatch
+    ]:
+        """`scan_combined` over the window `[pos, endpos)` (see `scan`). A
+        combination that holds before any match reports at `pos`."""
+        comptime assert Self._combos_ok, "validated at construction"
+        var w = _window(len(input), pos, endpos)
+        if w[0] > w[1]:
+            return List[SetMatch]()
+        return evaluate_combinations[
+            rpn=Self._COMBO_RPN,
+            num_combos=Self._num_combos,
+            num_patterns=Self.num_patterns,
+        ](self._scan_for_combos[ranged=True](input[: w[1]], w[0]), w[0])
 
     def _scan_for_combos[
-        origin: Origin, //
-    ](self, input: Span[Byte, origin]) -> List[SetMatch]:
+        origin: Origin, //, ranged: Bool
+    ](self, input: Span[Byte, origin], lo: Int) -> List[SetMatch]:
         """The reports a combination's operands are read from: confirmed,
         and through each pattern's own offset and length constraints, but
         NOT through QUIET or SINGLEMATCH (see `_scan_som_confirmed`).
@@ -858,19 +966,16 @@ struct RegexSet[
             comptime if Self._has_constraints:
                 return apply_semantics[
                     tbl=Self._SEM, num_patterns=Self.num_patterns, operands=True
-                ](self._scan_raw(input))
+                ](self._scan_ends_from[ranged=ranged](input, lo))
             else:
-                return self._scan_raw(input)
+                return self._scan_ends_from[ranged=ranged](input, lo)
         else:
-            var spans = self._scan_som_confirmed(input)
+            var spans = self._scan_som_confirmed[ranged=ranged](input, lo)
             comptime if Self._has_constraints:
                 spans = apply_semantics_spans[
                     tbl=Self._SEM, num_patterns=Self.num_patterns, operands=True
                 ](spans^)
-            var out = List[SetMatch](capacity=len(spans))
-            for sp in spans:
-                out.append(SetMatch(sp.id, sp.end))
-            return out^
+            return _ends_of(spans)
 
     def scan_spans(self, input: String) -> List[SetSpan]:
         """Per-id leftmost non-overlapping spans."""
@@ -919,7 +1024,34 @@ struct RegexSet[
         one exact confirm each. There the bitmap stays with the end, and
         the end goes back into the queue at its first start that confirms.
         """
-        var spans = self.scan_som(input)
+        return self._spans_of(input, self.scan_som(input))
+
+    def scan_spans(
+        self, input: String, pos: Int, endpos: Int = Int.max
+    ) -> List[SetSpan]:
+        """`scan_spans` over the window `[pos, endpos)` (see `scan`)."""
+        return self.scan_spans(input.as_bytes(), pos, endpos)
+
+    def scan_spans[
+        origin: Origin, //
+    ](self, input: Span[Byte, origin], pos: Int, endpos: Int = Int.max) -> List[
+        SetSpan
+    ]:
+        """`scan_spans` over the window `[pos, endpos)` (see `scan`)."""
+        var w = _window(len(input), pos, endpos)
+        if w[0] > w[1]:
+            return List[SetSpan]()
+        var cut = input[: w[1]]
+        return self._spans_of(cut, self._scan_som_from[ranged=True](cut, w[0]))
+
+    def _spans_of[
+        origin: Origin, //
+    ](self, input: Span[Byte, origin], var spans: List[SetSpan]) -> List[
+        SetSpan
+    ]:
+        """`scan_spans` given its candidates, `scan_som` of the same input.
+        It never asks for a start left of the first one: every walk stops
+        at the end of a span already taken."""
         var out = List[SetSpan]()
         if len(spans) == 0:
             return out^
@@ -1175,20 +1307,52 @@ struct RegexSet[
         origin: Origin, //
     ](self, input: Span[Byte, origin]) -> List[SetMatch]:
         """Span overload of scan()."""
+        return self._scan_from[ranged=False](input, 0)
+
+    def scan(
+        self, input: String, pos: Int, endpos: Int = Int.max
+    ) -> List[SetMatch]:
+        """`scan` over the window `[pos, endpos)` (see the Span
+        overload)."""
+        return self.scan(input.as_bytes(), pos, endpos)
+
+    def scan[
+        origin: Origin, //
+    ](self, input: Span[Byte, origin], pos: Int, endpos: Int = Int.max) -> List[
+        SetMatch
+    ]:
+        """Every (id, end) of a match that STARTS at or after `pos`, in the
+        input cut at `endpos` — Python's `pos` / `endpos`: the bytes before
+        `pos` are not matched but stay visible to `^`, `\\b` and lookbehind,
+        while `endpos` is the end of the input to `$`, `\\b` and lookahead.
+        Offsets are into `input`, and out-of-range values are clamped.
+
+        A set without `^`, `\\b` or `\\B` scans at the speed of `scan(input)`.
+        With one, the automata are not given the start they were built for:
+        a scan from `pos > 0` adds one reverse walk per reported end, or
+        runs on the tagged Pike VM where the set has no reverse automaton.
+        (`(?m)^` alone costs that only when no newline precedes `pos`.)
+        """
+        var w = _window(len(input), pos, endpos)
+        if w[0] > w[1]:
+            return List[SetMatch]()
+        return self._scan_from[ranged=True](input[: w[1]], w[0])
+
+    def _scan_from[
+        origin: Origin, //, ranged: Bool
+    ](self, input: Span[Byte, origin], lo: Int) -> List[SetMatch]:
+        """`scan` of the matches that start at or after `lo`; `ranged` as
+        in `_scan_som_from`."""
         comptime if not Self._has_sem and not Self._needs_confirm:
-            return self._scan_raw(input)
+            return self._scan_ends_from[ranged=ranged](input, lo)
         elif Self._sem_needs_som or Self._needs_confirm:
             # Confirmation and min_length both need starts; drop them
             # again to keep scan()'s return type.
-            var spans = self.scan_som(input)
-            var out = List[SetMatch](capacity=len(spans))
-            for s in spans:
-                out.append(SetMatch(s.id, s.end))
-            return out^
+            return _ends_of(self._scan_som_from[ranged=ranged](input, lo))
         else:
             return apply_semantics[
                 tbl=Self._SEM, num_patterns=Self.num_patterns
-            ](self._scan_raw(input))
+            ](self._scan_ends_from[ranged=ranged](input, lo))
 
     def _confirm[
         origin: Origin, //
@@ -1235,11 +1399,61 @@ struct RegexSet[
                     out.append(SetSpan(sp.id, start, sp.end))
             return out^
 
+    def _scan_ends_from[
+        origin: Origin, //, ranged: Bool
+    ](self, input: Span[Byte, origin], lo: Int) -> List[SetMatch]:
+        """The reports of the matches that start at or after `lo`, before
+        any semantic filtering or confirm."""
+        var reports = self._scan_raw_from[ranged=ranged](input, lo)
+        comptime if ranged and Self._left_ctx != 0:
+            comptime if Self._use_rdfa:
+                if lo > 0:
+                    return _ends_of(
+                        self._with_starts[ranged=True](input, lo, reports)
+                    )
+        return reports^
+
+    def _scan_raw_from[
+        origin: Origin, //, ranged: Bool
+    ](self, input: Span[Byte, origin], lo: Int) -> List[SetMatch]:
+        """`_scan_raw` of the matches that start at or after `lo` — or, on
+        an anchored set with a reverse DFA, a superset: it can hold reports
+        of a match starting at `lo - 1`, which `_with_starts` drops."""
+        comptime if not ranged:
+            return self._scan_raw(input)
+        else:
+            comptime context = Self._left_ctx
+            # Where nothing left of a match start can matter — or all that
+            # can is a newline, and there is one — `input[lo:]` is an
+            # input like any other.
+            var cut = lo
+            comptime if context != 0:
+                if lo > 0 and not (
+                    context == 1 and input.unsafe_get(lo - 1) == CHAR_NEWLINE
+                ):
+                    comptime if Self._use_rdfa:
+                        # One byte of context is all an anchor looks at.
+                        cut = lo - 1
+                    else:
+                        return set_pike_scan(self._nfa, input, lo)
+            var reports = self._scan_ladder(input[cut:])
+            for i in range(len(reports)):
+                reports[i].end += cut
+            return self._at_boundaries(input, reports^)
+
     def _scan_raw[
         origin: Origin, //
     ](self, input: Span[Byte, origin]) -> List[SetMatch]:
         """The engine ladder plus the UTF-8 boundary gate, before any
-        semantic filtering.
+        semantic filtering."""
+        return self._at_boundaries(input, self._scan_ladder(input))
+
+    def _at_boundaries[
+        origin: Origin, //
+    ](self, input: Span[Byte, origin], var reports: List[SetMatch]) -> List[
+        SetMatch
+    ]:
+        """The UTF-8 boundary gate.
 
         A UTF-8-mode pattern must never report an end offset that is
         mid-codepoint — strictly inside a well-formed multi-byte
@@ -1254,7 +1468,6 @@ struct RegexSet[
         `__init__`, and the list is compacted in place only when a report
         is actually dropped — the common case (valid UTF-8, no zero-width
         matches) costs one pass over the ends and no allocation."""
-        var reports = self._scan_ladder(input)
         comptime if _union_any_unicode(Self.nfa):
             ref uni = self._nfa.pattern_unicode
             var w = 0

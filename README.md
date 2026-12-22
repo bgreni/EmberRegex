@@ -702,6 +702,20 @@ db.scan_spans(input)   # per-id leftmost NON-OVERLAPPING spans
 `scan_spans` is leftmost-longest (POSIX), which agrees with `re.finditer` for
 greedy unambiguous patterns.
 
+### Scanning part of an input
+
+```mojo
+db.scan(input, 100)         # matches that start at or after byte 100
+db.scan(input, 100, 200)    # ... in the input cut at byte 200
+```
+
+`scan`, `scan_som`, `scan_spans` and `scan_combined` take Python's `pos` and
+`endpos`. Offsets stay relative to the whole input. The bytes before `pos` are
+not matched but `^`, `\b` and lookbehind still see them, so `^` does not match
+at `pos`; `endpos` is the end of the input as far as `$` and lookahead are
+concerned. A set with `^` or `\b` pays for that context: a reverse walk per
+reported end, or a scan on the Pike VM where the set has no reverse automaton.
+
 ### Streaming
 
 ```mojo
