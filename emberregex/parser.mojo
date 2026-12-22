@@ -761,7 +761,7 @@ struct Parser[origin: Origin](Movable):
         var ch = self._advance()
 
         # String anchors: \A, \z, \Z. Unlike ^ and $ these pin to the
-        # STRING, so (?m) does not promote them (see AstAnchor.bos/EOS).
+        # STRING, so (?m) does not promote them (see AstAnchor.bos/eos).
         # \Z is Python's (end of string), not PCRE's before-trailing-\n.
         if ch == CHAR_A_UPPER:
             return self.ast.add_node(ASTNode.anchor(AstAnchor.bos))

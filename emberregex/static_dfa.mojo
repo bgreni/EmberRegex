@@ -347,7 +347,12 @@ def _closure_pool(
                         expands[s] = True
                         if after_newline:
                             ch1[s] = out1s.unsafe_get(s)
-                    case .eol | .eol_multiline | .word_boundary | .not_word_boundary:
+                    case (
+                        .eol
+                        | .eol_multiline
+                        | .word_boundary
+                        | .not_word_boundary
+                    ):
                         # EOL kinds and word anchors: pending self members.
                         _bs_set(clo[s], s)
                     case .none:
