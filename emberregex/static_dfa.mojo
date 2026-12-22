@@ -12,6 +12,7 @@ which keeps its own 4096-state cap and Pike VM fallback.
 """
 
 from std.bit import count_trailing_zeros, pop_count
+from std.builtin.globals import global_constant
 from std.collections import Array
 from std.math import iota
 from std.sys import simd_width_of
@@ -2012,7 +2013,7 @@ def _edfa_region_skip[
                 # Every skipped byte's target is the same from any
                 # member: the state is whatever the last one selected.
                 comptime land = int_arr[DType.int16, 256](d.region_land, -1)
-                var lnd = materialize[land]()
+                ref lnd = global_constant[land]()
                 cur = Int(lnd.unsafe_get(Int(input.unsafe_get(p2 - 1))))
                 p = p2
     return p

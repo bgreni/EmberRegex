@@ -39,6 +39,7 @@ unconditional emit.
 """
 
 from std.bit import count_trailing_zeros
+from std.builtin.globals import global_constant
 from std.collections import Array
 
 from .ast import AnchorKind
@@ -559,10 +560,12 @@ def _emit_bits[
     span is what lets the streaming walker defer one step and resolve
     these slices once the next chunk arrives (set_stream.mojo)."""
     ids.clear()
-    # `pool` / `slices` are comptime arrays; `materialize` binds them to the
-    # constant data emitted in the binary (no copy) so they can be indexed here.
-    var pl = materialize[pool]()
-    var sl = materialize[slices]()
+    # `pool` / `slices` are comptime arrays, read in place from static memory
+    # through `global_constant`. Not `materialize`: on Mojo 1.3.0 that builds
+    # the whole array on the stack at every call, at any size (1.1.0 shared
+    # arrays of 1 KB and up as one global).
+    ref pl = global_constant[pool]()
+    ref sl = global_constant[slices]()
     var ctx = 1 if b == CHAR_NEWLINE else 0
     var next_is_nl = next_byte == Int(CHAR_NEWLINE)
     comptime for l in range(K):
@@ -623,7 +626,9 @@ def bitnfa_scan[
     comptime entry_v = _bitvec[K](d.entry)
     comptime entry_gated_v = _bitvec[K](d.entry_gated)
 
-    # Comptime arrays bound to the binary's constant data (no copy).
+    # Materialized once per scan: a stack copy on Mojo 1.3.0 (see `_bn_emit`'s
+    # note), kept because the loop below reads these per byte and the
+    # stack copy measured no slower than static memory on 16 KB scans.
     var rch = materialize[reach]()
     var exd = materialize[ex_data]()
     var exi = materialize[ex_idx]()
@@ -755,7 +760,9 @@ def bitnfa_stream_chunk[
     # slices resolve against the byte AFTER the match. Everything else
     # reports in the write where the match ends, with no added latency.
     comptime NEEDS_DELAY = d.any_nl_accept or d.any_end_accept
-    # Comptime arrays bound to the binary's constant data (no copy).
+    # Materialized once per scan: a stack copy on Mojo 1.3.0 (see `_bn_emit`'s
+    # note), kept because the loop below reads these per byte and the
+    # stack copy measured no slower than static memory on 16 KB scans.
     var rch = materialize[reach]()
     var exd = materialize[ex_data]()
     var exi = materialize[ex_idx]()

@@ -22,6 +22,7 @@ Combinations pair naturally with `SetFlags.QUIET`: mark the contributing
 patterns quiet so only the combination itself is reported.
 """
 
+from std.builtin.globals import global_constant
 from std.collections import Array
 from std.math import min
 
@@ -174,7 +175,7 @@ def _eval[
     n: Int, //, rpn: Array[Int32, n]
 ](off: Int, count: Int, seen: List[Bool]) -> Bool:
     """Evaluate one RPN program against the per-id "seen so far" flags."""
-    var prog = materialize[rpn]()
+    ref prog = global_constant[rpn]()
     var stack = List[Bool]()
     for i in range(count):
         var t = Int(prog.unsafe_get(off + i))
@@ -206,7 +207,7 @@ def evaluate_combinations[
     once: absorb every report at a position, then re-evaluate. The
     combination latches — once true it does not report again.
     """
-    var prog = materialize[rpn]()
+    ref prog = global_constant[rpn]()
     var out = List[SetMatch]()
     var seen = List[Bool](fill=False, length=num_patterns)
     var fired = List[Bool](fill=False, length=num_combos)

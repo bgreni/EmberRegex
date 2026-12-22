@@ -29,6 +29,7 @@ already disqualify via can_use_dfa), stay on the fallback ladder
 """
 
 from std.bit import count_trailing_zeros
+from std.builtin.globals import global_constant
 from std.collections import Array
 from std.sys import simd_width_of
 
@@ -722,7 +723,7 @@ def _emit_merged[
     mut out: List[SetMatch],
 ):
     """Merge two sorted id slices (deduped) into reports at `end`."""
-    var pl = materialize[pool]()
+    ref pl = global_constant[pool]()
     var i = 0
     var j = 0
     while i < a_len or j < b_len:
@@ -760,8 +761,8 @@ def _mdfa_scan_impl[
 ](input: Span[Byte, origin], mut out: List[SetMatch]):
     # Comptime arrays bound to the binary's constant data (no copy).
     var tbl = table.ptr().unsafe_bitcast[Int16]()
-    var pl = materialize[pool]()
-    var sl = materialize[slices]()
+    ref pl = global_constant[pool]()
+    ref sl = global_constant[slices]()
     var input_len = len(input)
     var cur = d.start
     var pos = 0

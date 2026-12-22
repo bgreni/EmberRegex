@@ -23,6 +23,7 @@ at all: they change the AUTOMATON at build time (set_approx.mojo), so
 they cost nothing per byte.
 """
 
+from std.builtin.globals import global_constant
 from std.collections import Array
 from std.math import max
 
@@ -283,7 +284,7 @@ def _keep[
     # and `seen` out of range.
     if id < 0 or id >= num_patterns:
         return True
-    var t = materialize[tbl]()
+    ref t = global_constant[tbl]()
     var b = SEM_STRIDE * id
     var f = Int(t.unsafe_get(b + SEM_FLAG))
     if (f & SetFlags.QUIET) != 0:

@@ -71,6 +71,7 @@ accept state that also carries an EOL slice) and collapse in the final
 sort+dedup.
 """
 
+from std.builtin.globals import global_constant
 from std.collections import Array
 
 from .charset import BITMAP_WIDTH
@@ -1222,7 +1223,7 @@ def merge_reports(var a: List[SetMatch], b: List[SetMatch]) -> List[SetMatch]:
 @always_inline
 def _in_class[bn: Int, //, words: Array[Int32, bn], base: Int](b: Byte) -> Bool:
     """Is `b` in the 8-word byte set starting at `base`?"""
-    var cls = materialize[words]()
+    ref cls = global_constant[words]()
     var w = Int(cls.unsafe_get(base + (Int(b) >> 5)))
     return ((w >> (Int(b) & 31)) & 1) != 0
 
@@ -1252,10 +1253,10 @@ def _look_ok[
     comptime if n == 0:
         return True
     else:
-        # One materialization for the whole check: the pool is bound to
-        # the binary's constant data, and doing it per record instead
-        # measured +6s of codegen on test_set_phase4.mojo.
-        var cls = materialize[look]()
+        # One binding for the whole check: the pool is read from the
+        # binary's constant data (`global_constant`), and binding it per
+        # record instead measured +6s of codegen on test_set_phase4.mojo.
+        ref cls = global_constant[look]()
         var input_len = len(input)
         comptime for j in range(n):
             comptime rec = _LOOK_STRIDE * (base + j)

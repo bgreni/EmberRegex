@@ -43,6 +43,7 @@ length, which is why SOM is a separate entry point rather than something
 """
 
 from std.bit import count_trailing_zeros
+from std.builtin.globals import global_constant
 from std.collections import Array
 
 from .ast import AnchorKind
@@ -890,7 +891,7 @@ def _record[
 ](off: Int, n: Int, pos: Int, mut starts: List[Int]):
     """Positions arrive in decreasing order, so every write is an
     improvement — the last one per id is the leftmost start."""
-    var pl = materialize[pool]()
+    ref pl = global_constant[pool]()
     for i in range(n):
         var id = Int(pl.unsafe_get(off + i))
         if id < len(starts):
@@ -919,7 +920,7 @@ def reverse_som[
     """
     # Comptime arrays bound to the binary's constant data (no copy).
     var tbl = table.ptr().unsafe_bitcast[Int32]()
-    var sl = materialize[slices]()
+    ref sl = global_constant[slices]()
     var input_len = len(input)
     var cur: Int
     if end >= input_len:

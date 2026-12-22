@@ -60,6 +60,7 @@ Caps (all comptime, all "decline the lane and fall through"):
 - `AC_CLASS_MAX` byte classes, so the class map stays one byte wide.
 """
 
+from std.builtin.globals import global_constant
 from std.collections import Array
 
 from .static_bytes import filled_string
@@ -508,7 +509,7 @@ def _ac_emit[
     pn: Int, //, pool: Array[Int32, pn]
 ](off: Int, count: Int, end: Int, mut out: List[SetMatch]):
     """Append this state's slice at `end` — already sorted and deduped."""
-    var pl = materialize[pool]()
+    ref pl = global_constant[pool]()
     for i in range(count):
         out.append(SetMatch(Int(pl.unsafe_get(off + i)), end))
 
