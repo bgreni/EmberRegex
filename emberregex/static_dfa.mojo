@@ -2097,6 +2097,18 @@ def _find_exit2[
         if bits != 0:
             return pos + first_lane_index(bits)
         pos += W
+    if pos < input_len and input_len >= W:
+        # The tail as one chunk ending at the input's end, overlapping the
+        # last with the lanes before `pos` masked off — not a byte loop of
+        # up to W - 1 steps (40 of them, 320 of the 880 instructions of a
+        # `.*x` search over 1004 bytes).
+        var base = input_len - W
+        var block = ptr.unsafe_offset(base).unsafe_load[width=W]()
+        var bits = lane_bits(
+            (block.eq(e1) | block.eq(e2))
+            & iota[DType.uint8, W]().ge(UInt8(pos - base))
+        )
+        return base + first_lane_index(bits) if bits != 0 else input_len
     while pos < input_len:
         var b = input.unsafe_get(pos)
         if b == e1 or b == e2:

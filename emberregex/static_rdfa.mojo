@@ -45,6 +45,7 @@ would be an accept point the skip cannot see).
 
 from std.bit import count_trailing_zeros
 from std.collections import Array
+from std.math import iota
 from std.sys import simd_width_of
 
 from .ast import AnchorKind
@@ -780,6 +781,18 @@ def _rfind_exit2[
         if bits != 0:
             return p - W + last_lane_index(bits) + 1
         p -= W
+    if p > floor and len(input) >= W:
+        # The tail as one chunk ending at `p` (starting at 0 when `p` is
+        # less than a chunk in), the lanes outside [floor, p) masked off.
+        var base = max(p - W, 0)
+        var block = ptr.unsafe_offset(base).unsafe_load[width=W]()
+        var lanes = iota[DType.uint8, W]()
+        var bits = lane_bits(
+            (block.eq(e1) | block.eq(e2))
+            & lanes.ge(UInt8(floor - base))
+            & lanes.lt(UInt8(p - base))
+        )
+        return base + last_lane_index(bits) + 1 if bits != 0 else floor
     while p > floor:
         var b = input.unsafe_get(p - 1)
         if b == e1 or b == e2:

@@ -612,6 +612,19 @@ def find_word_start[
         if bits != 0:
             return pos + first_lane_index(bits)
         pos += W
+    if pos < input_len and input_len > W:
+        # The tail as one chunk ending at the input's end, lanes before
+        # `pos` masked off (`pos >= 1`, so `base >= 1` too).
+        var base = input_len - W
+        var v = ptr.unsafe_offset(base).unsafe_load[width=W]()
+        var u = ptr.unsafe_offset(base - 1).unsafe_load[width=W]()
+        var hit = (
+            _class_hit[kind=kind, t0=t0, t1=t1](v)
+            & ~_class_hit[kind=wkind, t0=w0, t1=w1](u)
+            & iota[DType.uint8, W]().ge(UInt8(pos - base))
+        )
+        var bits = lane_bits(hit)
+        return base + first_lane_index(bits) if bits != 0 else input_len
     while pos < input_len:
         if _class_contains[kind, t0, t1](
             input.unsafe_get(pos)
@@ -636,6 +649,18 @@ def rfind_in_class[
         if bits != 0:
             return p - W + last_lane_index(bits) + 1
         p -= W
+    if p > floor and len(input) >= W:
+        # The tail as one chunk ending at `p` (starting at 0 when `p` is
+        # less than a chunk in), the lanes outside [floor, p) masked off.
+        var base = max(p - W, 0)
+        var v = ptr.unsafe_offset(base).unsafe_load[width=W]()
+        var lanes = iota[DType.uint8, W]()
+        var bits = lane_bits(
+            _class_hit[kind=kind, t0=t0, t1=t1](v)
+            & lanes.ge(UInt8(floor - base))
+            & lanes.lt(UInt8(p - base))
+        )
+        return base + last_lane_index(bits) + 1 if bits != 0 else floor
     while p > floor:
         if _class_contains[kind, t0, t1](input.unsafe_get(p - 1)):
             return p

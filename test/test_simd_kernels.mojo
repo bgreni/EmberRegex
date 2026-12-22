@@ -20,12 +20,17 @@ from emberregex.simd_kernels import (
     build_shufti_masks,
     build_truffle_masks,
     _class_contains,
+    build_class_masks,
     find_in_class,
+    find_word_start,
     nibble_table_from,
+    rfind_in_class,
     shufti_encodable,
     table_lookup_32,
     table_lookup_64,
 )
+from emberregex.static_dfa import _find_exit2
+from emberregex.static_rdfa import _rfind_exit2
 from std.sys import simd_width_of
 from std.testing import assert_true, assert_false, assert_equal, TestSuite
 
@@ -52,6 +57,32 @@ def _nonword_stops() -> List[Int]:
         if not is_word:
             stops.append(b)
     return stops^
+
+
+def _is_word(b: Int) -> Bool:
+    return (
+        (b >= ord("a") and b <= ord("z"))
+        or (b >= ord("A") and b <= ord("Z"))
+        or (b >= ord("0") and b <= ord("9"))
+        or b == ord("_")
+    )
+
+
+def _abc_bytes() -> List[Int]:
+    var out = List[Int]()
+    out.append(ord("a"))
+    out.append(ord("b"))
+    out.append(ord("c"))
+    return out^
+
+
+def _word_stops_complement() -> List[Int]:
+    """[A-Za-z0-9_] as a byte list (the word set `find_word_start` takes)."""
+    var out = List[Int]()
+    for b in range(256):
+        if _is_word(b):
+            out.append(b)
+    return out^
 
 
 def _shufti_t0(stops: List[Int]) -> SIMD[DType.uint8, NIBBLE_TABLE_SIZE]:
@@ -148,6 +179,113 @@ def test_find_in_class_start_offset() raises:
     assert_equal(scan(Span(buf), 2), 2)
     assert_equal(scan(Span(buf), 3), 2 * W + 1)
     assert_equal(scan(Span(buf), 2 * W + 2), 3 * W)
+
+
+def _lcg_text(n: Int, seed: Int, alphabet: String) -> List[Byte]:
+    """`n` pseudorandom bytes drawn from `alphabet`."""
+    var ab = alphabet.as_bytes()
+    var out = List[Byte]()
+    var x = UInt64(seed)
+    for _ in range(n):
+        x = x * 6364136223846793005 + 1442695040888963407
+        out.append(ab[Int((x >> 33) % UInt64(len(ab)))])
+    return out^
+
+
+def test_exit2_scans_match_scalar() raises:
+    """`_find_exit2` / `_rfind_exit2` against a byte loop for every length
+    up to two chunks + 5 and every (start, floor): the whole-chunk loop,
+    the masked overlapping tail chunk on either side of the stop bytes
+    (lanes before `start`, lanes below `floor` and at or past `pos`), and
+    the byte loop of inputs shorter than a chunk."""
+    comptime W = simd_width_of[DType.uint8]()
+    comptime E1 = UInt8(ord("x"))
+    comptime E2 = UInt8(ord("\n"))
+    for length in range(2 * W + 6):
+        # Sparse stops, so runs both shorter and longer than a chunk occur.
+        var buf = _lcg_text(length, length + 1, "a" * 60 + "x\n")
+        var sp = Span(buf)
+        for start in range(length + 1):
+            var fwd = length
+            for i in range(start, length):
+                if buf[i] == E1 or buf[i] == E2:
+                    fwd = i
+                    break
+            var got = _find_exit2[e1=E1, e2=E2](sp, start)
+            if got != fwd:
+                assert_equal(
+                    got, fwd, String("fwd len ", length, " start ", start)
+                )
+        for pos in range(length + 1):
+            for floor in [0, pos // 2, max(pos - 3, 0), pos]:
+                var back = pos
+                while back > floor and not (
+                    buf[back - 1] == E1 or buf[back - 1] == E2
+                ):
+                    back -= 1
+                var got = _rfind_exit2[e1=E1, e2=E2](sp, pos, floor)
+                if got != back:
+                    assert_equal(
+                        got,
+                        back,
+                        String(
+                            "rev len ", length, " pos ", pos, " floor ", floor
+                        ),
+                    )
+
+
+def test_class_scans_match_scalar() raises:
+    """`rfind_in_class` and `find_word_start` against byte loops, same
+    sweep as the exit-byte scans: their tails are one masked chunk
+    overlapping the last, where a byte loop used to run."""
+    comptime W = simd_width_of[DType.uint8]()
+    comptime stops = _digit_dot_stops()
+    comptime km = build_class_masks(stops)
+    comptime lm = build_class_masks(_abc_bytes())
+    comptime wm = build_class_masks(_word_stops_complement())
+    var is_stop = List[Bool](fill=False, length=256)
+    for b in _digit_dot_stops():
+        is_stop[b] = True
+    for length in range(2 * W + 6):
+        var buf = _lcg_text(length, 7 * length + 3, "x" * 40 + "7.")
+        var sp = Span(buf)
+        for pos in range(length + 1):
+            for floor in [0, pos // 2, max(pos - 3, 0), pos]:
+                var back = pos
+                while back > floor and not is_stop[Int(buf[back - 1])]:
+                    back -= 1
+                var got = rfind_in_class[kind=km[0], t0=km[1], t1=km[2]](
+                    sp, pos, floor
+                )
+                if got != back:
+                    assert_equal(
+                        got,
+                        back,
+                        String(
+                            "rev len ", length, " pos ", pos, " floor ", floor
+                        ),
+                    )
+        # Word starts of [abc] runs: words, digits and separators mixed.
+        var text = _lcg_text(length, 11 * length + 5, "abcZ9_   --")
+        var tp = Span(text)
+        for start in range(length + 1):
+            var expect = length
+            for i in range(start, length):
+                var c = Int(text[i])
+                if c < ord("a") or c > ord("c"):
+                    continue
+                if i == 0 or not _is_word(Int(text[i - 1])):
+                    expect = i
+                    break
+            var got = find_word_start[
+                kind=lm[0], t0=lm[1], t1=lm[2], wkind=wm[0], w0=wm[1], w1=wm[2]
+            ](tp, start)
+            if got != expect:
+                assert_equal(
+                    got,
+                    expect,
+                    String("word start len ", length, " start ", start),
+                )
 
 
 def test_email_pattern_gets_nibble_accel() raises:
