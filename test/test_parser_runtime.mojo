@@ -1291,13 +1291,17 @@ def test_parse_verbs() raises:
     assert_equal(parse("(*UTF)a").flags.value, RegexFlags.UNICODE)
     assert_equal(parse("(*UTF8)(*UTF)a").flags.value, RegexFlags.UNICODE)
     assert_equal(parse("(*UTF8)(?i)a").flags.value, 17)
+    # (*UCP) sets its own bit, in either order with (*UTF8) or (?u), and
+    # is only valid in UTF-8 mode.
+    var ucp = RegexFlags.UCP | RegexFlags.UNICODE
+    assert_equal(parse("(*UCP)(*UTF8)a").flags.value, ucp)
+    assert_equal(parse("(*UTF8)(*UCP)a").flags.value, ucp)
+    assert_equal(parse("(*UCP)(?u)a").flags.value, ucp)
     assert_equal(
         _err("(*UCP)a"),
         (
-            "RegexError at position 0: (*UCP) is not supported: UTF-8 mode"
-            " does not give \\d \\w \\s \\b their Unicode meanings (PCRE's"
-            " UCP contract); use (*UTF8) or (?u) for codepoint classes and"
-            " \\p{...} for Unicode shorthands"
+            "RegexError at position 0: (*UCP) needs UTF-8 mode: add (*UTF8)"
+            " or (?u) — or drop (*UCP) to keep \\d \\w \\s ASCII"
         ),
     )
     assert_equal(
@@ -1312,6 +1316,70 @@ def test_parse_verbs() raises:
         _err("(*U"),
         "RegexError at position 1: Quantifier without preceding element",
     )
+
+
+def test_parse_ucp_classes() raises:
+    # Under (*UCP) the shorthands are Python's `str`-pattern sets:
+    # \\d = Nd, \\w = L | N | '_' (no marks), \\s = White_Space plus the
+    # four information separators U+001C-001F.
+    def cls(pattern: String, inside: List[Int], outside: List[Int]) raises:
+        var a = parse("(*UCP)(*UTF8)" + pattern)
+        _assert_class(a, a.root, inside, outside)
+
+    cls("\\d", [48, 0x663, 0x1D7CE], [97, 0xB2, 0x2160])
+    cls("\\D", [97, 0xB2, 0x10FFFF], [48, 0x663])
+    cls("\\w", [97, 95, 48, 0xE9, 0x4E00, 0x663, 0xB2, 0x2160], [45, 0x301])
+    cls("\\W", [45, 0x301, 0x20AC], [97, 0xE9, 0x4E00])
+    cls("\\s", [32, 9, 13, 0x1C, 0x1F, 0x85, 0xA0, 0x3000], [0x1B, 0x200B])
+    cls("\\S", [97, 0x200B], [32, 0x1C, 0x2028])
+    # In a class, mixed with other members; the class is one sorted list.
+    cls("[\\d_a-f]", [0x663, 95, 97, 102], [103, 0xE9])
+    cls("[^\\w\\s]", [45, 0x301, 0x20AC], [0xE9, 0x3000, 95])
+    cls("[\\W\\d]", [45, 48, 0x663], [97, 0xE9])
+    var a = parse("(*UCP)(*UTF8)[\\s\\d-]")
+    ref rs = a.charsets[0].ranges
+    for i in range(1, len(rs)):
+        assert_true(rs[i].lo > rs[i - 1].hi + 1, "unsorted UCP class")
+    # \\h and \\v keep their ASCII sets.
+    cls("\\h", [32, 9], [0xA0])
+    # POSIX classes follow: digit/word/space are \\d/\\w/\\s, the others
+    # the Unicode property of the same name.
+    cls("[[:digit:]]", [48, 0x663], [0xB2])
+    cls("[[:alpha:]]", [97, 0xE9, 0x345, 0x2160], [48, 0x663, 95])
+    cls("[[:alnum:]]", [97, 0xE9, 0x663, 0x345], [95, 0xB2])
+    cls("[[:upper:]]", [65, 0xC9, 0x2160], [97, 0xE9])
+    cls("[[:lower:]]", [97, 0xE9, 0xAA], [65, 0xC9])
+    cls("[[:space:]]", [32, 0x1C, 0x3000], [0x200B])
+    cls("[[:blank:]]", [32, 9, 0xA0, 0x3000], [10, 0x2028])
+    cls("[[:punct:]]", [33, 36, 43, 0xA1, 0x2014, 0x20AC], [97, 48, 32])
+    cls("[[:word:]]", [95, 0xE9, 0x663], [45, 0x301])
+    cls("[[:cntrl:]]", [0, 31, 127, 0x85], [32, 0xA0])
+    cls("[[:graph:]]", [33, 0xE9, 0x4E00], [32, 0xA0, 0x378])
+    cls("[[:print:]]", [32, 0xA0, 0xE9], [9, 0x85, 0x378])
+    cls("[[:xdigit:]]", [48, 70, 102], [71, 0x663, 0xFF21])
+    cls("[[:ascii:]]", [0, 127], [128])
+    cls("[[:^alpha:]]", [48, 95, 0x20AC, 0x10FFFF], [97, 0xE9])
+    cls("[[:alpha:][:digit:]_]", [0xE9, 0x663, 95], [45])
+    assert_equal(
+        _err("(*UCP)(*UTF8)[[:foo:]]"),
+        "RegexError at position 14: Unknown POSIX class '[:foo:]'",
+    )
+    # Without (*UCP), UTF-8 mode alone leaves them ASCII, and a (?-u:..)
+    # scope under UCP is a byte-mode scope.
+    a = parse("(*UTF8)\\w")
+    _assert_class(a, a.root, [97, 95], [0xE9])
+    a = parse("(*UCP)(*UTF8)(?-u:\\w)")
+    assert_equal(len(a.charsets[0].ranges), 4)
+    # \\b and \\B stay ASCII in every engine, so UCP refuses them
+    # rather than pair an ASCII boundary with a Unicode \\w.
+    var wb = (
+        ": \\b and \\B are not supported with (*UCP): they test ASCII word"
+        " characters while \\w means the Unicode ones"
+    )
+    assert_equal(_err("(*UCP)(*UTF8)\\bfoo"), "RegexError at position 13" + wb)
+    assert_equal(_err("(*UCP)(*UTF8)foo\\B"), "RegexError at position 16" + wb)
+    # In a class \\b is BACKSPACE, as always.
+    cls("[\\b]", [8], [98])
 
 
 # --- UTF-8 mode literals and class members --------------------------------

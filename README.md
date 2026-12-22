@@ -243,6 +243,7 @@ re4.match("a\nb").matched  # True
 | `RegexFlags.UNICODE` | `(?u)`, `(*UTF8)` | UTF-8 mode: `.` and classes match one codepoint (see below) |
 | — | `(?U)` | ungreedy mode (PCRE, Rust): quantifiers are lazy and a trailing `?` makes them greedy — `(?U)<.+>` is `<.+?>` |
 | — | `(?a)` | Python's ASCII flag, accepted and without effect: `\d` `\w` `\s` `\b` are ASCII already. `(?-a)` is a compile error |
+| `RegexFlags.UCP` | `(*UCP)` | with UTF-8 mode: `\d \w \s` and the POSIX classes mean their Unicode sets (see below); no inline letter, as in PCRE |
 | `RegexFlags.VERSION1` | `(?V1)` | bracket classes take nested sets and the set operators `\|\|` `~~` `&&` `--` (see Class set operations); global only |
 
 Bare inline flag groups like `(?i)` must appear **before any pattern
@@ -379,9 +380,9 @@ participate. For groups by name see Named Groups above.
 | Syntax | Description |
 | --- | --- |
 | `.` | Any character except newline (unless DOTALL) |
-| `\d`, `\D` | Digit / non-digit |
-| `\w`, `\W` | Word character `[a-zA-Z0-9_]` / non-word |
-| `\s`, `\S` | Whitespace / non-whitespace |
+| `\d`, `\D` | Digit `[0-9]` / non-digit (Unicode `Nd` under `(*UCP)`) |
+| `\w`, `\W` | Word character `[a-zA-Z0-9_]` / non-word (Unicode letters, numbers and `_` under `(*UCP)`) |
+| `\s`, `\S` | Whitespace `[ \t\n\r\f\v]` / non-whitespace (Unicode whitespace under `(*UCP)`) |
 | `\t`, `\n`, `\r` | Tab, newline, carriage return |
 | `\f`, `\a`, `\e` | Form feed (`\x0c`), bell (`\x07`), escape (`\x1b`) |
 | `\N` | Any character except newline, also under `(?s)` (PCRE). `\N{3}` repeats it; `\N{name}` and `\N{U+...}` are compile errors |
@@ -514,15 +515,51 @@ lists, not to the shorthand escapes, which stay the ASCII sets they are
 (next paragraph): `(?iu)[a-z]` matches `ſ`, `(?iu)\w` does not, and
 `(?iu)[\W]` does not match `s`.
 
+#### Unicode `\d \w \s`: `(*UCP)`
+
+UTF-8 mode alone changes `.` and bracket classes; `\d`, `\w`, `\s` and
+the POSIX classes stay ASCII, so a pattern ported from Python's `str`
+patterns (`\w+` no longer matching `é`) needs one more switch. PCRE's
+`(*UCP)` verb — or `RegexFlags.UCP` — gives them their Unicode sets,
+inside and outside bracket classes, negated forms included:
+
+```mojo
+var words = Regex["(*UCP)(*UTF8)\\w+"]()
+words.findall("naïve café, 日本語_1!")   # ["naïve", "café", "日本語_1"]
+```
+
+| Escape | Under `(*UCP)` | That is |
+| --- | --- | --- |
+| `\d` | `Nd` | Python's `str.isdecimal()` |
+| `\w` | `L`, `N` or `_` | Python's `str.isalnum()` or `_` — no combining marks, unlike PCRE2's `\w` (which adds `Mn`) and the `regex` module's (all of `M`) |
+| `\s` | `White_Space` or U+001C-001F | Python's `str.isspace()` |
+| `[[:digit:]]` `[[:word:]]` `[[:space:]]` | as `\d` `\w` `\s` | |
+| `[[:alpha:]]` `[[:upper:]]` `[[:lower:]]` | `Alphabetic`, `Uppercase`, `Lowercase` | the `regex` module's classes |
+| `[[:alnum:]]` | `Alphabetic` or `Nd` | |
+| `[[:blank:]]` `[[:cntrl:]]` `[[:graph:]]` `[[:print:]]` | `\p{Blank}` `\p{Cc}` `\p{Graph}` `\p{Print}` | |
+| `[[:punct:]]` | `P`, and `S` outside `Alphabetic` | every ASCII `[[:punct:]]` character is still one |
+| `[[:xdigit:]]` `[[:ascii:]]`, `\h` `\v` | unchanged | |
+
+The sets are computed from the Unicode 17.0 tables by Python's
+definitions; CPython 3.13 itself carries Unicode 15.1, so the two differ
+exactly on codepoints assigned since. `(*UCP)` needs UTF-8 mode (a
+compile error without `(*UTF8)` or `(?u)`), and a `\w` under it costs
+what `\p{L}` costs to compile. Under `(?i)` the sets are case-folded like
+any other class, which adds one codepoint to `\w`: U+0345 (a combining
+mark whose case partners are the Greek iotas); Python tests the
+lowercased character instead and leaves it out.
+
+**`\b` and `\B` are a compile error under `(*UCP)`.** Every engine
+tests a word boundary against the ASCII word characters; pairing that
+with a Unicode `\w` would match differently from both Python and PCRE,
+which is worse than refusing. Without `(*UCP)` `\b` is the ASCII
+boundary it always was.
+
 Three caveats worth knowing:
 
-- **`\d`, `\w`, `\s`, `\b` stay ASCII**, even under `(?u)`.
-  UTF-8 mode changes `.` and bracket classes; it does not redefine the
-  shorthand escapes the way PCRE's `(*UCP)` does. Write `\p{Nd}`,
-  `\p{Word}`, or `\p{Space}` when you want the Unicode meaning.
-  `(*UCP)` is rejected at compile time rather than silently accepted as
-  a UTF-8 alias — matching differently from PCRE would be worse than
-  refusing.
+- **Without `(*UCP)`, `\d`, `\w`, `\s` and `\b` stay ASCII**, even
+  under `(?u)`. Write `\p{Nd}`, `[\p{L}\p{N}_]` or `\p{Space}` for one
+  Unicode class, or switch them all with `(*UCP)` (above).
 - **Big classes cost compile time.** `\p{L}` is 836 UTF-8 byte-sequences.
   They compile to their minimal byte automaton (968 NFA states), but all
   of that construction happens at compile time, and a `\p{L}` pattern

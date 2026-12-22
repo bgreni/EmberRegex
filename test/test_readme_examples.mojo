@@ -1,6 +1,9 @@
 """Pins the README's example outputs so the docs cannot rot.
 
 Each test mirrors a README code block; if you change one, change both.
+(The `(*UCP)` example is pinned by `test_ucp_words` in test_utf8_ucp.mojo:
+its `\\w` is as heavy an elaboration as `\\p{L}`, which the property
+shards exist to keep out of the other files.)
 The review that motivated this found both multi-pattern examples showing
 outputs the library does not produce.
 """

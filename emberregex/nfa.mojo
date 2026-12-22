@@ -1828,7 +1828,8 @@ def _add_case_folding(mut cs: CharSet):
 def apply_flags(pattern: String, flag_bits: Int) -> String:
     """`pattern` with `flags` spelled as one leading inline group
     (`(?imsxuV1)`), placed after any leading `(*UTF8)` verbs — the parser
-    only accepts those first (see `Parser._consume_verbs`)."""
+    only accepts those first (see `Parser._consume_verbs`). UCP has no
+    inline letter: it is spelled as its verb, first."""
     var flags = RegexFlags(flag_bits)
     var letters = String()
     if flags.ignorecase():
@@ -1854,11 +1855,13 @@ def apply_flags(pattern: String, flag_bits: Int) -> String:
         if close >= len(b):
             break
         pos = close + 1
+    var group = String("")
+    if letters.byte_length() > 0:
+        group = "(?" + letters + ")"
     return (
-        String(unsafe_from_utf8=b[:pos])
-        + "(?"
-        + letters
-        + ")"
+        ("(*UCP)" if flags.ucp() else "")
+        + String(unsafe_from_utf8=b[:pos])
+        + group
         + String(unsafe_from_utf8=b[pos:])
     )
 

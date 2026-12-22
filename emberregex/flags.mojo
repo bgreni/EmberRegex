@@ -20,6 +20,13 @@ struct RegexFlags(ImplicitlyCopyable, Movable):
     and `--` are set operators. Nothing else of that module's version 1
     is implied (no full case folding)."""
 
+    comptime UCP = 64
+    """(*UCP) — PCRE's "Unicode character properties" switch, valid only
+    in UTF-8 mode: `\\d \\w \\s`, their negations and the POSIX
+    classes mean their Unicode sets (Python `str`-pattern `\\d \\w
+    \\s`) instead of the ASCII ones. `\\b` and `\\B` are refused
+    under it: every engine tests them against ASCII word characters."""
+
     var value: Int
 
     def __init__(out self, value: Int = 0):
@@ -54,3 +61,6 @@ struct RegexFlags(ImplicitlyCopyable, Movable):
 
     def version1(self) -> Bool:
         return self.has(Self.VERSION1)
+
+    def ucp(self) -> Bool:
+        return self.has(Self.UCP)

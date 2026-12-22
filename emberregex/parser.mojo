@@ -176,6 +176,16 @@ struct Parser[origin: Origin](Movable):
         # pooled charsets get one)
         for i in range(len(self.ast.charsets)):
             self.ast.charsets[i].build_bitmap()
+        if self.inline_flags.ucp() and not self.inline_flags.unicode():
+            # PCRE applies UCP to 8-bit patterns too (code points below
+            # 256); here the Unicode sets only exist as UTF-8 automata.
+            raise _regex_error(
+                (
+                    "(*UCP) needs UTF-8 mode: add (*UTF8) or (?u)"
+                    " — or drop (*UCP) to keep \\d \\w \\s ASCII"
+                ),
+                0,
+            )
         # Store inline flags on the AST so callers can access them
         self.ast.flags = self.inline_flags
         var result = self.ast^
@@ -687,10 +697,11 @@ struct Parser[origin: Origin](Movable):
             return self.ast.add_node(ASTNode.literal(UInt32(ch)))
 
     def _consume_verbs(mut self) raises:
-        """Consume leading `(*UTF8)` verbs; `(*UCP)` is rejected loudly.
+        """Consume the leading `(*UTF8)` and `(*UCP)` verbs.
 
         PCRE and Hyperscan spell UTF-8 mode this way; `(?u)` is the same
-        switch in this library's inline-flag syntax.
+        switch in this library's inline-flag syntax. `(*UCP)` has no
+        inline letter (as in PCRE): it sets `RegexFlags.UCP`.
         """
         while (
             self.pos + 2 < len(self.pattern)
@@ -714,16 +725,10 @@ struct Parser[origin: Origin](Movable):
                 )
                 self.pos = close + 1
             elif name == "UCP":
-                raise _regex_error(
-                    (
-                        "(*UCP) is not supported: UTF-8 mode does"
-                        " not give \\d \\w \\s \\b their Unicode"
-                        " meanings (PCRE's UCP contract); use"
-                        " (*UTF8) or (?u) for codepoint classes"
-                        " and \\p{...} for Unicode shorthands"
-                    ),
-                    self.pos,
+                self.inline_flags = RegexFlags(
+                    self.inline_flags.value | RegexFlags.UCP
                 )
+                self.pos = close + 1
             else:
                 raise _unsupported(
                     "(*" + name + ")",
@@ -1209,6 +1214,17 @@ struct Parser[origin: Origin](Movable):
             elif ch == CHAR_V_LOWER or ch == CHAR_V_UPPER:
                 cs = CharSet()
                 cs.add_range(UInt32(CHAR_NEWLINE), UInt32(CHAR_CR))  # \n-\r
+            elif self._ucp_active():
+                # (*UCP): the Unicode set, appended straight to `ranges`
+                # for the reason the \p arm below gives.
+                cs = CharSet()
+                var uranges = self._ucp_shorthand(ch)
+                for i in range(len(uranges) // 2):
+                    cs.ranges.append(
+                        CharRange(
+                            UInt32(uranges[2 * i]), UInt32(uranges[2 * i + 1])
+                        )
+                    )
             elif ch == CHAR_D_LOWER or ch == CHAR_D_UPPER:
                 cs = CharSet.digit()
             elif ch == CHAR_W_LOWER or ch == CHAR_W_UPPER:
@@ -1222,6 +1238,20 @@ struct Parser[origin: Origin](Movable):
             return self.ast.add_node(ASTNode.char_class(cs_idx))
 
         # Word boundary anchors
+        if (
+            ch == CHAR_B_LOWER or ch == CHAR_B_UPPER
+        ) and self.inline_flags.ucp():
+            # Every engine resolves \b against the ASCII word bytes (the
+            # DFA tables carry one look-behind byte class per state), so
+            # under UCP it would disagree with the Unicode \w beside it.
+            raise _regex_error(
+                (
+                    "\\b and \\B are not supported with (*UCP): they"
+                    " test ASCII word characters while \\w means the"
+                    " Unicode ones"
+                ),
+                self.pos - 2,
+            )
         if ch == CHAR_B_LOWER:
             return self.ast.add_node(ASTNode.anchor(AstAnchor.word_boundary))
         elif ch == CHAR_B_UPPER:
@@ -1505,6 +1535,89 @@ struct Parser[origin: Origin](Movable):
             return self.ast.add_node(ASTNode.literal(self._utf8_tail(ch)))
         return self.ast.add_node(ASTNode.literal(UInt32(ch)))
 
+    def _ucp_active(self) -> Bool:
+        """True where `\\d \\w \\s` and the POSIX classes mean their
+        Unicode sets: under (*UCP), in UTF-8 mode (a `(?-u:...)` scope
+        keeps the ASCII ones — its classes are byte classes)."""
+        return self.inline_flags.ucp() and self.inline_flags.unicode()
+
+    @staticmethod
+    def _property(spec: String) -> List[Int]:
+        """Ranges of a property the tables are known to hold."""
+        var ok = True
+        return unicode_property(spec, ok)
+
+    @staticmethod
+    def _ucp_shorthand(letter: Byte) -> List[Int]:
+        """The Unicode set of `\\d`, `\\w` or `\\s` (either case of
+        `letter`; the caller complements for the upper-case forms), as
+        Python defines them for `str` patterns:
+
+            \\d  str.isdecimal()             = Nd
+            \\w  str.isalnum() or '_'        = L | N | '_'
+            \\s  str.isspace()               = White_Space | U+001C-001F
+
+        Python's `\\w` has no marks in it (PCRE2's has Mn, the `regex`
+        module's all of M), and its `\\s` has the four information
+        separators the other two leave out."""
+        if letter == CHAR_D_LOWER or letter == CHAR_D_UPPER:
+            return Self._property("gc=nd")
+        if letter == CHAR_W_LOWER or letter == CHAR_W_UPPER:
+            return ranges_combine(
+                ranges_combine(
+                    Self._property("gc=l"), Self._property("gc=n"), RANGES_UNION
+                ),
+                [0x5F, 0x5F],
+                RANGES_UNION,
+            )
+        return ranges_combine(
+            Self._property("whitespace=y"), [0x1C, 0x1F], RANGES_UNION
+        )
+
+    @staticmethod
+    def _posix_class_ucp(name: String, mut known: Bool) -> List[Int]:
+        """The Unicode set of POSIX class `name` under (*UCP). `digit`,
+        `word` and `space` are `\\d`, `\\w` and `\\s`; the others are
+        what the `regex` module gives the same name: `alnum` Alphabetic |
+        Nd (so it contains `digit`), `punct` its bracket class (P, and S
+        outside Alphabetic: every ASCII `[:punct:]` character is still
+        one), `xdigit` and `ascii` unchanged."""
+        known = True
+        if name == "alpha":
+            return Self._property("alphabetic=y")
+        elif name == "digit":
+            return Self._ucp_shorthand(CHAR_D_LOWER)
+        elif name == "alnum":
+            return ranges_combine(
+                Self._property("alphabetic=y"),
+                Self._property("gc=nd"),
+                RANGES_UNION,
+            )
+        elif name == "upper":
+            return Self._property("uppercase=y")
+        elif name == "lower":
+            return Self._property("lowercase=y")
+        elif name == "space":
+            return Self._ucp_shorthand(CHAR_S_LOWER)
+        elif name == "blank":
+            return Self._property("blank=y")
+        elif name == "punct":
+            return Self._property("posixpunct=y")
+        elif name == "xdigit":
+            return [48, 57, 65, 70, 97, 102]
+        elif name == "word":
+            return Self._ucp_shorthand(CHAR_W_LOWER)
+        elif name == "cntrl":
+            return Self._property("gc=cc")
+        elif name == "print":
+            return Self._property("print=y")
+        elif name == "graph":
+            return Self._property("graph=y")
+        elif name == "ascii":
+            return [0, 127]
+        known = False
+        return List[Int]()
+
     def _parse_property_name(mut self) raises -> String:
         """The name after `\\p` / `\\P`: everything between braces
         (`\\p{Lu}`, `\\p{Script=Greek}`, `\\p{^L}` — `unicode_property`
@@ -1753,8 +1866,12 @@ struct Parser[origin: Origin](Movable):
             return False
         return True
 
-    def _try_posix_class(mut self, mut cs: CharSet) raises -> Bool:
-        """At `[:`, consume a POSIX class and add it to `cs`.
+    def _try_posix_class(
+        mut self, mut cs: CharSet, mut props: List[Int]
+    ) raises -> Bool:
+        """At `[:`, consume a POSIX class and add it to `cs` — or, under
+        (*UCP), unite its Unicode set into `props` (sorted disjoint
+        pairs, like a `\\p` member).
 
         Returns False without consuming anything when the input is a
         plain `[` inside the class (which is a literal bracket), so the
@@ -1784,6 +1901,20 @@ struct Parser[origin: Origin](Movable):
             self.pos = start
             return False  # not actually a POSIX class; treat '[' literally
         self.pos += 2  # consume ':]'
+        if self._ucp_active():
+            var known = True
+            var uranges = Self._posix_class_ucp(name, known)
+            if not known:
+                raise _regex_error(
+                    "Unknown POSIX class '[:" + name + ":]'", start
+                )
+            if negated:
+                uranges = negate_ranges(uranges)
+            if len(props) == 0:
+                props = uranges^
+            else:
+                props = ranges_combine(props, uranges, RANGES_UNION)
+            return True
         if negated:
             # `[:^alpha:]` is the complement WITHIN the enclosing class,
             # so build it standalone and add the inverted byte set.
@@ -1934,7 +2065,10 @@ struct Parser[origin: Origin](Movable):
         var ch = self._peek()
         if ch == CHAR_LBRACKET:
             var posix = CharSet()
-            if self._try_posix_class(posix):
+            var uposix = List[Int]()
+            if self._try_posix_class(posix, uposix):
+                if len(uposix) > 0 or self._ucp_active():
+                    return uposix^
                 var flat = List[Int]()
                 for r in posix.ranges:
                     flat.append(Int(r.lo))
@@ -2025,7 +2159,7 @@ struct Parser[origin: Origin](Movable):
             self.in_quote or self._peek() != CHAR_RBRACKET
         ):
             # POSIX bracket expressions: [[:alpha:]], [[:^digit:]].
-            if self._try_posix_class(cs):
+            if self._try_posix_class(cs, props):
                 continue
             # Check for shorthand classes first (they add multiple ranges)
             if (
@@ -2035,7 +2169,19 @@ struct Parser[origin: Origin](Movable):
             ):
                 var esc = self.pattern.unsafe_get(self.pos + 1)
                 var first = len(cs.ranges)
-                if esc == CHAR_D_LOWER:
+                if self._ucp_active() and (
+                    esc == CHAR_D_LOWER
+                    or esc == CHAR_D_UPPER
+                    or esc == CHAR_W_LOWER
+                    or esc == CHAR_W_UPPER
+                    or esc == CHAR_S_LOWER
+                    or esc == CHAR_S
+                ):
+                    # (*UCP): the Unicode set, taken from the atom arm
+                    # like a \\p member.
+                    self._class_property(props)
+                    continue
+                elif esc == CHAR_D_LOWER:
                     self.pos += 2
                     cs.add_range(UInt32(CHAR_ZERO), UInt32(CHAR_NINE))
                     cs.mark_plain(first)
