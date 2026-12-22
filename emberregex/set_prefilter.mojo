@@ -137,12 +137,32 @@ def prefilter_ast(mut ast: AST, mut needs_confirm: Bool) -> Bool:
 # --- Confirmation -----------------------------------------------------------
 
 
+def confirm_guarded[pattern: String]() -> Bool:
+    """Comptime: does the exact walk of `pattern` carry a stack guard,
+    i.e. does `confirm_span` need the thread's stack bounds? The same
+    decl-level applies as in `confirm_span`, so this hits their cache
+    entries."""
+    comptime nfa = _build_static_nfa(pattern)
+    comptime cyclic = split_cycle_flags(nfa)
+    comptime plan = sbt_depth_plan(nfa, cyclic)
+    return plan.needs_guard
+
+
 @always_inline
 def confirm_span[
     origin: Origin, //, pattern: String
-](input: Span[Byte, origin], leftmost: Int, end: Int) -> Int:
+](
+    input: Span[Byte, origin],
+    leftmost: Int,
+    end: Int,
+    stack_lo: Int = 0,
+    stack_hi: Int = 0,
+) -> Int:
     """The LEFTMOST start of a match of the EXACT pattern ending exactly
     at `end`, or -1 when it has none.
+
+    `stack_lo` / `stack_hi` are the caller's cached `sbt_stack_bounds()`
+    (0 = not asked yet); see `confirm_guarded`.
 
     Tries every start in `[leftmost, end]`, in order, on the specialized
     backtracker, which is the engine that actually implements
@@ -195,6 +215,13 @@ def confirm_span[
     comptime NS = 2 if nfa.group_count <= 0 else 2 * nfa.group_count
     comptime unbudgeted = _nfa_has_backref(nfa)
     var lo = leftmost if leftmost >= 0 else 0
+    # Once per candidate, not once per start: every attempt below runs
+    # from this frame, so the floor is the same, and on Linux the query
+    # behind an uncached floor (`pthread_getattr_np`) reads
+    # /proc/self/maps. Inside the loop it cost one such read per byte of
+    # the superset match; `_confirm` now also hands in the bounds it
+    # asked for once per scan, which leaves two compares here.
+    var stack_floor = sbt_stack_floor[plan.needs_guard](stack_lo, stack_hi)
     for s in range(lo, end + 1):
         var slots = Array[Int, NS](fill=-1)
         var budget: Int
@@ -218,11 +245,7 @@ def confirm_span[
             slots,
             budget,
             memo_addr=0,
-            # Uncached, unlike the `Regex` verbs: this is the set lane's
-            # confirm, reached once per surviving candidate on patterns
-            # the prefilter could not settle, so the thread query is far
-            # below the walk it guards.
-            stack_floor=sbt_stack_floor[plan.needs_guard](),
+            stack_floor=stack_floor,
             end_at=end,
         )
         if budget < 0:

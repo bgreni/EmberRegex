@@ -107,7 +107,8 @@ from .set_combine import (
     combos_rpn,
     evaluate_combinations,
 )
-from .set_prefilter import confirm_span
+from .backtrack import sbt_stack_bounds
+from .set_prefilter import confirm_guarded, confirm_span
 from .set_semantics import (
     EXT_STRIDE,
     SEM_MIN_LEN,
@@ -821,6 +822,13 @@ struct RegexSet[
             return spans^
         else:
             var out = List[SetSpan](capacity=len(spans))
+            # The thread's stack range, asked for at most once per scan
+            # and only when a candidate of a pattern whose walk is
+            # stack-guarded turns up (a set holds no per-instance state
+            # to cache it in, and the query is a /proc/self/maps read on
+            # Linux).
+            var stack_lo = 0
+            var stack_hi = 0
             for sp in spans:
                 var start = sp.start
                 var keep = True
@@ -828,8 +836,13 @@ struct RegexSet[
                     comptime cid = Self._confirm_ids[k]
                     comptime cpat = Self.patterns[cid]
                     if sp.id == cid:
+                        comptime if confirm_guarded[cpat]():
+                            if stack_hi == 0:
+                                var bounds = sbt_stack_bounds()
+                                stack_lo = bounds.low
+                                stack_hi = bounds.high
                         start = confirm_span[pattern=cpat](
-                            input, sp.start, sp.end
+                            input, sp.start, sp.end, stack_lo, stack_hi
                         )
                         keep = start >= 0
                 if keep:
