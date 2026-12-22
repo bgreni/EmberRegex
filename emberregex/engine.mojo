@@ -29,6 +29,8 @@ from .nfa import (
     apply_flags,
     _build_static_nfa,
     group_name_table,
+    group_table_find,
+    named_group_index,
     _nfa_has_backref,
     split_cycle_flags,
     NFA,
@@ -4448,20 +4450,119 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         comptime NAMES = static_bytes[
             group_name_table(Self.pattern, Self.flags.value)
         ]()
+        return group_table_find(NAMES.as_bytes(), name)
+
+    # --- Groups by name ---------------------------------------------------
+    #
+    # `MatchResult[num_slots]` knows how many groups there are and nothing
+    # else, so everything about NAMES lives here, on the type that has the
+    # pattern. All of it is static and reads `group_name_table` — the
+    # table replace() templates resolve `\\g<name>` with — inside the
+    # method that needs it: a program that never asks for a name
+    # elaborates none of this and carries no table.
+
+    comptime group_count = Self._group_count
+    """Number of capture groups in the pattern, named or not (Python's
+    `Pattern.groups`)."""
+
+    @staticmethod
+    def group_index[name: String]() -> Int:
+        """The number of the group called `name`, resolved at compile
+        time: `Regex[p].group_index["year"]()` is a constant, and a name
+        the pattern does not define is a COMPILE error."""
+        comptime TABLE = group_name_table(Self.pattern, Self.flags.value)
+        comptime idx = named_group_index(TABLE, name, Self.pattern)
+        return idx
+
+    @staticmethod
+    def group_index(name: String) -> Int:
+        """The number of the group called `name`, looked up at run time;
+        -1 when the pattern has no such group. -1 is an index every
+        `MatchResult` accessor already answers for ("", `(-1, -1)`,
+        False), so `m.group_str(input, R.group_index(name))` needs no
+        check, and like the verbs this does not raise."""
+        comptime NAMES = static_bytes[
+            group_name_table(Self.pattern, Self.flags.value)
+        ]()
+        return group_table_find(NAMES.as_bytes(), name.as_bytes())
+
+    @staticmethod
+    def group_names() -> List[String]:
+        """The name of every group, indexed by group NUMBER: entry `n` is
+        group `n`'s name, "" when it has none. Entry 0 is the whole match
+        and always "", so the list has `group_count + 1` entries and
+        lines up with the indexes `MatchResult`'s accessors take."""
+        comptime NAMES = static_bytes[
+            group_name_table(Self.pattern, Self.flags.value)
+        ]()
+        var names = List[String](capacity=Self._group_count + 1)
+        for _ in range(Self._group_count + 1):
+            names.append(String())
         var table = NAMES.as_bytes()
         var p = 0
         while p + 4 <= len(table):
             var name_len = Int(table[p]) | (Int(table[p + 1]) << 8)
-            if name_len == n:
-                var same = True
-                for k in range(n):
-                    if table[p + 4 + k] != name[k]:
-                        same = False
-                        break
-                if same:
-                    return Int(table[p + 2]) | (Int(table[p + 3]) << 8)
+            var index = Int(table[p + 2]) | (Int(table[p + 3]) << 8)
+            names[index] = string_of(table[p + 4 : p + 4 + name_len])
             p += 4 + name_len
-        return -1
+        return names^
+
+    @staticmethod
+    def groupdict(
+        m: MatchResult[Self._num_slots], input: String
+    ) -> Dict[String, String]:
+        """Python's `Match.groupdict()`: the text of every NAMED group of
+        match `m` over `input`, by name. A group that did not participate
+        maps to "" (as `group_str` reads it; Python's default is None) —
+        ask `group_matched` to tell that from an empty capture. Empty for
+        a failed match or a pattern without named groups."""
+        comptime NAMES = static_bytes[
+            group_name_table(Self.pattern, Self.flags.value)
+        ]()
+        var out = Dict[String, String]()
+        if not m.matched:
+            return out^
+        var table = NAMES.as_bytes()
+        var bytes = input.as_bytes()
+        var p = 0
+        while p + 4 <= len(table):
+            var name_len = Int(table[p]) | (Int(table[p + 1]) << 8)
+            var index = Int(table[p + 2]) | (Int(table[p + 3]) << 8)
+            out[string_of(table[p + 4 : p + 4 + name_len])] = m.group_str(
+                bytes, index
+            )
+            p += 4 + name_len
+        return out^
+
+    @staticmethod
+    def group_str[
+        name: String
+    ](m: MatchResult[Self._num_slots], input: String) -> String:
+        """`m.group_str(input, n)` for the group called `name`. The name
+        is a compile-time parameter — `re.group_str["year"](m, input)` —
+        so it costs what the number costs and a typo does not compile."""
+        return m.group_str(input.as_bytes(), Self.group_index[name]())
+
+    @staticmethod
+    def group_str[
+        origin: Origin, //, name: String
+    ](m: MatchResult[Self._num_slots], input: Span[Byte, origin]) -> String:
+        """`group_str[name]` over a byte span."""
+        return m.group_str(input, Self.group_index[name]())
+
+    @staticmethod
+    def group_span[
+        name: String
+    ](m: MatchResult[Self._num_slots]) -> Tuple[Int, Int]:
+        """`m.group_span(n)` for the group called `name` (compile-time
+        name, see `group_str`)."""
+        return m.group_span(Self.group_index[name]())
+
+    @staticmethod
+    def group_matched[name: String](m: MatchResult[Self._num_slots]) -> Bool:
+        """`m.group_matched(n)` for the group called `name` (compile-time
+        name, see `group_str`)."""
+        return m.group_matched(Self.group_index[name]())
 
     def _expand_replacement[
         origin: Origin, //

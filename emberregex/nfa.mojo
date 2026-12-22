@@ -1928,7 +1928,8 @@ def single_class_repeat(pattern: String, flags: Int = 0) -> Bool:
 def group_name_table(pattern: String, flags: Int = 0) -> String:
     """Comptime: the pattern's named groups — `(?P<name>...)`,
     `(?<name>...)`, `(?'name'...)` — as one packed byte table, for
-    `replace()`'s `\\g<name>` template references.
+    `replace()`'s `\\g<name>` template references and the by-name
+    accessors of `Regex` (`group_index`, `group_names`, `groupdict`).
 
     One record per named group: name length and group index, each two
     little-endian bytes, then the name. Empty for a pattern without a
@@ -1961,6 +1962,44 @@ def group_name_table(pattern: String, flags: Int = 0) -> String:
         return out^
     except e:
         abort(String("Regex: invalid pattern: ", e))
+
+
+def group_table_find[
+    table_origin: Origin, name_origin: Origin, //
+](table: Span[Byte, table_origin], name: Span[Byte, name_origin]) -> Int:
+    """The group number a `group_name_table` table records for `name`,
+    or -1 when no group has that name. The one reader of the record
+    format; it runs at compile time (`named_group_index`) and at run
+    time (replace() templates, `Regex.group_index(name)`)."""
+    var n = len(name)
+    var p = 0
+    while p + 4 <= len(table):
+        var name_len = Int(table[p]) | (Int(table[p + 1]) << 8)
+        if name_len == n:
+            var same = True
+            for k in range(n):
+                if table[p + 4 + k] != name[k]:
+                    same = False
+                    break
+            if same:
+                return Int(table[p + 2]) | (Int(table[p + 3]) << 8)
+        p += 4 + name_len
+    return -1
+
+
+def named_group_index(table: String, name: String, pattern: String) -> Int:
+    """Comptime: the number of the group called `name` in `table` (the
+    `group_name_table` of `pattern`). Aborts — a compile error — when the
+    pattern has no group of that name, so a typo in
+    `Regex[p].group_index["nmae"]()` never reaches a running program."""
+    var idx = group_table_find(table.as_bytes(), name.as_bytes())
+    if idx < 0:
+        abort(
+            String(
+                "Regex: no group named '", name, "' in pattern '", pattern, "'"
+            )
+        )
+    return idx
 
 
 def _build_static_nfa(pattern: String, flags: Int = 0) -> NFA:

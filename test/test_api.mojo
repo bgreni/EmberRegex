@@ -162,6 +162,74 @@ def test_replace_g_references() raises:
     )
 
 
+def test_groups_by_name() raises:
+    """Names live on the Regex type — MatchResult only knows how many
+    groups there are. README "Named Groups"."""
+    comptime R = Regex["(?P<first>\\w+) (?P<last>\\w+)"]
+    assert_equal(R.group_count, 2)
+    # A compile-time name is a constant (an unknown one does not compile:
+    # test/compile_fail/unknown_group_name.mojo).
+    comptime LAST = R.group_index["last"]()
+    assert_equal(LAST, 2)
+    assert_equal(R.group_index["first"](), 1)
+    # A run-time name gives -1 when the pattern has no such group — an
+    # index every MatchResult accessor already answers for. A group
+    # NUMBER is not a name.
+    assert_equal(R.group_index(String("last")), 2)
+    assert_equal(R.group_index("nope"), -1)
+    assert_equal(R.group_index("1"), -1)
+    var re = R()
+    var input = ". Jane Doe"
+    var m = re.search(input)
+    assert_equal(m.group_str(input, R.group_index("nope")), "")
+    # By-name accessors, through the type or an instance, String or span.
+    assert_equal(R.group_str["last"](m, input), "Doe")
+    assert_equal(re.group_str["first"](m, input.as_bytes()), "Jane")
+    assert_equal(re.group_span["last"](m), (7, 10))
+    assert_true(re.group_matched["first"](m))
+    # group_names() is indexed by group number; 0 is the whole match.
+    _assert_strings(R.group_names(), ["", "first", "last"])
+    var d = R.groupdict(m, input)
+    assert_equal(len(d), 2)
+    assert_equal(d["first"], "Jane")
+    assert_equal(d["last"], "Doe")
+    assert_equal(len(R.groupdict(re.search("zz"), "zz")), 0)
+
+
+def test_groups_by_name_mixed_and_unmatched() raises:
+    # Unnamed groups have the name "", whatever their position.
+    comptime W = Regex["(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)(?P<k>k)(l)?"]
+    assert_equal(W.group_count, 12)
+    assert_equal(W.group_index["k"](), 11)
+    var names = W.group_names()
+    assert_equal(len(names), 13)
+    for i in range(13):
+        assert_equal(names[i], "k" if i == 11 else "")
+    # The PCRE spellings feed the same table. A named group that did not
+    # participate reads "" in groupdict() (Python: None) and False from
+    # group_matched.
+    comptime KV = Regex["(?<key>\\w+)(?:=(?'value'\\w*))?"]
+    assert_equal(KV.group_index["value"](), 2)
+    var kv = KV()
+    var input = "a= b"
+    var all = kv.finditer(input)
+    assert_equal(len(all), 2)
+    var first = KV.groupdict(all[0], input)
+    assert_equal(first["key"], "a")
+    assert_equal(first["value"], "")
+    assert_true(KV.group_matched["value"](all[0]))
+    assert_equal(KV.group_span["value"](all[0]), (2, 2))
+    var second = KV.groupdict(all[1], input)
+    assert_equal(second["key"], "b")
+    assert_equal(second["value"], "")
+    assert_false(KV.group_matched["value"](all[1]))
+    assert_equal(KV.group_span["value"](all[1]), (-1, -1))
+    # A pattern without names: an all-"" list, an empty dict.
+    _assert_strings(Regex["(\\w+)"].group_names(), ["", ""])
+    var plain = Regex["(\\w+)"]()
+    assert_equal(len(plain.groupdict(plain.search("ab"), "ab")), 0)
+
+
 def test_replace_escaped_backslash() raises:
     var re = Regex["a"]()
     assert_equal(re.replace("a", "\\\\"), "\\")

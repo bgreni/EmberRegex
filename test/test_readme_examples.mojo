@@ -5,7 +5,7 @@ The review that motivated this found both multi-pattern examples showing
 outputs the library does not produce.
 """
 
-from emberregex import RegexSet, SetMatch
+from emberregex import Regex, RegexSet, SetMatch
 from std.testing import assert_equal, assert_true, TestSuite
 
 
@@ -31,6 +31,21 @@ def test_backref_lookaround_example() raises:
     assert_true(r[0] == SetMatch(0, 2), "aa")
     assert_true(r[1] == SetMatch(0, 9), "oo in foobar")
     assert_true(r[2] == SetMatch(1, 9), "foo before bar")
+
+
+def test_named_groups_example() raises:
+    # README "Named Groups": groups read by name through the Regex.
+    var re = Regex["(?P<proto>https?)://(?P<host>[^/]+)"]()
+    var input = "visit https://example.com/page"
+    var result = re.search(input)
+    assert_true(result.matched)
+    assert_equal(re.group_str["proto"](result, input), "https")
+    assert_equal(re.group_str["host"](result, input), "example.com")
+    assert_equal(re.group_span["host"](result), (14, 25))
+    var named = re.groupdict(result, input)
+    assert_equal(len(named), 2)
+    assert_equal(named["proto"], "https")
+    assert_equal(named["host"], "example.com")
 
 
 def main() raises:

@@ -62,19 +62,24 @@ struct MatchResult[num_slots: Int](Copyable, Movable, Writable):
         return (self.start, self.end)
 
     def group_span(self, index: Int) -> Tuple[Int, Int]:
-        """Return (start, end) of capture group `index` (1-based).
+        """Return (start, end) of group `index`: 0 is the whole match
+        (Python's `span(0)`), 1.. the capture groups.
 
-        Returns (-1, -1) if the group didn't participate in the match.
+        Returns (-1, -1) if the group didn't participate in the match, if
+        nothing matched, or for an index the pattern has no group for.
         """
         if index < 1 or index > Self.group_count or not self.matched:
+            if index == 0 and self.matched:
+                return (self.start, self.end)
             return (-1, -1)
         return (self.slots[2 * index - 2], self.slots[2 * index - 1])
 
     def group_matched(self, index: Int) -> Bool:
-        """Check if capture group `index` (1-based) participated in the match.
+        """Check if group `index` participated in the match: 0 is the
+        whole match, 1.. the capture groups.
         """
         if index < 1 or index > Self.group_count or not self.matched:
-            return False
+            return index == 0 and self.matched
         return self.slots[2 * index - 2] != -1
 
     def group_str(self, input: String, index: Int) -> String:
@@ -84,11 +89,15 @@ struct MatchResult[num_slots: Int](Copyable, Movable, Writable):
     def group_str[
         origin: Origin, //
     ](self, input: Span[Byte, origin], index: Int) -> String:
-        """Extract the text matched by capture group `index` (1-based).
+        """Extract the text matched by group `index`: 0 is the whole
+        match (Python's `group(0)`), 1.. the capture groups.
 
-        Returns empty string if the group didn't match.
+        Returns empty string if the group didn't match, if nothing
+        matched, or for an index the pattern has no group for.
         """
         if index < 1 or index > Self.group_count or not self.matched:
+            if index == 0 and self.matched:
+                return string_of(input[self.start : self.end])
             return ""
         var s = self.slots[2 * index - 2]
         var e = self.slots[2 * index - 1]

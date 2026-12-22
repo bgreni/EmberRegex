@@ -272,15 +272,40 @@ var re = Regex["(?:https?|ftp)://\\S+"]()
 
 ### Named Groups
 
-Use `(?P<name>...)` to name capture groups:
+Use `(?P<name>...)` — or `(?<name>...)` / `(?'name'...)` — to name capture
+groups, and read them by name through the `Regex` (a `MatchResult` only
+knows how many groups there are):
 
 ```mojo
 var re = Regex["(?P<proto>https?)://(?P<host>[^/]+)"]()
-var result = re.search("visit https://example.com/page")
+var input = "visit https://example.com/page"
+var result = re.search(input)
 if result:
-    var proto = result.group_str("visit https://example.com/page", 1)  # "https"
-    var host = result.group_str("visit https://example.com/page", 2)   # "example.com"
+    var proto = re.group_str["proto"](result, input)  # "https"
+    var host = re.group_str["host"](result, input)    # "example.com"
+    var where = re.group_span["host"](result)         # (14, 25)
+    var named = re.groupdict(result, input)
+    # named: {"proto": "https", "host": "example.com"}
 ```
+
+The name in `group_str["proto"]` is a compile-time parameter: it is
+resolved to the group's number while the program is built, so it costs
+exactly what `result.group_str(input, 1)` costs, and a name the pattern
+does not define is a **compile error**. Everything below is a static
+member, usable on the type (`Regex[p].group_count`) or on a value:
+
+| Member | Returns | Description |
+| --- | --- | --- |
+| `group_count` | `Int` (comptime) | Number of capture groups, named or not |
+| `group_index["name"]()` | `Int` | Number of the group called `name`, resolved at compile time; an unknown name does not compile |
+| `group_index(name)` | `Int` | The same lookup for a run-time `String`: `-1` when the pattern has no such group (an index the `MatchResult` accessors answer with `""`, `(-1, -1)` and `False`) |
+| `group_names()` | `List[String]` | Name of every group, indexed by group number: entry 0 is the whole match and always `""`, as is the entry of an unnamed group |
+| `groupdict(result, input)` | `Dict[String, String]` | Text of every named group, by name. A group that did not participate maps to `""` (Python: `None`); empty when nothing matched |
+| `group_str["name"](result, input)` | `String` | `result.group_str(input, n)` by name |
+| `group_span["name"](result)` | `Tuple[Int, Int]` | `result.group_span(n)` by name |
+| `group_matched["name"](result)` | `Bool` | `result.group_matched(n)` by name |
+
+A program that uses none of these carries no name table.
 
 ## MatchResult
 
@@ -292,11 +317,15 @@ The `MatchResult` type is returned by `match()` and `search()`:
 | `result.start` | `Int` | Start byte offset of the match |
 | `result.end` | `Int` | End byte offset of the match |
 | `result.span()` | `Tuple[Int, Int]` | `(start, end)` of the full match |
-| `result.group_str(input, n)` | `String` | Text captured by group `n` (1-based) |
-| `result.group_span(n)` | `Tuple[Int, Int]` | `(start, end)` of group `n` |
+| `result.group_str(input, n)` | `String` | Text captured by group `n`; group 0 is the whole match. `""` when the group did not participate |
+| `result.group_span(n)` | `Tuple[Int, Int]` | `(start, end)` of group `n`; `(-1, -1)` when it did not participate |
 | `result.group_matched(n)` | `Bool` | Whether group `n` participated in the match |
+| `result.group_count` | `Int` (comptime) | Number of capture groups |
 
 `MatchResult` is truthy when matched, so you can use it directly in `if` statements.
+Groups are numbered from 1 and group 0 is the whole match, as in Python; an
+index the pattern has no group for reads like a group that did not
+participate. For groups by name see Named Groups above.
 
 ## Supported Syntax
 
@@ -468,6 +497,7 @@ places where it deliberately does not:
 | After an empty match at `p`, iteration (`finditer`, `findall`, `spans`, `replace`, `split`) resumes at `p + 1`: `a*?` over `"a"` gives `(0, 0)`, `(1, 1)` | retries at `p` for a non-empty match first: `(0, 0)`, `(0, 1)`, `(1, 1)` |
 | `findall()` on a pattern with several groups returns group 1's text only | a tuple of all the groups per match |
 | `split()` returns only the pieces between matches | also inserts every capture group's text |
+| A group that did not participate reads `""` from `group_str()` and `groupdict()`; `group_matched()` tells it from an empty capture | `None` |
 | `replace()` templates know `\1`-`\9`, `\g<N>`, `\g<name>` and `\\`; anything else — a reference to a group the pattern does not have included — is copied as written (`\n` stays a backslash and an `n`, `\10` is group 1 then `0`) and no template raises | processes string escapes, reads `\10` as group 10, and raises on a bad reference |
 | A repeated group whose body holds a backreference and can match empty keeps RE2's captures (see Quantifiers) | an empty iteration ends the repetition |
 | `^*a` and a backreference to a still-open group (`(a\1?)`) compile; a brace with nothing to repeat is text (`{2}`, `x\|{2}`, as in PCRE) | all are errors |
