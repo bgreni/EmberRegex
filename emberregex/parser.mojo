@@ -153,6 +153,12 @@ struct Parser[origin: Origin](Movable):
     trailing `?` makes it greedy. A parse-time switch — it only decides
     the `greedy` field of the QUANTIFIER nodes made while it is on, so
     it needs no flag bit and nothing after the parser knows about it."""
+    var cond_refs: List[Int]
+    """(group number, position) pairs of the conditionals that name a
+    group not opened yet: checked at the end of the parse."""
+    var lookbehind_groups: Int
+    """Groups opened before the innermost enclosing lookbehind, or -1
+    outside of one."""
 
     def __init__(out self, pattern: Span[Byte, Self.origin]):
         self.pattern = pattern
@@ -163,6 +169,8 @@ struct Parser[origin: Origin](Movable):
         self.bare_group = False
         self.in_quote = False
         self.ungreedy = False
+        self.cond_refs = List[Int]()
+        self.lookbehind_groups = -1
 
     def parse(mut self) raises -> AST:
         """Parse the pattern and return the AST."""
@@ -175,6 +183,14 @@ struct Parser[origin: Origin](Movable):
             # top level there is no group to close). '|' is always eaten.
             assert self._peek() == CHAR_RPAREN, "parse stopped early"
             raise _regex_error("Unmatched ')'", self.pos)
+        for i in range(len(self.cond_refs) // 2):
+            if self.cond_refs[2 * i] > self.ast.group_count:
+                raise _regex_error(
+                    "Invalid group reference "
+                    + String(self.cond_refs[2 * i])
+                    + " in a conditional: group does not exist",
+                    self.cond_refs[2 * i + 1],
+                )
         # Build bitmaps for all charsets (the only place the parser's
         # pooled charsets get one)
         for i in range(len(self.ast.charsets)):
@@ -807,9 +823,7 @@ struct Parser[origin: Origin](Movable):
             if modifier == CHAR_GREATER_THAN:
                 raise _unsupported("(?>...)", "atomic group", self.pos - 2)
             if modifier == CHAR_LPAREN:
-                raise _unsupported(
-                    "(?(...)yes|no)", "conditional", self.pos - 2
-                )
+                return self._parse_conditional()
             if modifier == CHAR_PIPE:
                 raise _unsupported(
                     "(?|...)", "branch reset group", self.pos - 2
@@ -858,14 +872,10 @@ struct Parser[origin: Origin](Movable):
                 var next_ch = self._peek()
                 if next_ch == CHAR_EQUALS:
                     self.pos += 1  # consume '='
-                    var inner = self._parse_alternation()
-                    self._expect(CHAR_RPAREN)
-                    return self.ast.add_node(ASTNode.lookbehind(inner, False))
+                    return self._parse_lookbehind(False)
                 elif next_ch == CHAR_BANG:
                     self.pos += 1  # consume '!'
-                    var inner = self._parse_alternation()
-                    self._expect(CHAR_RPAREN)
-                    return self.ast.add_node(ASTNode.lookbehind(inner, True))
+                    return self._parse_lookbehind(True)
                 else:
                     # (?<name>...): the PCRE / .NET / JS / Rust spelling
                     # of (?P<name>...). `(?<=` and `(?<!` were taken
@@ -967,6 +977,99 @@ struct Parser[origin: Origin](Movable):
             return inner
 
         return self.ast.add_node(ASTNode.group(inner, group_index))
+
+    def _parse_lookbehind(mut self, negated: Bool) raises -> Int:
+        """A lookbehind, after its `(?<=` or `(?<!`."""
+        var outer = self.lookbehind_groups
+        self.lookbehind_groups = self.ast.group_count
+        var inner = self._parse_alternation()
+        self.lookbehind_groups = outer
+        self._expect(CHAR_RPAREN)
+        return self.ast.add_node(ASTNode.lookbehind(inner, negated))
+
+    def _parse_conditional(mut self) raises -> Int:
+        """`(?(N)yes|no)`, `(?(name)yes|no)`, and PCRE's `(?(<name>)...)`
+        and `(?('name')...)`, with the position at the condition's `(`.
+
+        Python's rules: a number may name a group that opens later (it is
+        checked at the end of the parse), a name must be defined to the
+        left, each branch is one sequence, and `|no` is optional."""
+        var at = self.pos - 2
+        self.pos += 1  # consume '('
+        if not self._at_end() and (
+            self._peek() == CHAR_QUESTION or self._peek() == CHAR_STAR
+        ):
+            raise _unsupported(
+                "(?(?=...)yes|no)", "conditional on an assertion", at
+            )
+        var term = CHAR_RPAREN
+        if not self._at_end() and self._peek() == CHAR_LESS_THAN:
+            term = CHAR_GREATER_THAN
+        elif not self._at_end() and self._peek() == CHAR_SQUOTE:
+            term = CHAR_SQUOTE
+        if term != CHAR_RPAREN:
+            self.pos += 1
+        var name_at = self.pos
+        var group: Int
+        var digits = self.pos
+        while digits < len(self.pattern) and Self._is_digit(
+            self.pattern.unsafe_get(digits)
+        ):
+            digits += 1
+        if (
+            term == CHAR_RPAREN
+            and digits > self.pos
+            and digits < len(self.pattern)
+            and self.pattern.unsafe_get(digits) == CHAR_RPAREN
+        ):
+            group = self._parse_int()
+            if group < 1:
+                raise _regex_error(
+                    "Invalid group reference 0 in a conditional", name_at
+                )
+            if group > self.ast.group_count:
+                self.cond_refs.append(group)
+                self.cond_refs.append(name_at)
+        else:
+            var name = self._parse_group_name(term)
+            if case .some(idx) = self.ast.group_names.get(name):
+                group = idx
+            else:
+                raise _regex_error(
+                    "Unknown group name '" + name + "' in a conditional",
+                    name_at,
+                )
+            if term != CHAR_RPAREN:
+                self._expect(term)
+        self._expect(CHAR_RPAREN)
+        if self.lookbehind_groups >= 0 and group > self.lookbehind_groups:
+            # Python's rule, for a group opened inside the lookbehind.
+            raise _regex_error(
+                (
+                    "a conditional inside a lookbehind cannot test a group"
+                    " opened in or after that lookbehind"
+                ),
+                name_at,
+            )
+        if group not in self.ast.cond_groups:
+            self.ast.cond_groups.append(group)
+        var yes = self._parse_concat()
+        var no: Int
+        if not self._at_end() and self._peek() == CHAR_PIPE:
+            self.pos += 1
+            no = self._parse_concat()
+            if not self._at_end() and self._peek() == CHAR_PIPE:
+                raise _regex_error(
+                    (
+                        "a conditional has more than two branches; group"
+                        " the alternation: (?(1)(?:a|b)|c)"
+                    ),
+                    self.pos,
+                )
+        else:
+            no = self.ast.add_node(ASTNode.concat(List[Int]()))
+        self._expect(CHAR_RPAREN)
+        return self.ast.add_node(ASTNode.conditional(group, yes, no))
 
     def _call_error(self) -> Error:
         """`(?R)`, `(?1)`, `(?-1)`, `(?&name)`, `(?P>name)`: recursion

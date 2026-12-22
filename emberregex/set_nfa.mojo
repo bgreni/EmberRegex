@@ -38,10 +38,15 @@ def _demote_captures(mut ast: AST):
     """Turn every capturing group into a non-capturing one.
 
     Sets do not report captures, and per-pattern SAVE slots would collide
-    in the shared pool.
+    in the shared pool. A group a conditional tests keeps its SAVEs: they
+    set the condition (`_lower_conditionals`), and no set engine reads a
+    slot.
     """
     for i in range(len(ast.nodes)):
-        if ast.nodes[i].kind == ASTNodeKind.group:
+        if (
+            ast.nodes[i].kind == ASTNodeKind.group
+            and ast.nodes[i].group_index not in ast.cond_groups
+        ):
             ast.nodes[i].group_index = -1
 
 
@@ -239,6 +244,27 @@ def build_union_subset_nfa(
                         + String(i)
                         + " matches the empty buffer at this edit distance"
                         " (set allow_empty to permit)"
+                    )
+            starts.append(spliced)
+            continue
+
+        # Conditionals are compiled away on a finished NFA, so such a
+        # pattern is built standalone and spliced too.
+        if len(ast.cond_groups) > 0:
+            var lowered = build_nfa(ast^, flags)
+            var mark = len(nfa.states)
+            var spliced = splice_nfa(nfa, lowered)
+            for si in range(mark, len(nfa.states)):
+                if nfa.states[si].kind == NFAStateKind.match:
+                    nfa.states[si].report_id = i
+            if not allow_empty:
+                _grow_seen(seen, len(nfa.states))
+                if _matches_empty(nfa, spliced, seen, seen_mark):
+                    raise Error(
+                        "pattern "
+                        + String(i)
+                        + " matches the empty buffer (set allow_empty to"
+                        " permit)"
                     )
             starts.append(spliced)
             continue

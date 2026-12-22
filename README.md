@@ -769,6 +769,7 @@ counts as unbounded, because case variants differ in length.
 | `\g<N>`, `\g{N}`, `\gN` | Backreference by number. Bare `\gN` reads every digit that follows (`\g10` is group 10); write `\g{1}0` for group 1 and a `0` |
 | `\g<-N>`, `\g{-N}`, `\g-N` | Relative backreference: the Nth group opened to the left of the reference (`(a)(b)\g{-1}` is `(a)(b)\2`) |
 | `(?P=name)`, `\k<name>`, `\k'name'`, `\k{name}`, `\g<name>`, `\g{name}` | Backreference by name |
+| `(?(N)yes\|no)`, `(?(name)yes\|no)` | Conditional: `yes` when group N has been captured, else `no` (optional). `(?(<name>)...)` and `(?('name')...)` too. N may be a group that opens later; a name must be defined to the left. Alternatives inside a branch need a group: `(?(1)(?:a\|b)\|c)` |
 | `a\|b` | Alternation |
 | `(?# ...)` | Comment (ignored) |
 
@@ -789,7 +790,7 @@ is not supported`), rather than a generic syntax error:
 | --- | --- |
 | `a++`, `a*+`, `a?+`, `a{n,m}+` | Possessive quantifiers (Python 3.11+, PCRE, Java) |
 | `(?>...)` | Atomic group |
-| `(?(1)yes\|no)`, `(?(name)yes\|no)` | Conditional |
+| `(?(?=...)yes\|no)` | Conditional on an assertion (PCRE, Perl) |
 | `(?R)`, `(?1)`, `(?-1)`, `(?&name)`, `(?P>name)` | Recursion and subroutine calls (PCRE) |
 | `(?\|...)` | Branch reset group (PCRE) |
 | `\K`, `\G`, `\X` | Match-start reset, previous-match anchor, grapheme cluster (PCRE) |
@@ -812,7 +813,9 @@ places where it deliberately does not:
 | A group that did not participate reads `""` from `group_str()` and `groupdict()`; `group_matched()` tells it from an empty capture | `None` |
 | A mistake in a `replace()` template — a reference to a group the pattern does not have included — is copied as written; `replace[template]` and `check_template()` reject it. `\n` stays a backslash and an `n`, and there are no octal escapes | an exception; `\n` is a newline, `\0` and `\101` are characters |
 | `^*a` and a backreference inside the group it names (`(?:(a\|b\1)c)+`) compile; the reference means the group's last completed capture, as in PCRE and Perl; a brace with nothing to repeat is text (`{2}`, `x\|{2}`, as in PCRE) | all are errors |
-| Possessive quantifiers, atomic groups and conditionals are compile errors (see Not supported) | supported |
+| Possessive quantifiers and atomic groups are compile errors (see Not supported) | supported |
+| A conditional on the group it stands in stays true once that group has been captured, as in PCRE and Perl: `(?:(a(?(1)b\|c))d)+` on `acdacd` gives `(0, 3)` | false again while the group is open, unless it reopened where it last ended: `(0, 6)`, but `(?:(a(?(1)b\|c)))+` on `acab` gives `(0, 4)` |
+| A conditional on a group captured inside a lookaround before it, and conditionals on more than 8 groups in one pattern, are compile errors | supported |
 
 `RegexSet.scan_spans` differs further (leftmost-longest per pattern); see
 Multi-Pattern Scanning.

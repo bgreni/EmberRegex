@@ -357,6 +357,26 @@ def test_lookbehind() raises:
     )
 
 
+def test_conditional() raises:
+    # Compiled away, not widened: no confirm, and a reference copied out
+    # of its group allows both branches (group 1 is set by then).
+    comptime S = RegexSet[["(a)?(?(1)b|c)", "(x)?y(?(1)z)"]]
+    comptime n_confirm = len(S._confirm_ids)
+    assert_equal(n_confirm, 0)
+    var db = RegexSet[["(a)?(?(1)b|c)", "(x)?y(?(1)z)"]]()
+    assert_reports(
+        db.scan("ab ac b xyz"),
+        [SetMatch(0, 2), SetMatch(0, 5), SetMatch(1, 10), SetMatch(1, 11)],
+        "(a)?(?(1)b|c), (x)?y(?(1)z)",
+    )
+    var db2 = RegexSet[["(?:((?(2)b|c))(a)?)+\\1d"]]()
+    assert_reports(
+        db2.scan("cabcd cacd cabbd"),
+        [SetMatch(0, 10), SetMatch(0, 16)],
+        "copy",
+    )
+
+
 def test_confirm_mixes_with_plain_patterns() raises:
     comptime P2: List[String] = ["(\\w)\\1", "ERROR", "\\d+"]
     comptime S = RegexSet[P2]

@@ -1382,6 +1382,11 @@ MISC = [
     ("(x?)(?:\\1(y?))+?\\2z", ["yz", "xxyyz", "z", "xyz"], "xyz"),
     ("(z)(?:(?=(y))|\\1)+?\\2", ["zzzy", "zy", "z" * 40000 + "y"], "zyx"),
     ("(x?)(?:\\1(?:(?=(y))|z))+?\\2", ["zy", "xzxy", "zzy"], "xyz"),
+    # Conditionals (never on the group they stand in: README, differences).
+    ("(<)?(\\w+@\\w+)(?(1)>|$)", ["<a@b>", "<a@b", "a@b", "x <ab@b> a@b>"], "<a@b >"),
+    ("(?:(a)|b)*(?(1)c|d)", ["abc", "abd", "bbd", "bac", "c"], "abcd"),
+    ("(a)?(?:(?(1)b|c)(a)?)*?(?(2)a|b)", ["abab", "ccab", "cb", "abb"], "abc"),
+    ("(['\"])?x(?(1)\\1)(?(1)|y)", ["'x'", "xy", "\"x\"", "'x\""], "'\"xy"),
     ("(?:[^\\s\\S]|a)b", ["ab", "b", "aab", "xab"], "ab x"),
     ("([^\\w\\W])|b", ["b", "ab", "", "bb"], "ab "),
     ("(a|[^\\s\\S])+c", ["aac", "c", "ac", "aab"], "abc"),

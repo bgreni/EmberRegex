@@ -25,6 +25,7 @@ enum ASTNodeKind(Writable):
     case lookbehind
     case backreference
     case scoped_flags
+    case conditional
 
 
 enum AstAnchor(Writable):
@@ -126,7 +127,7 @@ struct ASTNode(Copyable, Movable):
     var quantifier_min: Int  # For QUANTIFIER
     var quantifier_max: Int  # -1 = unbounded
     var greedy: Bool
-    var group_index: Int  # For GROUP (-1 = non-capturing)
+    var group_index: Int  # For GROUP (-1 = non-capturing), BACKREFERENCE and CONDITIONAL
     var charset_index: Int  # Index into AST's charset pool (-1 = none)
     var children: List[Int]  # Indices into AST node pool
     var negated: Bool
@@ -212,6 +213,13 @@ struct ASTNode(Copyable, Movable):
         node.group_index = group_index
 
     @staticmethod
+    def conditional(group_index: Int, yes: Int, no: Int, out node: ASTNode):
+        """`(?(N)yes|no)`; a missing `no` is an empty CONCAT."""
+        node = ASTNode(ASTNodeKind.conditional)
+        node.group_index = group_index
+        node.children = [yes, no]
+
+    @staticmethod
     def scoped_flags(
         child: Int,
         flags_add: RegexFlags,
@@ -241,6 +249,8 @@ struct AST(Movable):
     """Groups with a backreference to them INSIDE them (`(a|b\\1)`): the
     reference means the group's last completed capture, so the NFA keeps
     the start of the capture being made apart (`NFA.hidden_slots`)."""
+    var cond_groups: List[Int]
+    """The groups some conditional tests, each once."""
 
     def __init__(out self):
         self.nodes = List[ASTNode]()
@@ -250,6 +260,7 @@ struct AST(Movable):
         self.group_names = Dict[String, Int]()
         self.flags = RegexFlags()
         self.open_refs = List[Int]()
+        self.cond_groups = List[Int]()
 
     def add_node(mut self, var node: ASTNode) -> Int:
         """Add a node to the pool and return its index."""

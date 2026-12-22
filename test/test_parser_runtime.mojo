@@ -890,6 +890,44 @@ def test_escape_round_trips_every_byte() raises:
     assert_equal(escaped, 24)
 
 
+def test_parse_conditionals() raises:
+    # By number, by name, and PCRE's two delimited names; a number may name
+    # a group that opens later (Python: `(?(1)b|c)(a)` compiles).
+    var spellings: List[String] = [
+        "(?P<g>a)?(?(1)b|c)",
+        "(?P<g>a)?(?(g)b|c)",
+        "(?P<g>a)?(?(<g>)b|c)",
+        "(?P<g>a)?(?('g')b|c)",
+        "(?(1)b|c)(a)",
+    ]
+    for p in spellings:
+        var ast = parse(p)
+        assert_equal(len(ast.cond_groups), 1, p)
+        assert_equal(ast.cond_groups[0], 1, p)
+        var found = 0
+        for i in range(len(ast.nodes)):
+            if ast.nodes[i].kind == ASTNodeKind.conditional:
+                found += 1
+                assert_equal(ast.nodes[i].group_index, 1, p)
+                assert_equal(len(ast.nodes[i].children), 2, p)
+        assert_equal(found, 1, p)
+    # `|no` is optional: an empty CONCAT.
+    var short = parse("(a)?(?(1)b)")
+    ref cond = short.nodes[short.nodes[short.root].children[1]]
+    assert_equal(len(short.nodes[cond.children[1]].children), 0)
+
+    # Python's errors.
+    assert_true("group reference 0" in _err("(a)(?(0)b)"))
+    assert_true("group reference 2" in _err("(a)(?(2)b|c)"))
+    assert_true("position 6" in _err("(a)(?(2)b|c)"))
+    assert_true("Unknown group name 'n'" in _err("(?(n)b|c)(?P<n>a)"))
+    assert_true("more than two branches" in _err("(a)?(?(1)b|c|d)"))
+    assert_true("Invalid group name" in _err("(a)(?(-1)b)"))
+    assert_true("Invalid group name" in _err("(a)(?( 1)b)"))
+    assert_true("Expected ')'" in _err("(a)?(?(1)b|c"))
+    assert_true("inside a lookbehind" in _err("(?<=(a)(?(1)b|c))d"))
+
+
 def test_parse_unsupported_constructs_are_named() raises:
     # Syntax other engines have and this one does not: each is reported
     # as "<construct> (<what it is>) is not supported" at the position of
@@ -932,8 +970,12 @@ def test_parse_unsupported_constructs_are_named() raises:
             ),
         ),
     )
-    # Not here yet: conditionals, atomic groups, possessive quantifiers.
-    assert_equal(_err("(a)?(?(1)b|c)"), at(4, "(?(...)yes|no) (conditional)"))
+    # Conditions other than "has this group been captured" (PCRE, Perl).
+    assert_equal(
+        _err("a(?(?=b)b|c)"),
+        at(1, "(?(?=...)yes|no) (conditional on an assertion)"),
+    )
+    # Not here yet: atomic groups, possessive quantifiers.
     assert_equal(_err("(?>a+)b"), at(0, "(?>...) (atomic group)"))
     assert_equal(_err("a++b"), at(1, "++ (possessive quantifier)"))
     assert_equal(_err("a*+b"), at(1, "*+ (possessive quantifier)"))

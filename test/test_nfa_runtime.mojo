@@ -476,6 +476,45 @@ def test_nullable_loop_bodies_are_split_by_consumed() raises:
     assert_equal(len(_nfa("(a)\\1+").states), 6)
 
 
+# --- Conditionals ------------------------------------------------------------
+
+
+def test_conditionals_are_compiled_away() raises:
+    # `(?(N)yes|no)` is lowered to the product of the states with "group N
+    # captured": no conditional SPLIT is left, and only the states between
+    # the group and the last condition on it exist twice.
+    var nfa = _nfa("(a)?x(?(1)b|c)yz")
+    for i in range(len(nfa.states)):
+        ref st = nfa.states[i]
+        assert_false(st.kind == NFAStateKind.split and st.backref_group >= 0)
+    var counts = List[Int](length=128, fill=0)
+    var accepts = 0
+    for i in range(len(nfa.states)):
+        if nfa.states[i].kind == NFAStateKind.char:
+            counts[Int(nfa.states[i].char_value)] += 1
+        if nfa.states[i].kind == NFAStateKind.match:
+            accepts += 1
+    assert_equal(counts[ord("x")], 2)
+    assert_equal(counts[ord("b")], 1)
+    assert_equal(counts[ord("c")], 1)
+    assert_equal(counts[ord("y")], 1)
+    assert_equal(accepts, 1)
+    assert_true(nfa.can_use_dfa)
+    # A condition on a group nothing before it opens is "no": the plain
+    # pattern, with the group behind it.
+    assert_equal(len(_nfa("(?(1)b|c)(a)").states), 5)
+
+    with assert_raises(contains="captured inside a lookaround"):
+        _ = _nfa("(?=(a)?)(?(1)a|b)")
+    # A negative assertion never keeps a capture.
+    _ = _nfa("(?!(a)b)a(?(1)x|y)")
+    with assert_raises(contains="more than 8 different groups"):
+        _ = _nfa(
+            "(a)?(b)?(c)?(d)?(e)?(f)?(g)?(h)?(i)?(?(1)a)(?(2)a)(?(3)a)"
+            "(?(4)a)(?(5)a)(?(6)a)(?(7)a)(?(8)a)(?(9)a)"
+        )
+
+
 # --- IGNORECASE --------------------------------------------------------------
 
 

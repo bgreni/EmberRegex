@@ -115,7 +115,10 @@ struct NFAState(Copyable, Movable):
     var backref_group: Int
     """For BACKREF: group index (1-based). For the closing SAVE of a group
     that a backreference inside it reads: the hidden slot holding the
-    start of the capture being closed (see `NFA.hidden_slots`)."""
+    start of the capture being closed (see `NFA.hidden_slots`). For a
+    SPLIT while the NFA is being built: a conditional on that group, `yes`
+    in `out1` and `no` in `out2`; `_lower_conditionals` removes them all,
+    so no engine ever sees one."""
     var icase: Bool  # For BACKREF: case-insensitive comparison (baked in at construction)
     var icase_unicode: Bool  # For BACKREF under (?iu): codepoint-wise lowercase compare
     var report_id: Int  # For MATCH in union NFAs: pattern id (-1 = single-pattern)
@@ -358,6 +361,9 @@ def build_nfa(var ast: AST, flags: RegexFlags = RegexFlags()) raises -> NFA:
     var match_idx = nfa.add_state(NFAState.match_state())
     nfa.patch(frag, match_idx)
     nfa.start = frag.start
+
+    if len(ast.cond_groups) > 0:
+        _lower_conditionals(nfa, ast.cond_groups)
 
     # Detect start anchor by walking epsilon transitions from start
     _detect_start_anchor(nfa)
@@ -1290,11 +1296,170 @@ def _build_fragment(
             frag.add_out(br_idx, 1)
             return frag^
 
+        case .conditional:
+            if node.group_index < 1 or node.group_index > nfa.group_count:
+                # A hand-built AST, or a union NFA (which has no groups):
+                # the set builder compiles such a pattern standalone.
+                raise Error("conditional on a group this NFA does not have")
+            var yes = _build_fragment(nfa, ast, node.children[0], flags)
+            var no = _build_fragment(nfa, ast, node.children[1], flags)
+            var st = NFAState.split_state(yes.start, no.start)
+            st.backref_group = node.group_index
+            var frag = NFAFragment(nfa.add_state(st^))
+            for i in range(len(yes.outs)):
+                frag.add_out(yes.outs[i], yes.out_slots[i])
+            for i in range(len(no.outs)):
+                frag.add_out(no.outs[i], no.out_slots[i])
+            return frag^
+
         case .scoped_flags:
             var add_val = node.flags_val
             var remove_val = node.charset_index  # repurposed field
             var scoped_flags = RegexFlags((flags.value | add_val) & ~remove_val)
             return _build_fragment(nfa, ast, node.children[0], scoped_flags)
+
+
+# Groups the conditionals of one pattern may test: between a group and the
+# last condition on it the automaton exists once per combination.
+comptime MAX_COND_GROUPS = 8
+
+
+def _lower_conditionals(mut nfa: NFA, groups: List[Int]) raises:
+    """Compile the conditionals (`(?(N)yes|no)`) away. A condition asks one
+    bit, "has group N been captured", and the bit is set by the group's
+    closing SAVE and never cleared (Perl's rule; Python alone clears it
+    for a group that is open again). So the pattern is regular in the
+    states AND those bits: this builds the product of the two, in which
+    every condition is known, and each conditional SPLIT is replaced by
+    the arm it takes. Every engine and analysis sees a plain NFA.
+
+    A state only carries the bits some condition after it asks for
+    (`live`), so everything past the last condition exists once. States
+    come out in their original order, copies of one next to each other.
+
+    Refused: a condition on a group that is captured inside a positive
+    lookaround before it. Whether that group took part is not a fact
+    about the state behind the assertion."""
+    if len(groups) > MAX_COND_GROUPS:
+        raise Error(
+            "conditionals on more than "
+            + String(MAX_COND_GROUPS)
+            + " different groups are not supported"
+        )
+    var n = len(nfa.states)
+    # Per state: the bit a closing SAVE sets, the bit a conditional tests.
+    var sets = List[Int](length=n, fill=0)
+    var tests = List[Int](length=n, fill=0)
+    for i in range(n):
+        ref st = nfa.states[i]
+        for k in range(len(groups)):
+            if st.kind == NFAStateKind.save:
+                if st.save_slot == 2 * groups[k] - 1:
+                    sets[i] = 1 << k
+            elif st.kind == NFAStateKind.split:
+                if st.backref_group == groups[k]:
+                    tests[i] = 1 << k
+
+    # The bits asked for from each state on: a least fixpoint, swept in
+    # alternating directions.
+    var live = tests.copy()
+    var changed = True
+    var forward = True
+    while changed:
+        changed = False
+        for step in range(n):
+            var i = step if forward else n - 1 - step
+            ref st = nfa.states[i]
+            var v = live[i]
+            for t in [st.out1, st.out2, st.sub_start]:
+                if t >= 0:
+                    v |= live[t]
+            if v != live[i]:
+                live[i] = v
+                changed = True
+        forward = not forward
+
+    for i in range(n):
+        ref st = nfa.states[i]
+        match st.kind:
+            case .lookahead | .lookbehind if not st.negated:
+                var seen = List[Bool](length=n, fill=False)
+                var stack: List[Int] = [st.sub_start]
+                while len(stack) > 0:
+                    var s = stack.pop()
+                    if s < 0 or seen[s]:
+                        continue
+                    seen[s] = True
+                    if sets[s] & live[st.out1] != 0:
+                        raise Error(
+                            "a conditional on a group captured inside a"
+                            " lookaround before it is not supported"
+                        )
+                    stack.append(nfa.states[s].out1)
+                    stack.append(nfa.states[s].out2)
+            case _:
+                pass
+
+    # The (state, bits) pairs reached from the start, a chain per state:
+    # `first[s]` is the state's latest pair, `prev` leads to the others.
+    var first = List[Int](length=n, fill=-1)
+    var pair_state = List[Int]()
+    var pair_bits = List[Int]()
+    var prev = List[Int]()
+
+    def pair(t: Int, bits: Int) {ref} -> Int:
+        """The pair an edge to `t` with `bits` set leads to, past the
+        conditionals on the way; -1 for no edge. Creates it when new."""
+        var s = t
+        while s >= 0 and tests[s] != 0:
+            if bits & tests[s] != 0:
+                s = nfa.states[s].out1
+            else:
+                s = nfa.states[s].out2
+        if s < 0:
+            return -1
+        var b = bits & live[s]
+        var p = first[s]
+        while p >= 0:
+            if pair_bits[p] == b:
+                return p
+            p = prev[p]
+        pair_state.append(s)
+        pair_bits.append(b)
+        prev.append(first[s])
+        first[s] = len(prev) - 1
+        return first[s]
+
+    var start = pair(nfa.start, 0)
+    var o1 = List[Int]()
+    var o2 = List[Int]()
+    var sub = List[Int]()
+    var done = 0
+    while done < len(pair_state):
+        var s = pair_state[done]
+        var bits = pair_bits[done] | sets[s]
+        o1.append(pair(nfa.states[s].out1, bits))
+        o2.append(pair(nfa.states[s].out2, bits))
+        sub.append(pair(nfa.states[s].sub_start, bits))
+        done += 1
+
+    var new_id = List[Int](length=done, fill=-1)
+    var order = List[Int](capacity=done)
+    for s in range(n):
+        var p = first[s]
+        while p >= 0:
+            new_id[p] = len(order)
+            order.append(p)
+            p = prev[p]
+    var out = List[NFAState](capacity=done)
+    for p in order:
+        var st = nfa.states[pair_state[p]].copy()
+        st.out1 = new_id[o1[p]] if o1[p] >= 0 else -1
+        st.out2 = new_id[o2[p]] if o2[p] >= 0 else -1
+        st.sub_start = new_id[sub[p]] if sub[p] >= 0 else -1
+        out.append(st^)
+    nfa.start = new_id[start]
+    nfa.states = out^
 
 
 @fieldwise_init
@@ -1417,6 +1582,13 @@ def _ast_width(
             return _width_of(c.lo * node.quantifier_min, hi)
         case .group:
             return _ast_width(nfa, ast, node.children[0], flags, depth)
+        case .conditional:
+            var yes = _ast_width(nfa, ast, node.children[0], flags, depth)
+            var no = _ast_width(nfa, ast, node.children[1], flags, depth)
+            return AstWidth(
+                min(yes.lo, no.lo),
+                -1 if yes.hi < 0 or no.hi < 0 else max(yes.hi, no.hi),
+            )
         case .anchor:
             return AstWidth(0, 0)
         case .lookahead | .lookbehind:
@@ -1485,7 +1657,7 @@ def _ast_nullable(ast: AST, node_idx: Int, depth: Int = 0) -> Bool:
                 if not _ast_nullable(ast, node.children[i], depth):
                     return False
             return True
-        case .alternation:
+        case .alternation | .conditional:
             for i in range(len(node.children)):
                 if _ast_nullable(ast, node.children[i], depth):
                     return True

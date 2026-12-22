@@ -28,6 +28,11 @@ The widening rules, and why each is a superset:
   case when the reference itself ignores case; and it drops the group's
   anchors, which held where the text was captured. A reference inside its
   own group stands for any run of what the group's leaves match.
+- **A conditional** `(?(k)yes|no)` is regular, and in a pattern nothing
+  else widens it stays: the union builder compiles it away exactly
+  (`_lower_conditionals`). In a widened one it is `(?:yes|no)`: group k
+  may have been in a lookaround that is gone, or captured between the
+  group a copy was made of and the reference the copy stands for.
 
 Confirmation needs a start to anchor at, which is what phase 5's
 start-of-match provides: any real match ending at `end` is also a
@@ -168,6 +173,8 @@ def _clone_text(
     copy.charset_index = ast.nodes[node_idx].charset_index
     copy.flags_val = ast.nodes[node_idx].flags_val
     copy.group_index = -1
+    if kind == ASTNodeKind.conditional:
+        copy.kind = ASTNodeKind.alternation
     var inner = flags
     if kind == ASTNodeKind.scoped_flags:
         inner = _scoped(flags, copy.flags_val, copy.charset_index)
@@ -255,7 +262,7 @@ struct _Leaves(Movable):
                 )
                 var child = ast.nodes[node_idx].children[0]
                 self.collect(ast, child, inner, fold, context, groups)
-            case .concat | .alternation | .quantifier | .group:
+            case .concat | .alternation | .quantifier | .group | .conditional:
                 var kids = ast.nodes[node_idx].children.copy()
                 for k in kids:
                     self.collect(ast, k, flags, fold, context, groups)
@@ -411,6 +418,10 @@ def _widen(
         # stay in `groups`: `(?=(a))\\1` repeats what one captured.
         ast.nodes[node_idx].kind = ASTNodeKind.concat
         ast.nodes[node_idx].children = List[Int]()
+    elif kind == ASTNodeKind.conditional:
+        # Its group may have been in a lookaround that is gone now.
+        ast.nodes[node_idx].kind = ASTNodeKind.alternation
+        ast.nodes[node_idx].group_index = -1
     return True
 
 

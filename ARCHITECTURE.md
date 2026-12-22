@@ -288,6 +288,13 @@ line, checked with one Teddy scan. The upgrade is skipped for a single
 chain, and where the reverse-literal memmem runs anyway: a set scan over
 a miss would only repeat it.
 
+A conditional (`(?(N)yes|no)`) does not either: `build_nfa` compiles it
+away. The condition asks one bit, "group N has been captured", so
+`_lower_conditionals` builds the product of the states with those bits and
+replaces each conditional by the branch it takes. A state carries only the
+bits a later condition asks for, so everything behind the last condition
+exists once, and no engine ever sees the construct.
+
 Capture groups do not keep a pattern off these tables — SAVE states are
 epsilon to every determinizer — only backreferences and lookaround do. A
 capture pattern of the admitted shape runs its search-family verbs on the
@@ -691,6 +698,9 @@ superset you confirm yourself) or the separate Chimera library
    reference ignores it, and has no anchors; inside its own group a
    reference becomes a run of what the group's leaves match. Widened ids
    stay out of Rose's factor group, which builds DFAs of exact patterns.
+   A conditional outside such a pattern needs neither step: the union builder
+   splices in the pattern's own NFA, from which `_lower_conditionals` has
+   removed it.
 2. **Confirm** each candidate on the exact specialized backtracker, anchored
    at the superset's start-of-match and pinned to the candidate end. A
    backreference confirm is exact all the way down: it runs unbudgeted and,
