@@ -59,6 +59,15 @@ enum NFAStateKind(Writable):
     """Zero-width lookbehind assertion."""
     case backref
     """Backreference to a captured group."""
+    case atomic
+    """Entry of an atomic group: `out1` is its body, `sub_start` its CUT.
+    A walker runs the body on its own, up to the CUT, keeps the first way
+    through and goes on behind the CUT; nothing comes back into the body.
+    To an analysis that follows `out1` the group is a plain one, which
+    admits more."""
+    case cut
+    """End of an atomic body; `out1` is the continuation, or a join
+    (`NFAState.join_state`) when `negated`."""
 
     def code(self) -> Int:
         """A dense integer for the kind (its declaration order), for the
@@ -84,6 +93,10 @@ enum NFAStateKind(Writable):
                 return 8
             case .backref:
                 return 9
+            case .atomic:
+                return 10
+            case .cut:
+                return 11
 
     def is_consuming(self) -> Bool:
         """Does a state of this kind consume an input byte?"""
@@ -105,11 +118,12 @@ struct NFAState(Copyable, Movable):
     var greedy: Bool  # For SPLIT: prefer out1 (greedy) or out2 (lazy)
     var save_slot: Int  # For SAVE states: slot index
     var anchor_type: AnchorKind  # For ANCHOR states (`.none` otherwise)
-    var sub_start: Int  # For LOOKAHEAD/LOOKBEHIND: sub-pattern start
+    var sub_start: Int  # For LOOKAHEAD/LOOKBEHIND: sub-pattern start; for ATOMIC: its CUT
     var negated: Bool
     """For LOOKAHEAD/LOOKBEHIND: positive vs negative. For a SPLIT: it is a
-    join (`join_state`). For a BACKREF: its `out1` is a join, to be
-    resolved by whether the reference consumed a byte."""
+    join (`join_state`). For a BACKREF or a CUT: its `out1` is a join, to
+    be resolved by whether the reference, or the atomic body, consumed a
+    byte."""
     var lookbehind_len: Int  # For LOOKBEHIND: fewest bytes to look back
     var lookbehind_max: Int  # For LOOKBEHIND: most bytes to look back
     var backref_group: Int
@@ -362,6 +376,8 @@ def build_nfa(var ast: AST, flags: RegexFlags = RegexFlags()) raises -> NFA:
     nfa.patch(frag, match_idx)
     nfa.start = frag.start
 
+    if ast.has_atomic:
+        _lower_atomics(nfa)
     if len(ast.cond_groups) > 0:
         _lower_conditionals(nfa, ast.cond_groups)
 
@@ -593,7 +609,22 @@ def _nfa_has_backref(nfa: NFA) -> Bool:
 def sbt_fallback(nfa: NFA) -> SbtFallback:
     """Comptime: the engine behind the specialized backtracker for this
     pattern."""
-    return .heap if _nfa_has_backref(nfa) else .pike
+    if _nfa_has_backref(nfa):
+        return .heap
+    return .heap_memo if _nfa_has_atomic(nfa) else .pike
+
+
+def _nfa_has_atomic(nfa: NFA) -> Bool:
+    """Comptime: is some atomic group left in the NFA? (`_lower_atomics`
+    drops those that cannot change a match.) No table can model one."""
+    var sp = nfa.states.unsafe_ptr()
+    for i in range(len(nfa.states)):
+        match sp[unsafe_offset=i].kind:
+            case .atomic:
+                return True
+            case _:
+                pass
+    return False
 
 
 def split_cycle_flags[fast: Bool = True](nfa: NFA) -> List[Bool]:
@@ -1296,6 +1327,29 @@ def _build_fragment(
             frag.add_out(br_idx, 1)
             return frag^
 
+        case .atomic:
+            # A body that always matches the same number of bytes has one
+            # end, so "keep the first way through" decides nothing but the
+            # captures, and those matter only where something reads them.
+            var plain = len(ast.cond_groups) == 0
+            for i in range(len(ast.nodes)):
+                if ast.nodes[i].kind == ASTNodeKind.backreference:
+                    plain = False
+            if plain:
+                var w = _ast_width(nfa, ast, node.children[0], flags)
+                plain = w.lo == w.hi
+            var body = _build_fragment(nfa, ast, node.children[0], flags)
+            if plain:
+                return body^
+            var cut = nfa.add_state(NFAState(NFAStateKind.cut))
+            nfa.patch(body, cut)
+            var st = NFAState(NFAStateKind.atomic)
+            st.out1 = body.start
+            st.sub_start = cut
+            var frag = NFAFragment(nfa.add_state(st^))
+            frag.add_out(cut, 1)
+            return frag^
+
         case .conditional:
             if node.group_index < 1 or node.group_index > nfa.group_count:
                 # A hand-built AST, or a union NFA (which has no groups):
@@ -1319,6 +1373,157 @@ def _build_fragment(
             return _build_fragment(nfa, ast, node.children[0], scoped_flags)
 
 
+def _lower_atomics(mut nfa: NFA):
+    """Drop the atomic groups that cannot change a match, so that
+    `\\d++[a-z]` builds the NFA of `\\d+[a-z]` and keeps its DFA lanes; and
+    turn those lanes off when some atomic group stays.
+
+    An atomic group forbids going back into its body. That matters only
+    if some SPLIT in the body could go either way at one position. It
+    cannot when its preferred arm must consume a byte, the other arm must
+    consume one too before anything can succeed - looking through the CUT
+    into the continuation - and the two first-byte sets are disjoint: then
+    the next byte alone says which arm is the live one. `$` ends such a
+    look ahead harmlessly (at end of input no arm has a byte), `(?m)$` can
+    be followed by a newline, and reaching MATCH means the other arm may
+    succeed on nothing. (That last rule is stricter than a search needs:
+    `a++` alone is `a+` there. A set asks for every end, where it is not.)
+
+    A CUT with a join stays: dropping it would make the join a choice."""
+    var n = len(nfa.states)
+    var sp = nfa.states.unsafe_ptr()
+    var stamp_l = List[Int](length=n, fill=-1)
+    var stack = List[Int]()
+    var drop = List[Bool](length=n, fill=False)
+    var left = False
+    var mark = 0  # one per walk below
+    for a in range(n):
+        if sp[unsafe_offset=a].kind != NFAStateKind.atomic:
+            continue
+        var cut = sp[unsafe_offset=a].sub_start
+        var keep = sp[unsafe_offset=cut].negated
+        # The body's states, short of its CUT.
+        var body = List[Int]()
+        var stamp = stamp_l.unsafe_ptr()
+        stack.append(sp[unsafe_offset=a].out1)
+        while len(stack) > 0:
+            var s = stack.pop()
+            if s < 0 or s == cut or stamp[unsafe_offset=s] == mark:
+                continue
+            stamp[unsafe_offset=s] = mark
+            body.append(s)
+            stack.append(sp[unsafe_offset=s].out1)
+            stack.append(sp[unsafe_offset=s].out2)
+        mark += 1
+        for s in body:
+            if keep:
+                break
+            ref st = sp[unsafe_offset=s]
+            if st.kind != NFAStateKind.split or st.out2 < 0 or st.out1 < 0:
+                continue
+            if st.negated or st.backref_group >= 0:
+                # A join and a conditional are not choices.
+                continue
+            var h = _atomic_first_bytes(nfa, st.out1, False, stamp_l, mark)
+            var l = _atomic_first_bytes(nfa, st.out2, True, stamp_l, mark + 1)
+            mark += 2
+            keep = not (h[0] and l[0]) or (h[1] & l[1]).reduce_or() != 0
+        drop[a] = not keep
+        drop[cut] = not keep
+        left = left or keep
+    if left:
+        nfa.can_use_dfa = False
+
+    # Splice the dropped states out and close the gaps. They come right
+    # after their body, so what stays is the plain pattern's NFA.
+    var new_id = List[Int](length=n, fill=-1)
+    var kept = 0
+    for i in range(n):
+        if not drop[i]:
+            new_id[i] = kept
+            kept += 1
+    if kept == n:
+        return
+
+    def moved(t: Int) {ref} -> Int:
+        var s = t
+        while s >= 0 and drop[s]:
+            s = nfa.states[s].out1
+        return new_id[s] if s >= 0 else -1
+
+    var out = List[NFAState](capacity=kept)
+    for i in range(n):
+        if drop[i]:
+            continue
+        var st = nfa.states[i].copy()
+        st.out1 = moved(st.out1)
+        st.out2 = moved(st.out2)
+        st.sub_start = moved(st.sub_start)
+        out.append(st^)
+    nfa.start = moved(nfa.start)
+    nfa.states = out^
+
+
+def _atomic_first_bytes(
+    nfa: NFA, start: Int, past_cut: Bool, mut stamp_l: List[Int], mark: Int
+) -> Tuple[Bool, SIMD[DType.uint8, BITMAP_WIDTH]]:
+    """For `_lower_atomics`: the bytes the arm at `start` can consume
+    first, and whether it must consume one before it can reach anything
+    else that matters: MATCH, a lookaround, a backreference, and, unless
+    `past_cut`, the end of an atomic group. `stamp_l` is the visited list,
+    `mark` this call's mark."""
+    var none = (False, SIMD[DType.uint8, BITMAP_WIDTH](0xFF))
+    var n = len(nfa.states)
+    var sp = nfa.states.unsafe_ptr()
+    var stamp = stamp_l.unsafe_ptr()
+    var bits = SIMD[DType.uint8, BITMAP_WIDTH](0)
+    var stack: List[Int] = [start]
+    while len(stack) > 0:
+        var s = stack.pop()
+        if s < 0 or s >= n:
+            return none
+        if stamp[unsafe_offset=s] == mark:
+            continue
+        stamp[unsafe_offset=s] = mark
+        ref st = sp[unsafe_offset=s]
+        match st.kind:
+            case .char:
+                var c = Int(st.char_value)
+                if c > 255:
+                    return none
+                bits[c >> 3] = bits[c >> 3] | (UInt8(1) << UInt8(c & 7))
+            case .charset:
+                ref cs = nfa.charsets[st.charset_index]
+                bits |= ~cs.bitmap if cs.negated else cs.bitmap
+            case .any:
+                var m = SIMD[DType.uint8, BITMAP_WIDTH](0xFF)
+                m[1] = 0xFB  # all but \\n (10)
+                bits |= m
+            case .split:
+                stack.append(st.out1)
+                if st.out2 >= 0:
+                    stack.append(st.out2)
+            case .save | .atomic:
+                stack.append(st.out1)
+            case .cut:
+                if not past_cut:
+                    return none
+                stack.append(st.out1)
+            case .anchor:
+                match st.anchor_type:
+                    case .eol:
+                        pass
+                    case .eol_multiline:
+                        bits[1] = bits[1] | 0x04
+                    case .bol | .bol_multiline | .none:
+                        stack.append(st.out1)
+                    case .word_boundary | .not_word_boundary:
+                        stack.append(st.out1)
+            case .match | .lookahead | .lookbehind | .backref:
+                return none
+    return (True, bits)
+
+
 # Groups the conditionals of one pattern may test: between a group and the
 # last condition on it the automaton exists once per combination.
 comptime MAX_COND_GROUPS = 8
@@ -1338,8 +1543,8 @@ def _lower_conditionals(mut nfa: NFA, groups: List[Int]) raises:
     come out in their original order, copies of one next to each other.
 
     Refused: a condition on a group that is captured inside a positive
-    lookaround before it. Whether that group took part is not a fact
-    about the state behind the assertion."""
+    lookaround, or an atomic group, before it. Whether that group took
+    part is not a fact about the state behind the construct."""
     if len(groups) > MAX_COND_GROUPS:
         raise Error(
             "conditionals on more than "
@@ -1382,18 +1587,23 @@ def _lower_conditionals(mut nfa: NFA, groups: List[Int]) raises:
     for i in range(n):
         ref st = nfa.states[i]
         match st.kind:
-            case .lookahead | .lookbehind if not st.negated:
+            case .lookahead | .lookbehind | .atomic if not st.negated:
+                # What the region runs, and what comes after it.
+                var atomic = st.kind == NFAStateKind.atomic
+                var stop = st.sub_start if atomic else -1
+                var after = nfa.states[stop].out1 if atomic else st.out1
                 var seen = List[Bool](length=n, fill=False)
-                var stack: List[Int] = [st.sub_start]
+                var stack: List[Int] = [st.out1 if atomic else st.sub_start]
                 while len(stack) > 0:
                     var s = stack.pop()
-                    if s < 0 or seen[s]:
+                    if s < 0 or s == stop or seen[s]:
                         continue
                     seen[s] = True
-                    if sets[s] & live[st.out1] != 0:
+                    if sets[s] & live[after] != 0:
                         raise Error(
                             "a conditional on a group captured inside a"
-                            " lookaround before it is not supported"
+                            " lookaround or atomic group before it is not"
+                            " supported"
                         )
                     stack.append(nfa.states[s].out1)
                     stack.append(nfa.states[s].out2)
@@ -1580,7 +1790,7 @@ def _ast_width(
             else:
                 hi = c.hi * node.quantifier_max
             return _width_of(c.lo * node.quantifier_min, hi)
-        case .group:
+        case .group | .atomic:
             return _ast_width(nfa, ast, node.children[0], flags, depth)
         case .conditional:
             var yes = _ast_width(nfa, ast, node.children[0], flags, depth)
@@ -1666,7 +1876,7 @@ def _ast_nullable(ast: AST, node_idx: Int, depth: Int = 0) -> Bool:
             if node.quantifier_min == 0:
                 return True
             return _ast_nullable(ast, node.children[0], depth)
-        case .group | .scoped_flags:
+        case .group | .scoped_flags | .atomic:
             return _ast_nullable(ast, node.children[0], depth)
         case .anchor | .lookahead | .lookbehind:
             return True
@@ -1684,34 +1894,43 @@ def _ast_nullable(ast: AST, node_idx: Int, depth: Int = 0) -> Bool:
             return True
 
 
-def _lookaround_sub_states(nfa: NFA, t0: Int, t1: Int) -> List[Bool]:
-    """Which states of the block `[t0, t1)` belong to the sub-automaton
-    of a lookaround in the block (index `i - t0`)? Empty when the block
-    has no lookaround.
+def _owned_states(nfa: NFA, t0: Int, t1: Int) -> List[Bool]:
+    """Which states of the block `[t0, t1)` are run by another state of the
+    block rather than by the walk itself (index `i - t0`): the
+    sub-automaton of a lookaround, and the body of an atomic group. Empty
+    when there are none.
 
-    A sub-automaton is everything reachable from its assertion's
+    A lookaround's sub-automaton is everything reachable from its
     `sub_start`: it was patched to a MATCH state of its own, so the walk
-    never leaves it, and a nested assertion's sub-automaton hangs off
-    its `sub_start` the same way."""
-    var stack = List[Int]()
+    never leaves it, and a nested assertion's hangs off its `sub_start`
+    the same way. An atomic body is everything reachable from its entry
+    short of the group's CUT, which is not part of it."""
+    var owned = List[Bool]()
     for i in range(t0, t1):
+        var entry: Int
+        var stop = -1
         match nfa.states[i].kind:
             case .lookahead | .lookbehind:
-                stack.append(nfa.states[i].sub_start)
+                entry = nfa.states[i].sub_start
+            case .atomic:
+                entry = nfa.states[i].out1
+                stop = nfa.states[i].sub_start
             case _:
-                pass
-    if len(stack) == 0:
-        return List[Bool]()
-    var in_sub = List[Bool](length=t1 - t0, fill=False)
-    while len(stack) > 0:
-        var i = stack.pop()
-        if i < t0 or i >= t1 or in_sub[i - t0]:
-            continue
-        in_sub[i - t0] = True
-        stack.append(nfa.states[i].out1)
-        stack.append(nfa.states[i].out2)
-        stack.append(nfa.states[i].sub_start)
-    return in_sub^
+                continue
+        if len(owned) == 0:
+            owned = List[Bool](length=t1 - t0, fill=False)
+        if owned[i - t0]:
+            continue  # so is everything it runs
+        var stack: List[Int] = [entry]
+        while len(stack) > 0:
+            var s = stack.pop()
+            if s < t0 or s >= t1 or s == stop or owned[s - t0]:
+                continue
+            owned[s - t0] = True
+            stack.append(nfa.states[s].out1)
+            stack.append(nfa.states[s].out2)
+            stack.append(nfa.states[s].sub_start)
+    return owned^
 
 
 def _split_by_consumed(
@@ -1732,10 +1951,13 @@ def _split_by_consumed(
     The consuming states of a lookaround's sub-automaton are not part of
     the iteration: what an assertion reads is not consumed. They keep
     their edges inside the clone, so each half tests its assertions on a
-    sub-automaton of its own.
+    sub-automaton of its own. The same goes for the body of an atomic
+    group, which its ATOMIC state runs to the CUT and no further.
 
-    A backreference is the one state whose width the NFA cannot know: it
-    repeats a capture, which may be empty. In the clone it gets a join
+    A backreference and an atomic group are the two whose width the NFA
+    cannot know: one repeats a capture, which may be empty, the other
+    keeps whichever way through its body comes first. In the clone the
+    BACKREF, or the CUT, gets a join
     (`NFAState.join_state`) behind it, and the walk leaves by the edge
     that says what the reference did. A join already in the block — an
     inner loop's — keeps its place: its has-consumed edge hands over to
@@ -1749,9 +1971,9 @@ def _split_by_consumed(
     for k in range(len(body.outs)):
         consumed.add_out(body.outs[k], body.out_slots[k])
     empty.start = first.start
-    var in_sub = _lookaround_sub_states(nfa, c0, c1)
+    var owned = _owned_states(nfa, c0, c1)
     for i in range(c0, c1):
-        if len(in_sub) > 0 and in_sub[i - c0]:
+        if len(owned) > 0 and owned[i - c0]:
             continue
         var o = nfa.states[i].out1
         var inside = o >= c0 and o < c1
@@ -1762,7 +1984,7 @@ def _split_by_consumed(
             case .split if nfa.states[i].negated:
                 if inside:
                     nfa.states[i].out1 = o - delta
-            case .backref if not nfa.states[i].negated:
+            case .backref | .cut if not nfa.states[i].negated:
                 var join = nfa.add_state(
                     NFAState.join_state(o - delta if inside else -1, o)
                 )
@@ -1777,7 +1999,7 @@ def _split_by_consumed(
             case .char | .charset | .any:
                 # Consumed its byte and reached the end of the body.
                 consumed.add_out(o, slot)
-            case .backref:
+            case .backref | .cut:
                 # The end of the body behind a join of its own (above).
                 consumed.add_out(nfa.states[o].out1, 1)
                 empty.add_out(nfa.states[o].out1, 2)

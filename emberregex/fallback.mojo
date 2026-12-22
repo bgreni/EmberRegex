@@ -33,3 +33,9 @@ enum SbtFallback(Writable):
     """The heap-stack backtracker, because the Pike VM cannot run a
     backreference. The walk is unbudgeted, like Python's and PCRE's, so
     only the stack bound can stop it, and it never raises."""
+    case heap_memo
+    """The heap-stack backtracker again, for an atomic group: no thread
+    list can resume behind the group at a later position than the one it
+    entered at. Nothing in such a pattern reads a capture, so the walk is
+    given SBT_BUDGET steps, and behind it the heap walk keeps one bit per
+    (SPLIT, position) that failed. It never raises either."""

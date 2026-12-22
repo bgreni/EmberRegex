@@ -319,7 +319,7 @@ def build_onepass(nfa: NFA, enabled: Bool) -> OnePass:
     var has_bol_ml = False
     for i in range(n):
         match nfa.states[i].kind:
-            case .lookahead | .lookbehind | .backref:
+            case .lookahead | .lookbehind | .backref | .atomic | .cut:
                 return result^
             case .anchor:
                 match nfa.states[i].anchor_type:

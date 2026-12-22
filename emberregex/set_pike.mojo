@@ -224,7 +224,7 @@ def _set_add_state[
                 case .char | .charset | .any:
                     state_list.append(idx)
                     break
-                case .lookahead | .lookbehind | .backref:
+                case .lookahead | .lookbehind | .backref | .atomic | .cut:
                     # Widened out of a union NFA (set_prefilter.mojo).
                     break
         if len(work) == base:

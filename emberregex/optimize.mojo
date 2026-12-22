@@ -139,7 +139,7 @@ def _filter_prefix_from(nfa: NFA, start: Int, depth: Int, mut fp: FilterPrefix):
                 fp.bytes.append(UInt8(fb[0]))
                 fp.caseless.append(fb[1])
                 state_idx = st.out1
-            case .save | .anchor:
+            case .save | .anchor | .atomic | .cut:
                 state_idx = st.out1
             case .split if st.out2 == -1:
                 state_idx = st.out1
@@ -1017,7 +1017,7 @@ def _seg_walk(
                 res.minb += 1
                 res.maxb += 1
                 s = nfa.states[s].out1
-            case .save | .anchor | .lookahead | .lookbehind:
+            case .save | .anchor | .lookahead | .lookbehind | .atomic | .cut:
                 s = nfa.states[s].out1
             case .backref:
                 unbounded = True
@@ -1173,6 +1173,9 @@ def extract_inner_literal[
 
         # Zero-width pass-throughs that keep the run open.
         if kind == NFAStateKind.save or kind == NFAStateKind.anchor:
+            s = nfa.states[s].out1
+            continue
+        if kind == NFAStateKind.atomic or kind == NFAStateKind.cut:
             s = nfa.states[s].out1
             continue
         if kind == NFAStateKind.split and (
@@ -1759,7 +1762,8 @@ def extract_first_byte_bitmap(nfa: NFA) -> SIMD[DType.uint8, BITMAP_WIDTH]:
             case .anchor:
                 stack.append(nfa.states[s].out1)
                 stack_top = len(stack)
-            case .lookahead | .lookbehind:
+            case .lookahead | .lookbehind | .atomic | .cut:
+                # (Through a CUT to what follows: a superset.)
                 stack.append(nfa.states[s].out1)
                 stack_top = len(stack)
             case .char:
@@ -1878,7 +1882,7 @@ def first_byte_bitmap_of(nfa: NFA, state_idx: Int) -> FirstByteSet:
                 # out2 == -1 marks a no-op SPLIT (single live arm).
                 if nfa.states[s].out2 >= 0:
                     stack.append(nfa.states[s].out2)
-            case .save | .anchor:
+            case .save | .anchor | .atomic:
                 stack.append(nfa.states[s].out1)
             case .char:
                 var ch = Int(nfa.states[s].char_value)
@@ -1899,7 +1903,9 @@ def first_byte_bitmap_of(nfa: NFA, state_idx: Int) -> FirstByteSet:
                 bitmap = bitmap | _any_byte_bitmap()
             case _:
                 # MATCH / LOOKAHEAD / LOOKBEHIND / BACKREF (and any kind added
-                # later): reachable without consuming a nameable byte.
+                # later): reachable without consuming a nameable byte. A CUT
+                # too: an atomic body that got there has succeeded, whatever
+                # byte comes next.
                 return _unknown_first_bytes()
 
     return FirstByteSet(bitmap, False)

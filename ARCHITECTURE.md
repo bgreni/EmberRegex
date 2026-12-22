@@ -137,6 +137,7 @@ Selected fastest-first at compile time:
 | backrefs / lookaround / captures (`match()`, not one-pass); also a greedy pattern whose classic table fits but whose leftmost-first table overflowed | specialized backtracker | `backtrack.mojo` |
 | backtracker budget exhausted | Pike VM | `executor.mojo` |
 | backreference pattern (unbudgeted) whose walk exhausts the stack bound | heap-stack backtracker (`heapbt_match`) — the Pike VM has no BACKREF arm | `executor.mojo` |
+| atomic group left in the NFA, budget or stack bound exhausted | heap-stack backtracker with a failure memo (`sbt_fallback` = `heap_memo`) | `executor.mojo` |
 
 **The verbs are thin.** `match`, `match_prefix`, `is_match` and `search`
 each dispatch over the table above once; everything that walks from match
@@ -288,6 +289,25 @@ line, checked with one Teddy scan. The upgrade is skipped for a single
 chain, and where the reverse-literal memmem runs anyway: a set scan over
 a miss would only repeat it.
 
+**Atomic groups** (`(?>X)`; `X*+` is `(?>X*)`) are two state kinds around
+the body on the main graph: ATOMIC enters it, CUT ends it. A backtracker
+runs the body as a walk of its own up to the CUT, keeps the captures and the
+end, and goes on behind it; the body's other ways through went with its
+frames. Any analysis that just follows `out1` sees the plain group, which
+admits more. Three things keep such patterns fast: a body of one fixed width
+is built bare; `_lower_atomics` drops a group when the next byte alone
+decides every SPLIT in it (looking through the CUT into the continuation),
+so `\d++[a-z]` is the NFA of `\d+[a-z]` and stays on the DFA lanes; and an
+attempt that runs out of SBT_BUDGET continues on `heapbt_match` with one bit
+per (SPLIT, position) that failed, kept for the rest of the search. The Pike
+VM is out: a thread would have to resume at a later position than the one
+it entered at.
+
+Where a state's width is only known at run time — a backreference, an atomic
+group — and a loop has to know whether its iteration was empty, the state is
+followed by a **join**: a SPLIT with a "consumed" and an "empty" edge that
+the walker resolves itself (`NFAState.join_state`).
+
 A conditional (`(?(N)yes|no)`) does not either: `build_nfa` compiles it
 away. The condition asks one bit, "group N has been captured", so
 `_lower_conditionals` builds the product of the states with those bits and
@@ -434,9 +454,9 @@ execute (a thread's own captures decide the match, so threads cannot be merged
 by state): such a pattern runs unbudgeted, like Python and PCRE, and when its
 walk exhausts the stack bound it continues on `heapbt_match` (executor.mojo),
 the same leftmost-first walk over the materialized NFA with its frames on a
-heap `List`, so it is bounded by memory rather than by the thread's stack. An
-empty loop iteration (`(a*)*`) fails that path there, the ECMAScript rule the
-Pike VM's per-position dedup also yields. Both are gated at compile time on
+heap `List`, so it is bounded by memory rather than by the thread's stack. No
+walker needs a rule for an empty loop iteration (`(a*)*`): the NFA builder leaves
+no loop that can go round without consuming (`_wrap_nullable_loop`). Both are gated at compile time on
 the pattern actually carrying a BACKREF, so no other pattern's binary
 elaborates them. The stack bound is measured in **bytes**, not calls: the walk reads
 the stack pointer at the checked frames and concedes when it drops below a

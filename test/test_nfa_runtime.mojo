@@ -35,12 +35,14 @@ from emberregex.backtrack import (
     sbt_save_once_bytes,
     sbt_state_plan,
 )
+from emberregex.fallback import SbtFallback
 from emberregex.nfa import (
     NFA,
     NFAState,
     NFAStateKind,
     _nfa_has_backref,
     build_nfa,
+    sbt_fallback,
     split_cycle_flags,
 )
 from emberregex.nfa_light import nfa_pack, nfa_unpack_from
@@ -474,6 +476,75 @@ def test_nullable_loop_bodies_are_split_by_consumed() raises:
     # A reference to a group that cannot be empty is not nullable: the
     # plain one-SPLIT loop.
     assert_equal(len(_nfa("(a)\\1+").states), 6)
+
+
+# --- Atomic groups -----------------------------------------------------------
+
+
+def test_atomic_groups_that_decide_nothing_are_dropped() raises:
+    # The next byte says which arm of every SPLIT in the body is live, so
+    # there is nothing to come back for: exactly the plain pattern's NFA.
+    var same: List[Tuple[String, String]] = [
+        ("a++b", "a+b"),
+        ("([^,]*+),", "([^,]*),"),
+        ('"(?:\\\\.|[^"\\\\])*+"', '"(?:\\\\.|[^"\\\\])*"'),
+        ("(?>ab|cd)e", "(?:ab|cd)e"),
+        ("(\\()?+\\d(?(1)\\))", "(\\()?\\d(?(1)\\))"),
+        ("a*+$x?b", "a*$x?b"),
+        # One width, so one end, whatever the arms share.
+        ("(?>ab|ac|[ab]d)e", "(?:ab|ac|[ab]d)e"),
+    ]
+    for pair in same:
+        assert_equal(nfa_pack(_nfa(pair[0])), nfa_pack(_nfa(pair[1])), pair[0])
+        assert_true(_nfa(pair[0]).can_use_dfa)
+
+    var kept: List[String] = [
+        "a++ab",  # the exit can start with an `a` too
+        "(?>|a)b",  # the preferred arm is empty
+        "(?>a*?)b",
+        "(?>a|ab)c",
+        "a++",  # MATCH: a set asks for every end
+        "a++(?=b)",
+        "(a)b*+\\1",
+        "(?>(?u:.)|.)x",  # one or two bytes: not a fixed width
+    ]
+    for p in kept:
+        var nfa = _nfa(p)
+        assert_false(nfa.can_use_dfa, p)
+        assert_true(sbt_fallback(nfa) != SbtFallback.pike, p)
+    # An anchor at the head of the body does not lead the pattern: a
+    # search that jumped past it would start inside the body.
+    assert_true(_nfa("(?>^a|^ab)c").start_anchor == AnchorKind.none)
+
+
+def test_atomic_group_states() raises:
+    var nfa = _nfa("(?>a|ab)c")
+    assert_equal(len(nfa.states), 8)
+    assert_equal(nfa.start, 5)
+    _assert_state(nfa, 5, NFAStateKind.atomic, 3, -1)
+    assert_equal(nfa.states[5].sub_start, 4)
+    _assert_state(nfa, 4, NFAStateKind.cut, 6, -1)
+    assert_false(nfa.states[4].negated)
+
+    # In a loop the group's width decides whether the iteration was empty,
+    # so the nothing-consumed copy has a join behind its CUT - one, also
+    # where an outer loop copied an inner one.
+    for p in ["(?:(?>a*))*", "(?:(?:(?>(a*)))*)*", "(?:(?:(?>a*))*(?:b)?)*c"]:
+        var loop = _nfa(String(p))
+        var joins = 0
+        for i in range(len(loop.states)):
+            ref st = loop.states[i]
+            if st.kind == NFAStateKind.cut and st.negated:
+                joins += 1
+                ref join = loop.states[st.out1]
+                assert_true(join.negated, String(p))
+                for t in [join.out1, join.out2]:
+                    assert_false(
+                        loop.states[t].kind == NFAStateKind.split
+                        and loop.states[t].negated,
+                        String(p),
+                    )
+        assert_true(joins > 0, String(p))
 
 
 # --- Conditionals ------------------------------------------------------------
@@ -1003,6 +1074,7 @@ def test_light_copy_round_trips_every_field() raises:
         "(?i)(k)\\1",
         "(?iu)(\\w)\\1",
         "(?:(a|b\\1)c)+",
+        "(?:(?>(a*)))*b",
         "(?<=ab)c(?!d)(?=e)(?<!f|gh)",
         "[^a-c\\n]+",
         "(?u)(\\p{Lu})(\\p{Ll}+)",

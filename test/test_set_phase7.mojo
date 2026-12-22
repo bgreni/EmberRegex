@@ -357,6 +357,21 @@ def test_lookbehind() raises:
     )
 
 
+def test_atomic_group() raises:
+    # Widened to the plain group and confirmed at every end: `a++` ends
+    # where the run does, not at each `a`.
+    comptime P: List[String] = ["(?>a|ab)c", "x++", "\\d++z"]
+    comptime S = RegexSet[P]
+    comptime n_confirm = len(S._confirm_ids)
+    assert_equal(n_confirm, 3)
+    var db = RegexSet[P]()
+    assert_reports(
+        db.scan("abc ac xxx 12z"),
+        [SetMatch(0, 6), SetMatch(1, 10), SetMatch(2, 14)],
+        "(?>a|ab)c, x++, \\d++z",
+    )
+
+
 def test_conditional() raises:
     # Compiled away, not widened: no confirm, and a reference copied out
     # of its group allows both branches (group 1 is set by then).

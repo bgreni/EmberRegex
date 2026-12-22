@@ -64,7 +64,7 @@ def approx_supported(base: NFA) -> Bool:
     """
     for i in range(len(base.states)):
         match base.states[i].kind:
-            case .lookahead | .lookbehind | .backref:
+            case .lookahead | .lookbehind | .backref | .atomic | .cut:
                 return False
             case .char | .charset | .any | .split | .save | .match | .anchor:
                 pass

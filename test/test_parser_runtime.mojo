@@ -890,6 +890,42 @@ def test_escape_round_trips_every_byte() raises:
     assert_equal(escaped, 24)
 
 
+def test_parse_atomic_groups_and_possessive_quantifiers() raises:
+    # `X*+` is `(?>X*)`: an ATOMIC node around the greedy quantifier.
+    var rows: List[Tuple[String, Int, Int]] = [
+        ("a*+", 0, -1),
+        ("a++", 1, -1),
+        ("a?+", 0, 1),
+        ("a{2}+", 2, 2),
+        ("a{2,}+", 2, -1),
+        ("a{,3}+", 0, 3),
+        ("a{1,3}+", 1, 3),
+        ("(?>a+)", 1, -1),
+    ]
+    for r in rows:
+        var a = parse(r[0])
+        assert_true(a.has_atomic, r[0])
+        assert_equal(_kind(a, a.root), ASTNodeKind.atomic)
+        _assert_quant(a, _child(a, a.root, 0), r[1], r[2])
+        assert_true(a.nodes[_child(a, a.root, 0)].greedy, r[0])
+    # (?U) swaps greedy and lazy; possessive stays what it is (PCRE).
+    var u = parse("(?U)a++")
+    var body = _child(u, _after_flags(u), 0)
+    assert_true(u.nodes[body].greedy)
+    # A brace that is no repetition is text, and the `+` repeats its `}`.
+    assert_false(parse("a{x}+").has_atomic)
+    assert_false(parse("a+").has_atomic)
+
+    # The `+` must follow the quantifier at once, and nothing may repeat
+    # a repeat (Python: "multiple repeat").
+    for p in ["a++?", "a+++", "a+?+", "(?x)a+ +", "a{2}++", "a{2}+?+"]:
+        assert_true(
+            "Quantifier without preceding element" in _err(p), String(p)
+        )
+    assert_true("Quantifier without preceding element" in _err("a++{2}"))
+    assert_true("Expected ')'" in _err("(?>a"))
+
+
 def test_parse_conditionals() raises:
     # By number, by name, and PCRE's two delimited names; a number may name
     # a group that opens later (Python: `(?(1)b|c)(a)` compiles).
@@ -975,20 +1011,7 @@ def test_parse_unsupported_constructs_are_named() raises:
         _err("a(?(?=b)b|c)"),
         at(1, "(?(?=...)yes|no) (conditional on an assertion)"),
     )
-    # Not here yet: atomic groups, possessive quantifiers.
-    assert_equal(_err("(?>a+)b"), at(0, "(?>...) (atomic group)"))
-    assert_equal(_err("a++b"), at(1, "++ (possessive quantifier)"))
-    assert_equal(_err("a*+b"), at(1, "*+ (possessive quantifier)"))
-    assert_equal(_err("a?+b"), at(1, "?+ (possessive quantifier)"))
-    assert_equal(_err("a{1,3}+b"), at(1, "{1,3}+ (possessive quantifier)"))
-    assert_equal(_err("(ab)++c"), at(4, "++ (possessive quantifier)"))
-    # A `+` after a LAZY quantifier is not possessive anywhere: it keeps
-    # the generic message, as does a flag group that only looks like a
-    # relative call.
-    assert_equal(
-        _err("a+?+b"),
-        "RegexError at position 3: Quantifier without preceding element",
-    )
+    # A flag group that only looks like a relative call.
     assert_equal(parse("(?-i:a)").group_count, 0)
 
 

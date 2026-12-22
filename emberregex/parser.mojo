@@ -290,7 +290,7 @@ struct Parser[origin: Origin](Movable):
         return self.ast.add_node(node^)
 
     def _parse_quantified(mut self) raises -> Int:
-        """quantified = atom ('*' | '+' | '?' | '{n,m}')?  '?'?"""
+        """quantified = atom ('*' | '+' | '?' | '{n,m}')?  ('?' | '+')?"""
         self.bare_group = False
         var atom_idx = self._parse_atom()
         var bare = self.bare_group
@@ -323,7 +323,6 @@ struct Parser[origin: Origin](Movable):
                     "Quantifier without preceding element", self.pos
                 )
             return atom_idx
-        var quantifier_at = self.pos
         var min_rep = 0
         var max_rep = 0
         var has_quantifier = False
@@ -353,23 +352,19 @@ struct Parser[origin: Origin](Movable):
         if not has_quantifier:
             return atom_idx
 
-        # Check for lazy modifier
+        # Check for the lazy and the possessive modifier
         var greedy = True
+        var possessive = False
         if not self._at_end() and self._peek() == CHAR_QUESTION:
             self.pos += 1
             greedy = False
         elif not self._at_end() and self._peek() == CHAR_PLUS:
-            # `a++`, `a*+`, `a?+`, `a{1,3}+`: a possessive quantifier
-            # (Python 3.11+, PCRE, Java). Where it will be parsed.
-            raise _unsupported(
-                String(
-                    unsafe_from_utf8=self.pattern[quantifier_at : self.pos + 1]
-                ),
-                "possessive quantifier",
-                quantifier_at,
-            )
-        if self.ungreedy:
-            # (?U) swaps the two readings (PCRE, Rust).
+            # `a++`, `a*+`, `a?+`, `a{1,3}+`: `(?>a+)` and so on.
+            self.pos += 1
+            possessive = True
+        if self.ungreedy and not possessive:
+            # (?U) swaps the two readings (PCRE, Rust); a possessive
+            # quantifier stays what it is.
             greedy = not greedy
 
         # A second quantifier. `*`, `+` and `?` are refused by the next
@@ -388,9 +383,15 @@ struct Parser[origin: Origin](Movable):
             if again[0]:
                 raise _regex_error("Quantifier without preceding element", at)
 
-        return self.ast.add_node(
+        var node = self.ast.add_node(
             ASTNode.quantifier(atom_idx, min_rep, max_rep, greedy)
         )
+        return self._atomic(node) if possessive else node
+
+    def _atomic(mut self, child: Int) -> Int:
+        """An ATOMIC node around `child`."""
+        self.ast.has_atomic = True
+        return self.ast.add_node(ASTNode.atomic(child))
 
     def _skip_ws_and_comments(mut self) raises:
         """Skip verbose-mode whitespace and (?#...) comments between an
@@ -818,12 +819,15 @@ struct Parser[origin: Origin](Movable):
                     "Unexpected end of pattern after '(?'", self.pos
                 )
             var modifier = self._peek()
-            # Constructs of other engines that this one does not have,
-            # each named where it would be parsed.
             if modifier == CHAR_GREATER_THAN:
-                raise _unsupported("(?>...)", "atomic group", self.pos - 2)
+                self.pos += 1  # consume '>'
+                var inner = self._parse_alternation()
+                self._expect(CHAR_RPAREN)
+                return self._atomic(inner)
             if modifier == CHAR_LPAREN:
                 return self._parse_conditional()
+            # Constructs of other engines that this one does not have,
+            # each named where it would be parsed.
             if modifier == CHAR_PIPE:
                 raise _unsupported(
                     "(?|...)", "branch reset group", self.pos - 2

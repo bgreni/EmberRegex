@@ -28,6 +28,8 @@ The widening rules, and why each is a superset:
   case when the reference itself ignores case; and it drops the group's
   anchors, which held where the text was captured. A reference inside its
   own group stands for any run of what the group's leaves match.
+- **An atomic group** `(?>X)`, possessive quantifiers included, only
+  forbids going back into X: `(?:X)` admits more.
 - **A conditional** `(?(k)yes|no)` is regular, and in a pattern nothing
   else widens it stays: the union builder compiles it away exactly
   (`_lower_conditionals`). In a widened one it is `(?:yes|no)`: group k
@@ -45,14 +47,15 @@ from std.collections import Array
 from std.math import max
 
 from .ast import AST, ASTNode, ASTNodeKind
+from .charset import CharSet
 from .backtrack import (
     SBT_BUDGET,
+    SBT_HEAP_RETRY_BUDGET,
     _sbt_try_match,
     sbt_depth_plan,
     sbt_stack_floor,
 )
-from .charset import CharSet
-from .executor import heapbt_match, PikeVM, _VMBuffers
+from .executor import hbt_memo_words, heapbt_match, PikeVM, _VMBuffers
 from .fallback import SbtFallback
 from .flags import RegexFlags
 from .nfa import (
@@ -175,6 +178,8 @@ def _clone_text(
     copy.group_index = -1
     if kind == ASTNodeKind.conditional:
         copy.kind = ASTNodeKind.alternation
+    elif kind == ASTNodeKind.atomic:
+        copy.kind = ASTNodeKind.group
     var inner = flags
     if kind == ASTNodeKind.scoped_flags:
         inner = _scoped(flags, copy.flags_val, copy.charset_index)
@@ -262,7 +267,14 @@ struct _Leaves(Movable):
                 )
                 var child = ast.nodes[node_idx].children[0]
                 self.collect(ast, child, inner, fold, context, groups)
-            case .concat | .alternation | .quantifier | .group | .conditional:
+            case (
+                .concat
+                | .alternation
+                | .quantifier
+                | .group
+                | .conditional
+                | .atomic
+            ):
                 var kids = ast.nodes[node_idx].children.copy()
                 for k in kids:
                     self.collect(ast, k, flags, fold, context, groups)
@@ -418,6 +430,9 @@ def _widen(
         # stay in `groups`: `(?=(a))\\1` repeats what one captured.
         ast.nodes[node_idx].kind = ASTNodeKind.concat
         ast.nodes[node_idx].children = List[Int]()
+    elif kind == ASTNodeKind.atomic:
+        ast.nodes[node_idx].kind = ASTNodeKind.group
+        ast.nodes[node_idx].group_index = -1
     elif kind == ASTNodeKind.conditional:
         # Its group may have been in a lookaround that is gone now.
         ast.nodes[node_idx].kind = ASTNodeKind.alternation
@@ -439,7 +454,7 @@ def prefilter_ast(mut ast: AST, mut needs_confirm: Bool) -> Bool:
     var found = False
     for i in range(len(ast.nodes)):
         match ast.nodes[i].kind:
-            case .lookahead | .lookbehind | .backreference:
+            case .lookahead | .lookbehind | .backreference | .atomic:
                 found = True
                 break
             case _:
@@ -515,6 +530,9 @@ def confirm_span[
       alternative was to keep the candidate — a superset report that a
       long enough input (`(x|y)(?:ab|c)+\\1` over 100k iterations) turned
       into a false positive.
+    - **atomic group** (without a backreference) — exact too, on the same
+      two walks, but budgeted first: the heap walk behind it has a failure
+      memo, shared by the starts of this one end.
     - **lookaround only** — budgeted (`SBT_BUDGET` per start), and when
       a start exhausts it the rest of the candidate is decided by the Pike
       VM (`_confirm_pike_continue`): one pass over `[start, end]`, the
@@ -533,7 +551,10 @@ def confirm_span[
     comptime cyclic = split_cycle_flags(nfa)
     comptime plan = sbt_depth_plan(nfa, cyclic)
     comptime NS = 2 if nfa.group_count <= 0 else 2 * nfa.group_count
-    comptime unbudgeted = sbt_fallback(nfa) != SbtFallback.pike
+    comptime fallback = sbt_fallback(nfa)
+    comptime unbudgeted = fallback != SbtFallback.pike
+    # The heap walk's failure memo: this input and this end pin only.
+    var memo = List[UInt64]()
     var lo = leftmost if leftmost >= 0 else 0
     # Once per candidate, not once per start: every attempt below runs
     # from this frame, so the floor is the same, and on Linux the query
@@ -545,7 +566,9 @@ def confirm_span[
     for s in range(lo, end + 1):
         var slots = Array[Int, NS](fill=-1)
         var budget: Int
-        comptime if unbudgeted:
+        comptime if fallback == SbtFallback.heap_memo:
+            budget = SBT_BUDGET if len(memo) == 0 else SBT_HEAP_RETRY_BUDGET
+        elif unbudgeted:
             budget = Int.max
         else:
             budget = SBT_BUDGET
@@ -569,7 +592,19 @@ def confirm_span[
             end_at=end,
         )
         if budget < 0:
-            comptime if unbudgeted:
+            comptime if fallback == SbtFallback.heap_memo:
+                comptime NST = len(nfa.states)
+                var words = hbt_memo_words(NST, len(input))
+                if len(memo) == 0:
+                    memo = List[UInt64](fill=0, length=max(words, 1))
+                r = _confirm_stack_continue[pattern=pattern, NS=NS](
+                    input,
+                    s,
+                    slots,
+                    end,
+                    Int(memo.unsafe_ptr()) if words > 0 else 0,
+                )
+            elif unbudgeted:
                 # Only the stack guard can get here (the budget is MAX):
                 # finish this start on the heap-stack backtracker, same
                 # end pin. Every SAVE on the unwind restored its slot,
@@ -594,17 +629,25 @@ def _confirm_stack_continue[
     start: Int,
     mut slots: Array[Int, NS],
     end: Int,
+    memo_addr: Int = 0,
 ) -> Int:
-    """Finish one backreference confirm attempt on the heap-stack
-    backtracker after the specialized walk's stack guard tripped: the
-    exact NFA, anchored at `start`, MATCH accepting only at `end`. One
-    out-of-line instantiation per pattern, elaborated only for patterns
-    that carry a BACKREF (`confirm_span` names it under `comptime if
-    unbudgeted`)."""
+    """Finish one confirm attempt of a pattern with a backreference or an
+    atomic group on the heap-stack backtracker, after the specialized
+    walk's stack guard tripped or its budget ended: the exact NFA,
+    anchored at `start`, MATCH accepting only at `end`. One out-of-line
+    instantiation per pattern, elaborated only for such patterns
+    (`confirm_span` names it under `comptime if`)."""
     comptime nfa = _build_static_nfa(pattern)
     var rt = materialize[nfa]()
     return heapbt_match[num_slots=NS](
-        rt, input, nfa.start, start, slots, anchored_end=True, end_at=end
+        rt,
+        input,
+        nfa.start,
+        start,
+        slots,
+        anchored_end=True,
+        end_at=end,
+        memo_addr=memo_addr,
     )
 
 

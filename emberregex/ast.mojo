@@ -26,6 +26,7 @@ enum ASTNodeKind(Writable):
     case backreference
     case scoped_flags
     case conditional
+    case atomic
 
 
 enum AstAnchor(Writable):
@@ -220,6 +221,12 @@ struct ASTNode(Copyable, Movable):
         node.children = [yes, no]
 
     @staticmethod
+    def atomic(child: Int, out node: ASTNode):
+        """`(?>...)`; a possessive quantifier `X*+` is `(?>X*)`."""
+        node = ASTNode(ASTNodeKind.atomic)
+        node.children = [child]
+
+    @staticmethod
     def scoped_flags(
         child: Int,
         flags_add: RegexFlags,
@@ -251,6 +258,8 @@ struct AST(Movable):
     the start of the capture being made apart (`NFA.hidden_slots`)."""
     var cond_groups: List[Int]
     """The groups some conditional tests, each once."""
+    var has_atomic: Bool
+    """Some node is ATOMIC."""
 
     def __init__(out self):
         self.nodes = List[ASTNode]()
@@ -261,6 +270,7 @@ struct AST(Movable):
         self.flags = RegexFlags()
         self.open_refs = List[Int]()
         self.cond_groups = List[Int]()
+        self.has_atomic = False
 
     def add_node(mut self, var node: ASTNode) -> Int:
         """Add a node to the pool and return its index."""

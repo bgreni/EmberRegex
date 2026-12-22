@@ -253,8 +253,9 @@ struct SbtArm(Copyable, Movable):
 def _sbt_arm_filter(nfa: NFA, idx: Int, max_visits: Int) -> SbtArm:
     """Comptime: the first-byte set of the SPLIT arm rooted at `idx`, when
     a bounded epsilon walk can prove the arm consumes a byte before
-    anything else — `first_byte_bitmap_of`'s rules (SPLIT, SAVE and ANCHOR
-    are transparent; MATCH, a lookaround or a BACKREF ends the analysis),
+    anything else — `first_byte_bitmap_of`'s rules (SPLIT, SAVE, ANCHOR
+    and ATOMIC are transparent; MATCH, a CUT, a lookaround or a BACKREF
+    ends the analysis),
     capped at `max_visits` states so an alternation of N arms costs N
     short walks, not N walks over the whole chain."""
     var off = SbtArm(False, SIMD[DType.uint8, BITMAP_WIDTH](0xFF), -1)
@@ -301,7 +302,7 @@ def _sbt_arm_filter(nfa: NFA, idx: Int, max_visits: Int) -> SbtArm:
                 if st.out2 >= 0:
                     stack[unsafe_offset=top] = st.out2
                     top += 1
-            case .save | .anchor:
+            case .save | .anchor | .atomic:
                 stack[unsafe_offset=top] = st.out1
                 top += 1
             case .char:
@@ -917,6 +918,13 @@ def _sbt_class_skip[
 # creates O(n) branches within a single depth level.
 comptime SBT_BUDGET = 200_000
 
+# The same for the later attempts of a search whose pattern falls back to
+# the heap walk's failure memo (`SbtFallback.heap_memo`), once one attempt
+# has given up: enough to refuse a start that cannot match without copying
+# the NFA for the heap walk, not enough to explore the same tree again at
+# every start.
+comptime SBT_HEAP_RETRY_BUDGET = 2_000
+
 # Stack the walk may consume before it concedes to the Pike VM. The
 # budget above does not bound stack: a non-simple loop like `(?:ab)+`
 # recurses once per consumed byte, so a straight-chain walk over a long
@@ -1181,6 +1189,13 @@ def _sbt_depth_plan_list(nfa: NFA, cyclic: List[Bool]) -> SbtDepthPlan:
             c0[i] = s.sub_start
             c1[i] = s.out1
             continue
+        if kind == NFAStateKind.atomic:
+            # The body, then what is behind the CUT (or its join).
+            c0[i] = s.out1
+            c1[i] = nfa.states[s.sub_start].out1
+            continue
+        if kind == NFAStateKind.cut:
+            continue
         c0[i] = s.out1
 
     # The older predicate: a cyclic SPLIT the walker runs recursively.
@@ -1292,6 +1307,12 @@ def _sbt_depth_plan_ptr(nfa: NFA, cyclic: List[Bool]) -> SbtDepthPlan:
             c0[unsafe_offset=i] = s.sub_start
             c1[unsafe_offset=i] = s.out1
             continue
+        if kind == NFAStateKind.atomic:
+            c0[unsafe_offset=i] = s.out1
+            c1[unsafe_offset=i] = sp[unsafe_offset=s.sub_start].out1
+            continue
+        if kind == NFAStateKind.cut:
+            continue
         c0[unsafe_offset=i] = s.out1
 
     # The older predicate: a cyclic SPLIT the walker runs recursively.
@@ -1378,8 +1399,9 @@ def sbt_depth_plan[
       calls its exit (`out2`); a simple lazy loop likewise (`out1`).
       That is why `a+`, `[a-z]*` and `.*?` are cycles in the NFA and not
       in this graph, and why they pay nothing;
-    - MATCH calls nothing; lookaround calls its sub-NFA then its
-      continuation; everything else calls `out1`.
+    - MATCH and CUT call nothing; lookaround calls its sub-NFA then its
+      continuation, ATOMIC its body then what is behind its CUT;
+      everything else calls `out1`.
 
     The counted-repeat rewrite (`_sbt_counted_shape`) is deliberately
     NOT modelled: it replaces a chain of states with a direct edge to
@@ -1530,7 +1552,7 @@ def sbt_memo_ok(nfa: NFA) -> Bool:
     """
     for i in range(len(nfa.states)):
         match nfa.states[i].kind:
-            case .backref | .lookahead | .lookbehind:
+            case .backref | .lookahead | .lookbehind | .atomic | .cut:
                 return False
             case .char | .charset | .any | .split | .save | .match | .anchor:
                 pass
@@ -1581,15 +1603,41 @@ def sbt_saves_eagerly(nfa: NFA) -> Bool:
     """Comptime: must a SAVE write its slot BEFORE its continuation runs?
     True when something reads capture slots mid-walk: a BACKREF, or a
     lookaround (its sub-walk runs on a copy of the slots, and a positive
-    one hands its writes back). Without either, `_sbt_walk` writes slots
-    on the unwind of a successful walk instead."""
+    one hands its writes back). Also when a group is captured inside an
+    atomic body: the body's walk is over before the continuation starts,
+    so "on the way out, unless a later SAVE wrote it" has lost its order.
+    Without any of them, `_sbt_walk` writes slots on the unwind of a
+    successful walk instead."""
     var sp = nfa.states.unsafe_ptr()
     for i in range(len(nfa.states)):
         match sp[unsafe_offset=i].kind:
             case .backref | .lookahead | .lookbehind:
                 return True
+            case .atomic:
+                if sbt_atomic_saves(nfa, i):
+                    return True
             case _:
                 pass
+    return False
+
+
+def sbt_atomic_saves(nfa: NFA, idx: Int) -> Bool:
+    """Comptime: does the body of the ATOMIC state `idx` write a slot (a
+    kept lookaround inside it included)?"""
+    var cut = nfa.states[idx].sub_start
+    var seen = List[Bool](length=len(nfa.states), fill=False)
+    var stack: List[Int] = [nfa.states[idx].out1]
+    while len(stack) > 0:
+        var s = stack.pop()
+        if s < 0 or s == cut or seen[s]:
+            continue
+        seen[s] = True
+        ref st = nfa.states[s]
+        if st.kind == NFAStateKind.save:
+            return True
+        stack.append(st.out1)
+        stack.append(st.out2)
+        stack.append(st.sub_start)
     return False
 
 
@@ -1760,6 +1808,7 @@ comptime _SPF_A1_PRUNE = 1 << 12
 comptime _SPF_A2_PRUNE = 1 << 13
 comptime _SPF_LB_PRUNABLE = 1 << 14
 comptime _SPF_LB_EP = 1 << 15
+comptime _SPF_BODY_SAVES = 1 << 16
 
 # Byte offsets of the sets within a record.
 comptime _SPS_CHARSET = 4 * _SP_CELLS
@@ -1818,6 +1867,8 @@ struct SbtInfo(Copyable, Movable):
     var lb_ep: Bool
     var lb_ne: SIMD[DType.uint8, 32]
     """`sbt_last_bytes` of this state."""
+    var body_saves: Bool
+    """An ATOMIC state whose body writes a slot (`sbt_atomic_saves`)."""
     var run_len: Int
     """States in the fixed run that starts here: this consuming state and
     the consuming states after it, each the next one's `out1` AND its
@@ -2123,7 +2174,7 @@ def _sbt_first_bytes_at(
                 if x.out2 >= 0:
                     st[unsafe_offset=top] = x.out2
                     top += 1
-            case .save | .anchor:
+            case .save | .anchor | .atomic:
                 st[unsafe_offset=top] = x.out1
                 top += 1
             case .char:
@@ -2492,6 +2543,9 @@ def sbt_state_plan(nfa: NFA, cyclic: List[Bool], needs_guard: Bool) -> String:
                     Pointer(to=p[unsafe_offset=base + _SPS_A2]).unsafe_store(
                         a2.bits
                     )
+            case .atomic:
+                if sbt_atomic_saves(nfa, s):
+                    flags |= _SPF_BODY_SAVES
             case _:
                 pass
         if loop_body >= 0:
@@ -2627,6 +2681,7 @@ def sbt_info_at[origin: Origin, //](p: Pointer[Byte, origin]) -> SbtInfo:
         lb_prunable=(flags & _SPF_LB_PRUNABLE) != 0,
         lb_ep=(flags & _SPF_LB_EP) != 0,
         lb_ne=p.unsafe_offset(_SPS_LB_NE).unsafe_load[width=32](),
+        body_saves=(flags & _SPF_BODY_SAVES) != 0,
         run_len=Int(cells[unsafe_offset=_SPC_RUN_LEN]),
         run_exit=Int(cells[unsafe_offset=_SPC_RUN_EXIT]),
         run_kind=Int(cells[unsafe_offset=_SPC_RUN_KIND]),
@@ -2780,12 +2835,16 @@ def _sbt_giveback[
     # The exit state's plan record: is it MATCH, or
     # `_exit_is_eol_then_match` (all-zero, so neither, when absent).
     comptime exit_info = _SbtSt[pattern, exit_idx].info
+    # Reaching the CUT is an atomic body's success, whatever comes behind.
+    comptime exit_is_cut = (
+        exit_info.valid and exit_info.kind == NFAStateKind.cut
+    )
     comptime exit_is_match = (
         exit_info.valid and exit_info.kind == NFAStateKind.match
-    )
+    ) or exit_is_cut
     comptime exit_is_eol_then_match = exit_info.eol_then_match
     var input_len = len(input)
-    comptime if exit_is_match and anchored_end:
+    comptime if exit_is_match and anchored_end and not exit_is_cut:
         # Anchored MATCH accepts only at the target position
         # (`end_at`, else end of input); the loop can stop
         # anywhere in [lo_pos, max_pos].
@@ -3323,6 +3382,85 @@ def _sbt_walk[
                 return -1
             else:
                 return pos
+
+        case .cut:
+            # The end of an atomic body: back to its ATOMIC state.
+            return pos
+
+        case .atomic:
+            # Walk the body on its own, up to the CUT, and go on behind it
+            # from where that ended. The body's other ways through went
+            # with its frames, which is the whole point.
+            comptime cut = _SbtSt[pattern, state.sub_start].info
+            comptime SAVES = state.body_saves
+            comptime KEPT = num_slots if SAVES else 0
+            var saved = _sbt_slots_load[KEPT](slots_addr)
+            var end = _sbt_walk[
+                pattern=pattern,
+                state_idx=state.out1,
+                num_slots=num_slots,
+                anchored_end=False,
+                memo_on=memo_on,
+            ](input, pos, slots_addr, budget, memo_addr, stack_floor, -1)
+            if end < 0:
+                return -1
+            var r: Int
+            comptime if cut.negated:
+                # A join (`NFAState.join_state`): did the body consume?
+                comptime join = _SbtSt[pattern, cut.out1].info
+                if end == pos:
+                    r = _sbt_walk[
+                        pattern=pattern,
+                        state_idx=join.out2,
+                        num_slots=num_slots,
+                        anchored_end=anchored_end,
+                        memo_on=memo_on,
+                    ](
+                        input,
+                        end,
+                        slots_addr,
+                        budget,
+                        memo_addr,
+                        stack_floor,
+                        end_at,
+                    )
+                else:
+                    r = _sbt_walk[
+                        pattern=pattern,
+                        state_idx=join.out1,
+                        num_slots=num_slots,
+                        anchored_end=anchored_end,
+                        memo_on=memo_on,
+                    ](
+                        input,
+                        end,
+                        slots_addr,
+                        budget,
+                        memo_addr,
+                        stack_floor,
+                        end_at,
+                    )
+            else:
+                r = _sbt_walk[
+                    pattern=pattern,
+                    state_idx=cut.out1,
+                    num_slots=num_slots,
+                    anchored_end=anchored_end,
+                    memo_on=memo_on,
+                ](
+                    input,
+                    end,
+                    slots_addr,
+                    budget,
+                    memo_addr,
+                    stack_floor,
+                    end_at,
+                )
+            if r < 0:
+                # The body's captures go with the attempt (KEPT is 0, and
+                # this nothing, when it has none).
+                _sbt_slots_store[KEPT](slots_addr, saved)
+            return r
 
         case .char:
             if pos >= len(input):

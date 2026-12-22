@@ -80,9 +80,10 @@ def _check_streamable(
                 "SetStream: pattern(s) ",
                 ids,
                 (
-                    " use backreferences or lookaround; streaming would"
-                    " report the unconfirmed widened superset. Use scan() in"
-                    " block mode, which confirms candidates exactly."
+                    " use backreferences, lookaround or atomic groups;"
+                    " streaming would report the unconfirmed widened superset."
+                    " Use scan() in block mode, which confirms candidates"
+                    " exactly."
                 ),
             )
         )

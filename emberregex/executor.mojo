@@ -572,12 +572,13 @@ struct PikeVM[num_slots: Int](Copyable):
                                 slots.unsafe_set(s, sub_slots.unsafe_get(s))
                         state_idx = state.out1
 
-                    case .char | .charset | .any | .match | .backref:
-                        # Commit to the flat array. (A BACKREF never gets
-                        # here in a pattern this engine is given, see
-                        # `sbt_fallback`: a thread's own captures would
-                        # decide it, and threads are merged by state. As
-                        # a listed state it just dies.)
+                    case .char | .charset | .any | .match | .backref | .atomic | .cut:
+                        # Commit to the flat array. (A BACKREF or an
+                        # ATOMIC never gets here in a pattern this engine
+                        # is given, see `sbt_fallback`: a thread's own
+                        # captures would decide the one, and the other
+                        # resumes at a later position. As a listed state
+                        # it just dies.)
                         state_list.append(state_idx)
                         for s in range(Self._stride):
                             slot_data.append(slots.unsafe_get(s))
@@ -669,7 +670,7 @@ struct PikeVM[num_slots: Int](Copyable):
             body.append(s)
             ref st = self.nfa.states.unsafe_get(s)
             match st.kind:
-                case .lookahead | .lookbehind | .backref:
+                case .lookahead | .lookbehind | .backref | .atomic | .cut:
                     return False
                 case .match:
                     pass
@@ -923,6 +924,7 @@ def heapbt_match[
     mut slots: Array[Int, num_slots],
     anchored_end: Bool = False,
     end_at: Int = -1,
+    memo_addr: Int = 0,
 ) -> Int:
     """Leftmost-first backtracking over the runtime NFA with an explicit,
     heap-allocated stack, on a `Regex` verb's `Array` slots. See
@@ -960,7 +962,22 @@ def heapbt_match[
         steps,
         anchored_end,
         end_at,
+        memo_addr,
     )
+
+
+# Bits the failure memo of `_heapbt_core` may take: 32 MB. A walk over more
+# (states times positions) runs without it, and is then only as good as
+# plain backtracking.
+comptime HBT_MEMO_BITS = 1 << 28
+
+
+@always_inline
+def hbt_memo_words(num_states: Int, input_len: Int) -> Int:
+    """Words of the failure memo for a walk over `input_len` bytes, or 0
+    when it would pass HBT_MEMO_BITS."""
+    var bits = num_states * (input_len + 1)
+    return 0 if bits > HBT_MEMO_BITS else (bits + 63) >> 6
 
 
 def _heapbt_core[
@@ -975,6 +992,7 @@ def _heapbt_core[
     mut steps: Int,
     anchored_end: Bool = False,
     end_at: Int = -1,
+    memo_addr: Int = 0,
 ) -> Int:
     """Leftmost-first backtracking over the runtime NFA with an explicit,
     heap-allocated stack. Returns the match end, or -1 — or `HBT_GAVE_UP`
@@ -1012,8 +1030,19 @@ def _heapbt_core[
     path still fails that path, so that an NFA built by hand with an
     empty cycle ends too.
 
-    Lookaround sub-matches recurse natively once per nesting level of the
-    PATTERN (each level with its own frame list), never per input byte.
+    Lookaround sub-matches and atomic bodies recurse natively once per
+    nesting level of the PATTERN (each level with its own frame list),
+    never per input byte.
+
+    `memo_addr`, when not 0, is a bitset of `hbt_memo_words` words: one bit
+    per (SPLIT, position) that was explored to the end and failed, so no
+    pair is explored twice. The caller answers for what makes a failure
+    repeatable: no BACKREF in the pattern, and one bitset per input, end
+    pin and `anchored_end`. A failure inside an atomic body means "no way
+    to the CUT", which does not depend on the rest either. A walk that
+    succeeds leaves no bits for what was still open. The body of a
+    lookbehind of several widths is pinned to a different end each time,
+    so it runs without the bitset.
     """
     var sl = Pointer[Int, MutAnyOrigin](unsafe_from_address=slots_addr)
     var input_len = len(input)
@@ -1032,6 +1061,13 @@ def _heapbt_core[
                 sl[unsafe_offset=slot] = old
                 continue
             case .leave(split, old):
+                if memo_addr != 0:
+                    # Both arms failed from where this SPLIT was entered.
+                    var bit = split * (input_len + 1) + entry_pos[split]
+                    var mp = Pointer[UInt64, MutAnyOrigin](
+                        unsafe_from_address=memo_addr
+                    )
+                    mp[unsafe_offset=bit >> 6] |= UInt64(1) << UInt64(bit & 63)
                 entry_pos[split] = old
                 continue
             case .snapshot(base):
@@ -1080,6 +1116,15 @@ def _heapbt_core[
                     if entry_pos[s] == pos:
                         # Re-entered without consuming: an empty iteration.
                         break
+                    if memo_addr != 0:
+                        var bit = s * (input_len + 1) + pos
+                        var mp = Pointer[UInt64, MutAnyOrigin](
+                            unsafe_from_address=memo_addr
+                        )
+                        if (
+                            mp[unsafe_offset=bit >> 6] >> UInt64(bit & 63)
+                        ) & 1 != 0:
+                            break
                     # Every unbounded stretch of the walk passes a SPLIT
                     # (the states between two are a straight chain), so
                     # this one counter bounds all of it.
@@ -1144,6 +1189,7 @@ def _heapbt_core[
                             steps,
                             anchored_end=pin >= 0,
                             end_at=pin,
+                            memo_addr=memo_addr if pin < 0 else 0,
                         )
                         if sub_end == HBT_GAVE_UP:
                             return HBT_GAVE_UP
@@ -1162,6 +1208,40 @@ def _heapbt_core[
                         for i in range(num_slots):
                             sl[unsafe_offset=i] = sub[i]
                     s = state.out1
+                case .cut:
+                    # The end of an atomic body: the walk that ran it.
+                    return pos
+                case .atomic:
+                    # The body on its own, up to the CUT; then on behind
+                    # it, from where the body ended, with no way back in.
+                    var before = List[Int](capacity=num_slots)
+                    for i in range(num_slots):
+                        before.append(sl[unsafe_offset=i])
+                    var sub_end = _heapbt_core(
+                        nfa,
+                        input,
+                        state.out1,
+                        pos,
+                        slots_addr,
+                        num_slots,
+                        steps,
+                        memo_addr=memo_addr,
+                    )
+                    if sub_end == HBT_GAVE_UP:
+                        return HBT_GAVE_UP
+                    if sub_end < 0:
+                        break
+                    if num_slots > 0:
+                        # Its captures stay until the continuation fails.
+                        stack.append(.snapshot(len(snapshots)))
+                        snapshots.extend(before^)
+                    ref cut = nfa.states.unsafe_get(state.sub_start)
+                    s = cut.out1
+                    if cut.negated:
+                        # A join (`NFAState.join_state`).
+                        ref join = nfa.states.unsafe_get(s)
+                        s = join.out1 if sub_end > pos else join.out2
+                    pos = sub_end
                 case .backref:
                     var group = state.backref_group
                     var s0 = 2 * group - 2

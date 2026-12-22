@@ -91,6 +91,8 @@ def lazy_lf_eligible(nfa: NFA) -> Bool:
         match nfa.states[i].kind:
             case .anchor | .lookahead | .lookbehind | .backref:
                 return False
+            case .atomic | .cut:
+                return False
             case .char | .charset | .any | .split | .save | .match:
                 pass
     return True

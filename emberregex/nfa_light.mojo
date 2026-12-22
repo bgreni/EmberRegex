@@ -75,6 +75,10 @@ def _kind_of_code(code: Int) -> NFAStateKind:
             return .lookbehind
         case 9:
             return .backref
+        case 10:
+            return .atomic
+        case 11:
+            return .cut
         case _:
             abort(String("nfa_light: no NFAStateKind has code ", code))
 

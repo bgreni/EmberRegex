@@ -482,7 +482,7 @@ print(Regex["(\\d+)-(\\d+)"].explain())
 | `group names` | `1=year 2=month`, or `none` |
 | `match engine` | what `match()` runs: `literal sandwich`, `SIMD literal`, `Teddy`, `Sheng DFA (N lanes)`, `eager DFA`, `lazy DFA`, `one-pass DFA`, `backtracker` |
 | `search engine` | what `search` / `finditer` / `findall` / `spans` / `replace` / `split` run: `SIMD literal`, `leftmost-first DFA`, `leftmost-first DFA + one-pass captures`, `leftmost-first DFA + backtracker captures`, `lazy leftmost-first DFA` (each of these four may end ` (Sheng, N lanes)`), `Teddy`, `lazy DFA`, `backtracker` |
-| `match fallback`, `search fallback` | the engine a verb continues on when the first gives up: `Pike VM`, `heap-stack backtracker` (backreference patterns), or `none` |
+| `match fallback`, `search fallback` | the engine a verb continues on when the first gives up: `Pike VM`, `heap-stack backtracker` (patterns with a backreference or an atomic group), or `none` |
 | `prefilter` | how the search verbs find candidate starts, comma-separated: `literal prefix ".."`, `Teddy prefix`, `inner literal ".."`, `reverse-inner literal ".."`, `pivot byte`, `line starts`, `literal window ".."`, `word starts`, `first-byte set`, or `none` |
 | `required byte` | a byte every match contains (an input without it fails at once), or `none` |
 | `start anchor` | `^`, `(?m)^` or `none` |
@@ -723,6 +723,7 @@ Two caveats worth knowing:
 | `{,m}`, `{,}` | Missing lower bound reads as 0: `{0,m}` / `{0,}` (Python 3.13 / PCRE2 10.43+) |
 | `{n,}` | At least n |
 | `*?`, `+?`, `??`, `{n,m}?` | Lazy (non-greedy) variants |
+| `*+`, `++`, `?+`, `{n,m}+` | Possessive variants: take as many as possible and give none back. `X*+` is `(?>X*)` |
 
 A repeated group that can match the empty string follows Python (and
 PCRE / Perl): an optional iteration that matches empty ends the
@@ -769,9 +770,20 @@ counts as unbounded, because case variants differ in length.
 | `\g<N>`, `\g{N}`, `\gN` | Backreference by number. Bare `\gN` reads every digit that follows (`\g10` is group 10); write `\g{1}0` for group 1 and a `0` |
 | `\g<-N>`, `\g{-N}`, `\g-N` | Relative backreference: the Nth group opened to the left of the reference (`(a)(b)\g{-1}` is `(a)(b)\2`) |
 | `(?P=name)`, `\k<name>`, `\k'name'`, `\k{name}`, `\g<name>`, `\g{name}` | Backreference by name |
+| `(?>...)` | Atomic group: once it has matched, nothing goes back into it. `(?>a\|ab)c` does not match `abc` |
 | `(?(N)yes\|no)`, `(?(name)yes\|no)` | Conditional: `yes` when group N has been captured, else `no` (optional). `(?(<name>)...)` and `(?('name')...)` too. N may be a group that opens later; a name must be defined to the left. Alternatives inside a branch need a group: `(?(1)(?:a\|b)\|c)` |
 | `a\|b` | Alternation |
 | `(?# ...)` | Comment (ignored) |
+
+An atomic group or possessive quantifier that cannot change a match is
+dropped when the pattern is compiled: in `\d++[a-z]` or `"(?:\\.|[^"\\])*+"`
+the next byte alone decides every step, so the pattern is `\d+[a-z]` and runs
+on the DFA. One that stays keeps the pattern on the backtracker. If an
+attempt there explores too much, it continues on the heap-stack backtracker
+with one bit per (state, position) that failed, so nothing that failed once
+is explored again. (The body of a group that succeeds is run again from
+every start that reaches it: like Python's, the search for a loop of atomic
+groups that keeps failing behind the loop is quadratic.)
 
 A reference — by number, relative number or name — must come after the
 opening parenthesis of the group it names; a forward reference, PCRE's
@@ -783,13 +795,11 @@ replacement templates and the `regex` module; PCRE reads `\g<N>` /
 ### Not supported
 
 These parse in other engines and are refused here, each with a compile
-error that names the construct and its position (`(?>...) (atomic group)
+error that names the construct and its position (`(?1) (subroutine call)
 is not supported`), rather than a generic syntax error:
 
 | Syntax | What it is |
 | --- | --- |
-| `a++`, `a*+`, `a?+`, `a{n,m}+` | Possessive quantifiers (Python 3.11+, PCRE, Java) |
-| `(?>...)` | Atomic group |
 | `(?(?=...)yes\|no)` | Conditional on an assertion (PCRE, Perl) |
 | `(?R)`, `(?1)`, `(?-1)`, `(?&name)`, `(?P>name)` | Recursion and subroutine calls (PCRE) |
 | `(?\|...)` | Branch reset group (PCRE) |
@@ -813,9 +823,9 @@ places where it deliberately does not:
 | A group that did not participate reads `""` from `group_str()` and `groupdict()`; `group_matched()` tells it from an empty capture | `None` |
 | A mistake in a `replace()` template — a reference to a group the pattern does not have included — is copied as written; `replace[template]` and `check_template()` reject it. `\n` stays a backslash and an `n`, and there are no octal escapes | an exception; `\n` is a newline, `\0` and `\101` are characters |
 | `^*a` and a backreference inside the group it names (`(?:(a\|b\1)c)+`) compile; the reference means the group's last completed capture, as in PCRE and Perl; a brace with nothing to repeat is text (`{2}`, `x\|{2}`, as in PCRE) | all are errors |
-| Possessive quantifiers and atomic groups are compile errors (see Not supported) | supported |
+| A possessive quantifier is the atomic group its documentation says it is: `(?:b{2,}){2}+` matches `bbbb` | each repetition of the body is atomic by itself, so the first `b{2,}` keeps all four |
 | A conditional on the group it stands in stays true once that group has been captured, as in PCRE and Perl: `(?:(a(?(1)b\|c))d)+` on `acdacd` gives `(0, 3)` | false again while the group is open, unless it reopened where it last ended: `(0, 6)`, but `(?:(a(?(1)b\|c)))+` on `acab` gives `(0, 4)` |
-| A conditional on a group captured inside a lookaround before it, and conditionals on more than 8 groups in one pattern, are compile errors | supported |
+| A conditional on a group captured inside a lookaround or an atomic group before it, and conditionals on more than 8 groups in one pattern, are compile errors | supported |
 
 `RegexSet.scan_spans` differs further (leftmost-longest per pattern); see
 Multi-Pattern Scanning.
@@ -947,7 +957,7 @@ db.scan("aa ab foobar")   # (0,2) (0,9) (1,9) — "aa", "oo", "foo"; "ab" is not
 
 `Regex` parses the pattern and builds the NFA at compile time. The backtracking engine is specialized per NFA state via comptime parameters: each state becomes a distinct function instantiation whose body is an exhaustive `comptime match` over the state kind, so every branch belonging to the other kinds is eliminated and what is left is straight-line code for that one state with its fields baked in. There is no runtime dispatch on state kind, the leaf primitives (charset bitmap tests, anchor checks, case folding) are `@always_inline`, and the acyclic parts of the call graph inline aggressively.
 
-Recursion does not disappear entirely: a cyclic split whose body is not a single-character self-loop — `(ab)+`, `(a+)+` — recurses for real (the capture-free `(?:ab)+` is a table walk), which is why the engine carries both a work budget and a stack bound, and falls back to the Pike VM when either is hit. Simple greedy and lazy quantifiers (`a+`, `[a-z]*`, `.*?`) are compiled to iteration instead and never grow the stack. A pattern with a backreference is the exception: the Pike VM cannot execute one (a thread's own captures decide the match), so such a pattern runs unbudgeted — like Python and PCRE, the exponential worst case is inherent — and when its walk exhausts the stack bound it continues on a second backtracker whose frames live on the heap, bounded by memory rather than by the thread's stack.
+Recursion does not disappear entirely: a cyclic split whose body is not a single-character self-loop — `(ab)+`, `(a+)+` — recurses for real (the capture-free `(?:ab)+` is a table walk), which is why the engine carries both a work budget and a stack bound, and falls back to the Pike VM when either is hit. Simple greedy and lazy quantifiers (`a+`, `[a-z]*`, `.*?`) are compiled to iteration instead and never grow the stack. A pattern with a backreference is the exception: the Pike VM cannot execute one (a thread's own captures decide the match), so such a pattern runs unbudgeted — like Python and PCRE, the exponential worst case is inherent — and when its walk exhausts the stack bound it continues on a second backtracker whose frames live on the heap, bounded by memory rather than by the thread's stack. An atomic group rules the Pike VM out too; it has the work budget, and the heap backtracker behind it remembers what failed.
 
 The stack bound is measured in bytes, not in calls: the walk compares the stack pointer against a floor that is the higher of "4 MiB below where this walk started" and "512 KiB above the end of this thread's stack", the latter read from the platform (`pthread_get_stackaddr_np` on macOS, `pthread_getattr_np` on Linux) once per `Regex` and cached. So a pattern that would otherwise recurse per input byte concedes to the linear-time Pike VM rather than overflowing — including when it is called from a caller that has already consumed most of the stack, or on a thread whose stack was never 8 MiB. On a platform that cannot report its stack bounds only the relative rule applies, which bounds the walk's own growth but not the caller's.
 
@@ -965,7 +975,7 @@ At compile time, EmberRegex selects the fastest engine for the pattern:
 | captures, one-pass NFA with an alternation loop | one-pass DFA |
 | captures, same shape, search-family verbs | DFA-bounded span, then the slots filled on that span |
 | backrefs / lookaround / other capture shapes | specialized backtracker |
-| backtracker budget or stack bound exhausted | Pike VM (backreference patterns: heap-stack backtracker, the Pike VM cannot run a backreference) |
+| backtracker budget or stack bound exhausted | Pike VM (patterns with a backreference or an atomic group: heap-stack backtracker, the Pike VM cannot run either) |
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) for the full selection logic and the
 multi-pattern (`RegexSet`) engine ladder.

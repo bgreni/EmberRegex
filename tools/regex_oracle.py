@@ -1382,6 +1382,14 @@ MISC = [
     ("(x?)(?:\\1(y?))+?\\2z", ["yz", "xxyyz", "z", "xyz"], "xyz"),
     ("(z)(?:(?=(y))|\\1)+?\\2", ["zzzy", "zy", "z" * 40000 + "y"], "zyx"),
     ("(x?)(?:\\1(?:(?=(y))|z))+?\\2", ["zy", "xzxy", "zzy"], "xyz"),
+    # Atomic groups and possessive quantifiers (simple bodies: Python makes
+    # each repetition of a possessive body atomic by itself).
+    ("(?>a|ab)c", ["abc", "ac", "abac"], "abc"),
+    ("(?:(?>(a)b?)c|(a)bd)", ["abc", "abd", "acabd"], "abcd"),
+    ("(?:(?:(?>(a*)))*)*b", ["aab", "b", "aac"], "abc"),
+    ("(\\w++)(?:-(?>\\w|-)++)?=", ["ab-c=", "ab=", "a-b-=", "ab-="], "ab-= "),
+    ("(?>a|ab)(?:a|aa)+[bc]", ["a" * 40 + "d", "aaab", "abaac"], "abcd"),
+    ("\"(?:\\\\.|[^\"\\\\])*+\"", ["\"a\\\"b\"", "\"ab", "x\"\"y"], "\"\\ab"),
     # Conditionals (never on the group they stand in: README, differences).
     ("(<)?(\\w+@\\w+)(?(1)>|$)", ["<a@b>", "<a@b", "a@b", "x <ab@b> a@b>"], "<a@b >"),
     ("(?:(a)|b)*(?(1)c|d)", ["abc", "abd", "bbd", "bac", "c"], "abcd"),
