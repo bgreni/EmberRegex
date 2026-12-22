@@ -37,10 +37,10 @@ from std.testing import assert_true, assert_false, assert_equal, TestSuite
 # --- comptime shape detection ----------------------------------------------
 
 
-def _fmt_bounds(nfa: NFA) -> String:
+def _fmt_bounds(nfa: NFA, needs_guard: Bool) -> String:
     """`"lo:hi lo:hi"` for every counted chain the walker compiles, in state
     order. A string keeps the pin readable and the comparison exact."""
-    var v = sbt_counted_shapes(nfa)
+    var v = sbt_counted_shapes(nfa, needs_guard)
     var out = String("")
     for i in range(0, len(v), 3):
         if i > 0:
@@ -50,7 +50,9 @@ def _fmt_bounds(nfa: NFA) -> String:
 
 
 def _bounds_str[pattern: String]() -> String:
-    comptime s = _fmt_bounds(Regex[pattern].nfa)
+    comptime s = _fmt_bounds(
+        Regex[pattern].nfa, Regex[pattern]._sbt_plan.needs_guard
+    )
     return s
 
 

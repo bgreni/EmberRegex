@@ -641,7 +641,7 @@ def _sbt_arm_admits[
     return ((table.ptr()[unsafe_offset=b >> 3] >> UInt8(b & 7)) & 1) != 0
 
 
-def sbt_counted_shapes(nfa: NFA) -> List[Int]:
+def sbt_counted_shapes(nfa: NFA, needs_guard: Bool) -> List[Int]:
     """Compile-time introspection: flat `[state, lo, hi, ...]` triples for
     every state at which the walker is instantiated AND takes the counted
     branch, in state order.
@@ -649,8 +649,15 @@ def sbt_counted_shapes(nfa: NFA) -> List[Int]:
     Only tests read this — the walker derives the same shape inline, per
     instantiation. It exists so a regression that silently stops
     recognising a counted chain fails a test instead of only a benchmark.
+
+    `needs_guard` is the pattern's `Regex._sbt_plan.needs_guard`, threaded
+    in for the reason `sbt_depth_plan` takes `cyclic`: asking
+    `_sbt_needs_depth_guard(nfa)` here re-ran the Tarjan pass and the plan
+    inside this body, where nothing is memoized — 14 s of interpreter
+    time on the ~4000 states of `(x)a{1,2000}b`, whose `Regex` had
+    already computed both.
     """
-    if _sbt_needs_depth_guard(nfa):
+    if needs_guard:
         # The walker never takes the branch in these NFAs — see
         # `_sbt_counted_shape`. Asked once here, not once per state.
         return List[Int]()
@@ -1307,8 +1314,8 @@ def _sbt_needs_depth_guard(nfa: NFA) -> Bool:
     (`_lf_anchored_sbt`): all three want "can this pattern recurse per
     input byte".
 
-    Runs its own cycle pass and its own plan — for tests,
-    `sbt_counted_shapes` and one-off callers. Production code reads
+    Runs its own cycle pass and its own plan — for tests and one-off
+    callers. Production code reads
     `Regex._sbt_plan.needs_guard` (`Regex._sbt_general_loop`) or a
     decl-level `sbt_depth_plan(nfa, cyclic)` apply instead: a call to
     THIS from inside a comptime body re-runs both passes.
