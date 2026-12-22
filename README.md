@@ -468,8 +468,10 @@ RegexSet[
 ```
 
 `db.scan_combined(input)` evaluates the boolean combinations (`! > & > |`) over
-the report stream. Compile-time facts are available too:
-`RegexSet[...].info[0]().min_width`.
+the report stream. An operand counts as matched where its pattern matches
+under its own `min_offset` / `max_offset` / `min_length`; `QUIET` and
+`SINGLEMATCH` only hide reports and do not affect it. Compile-time facts are
+available too: `RegexSet[...].info[0]().min_width`.
 
 ### Backreferences and lookaround
 

@@ -375,6 +375,54 @@ def test_combination_with_quiet_patterns() raises:
     )
 
 
+def test_combination_operands_obey_their_constraints() raises:
+    # A pattern's min_offset / max_offset / min_length say whether it
+    # matched at an end at all, so scan() and a combination naming the
+    # pattern must agree. The combination stream used to skip the whole
+    # semantic filter to get past QUIET, and the constraints with it.
+    # max_offset 5 on ERROR (and QUIET, which must still not hide it from
+    # the combination):
+    comptime F: List[Int] = [SetFlags.QUIET, SetFlags.NONE, SetFlags.NONE]
+    comptime E: List[Int] = [
+        -1,
+        5,
+        -1,
+        -1,
+        -1,
+        -1,
+        -1,
+        -1,
+        -1,
+        -1,
+        -1,
+        -1,
+        -1,
+        -1,
+        -1,
+    ]
+    comptime C: List[String] = ["0 & 1", "0"]
+    var db = RegexSet[CP, False, F, E, C]()
+    assert_reports(
+        db.scan_combined("ERROR x timeout"),
+        [SetMatch(1, 5), SetMatch(0, 15)],
+        "ERROR ends at 5: an operand",
+    )
+    # ERROR ends at 7, past its max_offset: not a match, so neither
+    # combination fires (both used to, at 7 and 17).
+    assert_reports(
+        db.scan_combined("x ERROR y timeout"),
+        List[SetMatch](),
+        "ERROR past max_offset is not an operand",
+    )
+    # min_length, which routes the combination stream through
+    # start-of-match: `a+` needs two bytes.
+    comptime E2: List[Int] = [-1, -1, 2, -1, -1, -1, -1, -1, -1, -1]
+    comptime C2: List[String] = ["0"]
+    var wide = RegexSet[P, False, List[Int](), E2, C2]()
+    assert_reports(wide.scan_combined("ab"), List[SetMatch](), "a is short")
+    assert_reports(wide.scan_combined("baab"), [SetMatch(0, 3)], "aa counts")
+
+
 def test_multiple_combinations() raises:
     comptime C: List[String] = ["0 & 1", "!2", "0 | 2"]
     var db = RegexSet[CP, False, List[Int](), List[Int](), C]()

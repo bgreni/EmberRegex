@@ -96,17 +96,26 @@ def needs_som(ext: List[Int], num_patterns: Int) -> Bool:
     return any_ext(ext, EXT_MIN_LENGTH, num_patterns)
 
 
-def has_semantics(flags: List[Int], ext: List[Int], num_patterns: Int) -> Bool:
-    """Comptime: is any post-filter active at all? When False the whole
-    pass is compiled out."""
-    if any_flag(flags, SetFlags.SINGLEMATCH | SetFlags.QUIET):
-        return True
+def has_match_constraints(ext: List[Int], num_patterns: Int) -> Bool:
+    """Comptime: does any pattern carry min_offset, max_offset or
+    min_length? These decide whether a pattern matched AT ALL at an end
+    (Hyperscan's `hs_expr_ext`), unlike QUIET and SINGLEMATCH, which only
+    decide whether a match is shown — so a logical combination has to see
+    them applied to its operands (`RegexSet._scan_for_combos`)."""
     # Only the first three are report-stream filters; the distances are
     # applied to the automaton itself at build time.
     for f in range(3):
         if any_ext(ext, f, num_patterns):
             return True
     return False
+
+
+def has_semantics(flags: List[Int], ext: List[Int], num_patterns: Int) -> Bool:
+    """Comptime: is any post-filter active at all? When False the whole
+    pass is compiled out."""
+    if any_flag(flags, SetFlags.SINGLEMATCH | SetFlags.QUIET):
+        return True
+    return has_match_constraints(ext, num_patterns)
 
 
 # --- Expression info (hs_expression_info, as comptime constants) ------------
@@ -265,7 +274,7 @@ def sem_table_arr[
 
 @always_inline
 def _keep[
-    n: Int, //, tbl: Array[Int32, n]
+    n: Int, //, tbl: Array[Int32, n], operands: Bool = False
 ](
     id: Int,
     start: Int,
@@ -278,7 +287,12 @@ def _keep[
     `start` is -1 when the caller has no start-of-match, in which case
     min_length cannot be evaluated and the report is kept (a set using
     min_length always routes through the SOM path, so this never hides a
-    filter that was asked for)."""
+    filter that was asked for).
+
+    `operands` (comptime) is the filter for a logical combination's
+    inputs: the offset and length constraints still apply — a report
+    they reject is not a match of that pattern — but QUIET and
+    SINGLEMATCH, which only hide reports, do not."""
     # Engine reports always carry a valid id (baked from the pattern
     # index); this only keeps a hand-built list from indexing the table
     # and `seen` out of range.
@@ -287,6 +301,8 @@ def _keep[
     ref t = global_constant[tbl]()
     var b = SEM_STRIDE * id
     var f = Int(t.unsafe_get(b + SEM_FLAG))
+    comptime if operands:
+        f = SetFlags.NONE
     if (f & SetFlags.QUIET) != 0:
         return False
     var lo = Int(t.unsafe_get(b + SEM_MIN_OFF))
@@ -306,25 +322,30 @@ def _keep[
 
 
 def apply_semantics[
-    n: Int, //, tbl: Array[Int32, n], num_patterns: Int
+    n: Int, //, tbl: Array[Int32, n], num_patterns: Int, operands: Bool = False
 ](var reports: List[SetMatch]) -> List[SetMatch]:
-    """Apply QUIET, SINGLEMATCH, min_offset and max_offset. Order is
-    preserved, so the result is still (end, id) ordered."""
+    """Apply QUIET, SINGLEMATCH, min_offset and max_offset (the offsets
+    alone with `operands`, see `_keep`). Order is preserved, so the result
+    is still (end, id) ordered."""
     var out = List[SetMatch](capacity=len(reports))
     var seen = List[Bool](fill=False, length=num_patterns)
     for r in reports:
-        if _keep[tbl=tbl](r.id, -1, r.end, num_patterns, seen):
+        if _keep[tbl=tbl, operands=operands](
+            r.id, -1, r.end, num_patterns, seen
+        ):
             out.append(r)
     return out^
 
 
 def apply_semantics_spans[
-    n: Int, //, tbl: Array[Int32, n], num_patterns: Int
+    n: Int, //, tbl: Array[Int32, n], num_patterns: Int, operands: Bool = False
 ](var spans: List[SetSpan]) -> List[SetSpan]:
     """Same filter over a SOM stream, plus `min_length`."""
     var out = List[SetSpan](capacity=len(spans))
     var seen = List[Bool](fill=False, length=num_patterns)
     for r in spans:
-        if _keep[tbl=tbl](r.id, r.start, r.end, num_patterns, seen):
+        if _keep[tbl=tbl, operands=operands](
+            r.id, r.start, r.end, num_patterns, seen
+        ):
             out.append(r)
     return out^

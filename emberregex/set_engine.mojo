@@ -116,6 +116,7 @@ from .set_semantics import (
     apply_semantics,
     apply_semantics_spans,
     expression_info,
+    has_match_constraints,
     has_semantics,
     needs_som,
     sem_table_arr,
@@ -474,6 +475,9 @@ struct RegexSet[
     # --- Semantic surface (phase 7) ----------------------------------------
     comptime _has_sem = has_semantics(Self.flags, Self.ext, Self.num_patterns)
     comptime _sem_needs_som = needs_som(Self.ext, Self.num_patterns)
+    comptime _has_constraints = has_match_constraints(
+        Self.ext, Self.num_patterns
+    )
     comptime _SEM = sem_table_arr[sem_table_len(Self.num_patterns)](
         Self.flags, Self.ext, Self.num_patterns
     )
@@ -631,12 +635,27 @@ struct RegexSet[
     def _scan_for_combos[
         origin: Origin, //
     ](self, input: Span[Byte, origin]) -> List[SetMatch]:
-        """Confirmed reports without the semantic filter (see
-        `_scan_som_confirmed`)."""
-        comptime if not Self._needs_confirm:
-            return self._scan_raw(input)
+        """The reports a combination's operands are read from: confirmed,
+        and through each pattern's own offset and length constraints, but
+        NOT through QUIET or SINGLEMATCH (see `_scan_som_confirmed`).
+
+        The constraints say whether the pattern matched at an end at all,
+        so `scan()` and a combination naming the pattern must agree on
+        it: with `min_offset=4` on `b`, the combination "1" used to fire
+        at 1 on "bb" while `scan()` reported no match of `b`."""
+        comptime if not Self._needs_confirm and not Self._sem_needs_som:
+            comptime if Self._has_constraints:
+                return apply_semantics[
+                    tbl=Self._SEM, num_patterns=Self.num_patterns, operands=True
+                ](self._scan_raw(input))
+            else:
+                return self._scan_raw(input)
         else:
             var spans = self._scan_som_confirmed(input)
+            comptime if Self._has_constraints:
+                spans = apply_semantics_spans[
+                    tbl=Self._SEM, num_patterns=Self.num_patterns, operands=True
+                ](spans^)
             var out = List[SetMatch](capacity=len(spans))
             for sp in spans:
                 out.append(SetMatch(sp.id, sp.end))
