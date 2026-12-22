@@ -465,9 +465,12 @@ def cover_one(path, flags, tools, lib_dir, opt_level, keep):
     if step("instrument", [sys.executable, os.path.abspath(__file__), "instrument",
                            ll, ll2, dump, sites_path]).returncode:
         return out
-    if step("llc", [tools["llc"], "-O0", "-filetype=obj", ll2, "-o", obj]).returncode:
+    # PIC is llc's default on macOS only, and Linux links a PIE.
+    if step("llc", [tools["llc"], "-O0", "-relocation-model=pic", "-filetype=obj",
+                    ll2, "-o", obj]).returncode:
         return out
     if step("link", [tools["clang"], "-fuse-ld=lld", obj, "-L", lib_dir, "-l" + MOJO_RUNTIME_LIB,
+                     "-lpthread", "-lm",  # separate libraries in the env's older glibc
                      "-Wl,-rpath," + lib_dir, "-o", exe, DUMP_C]).returncode:
         return out
 
