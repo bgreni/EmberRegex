@@ -79,11 +79,15 @@ The classic table is leftmost-LONGEST (its states are sets), which is exactly wh
 
 **Pike VM** (`executor.mojo`) — fallback for patterns where the specialized backtracker exhausts its budget (e.g. pathological patterns like `(a+)+`). Parallel NFA simulation: two lists of `(state_idx, slots)` pairs swap at each input byte. Capture positions are carried per-thread through SAVE states via `_add_state()`.
 
-**Specialized backtracker** (`backtrack.mojo`) — `_sbt_walk[pattern, state_idx, num_slots]` (entered through the `@always_inline` wrapper `_sbt_try_match`, which turns the caller's `slots` into the address the walk threads through its calls — a `mut Array` argument of an out-of-line function travels by value) is specialized per NFA state via comptime parameters (the NFA is re-derived inside through the memoized `_build_static_nfa(pattern)`, so the pattern string — not a printed NFA — names each instantiation). Each state becomes a distinct function instantiation whose body is an exhaustive `comptime match` over the state kind (behind two `comptime guard`s: an absent out, and the counted-repetition rewrite), so every branch belonging to the other kinds is eliminated and what remains is straight-line code for that one state with its fields baked in — no runtime dispatch on state kind. The leaf primitives (`_sbt_bitmap_check`, `_sbt_check_anchor`, case folding) are `@always_inline` and fold into that code, and the acyclic parts of the call graph are small and terminating, so chains inline aggressively.
+**Specialized backtracker** (`backtrack.mojo`) — `_sbt_walk[pattern, state_idx, num_slots]` (entered through the `@always_inline` wrapper `_sbt_try_match`, which turns the caller's `slots` into the address the walk threads through its calls — a `mut Array` argument of an out-of-line function travels by value) is specialized per NFA state via comptime parameters (the pattern string — not a printed NFA — names each instantiation, and everything the walk knows about its state at compile time comes from that state's 280-byte record of the per-state plan, `_SbtSt[pattern, i].info` — see `sbt_state_plan` and the operand rule under "Comptime cost rules"). Each state becomes a distinct function instantiation whose body is an exhaustive `comptime match` over the state kind (behind two `comptime guard`s: an absent out, and the counted-repetition rewrite), so every branch belonging to the other kinds is eliminated and what remains is straight-line code for that one state with its fields baked in — no runtime dispatch on state kind. The leaf primitives (`_sbt_bitmap_check`, `_sbt_check_anchor`, case folding) are `@always_inline` and fold into that code, and the acyclic parts of the call graph are small and terminating, so chains inline aggressively.
 
 It is **not** flattened into a single function, and `_sbt_walk` itself is deliberately not `@always_inline`. A cyclic SPLIT can reach its own instantiation, so the general-SPLIT branch is real recursion: that is why `SBT_STACK_BUDGET` (4 MiB) exists as a *stack* bound distinct from `SBT_BUDGET`, and why `(?:ab)+` on 50KB once overflowed the stack (see ROADMAP.md). The stack bound counts **bytes**, not calls — the walk compares the stack pointer against a floor that is the higher of `sp - SBT_STACK_BUDGET` at `_sbt_run` entry and `stack_low + SBT_STACK_RESERVE`, the latter read from the platform (`pthread_get_stackaddr_np` on macOS, `pthread_getattr_np` on Linux) once per `Regex` and re-asked only when the stack pointer leaves the cached range — because a frame measures ~120 B in a release build and 600-1500 B under `-D ASSERT=all`, so no call count is safe in both, and a purely relative floor says nothing about what the caller already spent. Two cyclic shapes escape the recursion entirely — a greedy or lazy SPLIT whose body is a single ANY/CHAR/CHARSET looping straight back compiles to iteration (`is_simple_loop` / `is_simple_lazy`) — and `sbt_depth_plan` looks for a cycle in the *specialized call graph* (which models those rewrites) to decide whether any guard is needed at all, plus whether the general-SPLIT states cut every cycle so the check can stay in that one branch.
 
-A counted repetition (`x{n,m}`) whose body is a single ANY/CHAR/CHARSET gets the same treatment one level up: `_sbt_counted_shape` (`backtrack.mojo`) recognises the required-copies + star-loop / `?`-ladder chain `_build_repetition` emits and compiles it to one bounded loop, so `a{1,2000}` costs one instantiation and one frame instead of ~4000 and 2000. The NFA keeps the expansion for the DFA lanes. Two exclusions matter: fixed chains (`hi == lo`) are already tail calls and are left alone, and NFAs where `_sbt_needs_depth_guard` is true are refused outright — the counted loop's exit call is not in tail position, and trading free frames for real ones inside a walk that recurses per input byte overflows the stack.
+A counted repetition (`x{n,m}`) whose body is a single ANY/CHAR/CHARSET gets the same treatment one level up: `_sbt_counted_shape` (`backtrack.mojo`) recognises the required-copies + star-loop / `?`-ladder chain `_build_repetition` emits and compiles it to one bounded loop, so `a{1,2000}` costs one instantiation and one frame instead of ~4000 and 2000. The NFA keeps the expansion for the DFA lanes. Two exclusions matter: fixed chains (`hi == lo`) are already tail calls and are not counted loops, and NFAs where `_sbt_needs_depth_guard` is true are refused outright — the counted loop's exit call is not in tail position, and trading free frames for real ones inside a walk that recurses per input byte overflows the stack.
+
+A long fixed run is a loop of its own kind (the run branch of `_sbt_walk`, `SbtInfo.run_len` / `run_kind`): consuming states at consecutive indices, each the next one's `out1`, none after the first a counted chain's head. 16 or more CHAR states are compared as bytes (eight at a time; `SBT_RUN_MIN`), 32 or more class states by one loop over a set per position or over the one class (`SBT_RUN_MIN_SETS`), and the state after the run is called in tail position with the budget charged what the chain charged. Shorter runs keep one instantiation per state. This is a compile-time measure first — LLVM's cost for the inlined chain grows faster than its length (28 s for `a{400}`; `a{1000}` did not finish) — and the byte compare is also 10-50 % faster than the chain, while the class loop costs ~4 %, hence the two thresholds.
+
+A pattern whose counted repetitions expand past `NFA_MAX_COMPTIME_STATES` (10000) NFA states is a compile error from `_build_static_nfa` (`a{0,65535}` used to compile forever); `build_nfa` itself has no limit.
 
 ### 5. Result (`result.mojo`)
 `MatchResult` stores capture-group offsets in `slots: Array[Int, num_slots]` (`num_slots = 2 * group_count`), pairs of `[start, end]` byte offsets for groups 1..N — a stack value, not a heap allocation. Group 0 (the full match) lives in `start`/`end` on the struct itself, not in `slots`. `group_str(input, n)` slices the input using the group's slot offsets.
@@ -269,6 +273,42 @@ loops at 35-70 us per element op, spread over every lane. Rules:
   `comptime` SIMD values (`PROBE_RANKS`), never a List rebuilt per call and
   never a List-carrying alias referenced inside a loop (each reference
   re-internalizes its memory).
+- **An interpreted decl-level call pays for its operands, and not on the
+  interpreter's clock.** `comptime x = f(big, i)` that actually runs (not
+  a cache hit) costs ~25 us per NFA state in `big` (0.07-0.2 us per byte
+  of a string literal, more for bytes that print as escapes), charged to
+  `ElaborateGenerators` — it is invisible in `--elaboration-stats`
+  interpreter seconds. Measured: 400 instantiations each reading
+  `nfa.states[i]` from a 1600-state light NFA, 16 s; the same reads from
+  a 192 KB literal, 16 s; from a 272-byte literal, 0.6 s whatever the
+  NFA's size. A cache HIT with the same big operand is ~free (800 hits:
+  +1.3 s), and so is a struct comptime member read (`X[pattern].field`)
+  or a field of a comptime struct value. So a per-instantiation read
+  must take a SMALL operand: compute every per-state answer in one
+  evaluation per pattern, pack it at a fixed stride, and hand it out
+  through a tree of literal segments keyed by small parameters, each
+  sliced from its parent (`sbt_state_plan`, `_SbtPlanOf`, `_SbtSeg`,
+  `_SbtSt` in backtrack.mojo: ~1.3 slices and one decode per state).
+  That took test_utf8_props_case from 46-53 s to 28 s and `a{400}` from
+  70 to 37 s; the walker made 2-9 whole-NFA reads per instantiated state
+  before. Struct comptime members are evaluated on first use, once per
+  struct instantiation, so every walker variant of a state shares them;
+  a decl-level `A if c else B` only evaluates the arm it takes. To see
+  this cost at all, pass `--mlir-timing --llvm-timing
+  --elaboration-stats --timing-json --timing-file f.json` together (one
+  JSON) and read ElaborateGenerators minus the interpreter's seconds.
+- **A long chain of tail calls is not free in LLVM.** One instantiation
+  per state inlines into one function, and ConstraintElimination,
+  InstCombine, GVN and CorrelatedValuePropagation are superlinear in its
+  nesting: 28 s for a 400-state chain, no end in sight at 1000. Emit a
+  loop past a threshold (the fixed-run branch of `_sbt_walk`).
+- **An analysis asked "per state" must not walk the rest of a chain per
+  state.** `_sbt_counted_shape` asked at each of the 401 states of
+  `a{400}` cost 16.9 s (each walks the rest and is refused); asked at
+  every arm of the `a{1,2000}` ladder it cost 79 s. Memoize along the
+  chain (`_sbt_required_run`), ask only where the answer can change
+  (`sbt_state_plan`'s run analysis), and mark the rest "unknown" with a
+  direct fallback rather than computing it.
 - **A decl-level read of a comptime value costs as much as the heap of
   the evaluation that PRODUCED it**, not the size of the value.
   `comptime st = nfa.states[i]` is an interpreter call that takes the
@@ -277,11 +317,12 @@ loops at 35-70 us per element op, spread over every lane. Rules:
   ASCII pattern's NFA, 107 ms from a `\p{..}` pattern's (whose build walks
   the Unicode tables) — and a copy made by a function that takes the NFA
   inherits the cost. Only a pointer-free value cuts the chain. So anything
-  read once per `_sbt_walk` instantiation goes through a string
-  literal: the NFA through `nfa_unpack(static_bytes[nfa_pack(nfa)]())`
-  (nfa_light.mojo — a field-for-field copy, round-tripped by
-  `test_nfa_runtime`), `sbt_last_bytes` through `sbt_last_bytes_pack` and
-  the `_lb_*` readers. The same goes for anything a walker unrolls over
+  read per instantiation goes through a string literal: `_sbt_walk`
+  through its plan records (the rule above; the light NFA copy,
+  `nfa_unpack(static_bytes[nfa_pack(nfa)]())` in nfa_light.mojo —
+  field-for-field, round-tripped by `test_nfa_runtime` — is now only
+  what the plan's rare direct fallback hands the reference helpers). The
+  same goes for anything a walker unrolls over
   with `comptime for`: the Teddy and literal-set verifiers read
   `literal_alt_unpack` / `litset_unpack` copies (`Regex._lit_alt_rt`,
   `RegexSet._litset_rt`), the multi-DFA skip an `accel_unpack` copy — the
@@ -332,8 +373,18 @@ loops at 35-70 us per element op, spread over every lane. Rules:
   dispatched by width (256/1024/2048/4096 lanes), which paid a lane write
   in proportion to the width — the ~4000 states of `(x)a{1,2000}b` cost
   6.7 s per pass, a 458-state property NFA 0.28 s where the pointer form
-  takes 0.03. `_lf_end_deterministic` is still the SIMD form (its
-  per-state bitmaps are four `UInt64` columns it mostly reads).
+  takes 0.03. The once-per-pattern extractors read the same way
+  (`extract_literal_prefix` / `_suffix`, `extract_required_byte` /
+  `_literals`, `_filter_prefix_from`, `_quantifier_has_suffix`,
+  `_min_match_len`, ...), with one stamp array and one stack buffer
+  shared by all of an extractor's walks instead of a filled visited list
+  per walk: on the 4000 states of `(x)a{1,2000}b` that was 9 s of
+  interpreter time, on a small pattern ~6 ms. Still on the List API:
+  `extract_first_byte_bitmap`, `extract_alt_prefix`,
+  `extract_literal_alternation`, `extract_match_sandwich`,
+  `extract_inner_literal`, `onepass_shape`. `_lf_end_deterministic` is
+  still the SIMD form (its per-state bitmaps are four `UInt64` columns it
+  mostly reads).
   `StaticTuple` is NOT the tool: its dynamic-index reads scale with the
   tuple (15 us at 64, 155 us at 1024, 580 us at 4096 elements), so it
   only beats a List when tiny.
