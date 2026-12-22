@@ -15,6 +15,21 @@ numbering every downstream table keys off, not just the language.
 """
 
 from emberregex.ast import AST, ASTNode, AnchorKind
+from emberregex.backtrack import (
+    SBT_ARM_VISITS,
+    SBT_ARM_VISITS_REST,
+    _SP_STRIDE,
+    _exit_is_eol_then_match,
+    _sbt_arm_filter,
+    _sbt_counted_shape,
+    _sbt_is_simple_body,
+    _sbt_loop_filter,
+    sbt_depth_plan,
+    sbt_info_at,
+    sbt_last_bytes,
+    sbt_save_once_bytes,
+    sbt_state_plan,
+)
 from emberregex.nfa import (
     NFA,
     NFAState,
@@ -981,6 +996,137 @@ def test_light_copies_of_the_literal_structs_round_trip() raises:
     assert_equal(acc2.mask_word(0), acc.mask_word(0))
     assert_equal(acc2.mask_word(1), acc.mask_word(1))
     assert_equal(acc2.mask_word(2), acc.mask_word(2))
+
+
+def _same_set(a: SIMD[DType.uint8, 32], b: SIMD[DType.uint8, 32]) -> Bool:
+    return not a.ne(b).reduce_or()
+
+
+def _check_state_plan(nfa: NFA, needs_guard: Bool, what: String) raises -> Int:
+    """Every record of `sbt_state_plan` against the helper it stands in
+    for. Returns how many states carry a recognised counted shape."""
+    var n = len(nfa.states)
+    var cyc = split_cycle_flags[fast=False](nfa)
+    var plan = sbt_state_plan(nfa, cyc, needs_guard)
+    var once = sbt_save_once_bytes(nfa, cyc)
+    var lb = sbt_last_bytes(nfa)
+    assert_equal(plan.byte_length(), n * _SP_STRIDE, what)
+    var counted = 0
+    for s in range(n):
+        var info = sbt_info_at(plan.unsafe_ptr().unsafe_offset(s * _SP_STRIDE))
+        ref st = nfa.states[s]
+        assert_true(info.valid, what)
+        assert_true(info.kind == st.kind, what)
+        assert_equal(info.char_value, st.char_value, what)
+        assert_equal(info.out1, st.out1, what)
+        assert_equal(info.out2, st.out2, what)
+        assert_equal(info.greedy, st.greedy, what)
+        assert_equal(info.save_slot, st.save_slot, what)
+        assert_true(info.anchor_type == st.anchor_type, what)
+        assert_equal(info.sub_start, st.sub_start, what)
+        assert_equal(info.negated, st.negated, what)
+        assert_equal(info.lookbehind_len, st.lookbehind_len, what)
+        assert_equal(info.backref_group, st.backref_group, what)
+        assert_equal(info.icase, st.icase, what)
+        assert_equal(info.icase_unicode, st.icase_unicode, what)
+        if st.kind == NFAStateKind.charset:
+            ref cs = nfa.charsets[st.charset_index]
+            assert_true(_same_set(info.cs_bitmap, cs.bitmap), what)
+            assert_equal(info.cs_negated, cs.negated, what)
+        assert_equal(info.eol_then_match, _exit_is_eol_then_match(nfa, s), what)
+        assert_equal(info.save_once, once.as_bytes()[s] != 0, what)
+        assert_equal(info.lb_prunable, lb.prunable[s], what)
+        assert_equal(info.lb_ep, lb.ep[s], what)
+        assert_true(_same_set(info.lb_ne, lb.ne[s]), what)
+        # The counted shape: the reference's, gated by the depth guard,
+        # wherever the plan claims to know it.
+        var c = _sbt_counted_shape(nfa, s)
+        var cok = c.ok and not needs_guard
+        var owns_counted = False
+        if info.cnt_known:
+            assert_equal(info.counted.ok, cok, what)
+            if cok:
+                counted += 1
+                owns_counted = True
+                assert_equal(info.counted.lo, c.lo, what)
+                assert_equal(info.counted.hi, c.hi, what)
+                assert_equal(info.counted.body, c.body, what)
+                assert_equal(info.counted.exit, c.exit, what)
+                assert_equal(info.counted.greedy, c.greedy, what)
+                var lf = _sbt_loop_filter(nfa, c.body, c.exit)
+                assert_true(info.lf.mode == lf.mode, what)
+                assert_true(_same_set(info.lf.exit_bits, lf.exit_bits), what)
+                assert_true(_same_set(info.lf.stop_bits, lf.stop_bits), what)
+        else:
+            assert_false(info.counted.ok, what)
+        if st.kind != NFAStateKind.split:
+            continue
+        var loop = st.greedy and _sbt_is_simple_body(nfa, s, st.out1)
+        var lazy = (not st.greedy) and _sbt_is_simple_body(nfa, s, st.out2)
+        assert_equal(info.simple_loop, loop, what)
+        assert_equal(info.simple_lazy, lazy, what)
+        if owns_counted:
+            continue
+        if loop or lazy:
+            var lf = _sbt_loop_filter(
+                nfa, st.out1, st.out2
+            ) if loop else _sbt_loop_filter(nfa, st.out2, st.out1)
+            assert_true(info.lf.mode == lf.mode, what)
+            assert_true(_same_set(info.lf.exit_bits, lf.exit_bits), what)
+            assert_true(_same_set(info.lf.stop_bits, lf.stop_bits), what)
+        else:
+            var a1 = _sbt_arm_filter(nfa, st.out1, SBT_ARM_VISITS)
+            var a2 = _sbt_arm_filter(nfa, st.out2, SBT_ARM_VISITS_REST)
+            assert_equal(info.a1.prune, a1.prune, what)
+            assert_equal(info.a1.single, a1.single, what)
+            assert_true(_same_set(info.a1.bits, a1.bits), what)
+            assert_equal(info.a2.prune, a2.prune, what)
+            assert_equal(info.a2.single, a2.single, what)
+            assert_true(_same_set(info.a2.bits, a2.bits), what)
+    # The walker's entry state is always inside the plan's counted walk.
+    assert_true(
+        sbt_info_at(
+            plan.unsafe_ptr().unsafe_offset(nfa.start * _SP_STRIDE)
+        ).cnt_known,
+        what,
+    )
+    return counted
+
+
+def test_state_plan_records_match_the_reference_helpers() raises:
+    # `_sbt_walk` reads everything it knows about a state from that
+    # state's record of `sbt_state_plan`, never from the helpers
+    # themselves, so a record that disagrees with its helper changes
+    # generated code with nothing else to notice. One pattern per record
+    # family; the count is how many chain heads the plan recognised.
+    var cases: List[Tuple[String, Int]] = [
+        ("a{3}b", 0),  # fixed chain: every copy asked, none counted
+        ("a{2,5}b", 1),
+        ("a{2,}?b", 1),
+        ("x[a-c]?[a-c]?[a-c]?y", 1),  # a written `?` ladder
+        ("(?:a?){5}c", 1),
+        ("(a?){5}c", 0),  # captured bodies keep the general path
+        ("a{0,3}?a{0,3}", 2),  # mixed greediness: two runs
+        ("(?m)^(\\w+)\\s*=\\s*(.*?)$", 0),  # simple loops, EOL exit
+        ("(foo|bar|ba[rz])+(?=x)\\1(?<!y)", 0),  # arm filters, backref
+        # A general loop anywhere puts the NFA under the depth guard, and
+        # the counted form is refused for all of it.
+        ("(?:a|a{2,3})+b", 0),
+        ("(?i)k{2,4}(?:ab|cd)*z", 0),
+    ]
+    var total = 0
+    for i in range(len(cases)):
+        var nfa = _nfa(cases[i][0])
+        var cyc = split_cycle_flags[fast=False](nfa)
+        var guarded = sbt_depth_plan[fast=False](nfa, cyc).needs_guard
+        assert_equal(
+            _check_state_plan(nfa, guarded, cases[i][0]),
+            cases[i][1],
+            cases[i][0],
+        )
+        total += _check_state_plan(nfa, False, cases[i][0])
+    # With the guard lifted the last two show their chains too.
+    assert_equal(total, 8)
 
 
 def main() raises:

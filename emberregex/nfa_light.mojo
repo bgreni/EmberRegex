@@ -1,15 +1,10 @@
 """A comptime copy of an NFA that is cheap to read from.
 
-The specialized backtracker is instantiated once per NFA state, and every
-instantiation reads the comptime NFA several times at decl level
-(`nfa.states[state_idx]`, `nfa.charsets[...]`, `_sbt_counted_shape(nfa,
-state_idx)`, ...). Each of those is an interpreter call that takes the NFA
-(or a List projected out of it) as an operand, and what such a call pays
-for is not the size of the value: it is the size of the interpreter heap
-of the evaluation that PRODUCED the value. `_build_static_nfa` runs the
-parser and, for `\\p{..}` classes, walks the Unicode tables, and its
-result drags all of that along. Measured on Mojo 1.3.0, one
-`nfa.states[i]` read:
+A decl-level `comptime x = f(value, ...)` that the interpreter actually
+runs pays twice for `value`. Once for the size of the interpreter heap of
+the evaluation that PRODUCED it: `_build_static_nfa` runs the parser and,
+for `\\p{..}` classes, walks the Unicode tables, and its result drags all
+of that along. Measured on Mojo 1.3.0, one `nfa.states[i]` read:
 
     a fresh 462-state List[NFAState]              0.11 ms
     `([a-c]{150})([d-f]{150})` (305 states)        5.3 ms
@@ -17,26 +12,30 @@ result drags all of that along. Measured on Mojo 1.3.0, one
 
 and a copy made by a function that takes the NFA (`nfa.copy()`, a struct
 holding only `nfa.states.copy()`) costs the same 107 ms, because its
-producing evaluation had the heavy operand in its heap. On that last
-pattern the reads were 191 s of 219 s of interpreter time.
+producing evaluation had the heavy operand in its heap.
 
-What does cut the chain is a value with no pointers in it. `nfa_pack`
+What cuts that chain is a value with no pointers in it. `nfa_pack`
 flattens the NFA to `Int64` cells in a `String`, `static_bytes` turns that
 into a string literal (a plain constant), and `nfa_unpack` rebuilds the NFA
-from the literal in an evaluation whose heap holds nothing else. Reads
-from the result cost what the fresh list does. The copy is field-for-field
-equal to the original (`test_nfa_runtime.mojo` round-trips it), so the
-backtracker's comptime helpers take it unchanged.
+from the literal in an evaluation whose heap holds nothing else. The copy
+is field-for-field equal to the original (`test_nfa_runtime.mojo`
+round-trips it).
 
-Use, at decl level (each step is a memoized apply, so a pattern pays for
-the round trip once however many states are instantiated):
+The second bill is for the operand itself, and the light copy does not
+remove it: ~25 us per NFA state per interpreted call, charged to
+elaboration rather than to the interpreter's clock. That is why the
+specialized backtracker no longer reads an NFA per state at all — it
+reads one small record of the per-state plan (`sbt_state_plan`,
+backtrack.mojo), which is cut out of the plan through a tree of literals
+so that no read takes more than a few records. The light copy remains
+what the plan's rare fallback (`_SbtSt.counted_direct`) hands to the
+reference helpers, at decl level:
 
-    comptime nfa_full = _build_static_nfa(pattern)
-    comptime nfa = nfa_unpack(static_bytes[nfa_pack(nfa_full)]())
+    comptime light = nfa_unpack(static_bytes[nfa_pack(nfa_full)]())
 
-Whole-NFA analyses that are already memoized on the original
-(`split_cycle_flags`, `sbt_depth_plan`) keep taking `nfa_full`: a cache
-hit costs nothing, and re-running them on the copy would.
+Whole-NFA analyses that are memoized on the original
+(`split_cycle_flags`, `sbt_depth_plan`, `sbt_state_plan`) take the
+original: one evaluation per pattern, and a cache hit costs nothing.
 """
 
 from .ast import AnchorKind

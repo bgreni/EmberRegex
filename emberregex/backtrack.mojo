@@ -54,13 +54,14 @@ from .nfa import (
 from .charset import BITMAP_WIDTH
 from .ast import AnchorKind
 from .optimize import (
+    FirstByteSet,
     _any_byte_bitmap,
-    _state_bytes,
+    _unknown_first_bytes,
     first_byte_bitmap_of,
     loop_body_bitmap,
 )
-from .nfa_light import nfa_pack, nfa_unpack
-from .static_bytes import static_bytes
+from .nfa_light import _anchor_of_code, _kind_of_code, nfa_pack, nfa_unpack
+from .static_bytes import filled_string, static_bytes
 from .simd_kernels import (
     HAS_FAST_BYTE_SHUFFLE,
     build_class_masks,
@@ -125,13 +126,6 @@ def _sbt_check_anchor[
             return (left != right) == want_boundary
         case .none:
             return False
-
-
-def _exit_is_match(nfa: NFA, out2: Int) -> Bool:
-    """Compile-time helper: True if `out2` is a valid MATCH state."""
-    if out2 < 0 or out2 >= len(nfa.states):
-        return False
-    return nfa.states[out2].kind == NFAStateKind.match
 
 
 def _exit_is_eol_then_match(nfa: NFA, out2: Int) -> Bool:
@@ -206,15 +200,23 @@ def _sbt_loop_filter(nfa: NFA, body_idx: Int, exit_idx: Int) -> SbtLoopFilter:
     (or a lookaround/backref) without consuming may succeed on a byte that is
     in no first-byte set at all, end of input included.
     """
+    return _sbt_loop_filter_from(
+        first_byte_bitmap_of(nfa, exit_idx), loop_body_bitmap(nfa, body_idx)
+    )
+
+
+def _sbt_loop_filter_from(
+    exit_fb: FirstByteSet, body: SIMD[DType.uint8, BITMAP_WIDTH]
+) -> SbtLoopFilter:
+    """`_sbt_loop_filter` from its two inputs: the exit's first-byte set
+    and the body's byte set."""
     var off = SbtLoopFilter(
         SbtGiveback.all,
         SIMD[DType.uint8, BITMAP_WIDTH](0xFF),
         SIMD[DType.uint8, BITMAP_WIDTH](0xFF),
     )
-    var exit_fb = first_byte_bitmap_of(nfa, exit_idx)
     if exit_fb.can_be_empty:
         return off^
-    var body = loop_body_bitmap(nfa, body_idx)
     if (body & ~exit_fb.bitmap).reduce_or() == 0:
         # Every byte the body eats can also start the exit (and an unknown
         # body reads as empty here): no position could ever be skipped, so
@@ -259,43 +261,59 @@ def _sbt_arm_filter(nfa: NFA, idx: Int, max_visits: Int) -> SbtArm:
     var n = len(nfa.states)
     if idx < 0 or idx >= n:
         return off^
+    # Raw pointers and fixed buffers: this runs once per general SPLIT arm
+    # of every pattern, in the comptime interpreter, where a List element
+    # read costs ~50 us and a pointer read ~0.5. At most `max_visits`
+    # states are expanded, and each pops one entry and pushes at most two.
+    var sp = nfa.states.unsafe_ptr()
+    var cp = nfa.charsets.unsafe_ptr()
     var bitmap = SIMD[DType.uint8, BITMAP_WIDTH](0)
-    var seen = List[Int]()
-    var stack = List[Int]()
-    stack.append(idx)
+    var seen_l = List[Int](unsafe_uninit_length=max_visits + 1)
+    var stack_l = List[Int](unsafe_uninit_length=2 * max_visits + 2)
+    var seen = seen_l.unsafe_ptr()
+    var stack = stack_l.unsafe_ptr()
+    var ns = 0
+    stack[unsafe_offset=0] = idx
+    var top = 1
     # The arm's single first byte while every contribution so far is that
     # one CHAR: -1 none yet, -2 more than one byte.
     var single = -1
-    while len(stack) > 0:
-        var s = stack.pop()
+    while top > 0:
+        top -= 1
+        var s = stack[unsafe_offset=top]
         if s < 0 or s >= n:
             return off^
         var dup = False
-        for v in seen:
-            if v == s:
+        for i in range(ns):
+            if seen[unsafe_offset=i] == s:
                 dup = True
         if dup:
             continue
-        if len(seen) >= max_visits:
+        if ns >= max_visits:
             return off^
-        seen.append(s)
-        match nfa.states[s].kind:
+        seen[unsafe_offset=ns] = s
+        ns += 1
+        ref st = sp[unsafe_offset=s]
+        match st.kind:
             case .split:
-                stack.append(nfa.states[s].out1)
-                if nfa.states[s].out2 >= 0:
-                    stack.append(nfa.states[s].out2)
+                stack[unsafe_offset=top] = st.out1
+                top += 1
+                if st.out2 >= 0:
+                    stack[unsafe_offset=top] = st.out2
+                    top += 1
             case .save | .anchor:
-                stack.append(nfa.states[s].out1)
+                stack[unsafe_offset=top] = st.out1
+                top += 1
             case .char:
-                var ch = Int(nfa.states[s].char_value)
+                var ch = Int(st.char_value)
                 if ch >= 256:
                     return off^
                 bitmap[ch >> 3] = bitmap[ch >> 3] | (UInt8(1) << UInt8(ch & 7))
                 single = ch if (single == -1 or single == ch) else -2
             case .charset:
-                var ci = nfa.states[s].charset_index
-                var cb = nfa.charsets[ci].bitmap
-                if nfa.charsets[ci].negated:
+                ref cs = cp[unsafe_offset=st.charset_index]
+                var cb = cs.bitmap
+                if cs.negated:
                     cb = ~cb
                 bitmap = bitmap | cb
                 single = -2
@@ -353,15 +371,6 @@ struct SbtCounted(Copyable, Movable):
     var greedy: Bool
 
 
-def _sbt_is_body_state(nfa: NFA, idx: Int) -> Bool:
-    """Compile-time: True when `idx` is a single consuming state — the only
-    kind of body a counted chain can be compiled from."""
-    if idx < 0 or idx >= len(nfa.states):
-        return False
-    var k = nfa.states[idx].kind
-    return k.is_consuming()
-
-
 def _sbt_body_eq(nfa: NFA, a: Int, b: Int, kind: NFAStateKind) -> Bool:
     """Compile-time: True when two states of the SAME `kind` consume exactly
     the same byte set. The caller has already compared kinds.
@@ -384,23 +393,6 @@ def _sbt_body_eq(nfa: NFA, a: Int, b: Int, kind: NFAStateKind) -> Bool:
             nfa.charsets[ia].bitmap ^ nfa.charsets[ib].bitmap
         ).reduce_or() == 0
     return True  # ANY
-
-
-def _sbt_body_bits(nfa: NFA, idx: Int) -> SIMD[DType.uint8, BITMAP_WIDTH]:
-    """Compile-time: the charset bitmap a CHARSET body tests against, or an
-    empty one for CHAR/ANY bodies (which the walker tests differently)."""
-    if _sbt_is_body_state(nfa, idx):
-        if nfa.states[idx].kind == NFAStateKind.charset:
-            return nfa.charsets[nfa.states[idx].charset_index].bitmap
-    return SIMD[DType.uint8, BITMAP_WIDTH](0)
-
-
-def _sbt_body_negated(nfa: NFA, idx: Int) -> Bool:
-    """Compile-time companion to `_sbt_body_bits`."""
-    if _sbt_is_body_state(nfa, idx):
-        if nfa.states[idx].kind == NFAStateKind.charset:
-            return nfa.charsets[nfa.states[idx].charset_index].negated
-    return False
 
 
 def _sbt_counted_shape(nfa: NFA, state_idx: Int) -> SbtCounted:
@@ -435,7 +427,7 @@ def _sbt_counted_shape(nfa: NFA, state_idx: Int) -> SbtCounted:
     `lo` up to `hi` for a lazy one. That is what makes the iterative form
     exact rather than merely equivalent-up-to-reordering.
 
-    A SAVE anywhere in the chain (`(a){3}`) fails `_sbt_is_body_state`, so
+    A SAVE anywhere in the chain (`(a){3}`) is not a consuming state, so
     captured bodies drop out here and keep the general path.
 
     Mixed greediness (`a{0,2}?a{0,2}`) stops the ladder at the change: the
@@ -459,17 +451,15 @@ def _sbt_counted_shape(nfa: NFA, state_idx: Int) -> SbtCounted:
     False everywhere this branch runs, since the guard and the branch
     key off the same predicate.
 
-    The gate lives in the CALLERS (`_sbt_try_match`'s short-circuited
-    `comptime guard`, and `sbt_counted_shapes`) rather than here, and every
-    walk below is written out instead of delegated to the
-    `_sbt_is_body_state` / `_sbt_body_eq` predicates. Both are comptime
-    cost, not style: `_sbt_needs_depth_guard` runs a whole Tarjan pass, a
-    call inside a function body is NOT memoized (only `comptime` decls
-    are), and any call passing the NFA copies it — ~0.7 ms per 100 states.
-    Measured on the ~2100-state NFAs the UTF-8 property classes build
-    (`(?u)\\p{L}+`, `(?u)\\p{Han}+`, `(?u)\\p{Greek}`): asking here cost 149 s
-    of compile CPU against 135 s for the unmodified engine; asking in the
-    caller, short-circuited, brings it to 144 s.
+    The gate lives in the CALLERS: `sbt_state_plan` (which the walker
+    reads) and `sbt_counted_shapes`. This function is the REFERENCE: the
+    plan computes the same answer over raw pointers with the
+    required-copies walk memoized (`_sbt_counted_at`), test_nfa_runtime
+    compares the two state by state, and the walker only calls this one
+    for a state the plan's reachability walk did not visit. Asked once
+    per instantiated state, as the walker used to, it cost 16.9 s of
+    interpreter time on `a{400}` (every copy of a fixed chain walks the
+    rest of it and is then refused) plus the NFA as an operand each time.
 
     The second gate is `hi != lo and (lo >= 2 or hi > lo + 1)`, where an
     unbounded `hi` does not satisfy `hi > lo + 1` on its own. What it
@@ -609,105 +599,168 @@ struct SbtLastBytes(Copyable, Movable):
     var prunable: List[Bool]
 
     def __init__(out self, n: Int):
-        self.ne = List[SIMD[DType.uint8, 32]]()
-        self.ep = List[Bool](fill=False, length=n)
-        self.prunable = List[Bool](fill=False, length=n)
-        for _ in range(n):
-            self.ne.append(SIMD[DType.uint8, 32](0))
+        # Allocated unfilled and zeroed through pointers: a `fill=` costs
+        # the comptime interpreter ~5 us per element and an append ~16.
+        self.ne = List[SIMD[DType.uint8, 32]](unsafe_uninit_length=n)
+        self.ep = List[Bool](unsafe_uninit_length=n)
+        self.prunable = List[Bool](unsafe_uninit_length=n)
+        var np = self.ne.unsafe_ptr()
+        var ep = self.ep.unsafe_ptr()
+        var pp = self.prunable.unsafe_ptr()
+        for i in range(n):
+            np[unsafe_offset=i] = SIMD[DType.uint8, 32](0)
+            ep[unsafe_offset=i] = False
+            pp[unsafe_offset=i] = False
 
 
 # NFAs past this many states skip the last-byte analysis (no pruning).
 comptime SBT_LAST_BYTES_MAX_STATES = 2048
 
-# Bytes per state in the packed form: `prunable`, `ep`, then `ne`.
-comptime _LB_STRIDE = 34
-
-
-def sbt_last_bytes_pack(lb: SbtLastBytes) -> String:
-    """Comptime: `lb` as `_LB_STRIDE` bytes per state, the form
-    `static_bytes` turns into a literal.
-
-    `_sbt_try_match` reads three of these per general SPLIT, and a
-    decl-level read of a List costs as much as the heap of the evaluation
-    that produced it (see nfa_light.mojo): 34-65 ms each from the
-    `SbtLastBytes` lists on a `\\p{..}` pattern. A literal has no heap
-    behind it."""
-    var n = len(lb.ep)
-    var out = String(unsafe_uninit_length=n * _LB_STRIDE)
-    var p = out.unsafe_ptr_mut()
-    for s in range(n):
-        var base = s * _LB_STRIDE
-        Pointer(to=p[unsafe_offset=base]).unsafe_store(UInt8(lb.prunable[s]))
-        Pointer(to=p[unsafe_offset=base + 1]).unsafe_store(UInt8(lb.ep[s]))
-        Pointer(to=p[unsafe_offset=base + 2]).unsafe_store(lb.ne[s])
-    return out^
-
-
-def _lb_prunable(lb: StringLiteral, s: Int) -> Bool:
-    """Comptime: `SbtLastBytes.prunable[s]` from the packed form."""
-    return lb.ptr()[unsafe_offset=s * _LB_STRIDE] != 0
-
-
-def _lb_ep(lb: StringLiteral, s: Int) -> Bool:
-    """Comptime: `SbtLastBytes.ep[s]` from the packed form."""
-    return lb.ptr()[unsafe_offset=s * _LB_STRIDE + 1] != 0
-
-
-def _lb_ne(lb: StringLiteral, s: Int) -> SIMD[DType.uint8, 32]:
-    """Comptime: `SbtLastBytes.ne[s]` from the packed form."""
-    return lb.ptr().unsafe_offset(s * _LB_STRIDE + 2).unsafe_load[width=32]()
-
 
 def sbt_last_bytes(nfa: NFA) -> SbtLastBytes:
-    """Comptime: `SbtLastBytes` for every state, by a monotone backward
-    fixpoint. A pinned-end walk (`anchored_end`: match() and the capture
-    lane's span confirm) knows the byte before its end, so a SPLIT arm
-    whose paths can never consume that byte last is dead before it is
-    walked: `(a|aa)+c|a+b` confirming a span ending in `b` skips the
-    whole first alternative instead of exhausting it."""
+    """Comptime: `SbtLastBytes` for every state, the least fixpoint of a
+    monotone backward transfer function. A pinned-end walk (`anchored_end`:
+    match() and the capture lane's span confirm) knows the byte before its
+    end, so a SPLIT arm whose paths can never consume that byte last is
+    dead before it is walked: `(a|aa)+c|a+b` confirming a span ending in
+    `b` skips the whole first alternative instead of exhausting it.
+
+    A worklist over the in-edges, every array behind a raw pointer: a
+    state is re-evaluated only when a state it reads has grown. The
+    least fixpoint does not depend on the order, and the alternating
+    whole-NFA sweeps this replaces needed ~1.5 sweeps per cloned copy of
+    a counted group — 4.9 s of interpreter time for the 160 states of
+    `(a?){40}c`."""
     var n = len(nfa.states)
     var lb = SbtLastBytes(n)
     if n > SBT_LAST_BYTES_MAX_STATES:
         return lb^
     comptime ALL = SIMD[DType.uint8, 32](0xFF)
-    var changed = True
-    var forward = True
-    while changed:
-        changed = False
-        for step in range(n):
-            var s = step if forward else n - 1 - step
-            ref st = nfa.states[s]
-            var ne = SIMD[DType.uint8, 32](0)
-            var ep = False
-            match st.kind:
-                case .match:
-                    ep = True
-                case .split:
-                    for o in [st.out1, st.out2]:
-                        if o >= 0 and o < n:
-                            ne |= lb.ne[o]
-                            ep = ep or lb.ep[o]
-                case .save | .anchor:
-                    if st.out1 >= 0 and st.out1 < n:
-                        ne = lb.ne[st.out1]
-                        ep = lb.ep[st.out1]
-                case .char | .charset | .any:
-                    var o = st.out1
-                    if o >= 0 and o < n:
-                        ne = lb.ne[o]
-                        if lb.ep[o]:
-                            ne |= _state_bytes(nfa, s)
-                case _:
-                    # Lookaround, backreference: unknown.
-                    ne = ALL
-                    ep = True
-            if ne.ne(lb.ne[s]).reduce_or() or ep != lb.ep[s]:
-                lb.ne[s] = ne | lb.ne[s]
-                lb.ep[s] = ep or lb.ep[s]
-                changed = True
-        forward = not forward
+    var sp = nfa.states.unsafe_ptr()
+    var cp = nfa.charsets.unsafe_ptr()
+    var nep = lb.ne.unsafe_ptr()
+    var epp = lb.ep.unsafe_ptr()
+    # In-edges in CSR form: `pred[first[o] .. first[o + 1])` are the
+    # states whose value reads state `o`'s.
+    var first_l = List[Int](unsafe_uninit_length=n + 2)
+    var fill_l = List[Int](unsafe_uninit_length=n + 2)
+    var pred_l = List[Int](unsafe_uninit_length=2 * n + 2)
+    var queue_l = List[Int](unsafe_uninit_length=n + 1)
+    var inq_l = List[Bool](unsafe_uninit_length=n + 1)
+    var first = first_l.unsafe_ptr()
+    var fill = fill_l.unsafe_ptr()
+    var pred = pred_l.unsafe_ptr()
+    var queue = queue_l.unsafe_ptr()
+    var inq = inq_l.unsafe_ptr()
+    for i in range(n + 2):
+        first[unsafe_offset=i] = 0
     for s in range(n):
-        lb.prunable[s] = lb.ne[s].ne(ALL).reduce_or()
+        ref st = sp[unsafe_offset=s]
+        match st.kind:
+            case .split:
+                if st.out1 >= 0 and st.out1 < n:
+                    first[unsafe_offset=st.out1 + 1] += 1
+                if st.out2 >= 0 and st.out2 < n:
+                    first[unsafe_offset=st.out2 + 1] += 1
+            case .save | .anchor | .char | .charset | .any:
+                if st.out1 >= 0 and st.out1 < n:
+                    first[unsafe_offset=st.out1 + 1] += 1
+            case _:
+                pass
+    for i in range(n):
+        first[unsafe_offset=i + 1] += first[unsafe_offset=i]
+        fill[unsafe_offset=i] = first[unsafe_offset=i]
+    for s in range(n):
+        ref st = sp[unsafe_offset=s]
+        match st.kind:
+            case .split:
+                if st.out1 >= 0 and st.out1 < n:
+                    pred[unsafe_offset=fill[unsafe_offset=st.out1]] = s
+                    fill[unsafe_offset=st.out1] += 1
+                if st.out2 >= 0 and st.out2 < n:
+                    pred[unsafe_offset=fill[unsafe_offset=st.out2]] = s
+                    fill[unsafe_offset=st.out2] += 1
+            case .save | .anchor | .char | .charset | .any:
+                if st.out1 >= 0 and st.out1 < n:
+                    pred[unsafe_offset=fill[unsafe_offset=st.out1]] = s
+                    fill[unsafe_offset=st.out1] += 1
+            case _:
+                pass
+    # Every state starts queued, highest index first (the builder mostly
+    # emits a state before its successors, so most are final when read).
+    # The queue is a ring of `n + 1` slots; `inq` keeps a state in it at
+    # most once.
+    for i in range(n):
+        queue[unsafe_offset=i] = n - 1 - i
+        inq[unsafe_offset=i] = True
+    var head = 0
+    var tail = n
+    var count = n
+    while count > 0:
+        var s = queue[unsafe_offset=head]
+        head += 1
+        if head > n:
+            head = 0
+        count -= 1
+        inq[unsafe_offset=s] = False
+        ref st = sp[unsafe_offset=s]
+        var ne = SIMD[DType.uint8, 32](0)
+        var ep = False
+        match st.kind:
+            case .match:
+                ep = True
+            case .split:
+                if st.out1 >= 0 and st.out1 < n:
+                    ne |= nep[unsafe_offset=st.out1]
+                    ep = ep or epp[unsafe_offset=st.out1]
+                if st.out2 >= 0 and st.out2 < n:
+                    ne |= nep[unsafe_offset=st.out2]
+                    ep = ep or epp[unsafe_offset=st.out2]
+            case .save | .anchor:
+                if st.out1 >= 0 and st.out1 < n:
+                    ne = nep[unsafe_offset=st.out1]
+                    ep = epp[unsafe_offset=st.out1]
+            case .char | .charset | .any:
+                var o = st.out1
+                if o >= 0 and o < n:
+                    ne = nep[unsafe_offset=o]
+                    if epp[unsafe_offset=o]:
+                        # The bytes this state accepts (`_state_bytes`).
+                        match st.kind:
+                            case .char:
+                                var c = Int(st.char_value)
+                                if c < 256:
+                                    ne[c >> 3] = ne[c >> 3] | (
+                                        UInt8(1) << UInt8(c & 7)
+                                    )
+                            case .any:
+                                ne |= _any_byte_bitmap()
+                            case _:
+                                ref cs = cp[unsafe_offset=st.charset_index]
+                                if cs.negated:
+                                    ne |= ~cs.bitmap
+                                else:
+                                    ne |= cs.bitmap
+            case _:
+                # Lookaround, backreference: unknown.
+                ne = ALL
+                ep = True
+        var old = nep[unsafe_offset=s]
+        if ne.ne(old).reduce_or() or ep != epp[unsafe_offset=s]:
+            nep[unsafe_offset=s] = ne | old
+            epp[unsafe_offset=s] = ep or epp[unsafe_offset=s]
+            for k in range(first[unsafe_offset=s], first[unsafe_offset=s + 1]):
+                var q = pred[unsafe_offset=k]
+                if not inq[unsafe_offset=q]:
+                    inq[unsafe_offset=q] = True
+                    queue[unsafe_offset=tail] = q
+                    tail += 1
+                    if tail > n:
+                        tail = 0
+                    count += 1
+    var pp = lb.prunable.unsafe_ptr()
+    for s in range(n):
+        pp[unsafe_offset=s] = nep[unsafe_offset=s].ne(ALL).reduce_or()
     return lb^
 
 
@@ -1546,27 +1599,35 @@ def sbt_save_once_bytes(nfa: NFA, cyclic: List[Bool]) -> String:
     the slot's only write. A group under a quantifier (cyclic) or copied
     by a counted repetition (several SAVE states per slot) reads 0."""
     var n = len(nfa.states)
-    var writers = List[Int](fill=0, length=2 * nfa.group_count + 2)
+    var sp = nfa.states.unsafe_ptr()
+    var cyc = cyclic.unsafe_ptr()
+    var nw = 2 * nfa.group_count + 2
+    var writers_l = List[Int](unsafe_uninit_length=nw)
+    var writers = writers_l.unsafe_ptr()
+    for i in range(nw):
+        writers[unsafe_offset=i] = 0
     for i in range(n):
-        match nfa.states[i].kind:
+        ref st = sp[unsafe_offset=i]
+        match st.kind:
             case .save:
-                var slot = nfa.states[i].save_slot
-                if slot >= 0 and slot < len(writers):
-                    writers[slot] += 1
+                var slot = st.save_slot
+                if slot >= 0 and slot < nw:
+                    writers[unsafe_offset=slot] += 1
             case _:
                 pass
     var out = String(unsafe_uninit_length=n)
     var p = out.unsafe_ptr_mut()
     for i in range(n):
+        ref st = sp[unsafe_offset=i]
         var once = False
-        match nfa.states[i].kind:
+        match st.kind:
             case .save:
-                var slot = nfa.states[i].save_slot
+                var slot = st.save_slot
                 once = (
                     slot >= 0
-                    and slot < len(writers)
-                    and writers[slot] == 1
-                    and not cyclic[i]
+                    and slot < nw
+                    and writers[unsafe_offset=slot] == 1
+                    and not cyc[unsafe_offset=i]
                 )
             case _:
                 pass
@@ -1603,6 +1664,794 @@ def _sbt_slots_alive[n: Int](a: Array[Int, n]):
     pass
 
 
+# ---------------------------------------------------------------------------
+# The per-state plan: everything `_sbt_walk` reads about a state at compile
+# time, computed once per pattern and handed out one small record at a time.
+#
+# Why it exists. A decl-level `comptime x = f(big, i)` that is actually
+# interpreted (not a cache hit) pays for its OPERANDS: the interpreter is
+# handed a copy of each one, and that costs ~25 us per NFA state (0.07-0.2 us
+# per byte of a literal) OUTSIDE the interpreter's own clock — it shows up as
+# `ElaborateGenerators` time, not as interpreter seconds. The walker used to
+# make 2-9 such reads per instantiated state (`nfa.states[i]`,
+# `_sbt_counted_shape(nfa, i)`, `_sbt_arm_filter(nfa, out1, ..)`, the last-byte
+# table, ...), each taking the whole NFA: 24 s of a 53 s build for the ~460
+# states of `(?u)(\p{Lu})(\p{Ll}+)`, 10 of 70 s for `a{400}` — quadratic in
+# the NFA. The light copy (nfa_light.mojo) removed the heap of the PRODUCING
+# evaluation from that bill but not the operand itself.
+#
+# So: one evaluation per pattern (`sbt_state_plan`) runs every per-state
+# analysis over raw pointers and packs the answers into `_SP_STRIDE` bytes per
+# state. `_SbtSeg` then cuts that string into a radix-4 tree of literals, each
+# sliced from its parent, so the read that reaches a state's record
+# (`_SbtSt[pattern, i].info`) only ever takes a small operand: one decode of
+# 272 bytes plus ~1.3 slices per state, whatever the NFA's size. Struct
+# comptime members are evaluated once per instantiation of the struct, so every
+# walker variant of a state (`anchored_end`, `memo_on`) shares them.
+# ---------------------------------------------------------------------------
+
+# Record layout: 20 `Int32` cells, then six 32-byte sets.
+comptime _SP_CELLS = 20
+comptime _SP_SETS = 6
+comptime _SP_STRIDE = 4 * _SP_CELLS + 32 * _SP_SETS
+# log2 of the segment tree's fan-out.
+comptime _SP_RADIX_SHIFT = 2
+
+comptime _SPC_VALID = 0
+comptime _SPC_KIND = 1
+comptime _SPC_CHAR = 2
+comptime _SPC_OUT1 = 3
+comptime _SPC_OUT2 = 4
+comptime _SPC_FLAGS = 5
+comptime _SPC_SAVE_SLOT = 6
+comptime _SPC_ANCHOR = 7
+comptime _SPC_SUB_START = 8
+comptime _SPC_LB_LEN = 9
+comptime _SPC_BACKREF = 10
+comptime _SPC_CNT_LO = 11
+comptime _SPC_CNT_HI = 12
+comptime _SPC_CNT_BODY = 13
+comptime _SPC_CNT_EXIT = 14
+comptime _SPC_LF_MODE = 15
+comptime _SPC_A1_SINGLE = 16
+comptime _SPC_A2_SINGLE = 17
+
+comptime _SPF_GREEDY = 1 << 0
+comptime _SPF_NEGATED = 1 << 1
+comptime _SPF_ICASE = 1 << 2
+comptime _SPF_ICASE_UNICODE = 1 << 3
+comptime _SPF_CS_NEGATED = 1 << 4
+comptime _SPF_EOL_THEN_MATCH = 1 << 5
+comptime _SPF_SAVE_ONCE = 1 << 6
+comptime _SPF_CNT_KNOWN = 1 << 7
+comptime _SPF_CNT_OK = 1 << 8
+comptime _SPF_CNT_GREEDY = 1 << 9
+comptime _SPF_SIMPLE_LOOP = 1 << 10
+comptime _SPF_SIMPLE_LAZY = 1 << 11
+comptime _SPF_A1_PRUNE = 1 << 12
+comptime _SPF_A2_PRUNE = 1 << 13
+comptime _SPF_LB_PRUNABLE = 1 << 14
+comptime _SPF_LB_EP = 1 << 15
+
+# Byte offsets of the sets within a record.
+comptime _SPS_CHARSET = 4 * _SP_CELLS
+comptime _SPS_LF_EXIT = _SPS_CHARSET + 32
+comptime _SPS_LF_STOP = _SPS_CHARSET + 64
+comptime _SPS_A1 = _SPS_CHARSET + 96
+comptime _SPS_A2 = _SPS_CHARSET + 128
+comptime _SPS_LB_NE = _SPS_CHARSET + 160
+
+
+@fieldwise_init
+struct SbtInfo(Copyable, Movable):
+    """One state's record of the per-state plan, decoded: the NFA state's
+    own fields under their `NFAState` names, plus what each analysis says
+    about it. `valid` is False for the all-zero record an out-of-range
+    index reads (an absent `out2`)."""
+
+    var valid: Bool
+    var kind: NFAStateKind
+    var char_value: UInt32
+    var out1: Int
+    var out2: Int
+    var greedy: Bool
+    var save_slot: Int
+    var anchor_type: AnchorKind
+    var sub_start: Int
+    var negated: Bool
+    var lookbehind_len: Int
+    var backref_group: Int
+    var icase: Bool
+    var icase_unicode: Bool
+    var cs_bitmap: SIMD[DType.uint8, BITMAP_WIDTH]
+    """A CHARSET state's bitmap (all zero for the other kinds)."""
+    var cs_negated: Bool
+    var eol_then_match: Bool
+    """`_exit_is_eol_then_match` of this state."""
+    var save_once: Bool
+    """`sbt_save_once_bytes` of this state."""
+    var cnt_known: Bool
+    """`counted` holds `_sbt_counted_shape` of this state (with `ok`
+    already False under a depth guard). False for a state the plan's
+    reachability walk did not visit: the walker then asks directly."""
+    var counted: SbtCounted
+    var simple_loop: Bool
+    """A greedy SPLIT whose `out1` is a simple loop body."""
+    var simple_lazy: Bool
+    """A lazy SPLIT whose `out2` is a simple loop body."""
+    var lf: SbtLoopFilter
+    """The loop filter of the loop this state owns: the counted chain's
+    when `counted.ok`, else the simple loop's."""
+    var a1: SbtArm
+    var a2: SbtArm
+    """`_sbt_arm_filter` of a general SPLIT's two arms."""
+    var lb_prunable: Bool
+    var lb_ep: Bool
+    var lb_ne: SIMD[DType.uint8, 32]
+    """`sbt_last_bytes` of this state."""
+
+
+def _sbt_giveback_code(m: SbtGiveback) -> Int:
+    match m:
+        case .all:
+            return 0
+        case .filter:
+            return 1
+        case .possessive:
+            return 2
+
+
+def _sbt_giveback_of_code(c: Int) -> SbtGiveback:
+    match c:
+        case 1:
+            return .filter
+        case 2:
+            return .possessive
+        case _:
+            return .all
+
+
+def _sbt_counted_none() -> SbtCounted:
+    return SbtCounted(False, 0, 0, -1, -1, True)
+
+
+def _sbt_same_body(nfa: NFA, a: Int, b: Int) -> Bool:
+    """Comptime: `b` is a state of `a`'s kind consuming exactly `a`'s byte
+    set — `_sbt_body_eq` plus its caller's kind test, over raw pointers.
+    `a` is a consuming state; both indices are in range."""
+    var sp = nfa.states.unsafe_ptr()
+    ref sa = sp[unsafe_offset=a]
+    ref sb = sp[unsafe_offset=b]
+    match sa.kind:
+        case .char:
+            match sb.kind:
+                case .char:
+                    return sa.char_value == sb.char_value
+                case _:
+                    return False
+        case .charset:
+            match sb.kind:
+                case .charset:
+                    if sa.charset_index == sb.charset_index:
+                        return True
+                    var cp = nfa.charsets.unsafe_ptr()
+                    ref ca = cp[unsafe_offset=sa.charset_index]
+                    ref cb = cp[unsafe_offset=sb.charset_index]
+                    if ca.negated != cb.negated:
+                        return False
+                    return (ca.bitmap ^ cb.bitmap).reduce_or() == 0
+                case _:
+                    return False
+        case .any:
+            match sb.kind:
+                case .any:
+                    return True
+                case _:
+                    return False
+        case _:
+            return False
+
+
+def _sbt_required_run(
+    nfa: NFA, s: Int, mut run_n: List[Int], mut run_end: List[Int]
+):
+    """Comptime: fill `run_n[s]` / `run_end[s]` for the consuming state
+    `s` — how many states the straight `out1` chain of identical bodies
+    starting at `s` holds, and the state after it. This is the required-
+    copies walk of `_sbt_counted_shape`, memoized: body equality is an
+    equivalence, so the chain from `s` is `s` plus the chain from its
+    successor whenever the two are equal, and a fixed chain of N copies
+    costs N steps in all where asking each copy separately cost N^2 / 2
+    (16.9 s of interpreter time for `a{400}`).
+
+    `run_n[x] == 0` means "not computed". The walk never follows more
+    than `n` states, so a malformed (cyclic) chain cannot hang it; such a
+    chain gets the unmemoized bounded walk."""
+    var n = len(nfa.states)
+    var sp = nfa.states.unsafe_ptr()
+    var rn = run_n.unsafe_ptr()
+    var re = run_end.unsafe_ptr()
+    if rn[unsafe_offset=s] != 0:
+        return
+    # Forward until the chain ends or meets a state already computed.
+    var last = s
+    var steps = 1
+    var cyclic = False
+    while True:
+        var nxt = sp[unsafe_offset=last].out1
+        if nxt < 0 or nxt >= n:
+            break
+        if not _sbt_same_body(nfa, last, nxt):
+            break
+        if rn[unsafe_offset=nxt] != 0:
+            break
+        if steps >= n:
+            cyclic = True
+            break
+        last = nxt
+        steps += 1
+    if cyclic:
+        # Not a shape the builder emits. Give every state on the path the
+        # answer of the plain bounded walk.
+        var x = s
+        for _ in range(steps):
+            var lo = 0
+            var cur = x
+            while cur >= 0 and cur < n and lo < n:
+                if not _sbt_same_body(nfa, x, cur):
+                    break
+                lo += 1
+                cur = sp[unsafe_offset=cur].out1
+            rn[unsafe_offset=x] = lo
+            re[unsafe_offset=x] = cur
+            x = sp[unsafe_offset=x].out1
+        return
+    # `last` ends the uncomputed stretch: its own answer, then backwards.
+    var after = sp[unsafe_offset=last].out1
+    var cnt = 1
+    var end = after
+    if (
+        after >= 0
+        and after < n
+        and rn[unsafe_offset=after] != 0
+        and _sbt_same_body(nfa, last, after)
+    ):
+        cnt = rn[unsafe_offset=after] + 1
+        end = re[unsafe_offset=after]
+    # The stretch is s -> ... -> last along out1, `steps` states: assign
+    # them front to back, each one's count known from its distance.
+    var x = s
+    var c = cnt + steps - 1
+    for _ in range(steps):
+        rn[unsafe_offset=x] = c
+        re[unsafe_offset=x] = end
+        c -= 1
+        x = sp[unsafe_offset=x].out1
+
+
+def _sbt_counted_at(
+    nfa: NFA, state_idx: Int, mut run_n: List[Int], mut run_end: List[Int]
+) -> SbtCounted:
+    """Comptime: `_sbt_counted_shape(nfa, state_idx)`, the same walk over
+    raw pointers with the required-copies part read from the run memo
+    (`_sbt_required_run`). Keep the two in step: `sbt_state_plan` hands
+    this one's answers to the walker, and test_nfa_runtime compares them
+    state by state."""
+    var n = len(nfa.states)
+    if state_idx < 0 or state_idx >= n:
+        return _sbt_counted_none()
+    var sp = nfa.states.unsafe_ptr()
+    var k0 = sp[unsafe_offset=state_idx].kind
+
+    var body = -1
+    var lo = 0
+    var cur = state_idx
+
+    if k0.is_consuming():
+        body = state_idx
+        _sbt_required_run(nfa, state_idx, run_n, run_end)
+        lo = run_n[state_idx]
+        cur = run_end[state_idx]
+    else:
+        match k0:
+            case .split:
+                pass
+            case _:
+                return _sbt_counted_none()
+
+    if cur < 0 or cur >= n:
+        return _sbt_counted_none()
+
+    var hi = lo
+    var greedy = True
+    var have_greedy = False
+    var exit = -1
+    var steps = 0
+    while cur >= 0 and cur < n and steps < n:
+        ref sc = sp[unsafe_offset=cur]
+        match sc.kind:
+            case .split:
+                pass
+            case _:
+                break
+        steps += 1
+        var sg = sc.greedy
+        var arm = sc.out1 if sg else sc.out2
+        var nxt = sc.out2 if sg else sc.out1
+        if nxt < 0 or nxt >= n or arm < 0 or arm >= n:
+            break
+        ref sa = sp[unsafe_offset=arm]
+        if not sa.kind.is_consuming():
+            break
+        if body < 0:
+            body = arm
+        elif not _sbt_same_body(nfa, body, arm):
+            break
+        if have_greedy and sg != greedy:
+            break
+        if sa.out1 == cur:
+            if exit >= 0:
+                break
+            greedy = sg
+            hi = -1
+            cur = nxt
+            break
+        if sa.out1 == nxt and exit < 0:
+            greedy = sg
+            have_greedy = True
+            hi += 1
+            cur = nxt
+            continue
+        if exit < 0:
+            exit = nxt
+        elif nxt != exit:
+            break
+        greedy = sg
+        have_greedy = True
+        hi += 1
+        cur = sa.out1
+        if cur == exit:
+            break
+
+    if exit >= 0 and cur != exit:
+        return _sbt_counted_none()
+    if body < 0 or cur < 0 or cur >= n:
+        return _sbt_counted_none()
+    if hi == lo:
+        return _sbt_counted_none()
+    if not (lo >= 2 or (hi >= 0 and hi > lo + 1)):
+        return _sbt_counted_none()
+    return SbtCounted(True, lo, hi, body, cur, greedy)
+
+
+def _sbt_first_bytes_at(
+    nfa: NFA,
+    state_idx: Int,
+    mut stamp: List[Int],
+    mark: Int,
+    mut stack: List[Int],
+) -> FirstByteSet:
+    """Comptime: `first_byte_bitmap_of(nfa, state_idx)` over raw pointers,
+    with the visited set kept as `stamp[s] == mark` in the caller's list
+    (`n` entries; `mark` is unique per call) and the DFS stack in the
+    caller's buffer (`n + 2` entries: a state is expanded once, pops one
+    entry and pushes at most two). The original allocates and fills a
+    visited list of `n` Bools per call."""
+    var n = len(nfa.states)
+    if state_idx < 0 or state_idx >= n:
+        return _unknown_first_bytes()
+    var sp = nfa.states.unsafe_ptr()
+    var cp = nfa.charsets.unsafe_ptr()
+    var seen = stamp.unsafe_ptr()
+    var st = stack.unsafe_ptr()
+    var bitmap = SIMD[DType.uint8, BITMAP_WIDTH](0)
+    st[unsafe_offset=0] = state_idx
+    var top = 1
+    while top > 0:
+        top -= 1
+        var s = st[unsafe_offset=top]
+        if s < 0 or s >= n:
+            return _unknown_first_bytes()
+        if seen[unsafe_offset=s] == mark:
+            continue
+        seen[unsafe_offset=s] = mark
+        ref x = sp[unsafe_offset=s]
+        match x.kind:
+            case .split:
+                st[unsafe_offset=top] = x.out1
+                top += 1
+                if x.out2 >= 0:
+                    st[unsafe_offset=top] = x.out2
+                    top += 1
+            case .save | .anchor:
+                st[unsafe_offset=top] = x.out1
+                top += 1
+            case .char:
+                var ch = Int(x.char_value)
+                if ch >= 256:
+                    bitmap = SIMD[DType.uint8, BITMAP_WIDTH](0xFF)
+                else:
+                    bitmap[ch >> 3] = bitmap[ch >> 3] | (
+                        UInt8(1) << UInt8(ch & 7)
+                    )
+            case .charset:
+                ref cs = cp[unsafe_offset=x.charset_index]
+                if cs.negated:
+                    bitmap = bitmap | ~cs.bitmap
+                else:
+                    bitmap = bitmap | cs.bitmap
+            case .any:
+                bitmap = bitmap | _any_byte_bitmap()
+            case _:
+                return _unknown_first_bytes()
+    return FirstByteSet(bitmap, False)
+
+
+def sbt_state_plan(nfa: NFA, cyclic: List[Bool], needs_guard: Bool) -> String:
+    """Comptime: the per-state plan of `nfa` as `_SP_STRIDE` bytes per
+    state (see the section comment): each state's own fields and the
+    answer of every per-state analysis the walker consults. `cyclic` is
+    `split_cycle_flags(nfa)` and `needs_guard` its depth plan's, both
+    computed by the caller at decl level.
+
+    The counted shape is computed for the states the walker can be
+    instantiated at — a walk from the two entry states that steps over a
+    recognised chain to its exit, as the walker does — and marked unknown
+    elsewhere: a chain's interior states would each walk the rest of the
+    chain (quadratic in a counted ladder's length), and the walker never
+    asks about them. Under a depth guard the walker does not ask at all
+    and every state reads "known, not counted"."""
+    var n = len(nfa.states)
+    var out = filled_string(n * _SP_STRIDE, 0)
+    if n == 0:
+        return out^
+    var p = out.unsafe_ptr_mut()
+    var cells = p.unsafe_bitcast[Int32]()
+    var sp = nfa.states.unsafe_ptr()
+    var cp = nfa.charsets.unsafe_ptr()
+    var once = sbt_save_once_bytes(nfa, cyclic)
+    var oncep = once.unsafe_ptr()
+    var lb = sbt_last_bytes(nfa)
+    var lb_ne = lb.ne.unsafe_ptr()
+    var lb_ep = lb.ep.unsafe_ptr()
+    var lb_pr = lb.prunable.unsafe_ptr()
+
+    # Counted shapes, over the states the walker can reach.
+    var cnt_known_l = List[Bool](unsafe_uninit_length=n + 1)
+    var cnt_l = List[SbtCounted](capacity=n + 1)
+    var run_n = List[Int](unsafe_uninit_length=n + 1)
+    var run_end = List[Int](unsafe_uninit_length=n + 1)
+    var stamp = List[Int](unsafe_uninit_length=n + 1)
+    var stack = List[Int](unsafe_uninit_length=2 * n + 4)
+    var cnt_known = cnt_known_l.unsafe_ptr()
+    var rnp = run_n.unsafe_ptr()
+    var stp = stamp.unsafe_ptr()
+    for i in range(n):
+        cnt_known[unsafe_offset=i] = needs_guard
+        rnp[unsafe_offset=i] = 0
+        stp[unsafe_offset=i] = -1
+        cnt_l.append(_sbt_counted_none())
+    var cnt = cnt_l.unsafe_ptr()
+    if not needs_guard:
+        var stk = stack.unsafe_ptr()
+        stk[unsafe_offset=0] = nfa.start
+        stk[unsafe_offset=1] = nfa.start_after_leading_anchor
+        var top = 2
+        while top > 0:
+            top -= 1
+            var s = stk[unsafe_offset=top]
+            if s < 0 or s >= n or cnt_known[unsafe_offset=s]:
+                continue
+            cnt_known[unsafe_offset=s] = True
+            var c = _sbt_counted_at(nfa, s, run_n, run_end)
+            if c.ok:
+                # The chain's interior states get no instantiation.
+                stk[unsafe_offset=top] = c.exit
+                top += 1
+                cnt[unsafe_offset=s] = c^
+                continue
+            ref st = sp[unsafe_offset=s]
+            match st.kind:
+                case .match:
+                    pass
+                case .split:
+                    stk[unsafe_offset=top] = st.out1
+                    stk[unsafe_offset=top + 1] = st.out2
+                    top += 2
+                case .lookahead | .lookbehind:
+                    stk[unsafe_offset=top] = st.sub_start
+                    stk[unsafe_offset=top + 1] = st.out1
+                    top += 2
+                case _:
+                    stk[unsafe_offset=top] = st.out1
+                    top += 1
+
+    var mark = 0
+    for s in range(n):
+        ref st = sp[unsafe_offset=s]
+        var base = s * _SP_STRIDE
+        var c0 = s * (_SP_STRIDE // 4)
+        var flags = 0
+        cells[unsafe_offset=c0 + _SPC_VALID] = 1
+        cells[unsafe_offset=c0 + _SPC_KIND] = Int32(st.kind.code())
+        cells[unsafe_offset=c0 + _SPC_CHAR] = Int32(Int(st.char_value))
+        cells[unsafe_offset=c0 + _SPC_OUT1] = Int32(st.out1)
+        cells[unsafe_offset=c0 + _SPC_OUT2] = Int32(st.out2)
+        cells[unsafe_offset=c0 + _SPC_SAVE_SLOT] = Int32(st.save_slot)
+        cells[unsafe_offset=c0 + _SPC_ANCHOR] = Int32(st.anchor_type.code())
+        cells[unsafe_offset=c0 + _SPC_SUB_START] = Int32(st.sub_start)
+        cells[unsafe_offset=c0 + _SPC_LB_LEN] = Int32(st.lookbehind_len)
+        cells[unsafe_offset=c0 + _SPC_BACKREF] = Int32(st.backref_group)
+        if st.greedy:
+            flags |= _SPF_GREEDY
+        if st.negated:
+            flags |= _SPF_NEGATED
+        if st.icase:
+            flags |= _SPF_ICASE
+        if st.icase_unicode:
+            flags |= _SPF_ICASE_UNICODE
+        if oncep[unsafe_offset=s] != 0:
+            flags |= _SPF_SAVE_ONCE
+        if lb_pr[unsafe_offset=s]:
+            flags |= _SPF_LB_PRUNABLE
+        if lb_ep[unsafe_offset=s]:
+            flags |= _SPF_LB_EP
+        Pointer(to=p[unsafe_offset=base + _SPS_LB_NE]).unsafe_store(
+            lb_ne[unsafe_offset=s]
+        )
+        ref ct = cnt[unsafe_offset=s]
+        if cnt_known[unsafe_offset=s]:
+            flags |= _SPF_CNT_KNOWN
+        if ct.ok:
+            flags |= _SPF_CNT_OK
+        if ct.greedy:
+            flags |= _SPF_CNT_GREEDY
+        cells[unsafe_offset=c0 + _SPC_CNT_LO] = Int32(ct.lo)
+        cells[unsafe_offset=c0 + _SPC_CNT_HI] = Int32(ct.hi)
+        cells[unsafe_offset=c0 + _SPC_CNT_BODY] = Int32(ct.body)
+        cells[unsafe_offset=c0 + _SPC_CNT_EXIT] = Int32(ct.exit)
+        # The loop this state owns, as (body, exit); -1 = none.
+        var loop_body = -1
+        var loop_exit = -1
+        if ct.ok:
+            loop_body = ct.body
+            loop_exit = ct.exit
+        match st.kind:
+            case .charset:
+                ref cs = cp[unsafe_offset=st.charset_index]
+                Pointer(to=p[unsafe_offset=base + _SPS_CHARSET]).unsafe_store(
+                    cs.bitmap
+                )
+                if cs.negated:
+                    flags |= _SPF_CS_NEGATED
+            case .anchor:
+                # `_exit_is_eol_then_match`.
+                if (
+                    st.anchor_type.is_eol_kind()
+                    and st.out1 >= 0
+                    and st.out1 < n
+                ):
+                    match sp[unsafe_offset=st.out1].kind:
+                        case .match:
+                            flags |= _SPF_EOL_THEN_MATCH
+                        case _:
+                            pass
+            case .split:
+                # `_sbt_is_simple_body` of the arm that holds the body.
+                var b = st.out1 if st.greedy else st.out2
+                var simple = (
+                    b >= 0
+                    and b < n
+                    and sp[unsafe_offset=b].out1 == s
+                    and sp[unsafe_offset=b].kind.is_consuming()
+                )
+                if simple:
+                    flags |= _SPF_SIMPLE_LOOP if st.greedy else _SPF_SIMPLE_LAZY
+                    if not ct.ok:
+                        loop_body = b
+                        loop_exit = st.out2 if st.greedy else st.out1
+                elif not ct.ok:
+                    # A general SPLIT: the first-byte filter of each arm.
+                    var a1 = _sbt_arm_filter(nfa, st.out1, SBT_ARM_VISITS)
+                    var a2 = _sbt_arm_filter(nfa, st.out2, SBT_ARM_VISITS_REST)
+                    if a1.prune:
+                        flags |= _SPF_A1_PRUNE
+                    if a2.prune:
+                        flags |= _SPF_A2_PRUNE
+                    cells[unsafe_offset=c0 + _SPC_A1_SINGLE] = Int32(a1.single)
+                    cells[unsafe_offset=c0 + _SPC_A2_SINGLE] = Int32(a2.single)
+                    Pointer(to=p[unsafe_offset=base + _SPS_A1]).unsafe_store(
+                        a1.bits
+                    )
+                    Pointer(to=p[unsafe_offset=base + _SPS_A2]).unsafe_store(
+                        a2.bits
+                    )
+            case _:
+                pass
+        if loop_body >= 0:
+            var lf = _sbt_loop_filter_from(
+                _sbt_first_bytes_at(nfa, loop_exit, stamp, mark, stack),
+                loop_body_bitmap(nfa, loop_body),
+            )
+            mark += 1
+            cells[unsafe_offset=c0 + _SPC_LF_MODE] = Int32(
+                _sbt_giveback_code(lf.mode)
+            )
+            Pointer(to=p[unsafe_offset=base + _SPS_LF_EXIT]).unsafe_store(
+                lf.exit_bits
+            )
+            Pointer(to=p[unsafe_offset=base + _SPS_LF_STOP]).unsafe_store(
+                lf.stop_bits
+            )
+        cells[unsafe_offset=c0 + _SPC_FLAGS] = Int32(flags)
+    return out^
+
+
+def _sbt_info_decode(rec: StringLiteral) -> SbtInfo:
+    """Comptime: one `sbt_state_plan` record, a literal, as an `SbtInfo`."""
+    return sbt_info_at(rec.ptr())
+
+
+def sbt_info_at[origin: Origin, //](p: Pointer[Byte, origin]) -> SbtInfo:
+    """The `sbt_state_plan` record at `p` as an `SbtInfo`."""
+    var cells = p.unsafe_bitcast[Int32]()
+    var flags = Int(cells[unsafe_offset=_SPC_FLAGS])
+    return SbtInfo(
+        valid=cells[unsafe_offset=_SPC_VALID] != 0,
+        kind=_kind_of_code(Int(cells[unsafe_offset=_SPC_KIND])),
+        char_value=UInt32(cells[unsafe_offset=_SPC_CHAR]),
+        out1=Int(cells[unsafe_offset=_SPC_OUT1]),
+        out2=Int(cells[unsafe_offset=_SPC_OUT2]),
+        greedy=(flags & _SPF_GREEDY) != 0,
+        save_slot=Int(cells[unsafe_offset=_SPC_SAVE_SLOT]),
+        anchor_type=_anchor_of_code(Int(cells[unsafe_offset=_SPC_ANCHOR])),
+        sub_start=Int(cells[unsafe_offset=_SPC_SUB_START]),
+        negated=(flags & _SPF_NEGATED) != 0,
+        lookbehind_len=Int(cells[unsafe_offset=_SPC_LB_LEN]),
+        backref_group=Int(cells[unsafe_offset=_SPC_BACKREF]),
+        icase=(flags & _SPF_ICASE) != 0,
+        icase_unicode=(flags & _SPF_ICASE_UNICODE) != 0,
+        cs_bitmap=p.unsafe_offset(_SPS_CHARSET).unsafe_load[
+            width=BITMAP_WIDTH
+        ](),
+        cs_negated=(flags & _SPF_CS_NEGATED) != 0,
+        eol_then_match=(flags & _SPF_EOL_THEN_MATCH) != 0,
+        save_once=(flags & _SPF_SAVE_ONCE) != 0,
+        cnt_known=(flags & _SPF_CNT_KNOWN) != 0,
+        counted=SbtCounted(
+            (flags & _SPF_CNT_OK) != 0,
+            Int(cells[unsafe_offset=_SPC_CNT_LO]),
+            Int(cells[unsafe_offset=_SPC_CNT_HI]),
+            Int(cells[unsafe_offset=_SPC_CNT_BODY]),
+            Int(cells[unsafe_offset=_SPC_CNT_EXIT]),
+            (flags & _SPF_CNT_GREEDY) != 0,
+        ),
+        simple_loop=(flags & _SPF_SIMPLE_LOOP) != 0,
+        simple_lazy=(flags & _SPF_SIMPLE_LAZY) != 0,
+        lf=SbtLoopFilter(
+            _sbt_giveback_of_code(Int(cells[unsafe_offset=_SPC_LF_MODE])),
+            p.unsafe_offset(_SPS_LF_EXIT).unsafe_load[width=BITMAP_WIDTH](),
+            p.unsafe_offset(_SPS_LF_STOP).unsafe_load[width=BITMAP_WIDTH](),
+        ),
+        a1=SbtArm(
+            (flags & _SPF_A1_PRUNE) != 0,
+            p.unsafe_offset(_SPS_A1).unsafe_load[width=BITMAP_WIDTH](),
+            Int(cells[unsafe_offset=_SPC_A1_SINGLE]),
+        ),
+        a2=SbtArm(
+            (flags & _SPF_A2_PRUNE) != 0,
+            p.unsafe_offset(_SPS_A2).unsafe_load[width=BITMAP_WIDTH](),
+            Int(cells[unsafe_offset=_SPC_A2_SINGLE]),
+        ),
+        lb_prunable=(flags & _SPF_LB_PRUNABLE) != 0,
+        lb_ep=(flags & _SPF_LB_EP) != 0,
+        lb_ne=p.unsafe_offset(_SPS_LB_NE).unsafe_load[width=32](),
+    )
+
+
+def _sp_top(n: Int) -> Int:
+    """Comptime: levels of the segment tree over `n` records — the
+    smallest L with (fan-out)^L >= n."""
+    var l = 0
+    while (1 << (_SP_RADIX_SHIFT * l)) < n:
+        l += 1
+    return l
+
+
+def _sp_slice(c: StringLiteral, off: Int, length: Int) -> String:
+    """Comptime: up to `length` bytes of `c` from byte `off`."""
+    var m = c.byte_length() - off
+    if m > length:
+        m = length
+    var out = String(unsafe_uninit_length=m)
+    var dp = out.unsafe_ptr_mut()
+    var sp = c.ptr()
+    var i = 0
+    while i + 64 <= m:
+        Pointer(to=dp[unsafe_offset=i]).unsafe_store(
+            sp.unsafe_offset(off + i).unsafe_load[width=64]()
+        )
+        i += 64
+    while i < m:
+        Pointer(to=dp[unsafe_offset=i]).unsafe_store(sp[unsafe_offset=off + i])
+        i += 1
+    return out^
+
+
+struct _SbtPlanOf[pattern: String]:
+    """Comptime, per pattern: the NFA the walker specializes on and what
+    is derived from all of it at once. Members are evaluated on first use,
+    once per pattern; the applies on the NFA are the cache entries
+    `Regex._cyclic` / `Regex._sbt_plan` filled."""
+
+    comptime nfa = _build_static_nfa(Self.pattern)
+    comptime cyclic = split_cycle_flags(Self.nfa)
+    comptime depth = sbt_depth_plan(Self.nfa, Self.cyclic)
+    comptime needs_guard = Self.depth.needs_guard
+    comptime fvs = Self.depth.splits_are_fvs
+    comptime eager = sbt_saves_eagerly(Self.nfa)
+    comptime n = len(Self.nfa.states)
+    comptime top = _sp_top(Self.n)
+    comptime plan = static_bytes[
+        sbt_state_plan(Self.nfa, Self.cyclic, Self.needs_guard)
+    ]()
+    comptime light = nfa_unpack(static_bytes[nfa_pack(Self.nfa)]())
+    """The light copy (nfa_light.mojo), for the direct per-state calls a
+    state outside the plan's counted walk falls back to."""
+
+
+def _sp_seg_bytes[pattern: String, level: Int, idx: Int]() -> String:
+    """Comptime: the plan records of states [idx * F^level, (idx + 1) *
+    F^level), F the fan-out, cut out of the segment one level up (or of
+    the whole plan at the top) — so the interpreted call that makes a
+    segment takes an operand F times its size, never the whole plan. An
+    index outside the NFA yields one all-zero record."""
+    comptime span = _SP_STRIDE << (_SP_RADIX_SHIFT * level)
+    comptime if (
+        idx < 0 or (idx << (_SP_RADIX_SHIFT * level)) >= _SbtPlanOf[pattern].n
+    ):
+        return filled_string(_SP_STRIDE, 0)
+    elif level + 1 >= _SbtPlanOf[pattern].top:
+        return _sp_slice(_SbtPlanOf[pattern].plan, idx * span, span)
+    else:
+        return _sp_slice(
+            _SbtSeg[pattern, level + 1, idx >> _SP_RADIX_SHIFT].lit,
+            (idx & ((1 << _SP_RADIX_SHIFT) - 1)) * span,
+            span,
+        )
+
+
+struct _SbtSeg[pattern: String, level: Int, idx: Int]:
+    """Comptime: one node of the plan's segment tree, as a literal."""
+
+    comptime lit = static_bytes[
+        _sp_seg_bytes[Self.pattern, Self.level, Self.idx]()
+    ]()
+
+
+struct _SbtSt[pattern: String, idx: Int]:
+    """Comptime: state `idx` of `pattern`'s NFA as the walker sees it.
+    `info` is its plan record; the rest resolve the one thing the plan
+    may not hold (`cnt_known` False) by asking the reference functions
+    on the light copy, and are evaluated only then."""
+
+    comptime info = _sbt_info_decode(_SbtSeg[Self.pattern, 0, Self.idx].lit)
+    comptime counted_direct = _sbt_counted_shape(
+        _SbtPlanOf[Self.pattern].light, Self.idx
+    )
+    comptime counted = (
+        Self.info.counted if Self.info.cnt_known else Self.counted_direct
+    )
+    comptime counted_lf_direct = _sbt_loop_filter(
+        _SbtPlanOf[Self.pattern].light,
+        Self.counted_direct.body,
+        Self.counted_direct.exit,
+    )
+    comptime counted_lf = (
+        Self.info.lf if Self.info.cnt_known else Self.counted_lf_direct
+    )
+
+
 @always_inline
 def _sbt_giveback[
     origin: Origin,
@@ -1613,6 +2462,7 @@ def _sbt_giveback[
     num_slots: Int,
     anchored_end: Bool,
     memo_on: Bool,
+    lf: SbtLoopFilter,
 ](
     input: Span[Byte, origin],
     lo_pos: Int,
@@ -1627,6 +2477,8 @@ def _sbt_giveback[
     `lo_pos` once the body (`body_idx`, one consuming state) has eaten
     everything it can. Shared by the simple loop (`lo_pos` = its entry)
     and the counted greedy chain (`lo_pos` = past its required copies).
+    `lf` is that loop's filter, from the per-state plan of the state that
+    owns it.
 
     `@always_inline` is load-bearing: this is the body of the one
     `_sbt_try_match` state that owns the loop, split out only so both
@@ -1635,12 +2487,13 @@ def _sbt_giveback[
 
     Trivial exits — MATCH directly, or ANCHOR(EOL/EOL_MULTILINE) → MATCH
     — are folded in, skipping the recursive call on the success path."""
-    # The light copy, as in `_sbt_try_match`: the two reads below are
-    # interpreter calls that take the NFA.
-    comptime nfa_full = _build_static_nfa(pattern)
-    comptime nfa = nfa_unpack(static_bytes[nfa_pack(nfa_full)]())
-    comptime exit_is_match = _exit_is_match(nfa, exit_idx)
-    comptime exit_is_eol_then_match = _exit_is_eol_then_match(nfa, exit_idx)
+    # The exit state's plan record: is it MATCH, or
+    # `_exit_is_eol_then_match` (all-zero, so neither, when absent).
+    comptime exit_info = _SbtSt[pattern, exit_idx].info
+    comptime exit_is_match = (
+        exit_info.valid and exit_info.kind == NFAStateKind.match
+    )
+    comptime exit_is_eol_then_match = exit_info.eol_then_match
     var input_len = len(input)
     comptime if exit_is_match and anchored_end:
         # Anchored MATCH accepts only at the target position
@@ -1659,7 +2512,7 @@ def _sbt_giveback[
         # At end of input the anchor is trivially true, which is
         # the only case when `end_at` is unset.
         comptime anchored_eol_ml = (
-            nfa.states[exit_idx].anchor_type == AnchorKind.eol_multiline
+            exit_info.anchor_type == AnchorKind.eol_multiline
         )
         var target = end_at if end_at >= 0 else input_len
         if lo_pos <= target and target <= max_pos:
@@ -1674,7 +2527,7 @@ def _sbt_giveback[
         # the anchor check into the loop so we don't recurse for
         # every position checked.
         comptime is_multiline_eol = (
-            nfa.states[exit_idx].anchor_type == AnchorKind.eol_multiline
+            exit_info.anchor_type == AnchorKind.eol_multiline
         )
         var p = max_pos
         while p >= lo_pos:
@@ -1690,10 +2543,8 @@ def _sbt_giveback[
         # General exit: hand bytes back one at a time. Every
         # position in [lo_pos, max_pos) holds a byte the body ate,
         # so an exit that cannot START on such a byte fails
-        # there without being run (auto-possessification). Scoped to
-        # this arm: `_sbt_loop_filter` walks the NFA through
-        # `first_byte_bitmap_of`, and the folded forms never read it.
-        comptime lf = _sbt_loop_filter(nfa, body_idx, exit_idx)
+        # there without being run (auto-possessification): `lf`,
+        # `_sbt_loop_filter` of (body, exit).
         comptime mode = lf.mode
         comptime exit_bits = lf.exit_bits
         comptime exit_byte = _sbt_single_byte(exit_bits)
@@ -1853,35 +2704,29 @@ def _sbt_walk[
     every other walk, which is all of them until one exhausts the budget
     (see `_sbt_run_memo`).
     """
-    # The NFA rides behind the pattern string: this is the same memoized
-    # comptime call as `Regex.nfa` (one evaluation per pattern), and the
-    # instantiation's symbol name carries the pattern, not a printed NFA.
-    comptime nfa_full = _build_static_nfa(pattern)
-    # Everything this function READS per state comes from a light copy
-    # of it (nfa_light.mojo): a decl-level read of the original costs as
-    # much as the heap of the evaluation that built it — 107 ms per
-    # `nfa.states[i]` for a `\\p{..}` pattern, against 0.1 ms here. Each
-    # of the three steps is a memoized apply: one round trip per pattern.
-    comptime nfa = nfa_unpack(static_bytes[nfa_pack(nfa_full)]())
     budget -= 1
     if budget < 0:
         return -1
 
     comptime guard state_idx >= 0 else:
         return -1
-    comptime state = nfa.states[state_idx]
+    # Everything this function reads about its state at compile time
+    # comes from the state's record of the per-state plan (`SbtInfo`, see
+    # `sbt_state_plan`): the NFA rides behind the pattern string, so the
+    # instantiation's symbol name carries the pattern and not a printed
+    # NFA, and no read here takes the NFA as an operand — an interpreted
+    # decl-level call pays for the size of what it is handed, and the
+    # per-state reads this replaces took the whole NFA each (24 s of a
+    # 53 s build at ~460 states).
+    comptime state = _SbtSt[pattern, state_idx].info
     comptime kind = state.kind
     # Stack tracking is free for NFAs that cannot recurse without
     # bound: GUARD folds to False, `stack_floor` stays the constant
     # 0 its callers pass, and every check below compiles out.
-    # Decl-level applies on the memoized NFA: the same cache entries
+    # `_SbtPlanOf` holds the depth plan: the same cache entries
     # `Regex._cyclic` / `Regex._sbt_plan` filled, so neither pass
     # re-runs per state instantiation (see `sbt_depth_plan`).
-    # They take the ORIGINAL: those entries are keyed on it, a cache hit
-    # is free, and re-running either pass on the copy would not be.
-    comptime CYC = split_cycle_flags(nfa_full)
-    comptime PLAN = sbt_depth_plan(nfa_full, CYC)
-    comptime GUARD = PLAN.needs_guard
+    comptime GUARD = _SbtPlanOf[pattern].needs_guard
     # Where the check goes. General SPLITs are a feedback vertex set
     # of the call graph for every shape seen so far, so the check
     # normally lives in that one (already-recursive) branch and the
@@ -1890,8 +2735,8 @@ def _sbt_walk[
     # measured ~1.6x on recursion-heavy patterns, so the walker only
     # falls back to that when the analysis says the narrow placement
     # would leave a cycle unchecked.
-    comptime GUARD_AT_SPLIT = GUARD and PLAN.splits_are_fvs
-    comptime GUARD_AT_ENTRY = GUARD and not PLAN.splits_are_fvs
+    comptime GUARD_AT_SPLIT = GUARD and _SbtPlanOf[pattern].fvs
+    comptime GUARD_AT_ENTRY = GUARD and not _SbtPlanOf[pattern].fvs
     # NOTE: GUARD_AT_ENTRY has never been exercised. No pattern in
     # the tree — and none I could construct — makes `splits_are_fvs`
     # False, because any loop containing another loop's SPLIT has a
@@ -1912,43 +2757,29 @@ def _sbt_walk[
     # makes `a{1,2000}` compile in seconds rather than minutes, and
     # what keeps its walk one frame deep instead of 2000.
     #
-    # `not GUARD` is both a correctness gate and a compile-time one:
-    # `_sbt_counted_shape` must not be asked about an NFA that recurses
-    # per input byte, and it takes the NFA by value, which a comptime
-    # call copies (~0.7 ms per 100 states) once per instantiated state.
+    # `not GUARD` is a correctness gate: the counted form must not be
+    # used in an NFA that recurses per input byte (`_sbt_counted_shape`).
+    # The shape itself is the plan's (`SbtInfo.counted`, with `ok`
+    # already False under a guard); `_SbtSt.counted` asks
+    # `_sbt_counted_shape` directly only for a state the plan's
+    # reachability walk did not visit.
     #
-    # This shape is deliberate and was measured. Only a comptime
-    # condition `A and B` actually short-circuits B; a `comptime` decl in
-    # a function body does not memoize and is re-evaluated per
-    # instantiation, so every "tidier" form pays the call on NFAs that can
-    # never use it. The timings were taken with the condition spelled
-    # `comptime if A and B:`; the guard below negates that same
-    # conjunction and short-circuits identically.
-    # Cold compile of `(?u)\p{L}+`, `(?u)\p{Han}+`, `(?u)\p{Greek}`,
-    # each in an isolated MODULAR_CACHE_DIR (the on-disk cache makes any
-    # other A/B a lie):
-    #
-    #   no branch at all                        137.6 s
-    #   this form                               140.3 s   (+1.9%)
-    #   hoisted to one `comptime` decl          149.2 s   (+8.4%)
-    #
-    # The second call below is NOT redundant work per state: the `else`
-    # body of a `comptime guard` that holds is never elaborated, so the
-    # decl only runs where the branch actually fires — at most one extra
-    # evaluation per counted chain, versus one per state for the hoisted
-    # form. And when it does fire, every path of it returns, so nothing
-    # below the guard — the kind dispatch — is elaborated for that state.
+    # When the branch fires, every path of it returns, so nothing below
+    # the guard — the kind dispatch — is elaborated for that state.
     comptime guard not (
-        not GUARD and _sbt_counted_shape(nfa, state_idx).ok
+        not GUARD and _SbtSt[pattern, state_idx].counted.ok
     ) else:
-        comptime counted = _sbt_counted_shape(nfa, state_idx)
+        comptime counted = _SbtSt[pattern, state_idx].counted
         comptime clo = counted.lo
         comptime chi = counted.hi  # -1 = unbounded
         comptime cexit = counted.exit
-        comptime bkind = nfa.states[counted.body].kind
-        comptime bchar = nfa.states[counted.body].char_value
-        comptime bbits = _sbt_body_bits(nfa, counted.body)
-        comptime bneg = _sbt_body_negated(nfa, counted.body)
+        # The body copy's record: its kind, byte and (for a CHARSET)
+        # bitmap, which reads all-zero / not negated for CHAR and ANY.
+        comptime cbody = _SbtSt[pattern, counted.body].info
+        comptime bkind = cbody.kind
+        comptime bchar = cbody.char_value
+        comptime bbits = cbody.cs_bitmap
+        comptime bneg = cbody.cs_negated
         var input_len = len(input)
         var min_pos = pos + clo
 
@@ -1981,6 +2812,7 @@ def _sbt_walk[
                 num_slots=num_slots,
                 anchored_end=anchored_end,
                 memo_on=memo_on,
+                lf=_SbtSt[pattern, state_idx].counted_lf,
             ](
                 input,
                 min_pos,
@@ -1995,7 +2827,7 @@ def _sbt_walk[
             # Lazy: take the required copies, then try the exit after
             # each further copy — shortest count first, the mirror of
             # the greedy giveback and of the simple lazy loop.
-            comptime lf = _sbt_loop_filter(nfa, counted.body, cexit)
+            comptime lf = _SbtSt[pattern, state_idx].counted_lf
             var limit = input_len
             comptime if chi >= 0:
                 if pos + chi < limit:
@@ -2104,9 +2936,8 @@ def _sbt_walk[
             # Extract bitmap and negated flag at compile time.
             # The SIMD bitmap materializes correctly from comptime to runtime,
             # giving O(1) ASCII membership without needing the full CharSet.
-            comptime cs = nfa.charsets[state.charset_index]
-            comptime bitmap = cs.bitmap
-            comptime negated = cs.negated
+            comptime bitmap = state.cs_bitmap
+            comptime negated = state.cs_negated
             if pos >= len(input):
                 return -1
             var ch = UInt32(input.unsafe_get(pos))
@@ -2134,16 +2965,12 @@ def _sbt_walk[
             # Detect a simple single-state body loop: SPLIT → body → SPLIT
             # This covers a*, a+, \d*, \w+, [a-z]*, etc. Greedy loops carry
             # the body in out1, lazy loops in out2.
-            comptime is_simple_loop = state.greedy and _sbt_is_simple_body(
-                nfa, state_idx, out1
-            )
-            comptime is_simple_lazy = (
-                not state.greedy
-            ) and _sbt_is_simple_body(nfa, state_idx, out2)
+            comptime is_simple_loop = state.simple_loop
+            comptime is_simple_lazy = state.simple_lazy
             comptime if is_simple_loop:
                 # Greedy: scan forward consuming as many chars as possible,
                 # then try the exit (out2) from rightmost to leftmost position.
-                comptime body = nfa.states[out1]
+                comptime body = _SbtSt[pattern, out1].info
                 var input_len = len(input)
                 var max_pos = pos
                 comptime match body.kind:
@@ -2161,9 +2988,8 @@ def _sbt_walk[
                         ):
                             max_pos += 1
                     case .charset:
-                        comptime cs = nfa.charsets[body.charset_index]
-                        comptime bitmap = cs.bitmap
-                        comptime negated = cs.negated
+                        comptime bitmap = body.cs_bitmap
+                        comptime negated = body.cs_negated
                         while max_pos < input_len and _sbt_bitmap_check[bitmap](
                             negated, UInt32(input.unsafe_get(max_pos))
                         ):
@@ -2177,6 +3003,7 @@ def _sbt_walk[
                     num_slots=num_slots,
                     anchored_end=anchored_end,
                     memo_on=memo_on,
+                    lf=state.lf,
                 ](
                     input,
                     pos,
@@ -2194,13 +3021,13 @@ def _sbt_walk[
                 # lazy loops neither recurse per byte nor need the depth
                 # guard. (An earlier version tested out1 for the loop-back
                 # and so never fired for real lazy quantifiers.)
-                comptime body = nfa.states[out2]
+                comptime body = _SbtSt[pattern, out2].info
                 # Same analysis as the greedy giveback, run forwards: a
                 # position whose byte the body eats and the exit cannot
                 # start is a guaranteed exit failure, so the walker jumps
                 # straight to the next byte that either starts the exit or
                 # stops the body instead of calling the exit per byte.
-                comptime lf = _sbt_loop_filter(nfa, out2, out1)
+                comptime lf = state.lf
                 comptime skip = lf.mode != SbtGiveback.all
                 comptime stop_bits = lf.stop_bits
                 var input_len = len(input)
@@ -2244,9 +3071,8 @@ def _sbt_walk[
                                 break
                             cur += 1
                         case .charset:
-                            comptime cs = nfa.charsets[body.charset_index]
-                            comptime bitmap = cs.bitmap
-                            comptime negated = cs.negated
+                            comptime bitmap = body.cs_bitmap
+                            comptime negated = body.cs_negated
                             if not _sbt_bitmap_check[bitmap](
                                 negated, UInt32(input.unsafe_get(cur))
                             ):
@@ -2294,23 +3120,24 @@ def _sbt_walk[
                 # Pinned end: an arm that cannot consume the byte before the
                 # end last is dead (see `sbt_last_bytes`).
                 comptime if anchored_end:
-                    comptime LB = static_bytes[
-                        sbt_last_bytes_pack(sbt_last_bytes(nfa))
-                    ]()
-                    comptime p1 = _lb_prunable(LB, out1) if out1 >= 0 else False
-                    comptime p2 = _lb_prunable(LB, out2) if out2 >= 0 else False
+                    # The arms' own records; an absent arm reads the
+                    # all-zero one (not prunable).
+                    comptime arm1 = _SbtSt[pattern, out1].info
+                    comptime arm2 = _SbtSt[pattern, out2].info
+                    comptime p1 = arm1.lb_prunable
+                    comptime p2 = arm2.lb_prunable
                     comptime if p1 or p2:
                         var e = end_at if end_at >= 0 else len(input)
                         var ok1 = True
                         var ok2 = True
                         comptime if p1:
-                            ok1 = _sbt_arm_admits[
-                                ne=_lb_ne(LB, out1), ep=_lb_ep(LB, out1)
-                            ](input, e, pos)
+                            ok1 = _sbt_arm_admits[ne=arm1.lb_ne, ep=arm1.lb_ep](
+                                input, e, pos
+                            )
                         comptime if p2:
-                            ok2 = _sbt_arm_admits[
-                                ne=_lb_ne(LB, out2), ep=_lb_ep(LB, out2)
-                            ](input, e, pos)
+                            ok2 = _sbt_arm_admits[ne=arm2.lb_ne, ep=arm2.lb_ep](
+                                input, e, pos
+                            )
                         if not ok1:
                             if not ok2:
                                 return -1
@@ -2352,8 +3179,8 @@ def _sbt_walk[
                 # alternation of N words tried N arms that way to reach its
                 # last one. `take1` / `take2` fold to True where the
                 # analysis proves nothing.
-                comptime A1 = _sbt_arm_filter(nfa, out1, SBT_ARM_VISITS)
-                comptime A2 = _sbt_arm_filter(nfa, out2, SBT_ARM_VISITS_REST)
+                comptime A1 = state.a1
+                comptime A2 = state.a2
                 var take1 = True
                 var take2 = True
                 comptime if A1.prune or A2.prune:
@@ -2481,8 +3308,8 @@ def _sbt_walk[
 
         case .save:
             comptime slot = state.save_slot
-            # Memoized per pattern (a decl-level apply on the original).
-            comptime EAGER = sbt_saves_eagerly(nfa_full)
+            # Once per pattern.
+            comptime EAGER = _SbtPlanOf[pattern].eager
             comptime if slot >= 0 and EAGER:
                 # A BACKREF or a lookaround reads the slots while the walk
                 # is still running, so the slot is written before the
@@ -2514,13 +3341,10 @@ def _sbt_walk[
                 # Nothing reads a slot before the walk has succeeded, and
                 # every attempt starts with the slots all -1 (each caller
                 # guarantees it, and a failed attempt leaves them so).
-                comptime ONCE = static_bytes[
-                    sbt_save_once_bytes(nfa_full, CYC)
-                ]()
                 var sl = Pointer[Int, MutAnyOrigin](
                     unsafe_from_address=slots_addr
                 )
-                comptime if ONCE.ptr()[unsafe_offset=state_idx] != 0:
+                comptime if state.save_once:
                     # The slot's only SAVE, on no cycle: the slot is -1
                     # here, so the write needs no saved value to undo it —
                     # nothing stays live across the continuation.
