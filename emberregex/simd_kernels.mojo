@@ -33,7 +33,12 @@ from std.sys.intrinsics import llvm_intrinsic
 
 from .charset import BITMAP_WIDTH
 from .simd_scan import first_lane_index, lane_bits, last_lane_index
-from .static_bytes import pack_int_lists, table_bytes, unpack_int_lists
+from .static_bytes import (
+    pack_int_lists,
+    static_bytes,
+    table_bytes,
+    unpack_int_lists,
+)
 
 # A nibble has 16 values — this is the lookup-table entry count for
 # shufti/truffle/Teddy masks, NOT a vector width. Scan loops process
@@ -503,19 +508,42 @@ def _class_hit[
             return (rows & nibble_lookup(_POW2_HI, hi)).ne(0)
 
 
+def _class_table_bytes(
+    kind: AccelKind, t0: _NibbleTable, t1: _NibbleTable
+) -> String:
+    """Comptime: the encoded stop set as 256 bytes, 1 for a member — the
+    form `static_bytes` turns into static data for `_class_contains`."""
+    var v = SIMD[DType.uint8, 256](0)
+    for b in range(256):
+        var lo = b & 0x0F
+        var hi = b >> 4
+        var hit: Bool
+        match kind:
+            case .shufti:
+                hit = (t0[lo] & t1[hi]) != 0
+            case .truffle:
+                var rows = t0[lo] if hi < 8 else t1[lo]
+                hit = (rows & (UInt8(1) << UInt8(hi & 7))) != 0
+        if hit:
+            v[b] = 1
+    var out = String(unsafe_uninit_length=256)
+    Pointer(to=out.unsafe_ptr_mut()[unsafe_offset=0]).unsafe_store(v)
+    return out^
+
+
 @always_inline
 def _class_contains[
     kind: AccelKind, t0: _NibbleTable, t1: _NibbleTable
 ](b: Byte) -> Bool:
-    """Scalar membership test (tail loop companion of _class_hit)."""
-    var lo = Int(b & 0x0F)
-    var hi = Int(b >> 4)
-    comptime match kind:
-        case .shufti:
-            return (t0[lo] & t1[hi]) != 0
-        case .truffle:
-            var rows = t0[lo] if hi < 8 else t1[lo]
-            return (rows & (UInt8(1) << UInt8(hi & 7))) != 0
+    """Scalar membership test (tail loop companion of _class_hit).
+
+    One byte load from a 256-entry static table of the set
+    (`_class_table_bytes`), not the two nibble tables: those are vector
+    constants, and a dynamic lane read of one has no register form — each
+    test stored the 16-byte table to the stack and loaded a byte back
+    (twice for shufti), behind an index mask."""
+    comptime table = static_bytes[_class_table_bytes(kind, t0, t1)]()
+    return table.ptr()[unsafe_offset=Int(b)] != 0
 
 
 @always_inline

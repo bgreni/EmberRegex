@@ -19,6 +19,7 @@ from emberregex.simd_kernels import (
     accel_exits,
     build_shufti_masks,
     build_truffle_masks,
+    _class_contains,
     find_in_class,
     nibble_table_from,
     shufti_encodable,
@@ -97,6 +98,11 @@ def _check_all_bytes[
     var length = 2 * W + 3
     var positions = [0, 1, W - 1, W, W + 1, 2 * W, length - 1]
     for b in range(256):
+        # The scalar test reads a 256-entry table built from the same
+        # masks: it must agree with the set for every byte.
+        assert_equal(
+            _class_contains[kind=kind, t0=t0, t1=t1](Byte(b)), member[b]
+        )
         if b == Int(fill):
             continue
         for p in positions:
