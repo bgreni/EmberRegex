@@ -10,6 +10,7 @@ critical path.
 
 from emberregex import Regex, RegexSet
 from emberregex.set_pike import set_pike_scan
+from emberregex.utf8 import backref_icase_unicode
 from std.testing import assert_true, assert_false, assert_equal, TestSuite
 
 
@@ -60,6 +61,38 @@ def test_icase_unicode_backref_compares_lowercase() raises:
     assert_true(re.match("sS").matched)
     assert_true(re.match("kK").matched)
     assert_false(re.match("sſ").matched)
+    # `k` and an overlong `k`: malformed bytes are no character at all.
+    var overlong: List[Byte] = [0x6B, 0xC1, 0xAB]
+    assert_false(re.search(Span(overlong)).matched)
+
+
+def test_backref_malformed_bytes_equal_only_themselves() raises:
+    # `backref_icase_unicode` on a two-part buffer: the group's bytes, then
+    # the bytes the reference is tried on. A byte that is not part of a
+    # well-formed sequence is no codepoint: E9 is not U+00E9, nor E9's
+    # other case. It repeats as itself and as nothing else.
+    def repeats(group: List[Byte], then: List[Byte]) raises -> Bool:
+        var b = group.copy()
+        b.extend(Span(then))
+        var end = backref_icase_unicode(Span(b), 0, len(group), len(group))
+        assert_true(end == -1 or end == len(b))
+        return end != -1
+
+    var e_acute: List[Byte] = [0xC3, 0xA9]
+    assert_true(repeats(e_acute, e_acute))
+    assert_true(repeats(e_acute, [0xC3, 0x89]))
+    assert_false(repeats(e_acute, [0xE9]))
+    assert_false(repeats(e_acute, [0xC9]))
+    assert_false(repeats(e_acute, [0xC3]))
+    assert_false(repeats([0xC2, 0xB5], [0xB5]))
+    assert_false(repeats([0x61], [0xC1, 0xA1]))  # overlong "a"
+    assert_true(repeats([0xE9], [0xE9]))
+    assert_false(repeats([0xE9], [0xC9]))
+    assert_true(repeats([0xED, 0xA0, 0x80], [0xED, 0xA0, 0x80]))
+    # The group ends inside a sequence of the input: its last byte is a
+    # malformed one, whatever follows it.
+    var twice: List[Byte] = [0xC3, 0xA9, 0xC3, 0xA9]
+    assert_equal(backref_icase_unicode(Span(twice), 0, 1, 2), 3)
 
 
 def test_set_unicode_empty_matches_on_boundaries() raises:

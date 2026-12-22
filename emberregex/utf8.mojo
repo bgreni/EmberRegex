@@ -824,23 +824,33 @@ def _simple_lower(cp: Int) -> Int:
     return cp
 
 
-def _utf8_decode_at(input: Span[Byte, _], pos: Int, mut cp: Int) -> Int:
-    """Byte length of the UTF-8 sequence at `pos` (< len(input)), its
-    codepoint in `cp`. A malformed or truncated sequence decodes as its
-    lead byte alone (0x80+), so raw bytes still compare byte for byte."""
+def _utf8_decode_at(
+    input: Span[Byte, _], pos: Int, end: Int, mut cp: Int
+) -> Int:
+    """Byte length of the UTF-8 sequence at `pos` (< `end`), its codepoint
+    in `cp`; 0 when no well-formed one starts there (a lone continuation or
+    lead byte, a sequence cut off at `end`, an overlong form, a surrogate,
+    anything above U+10FFFF). A malformed byte is not the codepoint of the
+    same number: E9 is not U+00E9."""
     var b0 = Int(input.unsafe_get(pos))
-    cp = b0
-    if b0 < 0xC0:
+    if b0 < 0x80:
+        cp = b0
         return 1
+    if b0 < 0xC2 or b0 > 0xF4:
+        return 0
     var n = 2 if b0 < 0xE0 else (3 if b0 < 0xF0 else 4)
-    if b0 >= 0xF8 or pos + n > len(input):
-        return 1
+    if pos + n > end:
+        return 0
     var v = b0 & (0x7F >> n)
     for k in range(1, n):
         var c = Int(input.unsafe_get(pos + k))
         if c & 0xC0 != 0x80:
-            return 1
+            return 0
         v = (v << 6) | (c & 0x3F)
+    if n == 3 and (v < 0x800 or (v >= 0xD800 and v < 0xE000)):
+        return 0
+    if n == 4 and (v < 0x10000 or v > 0x10FFFF):
+        return 0
     cp = v
     return n
 
@@ -852,7 +862,8 @@ def backref_icase_unicode(
     -1. Python str semantics (`GROUPREF_UNI_IGNORE`): codepoint by codepoint,
     equal under simple lowercase — which is NOT the literal orbit (`s` and
     `ſ` fold together in a literal, not here). The two sides may differ in
-    byte length (`K` is 3 bytes, `k` one)."""
+    byte length (`K` is 3 bytes, `k` one). A byte of the group that
+    is not part of a well-formed sequence equals that same byte only."""
     var p = gs
     var q = pos
     var n = len(input)
@@ -869,8 +880,18 @@ def backref_icase_unicode(
             continue
         var ca = 0
         var cb = 0
-        p += _utf8_decode_at(input, p, ca)
-        q += _utf8_decode_at(input, q, cb)
+        var la = _utf8_decode_at(input, p, ge, ca)
+        if la == 0:
+            if a != b:
+                return -1
+            p += 1
+            q += 1
+            continue
+        var lb = _utf8_decode_at(input, q, n, cb)
+        if lb == 0:
+            return -1
+        p += la
+        q += lb
         if ca != cb and _simple_lower(ca) != _simple_lower(cb):
             return -1
     return q
