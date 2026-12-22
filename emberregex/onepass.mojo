@@ -65,8 +65,10 @@ is Python's last-iteration capture semantics; a group the path never
 passes keeps the caller's -1.
 
 Tables (POD + Array rule: the struct crosses into the walkers as a
-comptime parameter, the bulk as separate arrays padded to at least
-EDFA_TABLE_MIN_BYTES so they lower to shared constant data):
+comptime parameter, the bulk as separate arrays the walker reads from
+static memory through `global_constant`; they are still padded to at
+least EDFA_TABLE_MIN_BYTES, the size from which Mojo 1.1.0's
+`materialize` shared them, which 1.3.0's no longer does at any size):
 `onepass_table_str` — `num_states x nclasses` Int32 cells (a string
 literal, see static_bytes.mojo), -1 dead, else
 the premultiplied next row, the next state id and the slot-set id packed
@@ -81,6 +83,7 @@ not a table step per byte.
 """
 
 from std.bit import count_trailing_zeros
+from std.builtin.globals import global_constant
 from std.collections import Array
 from std.sys import simd_width_of
 
@@ -772,9 +775,15 @@ def _onepass_match_impl[
     mut slots: Array[Int, num_slots],
 ) -> Int:
     var tbl = table.ptr().unsafe_bitcast[Int32]()
-    var cls = materialize[classes]()
-    var ep = materialize[eps]()
-    var st = materialize[states]()
+    # `global_constant`, not `materialize`: on Mojo 1.3.0 `materialize` of
+    # an Array is an `alloca` + a store of the whole constant at ANY size
+    # (1.1.0 lowered arrays of >= EDFA_TABLE_MIN_BYTES to one shared
+    # global), so these three padded arrays were rebuilt on the stack —
+    # ~3 KB of stores, 13 ns of a 100 ns match() — on every walk.
+    # `global_constant` reads static memory and takes no stack slot.
+    ref cls = global_constant[classes]()
+    ref ep = global_constant[eps]()
+    ref st = global_constant[states]()
     var sid = _op_start_state[op](input, start)
     var row = sid * op.nclasses
     var pos = start
