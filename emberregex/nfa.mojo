@@ -1337,17 +1337,46 @@ def _ast_nullable(ast: AST, node_idx: Int) -> Bool:
 
 
 def _block_is_opaque(nfa: NFA, t0: Int, t1: Int) -> Bool:
-    """Does the state block `[t0, t1)` hold a backreference or a
-    lookaround? `_split_by_consumed` cannot take such a body: a
-    backreference's width is not known when the NFA is built, and a
-    lookaround's sub-automaton is entered from its own state."""
+    """Does the state block `[t0, t1)` hold a backreference?
+    `_split_by_consumed` cannot take such a body: a backreference's
+    width is not known when the NFA is built, so "has this iteration
+    consumed a byte" is not a property of the state. (A lookaround is
+    zero-width whatever its sub-pattern reads; `_split_by_consumed`
+    leaves the sub-automaton alone, see `_lookaround_sub_states`.)"""
+    for i in range(t0, t1):
+        if nfa.states[i].kind == NFAStateKind.backref:
+            return True
+    return False
+
+
+def _lookaround_sub_states(nfa: NFA, t0: Int, t1: Int) -> List[Bool]:
+    """Which states of the block `[t0, t1)` belong to the sub-automaton
+    of a lookaround in the block (index `i - t0`)? Empty when the block
+    has no lookaround.
+
+    A sub-automaton is everything reachable from its assertion's
+    `sub_start`: it was patched to a MATCH state of its own, so the walk
+    never leaves it, and a nested assertion's sub-automaton hangs off
+    its `sub_start` the same way."""
+    var stack = List[Int]()
     for i in range(t0, t1):
         match nfa.states[i].kind:
-            case .backref | .lookahead | .lookbehind:
-                return True
+            case .lookahead | .lookbehind:
+                stack.append(nfa.states[i].sub_start)
             case _:
                 pass
-    return False
+    if len(stack) == 0:
+        return List[Bool]()
+    var in_sub = List[Bool](length=t1 - t0, fill=False)
+    while len(stack) > 0:
+        var i = stack.pop()
+        if i < t0 or i >= t1 or in_sub[i - t0]:
+            continue
+        in_sub[i - t0] = True
+        stack.append(nfa.states[i].out1)
+        stack.append(nfa.states[i].out2)
+        stack.append(nfa.states[i].sub_start)
+    return in_sub^
 
 
 def _split_by_consumed(
@@ -1363,7 +1392,12 @@ def _split_by_consumed(
     Returned: the fragment whose outs are reached after at least one
     byte. `empty` receives the entry and the outs reached without
     consuming anything. (The block is not rewritten in place because it
-    may be `_rep_copy`'s template, which later copies clone.)"""
+    may be `_rep_copy`'s template, which later copies clone.)
+
+    The consuming states of a lookaround's sub-automaton are not part of
+    the iteration: what an assertion reads is not consumed. They keep
+    their edges inside the clone, so each half tests its assertions on a
+    sub-automaton of its own."""
     var c0 = len(nfa.states)
     var first = _clone_copy(nfa, body, t0, t1)
     var c1 = len(nfa.states)
@@ -1372,7 +1406,10 @@ def _split_by_consumed(
     for k in range(len(body.outs)):
         consumed.add_out(body.outs[k], body.out_slots[k])
     empty.start = first.start
+    var in_sub = _lookaround_sub_states(nfa, c0, c1)
     for i in range(c0, c1):
+        if len(in_sub) > 0 and in_sub[i - c0]:
+            continue
         if nfa.states[i].kind.is_consuming():
             var o = nfa.states[i].out1
             if o >= c0 and o < c1:

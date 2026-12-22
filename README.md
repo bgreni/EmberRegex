@@ -368,9 +368,11 @@ A repeated group that can match the empty string follows Python (and
 PCRE / Perl): an optional iteration that matches empty ends the
 repetition. `(a*)*` on `aa` reports group 1 as that final empty
 iteration, `(2, 2)`, and `(|a)*` searched in `a` matches the empty string
-at 0. The one exception is a repeated body that contains a backreference
-or a lookaround, where an empty iteration is dropped instead (RE2's
-behaviour) and a group inside it may keep an earlier iteration's span.
+at 0. A lookaround in the body is one more way to match empty:
+`((?<=a)|a)*` on `aa` matches `a` and reports group 1 as `(1, 1)`. The
+one exception is a repeated body that contains a backreference, where an
+empty iteration is dropped instead (RE2's behaviour) and a group inside
+it may keep an earlier iteration's span.
 
 ### Anchors and Assertions
 
@@ -413,7 +415,7 @@ places where it deliberately does not:
 | `findall()` on a pattern with groups returns group 1, or the whole match where group 1 did not participate | `''` for a group that did not participate, and a tuple per match when there are several groups |
 | `split()` returns only the pieces between matches | also inserts every capture group's text |
 | `replace()` templates know `\1`-`\9`, `\g<N>`, `\g<name>` and `\\`; anything else is copied as written (`\n` stays a backslash and an `n`, `\10` is group 1 then `0`) and no template raises | processes string escapes, reads `\10` as group 10, and raises on a bad reference |
-| A repeated group whose body holds a backreference or a lookaround and can match empty keeps RE2's captures (see Quantifiers) | an empty iteration ends the repetition |
+| A repeated group whose body holds a backreference and can match empty keeps RE2's captures (see Quantifiers) | an empty iteration ends the repetition |
 | `^*a` and a backreference to a still-open group (`(a\1?)`) compile | both are errors |
 | `\p{...}` is an atom only, not a member of a `[...]` class | `re` has no `\p` at all |
 

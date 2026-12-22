@@ -52,9 +52,9 @@ def _hbt[
 def test_heapbt_consuming_kinds() raises:
     # ANY refuses a newline, CHARSET tests membership, and an empty loop
     # iteration re-entering its SPLIT at the same position fails that
-    # path instead of looping. Only a loop body with a backreference or
-    # a lookaround still has such a cycle (`_wrap_nullable_loop` keeps
-    # one copy of it); `\1` here is the empty group.
+    # path instead of looping. Only a loop body with a backreference
+    # still has such a cycle (`_wrap_nullable_loop` keeps one copy of
+    # it); `\1` here is the empty group.
     var s0 = Array[Int, 0](fill=-1)
     assert_equal(_hbt[0]("a.c", "abc", s0), 3)
     assert_equal(_hbt[0]("a.c", "a\nc", s0), -1)
@@ -198,10 +198,14 @@ def test_pike_nullable_loop_iterations() raises:
     assert_equal(g.slots[1], 2)
     assert_equal(g.slots[2], 0)
     assert_equal(g.slots[3], 1)
-    # An opaque body keeps one copy; the star is `(body+)?`.
-    var h = _pike_search[0]("(?:(?=a)|a)*b", "aab")
+    # A lookaround in the body is zero-width like any other empty way
+    # through: the second iteration's `(?<=a)` ends the loop (was (0, 2)
+    # with group (1, 2) while such a body kept RE2's one-copy lowering).
+    var h = _pike_search[2]("((?<=a)|a)*", "aa")
     assert_equal(h.start, 0)
-    assert_equal(h.end, 3)
+    assert_equal(h.end, 1)
+    assert_equal(h.slots[0], 1)
+    assert_equal(h.slots[1], 1)
 
 
 def test_pike_ignores_saves_beyond_its_slots() raises:

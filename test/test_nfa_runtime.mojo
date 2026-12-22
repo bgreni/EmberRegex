@@ -397,15 +397,33 @@ def test_nullable_loop_bodies_are_split_by_consumed() raises:
     # above), and so is the lowering of a nullable `?`.
     assert_equal(len(_nfa("(?:a?)?").states), 4)
 
-    # A lookaround (or a backreference) in the body: one copy, the star
-    # as `(body+)?` — SPLIT 6 enters, SPLIT 5 loops — and the empty cycle
-    # through the lookahead stays for the engines' own guards.
-    var opaque = _nfa("(?:(?=a)|b)*")
+    # A lookaround in the body is zero-width, so the body is split like
+    # any other: the clone [5, 10) is the entry, its lookahead leads to
+    # the EXIT (nothing consumed) and its `b` back to the loop SPLIT 10.
+    # The assertion's sub-automaton [5, 7) is not part of the iteration
+    # and keeps its edges inside the clone. (Was one copy with the empty
+    # cycle below: `((?<=a)|a)*` matched "aa" whole where Python stops
+    # after the empty second iteration.)
+    var look = _nfa("(?:(?=a)|b)*")
+    assert_equal(len(look.states), 12)
+    assert_equal(look.start, 10)
+    _assert_state(look, 10, NFAStateKind.split, 9, 11)
+    _assert_state(look, 9, NFAStateKind.split, 7, 8)
+    _assert_state(look, 7, NFAStateKind.lookahead, 11, -1)
+    assert_equal(look.states[7].sub_start, 5)
+    _assert_state(look, 5, NFAStateKind.char, 6, -1)
+    _assert_state(look, 8, NFAStateKind.char, 10, -1)
+    assert_false(_has_epsilon_cycle(look))
+
+    # A backreference in the body (its width is not known here): one
+    # copy, the star as `(body+)?` — SPLIT 6 enters, SPLIT 5 loops — and
+    # the empty cycle through the backreference stays for the engines'
+    # own guards.
+    var opaque = _nfa("(a)(?:\\1?)*")
     assert_equal(len(opaque.states), 8)
-    assert_equal(opaque.start, 6)
     _assert_state(opaque, 6, NFAStateKind.split, 4, 7)
     _assert_state(opaque, 5, NFAStateKind.split, 4, 7)
-    _assert_state(opaque, 2, NFAStateKind.lookahead, 5, -1)
+    _assert_state(opaque, 3, NFAStateKind.backref, 5, -1)
     assert_true(_has_epsilon_cycle(opaque))
 
 
