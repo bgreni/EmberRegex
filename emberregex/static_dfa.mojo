@@ -2791,6 +2791,47 @@ def edfa_full_match[
     ](input)
 
 
+def _edfa_start_bytes(after_nl: Int, after_word: Int, other: Int) -> String:
+    """Comptime: for every byte `b`, the id of the state a walk starts in
+    right after `b` — 256 UInt8 ids (they fit: EDFA_STATE_CAP)."""
+    comptime V = SIMD[DType.int32, 256]
+    var b = iota[DType.int32, 256]()
+    var lower = b.ge(V(ord("a"))) & b.le(V(ord("z")))
+    var upper = b.ge(V(ord("A"))) & b.le(V(ord("Z")))
+    var digit = b.ge(V(ord("0"))) & b.le(V(ord("9")))
+    var word = lower | upper | digit | b.eq(V(ord("_")))
+    var ids = word.select(V(after_word), V(other))
+    ids = b.eq(V(Int(CHAR_NEWLINE))).select(V(after_nl), ids)
+    var out = String(unsafe_uninit_length=256)
+    Pointer(to=out.unsafe_ptr_mut()[unsafe_offset=0]).unsafe_store(
+        ids.cast[DType.uint8]()
+    )
+    return out^
+
+
+@always_inline
+def _edfa_start_after[d: EagerDFA](prev: Byte) -> Int:
+    """The state a walk of `d` starts in at a position > 0 whose previous
+    byte is `prev`: after a newline, after a word byte, after anything
+    else. One load from a 256-byte table when those differ (a `\\b` or
+    `(?m)^` pattern) — the classification it replaces, a newline compare
+    and four range tests, ran on every restart-stop check of the walk
+    (`_edfa_is_fresh_start`) — and the constant when they do not."""
+    comptime if (
+        d.start_after_nl == d.start_other
+        and d.start_other_word == d.start_other
+    ):
+        return d.start_other
+    else:
+        comptime assert d.num_states <= 256, "start ids must fit a byte"
+        comptime tbl = static_bytes[
+            _edfa_start_bytes(
+                d.start_after_nl, d.start_other_word, d.start_other
+            )
+        ]()
+        return Int(tbl.ptr()[unsafe_offset=Int(prev)])
+
+
 @always_inline
 def _edfa_is_fresh_start[
     origin: Origin, //, d: EagerDFA, stops: SIMD[DType.int32, 4]
@@ -2816,13 +2857,7 @@ def _edfa_is_fresh_start[
     comptime if same:
         return True
     else:
-        var prev = input.unsafe_get(pos - 1)
-        if prev == CHAR_NEWLINE:
-            return id == d.start_after_nl
-        comptime if d.start_other_word != d.start_other:
-            if is_word_byte(prev):
-                return id == d.start_other_word
-        return id == d.start_other
+        return id == _edfa_start_after[d](input.unsafe_get(pos - 1))
 
 
 @always_inline
@@ -2844,15 +2879,8 @@ def _edfa_walk_impl[
     var cur: Int
     if start == 0:
         cur = d.start_at_0
-    elif input.unsafe_get(start - 1) == CHAR_NEWLINE:
-        cur = d.start_after_nl
     else:
-        comptime if d.start_other_word != d.start_other:
-            cur = d.start_other_word if is_word_byte(
-                input.unsafe_get(start - 1)
-            ) else d.start_other
-        else:
-            cur = d.start_other
+        cur = _edfa_start_after[d](input.unsafe_get(start - 1))
     var last_match = -1
     if cur < d.num_match_states:
         last_match = start
@@ -3120,15 +3148,8 @@ def edfa_anchored_probe[
     var cur: Int
     if start == 0:
         cur = d.start_at_0
-    elif input.unsafe_get(start - 1) == CHAR_NEWLINE:
-        cur = d.start_after_nl
     else:
-        comptime if d.start_other_word != d.start_other:
-            cur = d.start_other_word if is_word_byte(
-                input.unsafe_get(start - 1)
-            ) else d.start_other
-        else:
-            cur = d.start_other
+        cur = _edfa_start_after[d](input.unsafe_get(start - 1))
     var last_match = -1
     if cur < d.num_match_states:
         last_match = start

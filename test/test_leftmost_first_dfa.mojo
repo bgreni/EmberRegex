@@ -12,6 +12,7 @@ newlines and bytes >= 0x80.
 """
 
 from emberregex import Regex
+from emberregex.constants import is_word_byte
 from emberregex.simd_kernels import HAS_FAST_BYTE_SHUFFLE
 from emberregex.static_bytes import int_arr, static_bytes, table_bytes
 from emberregex.static_dfa import (
@@ -20,6 +21,7 @@ from emberregex.static_dfa import (
     EagerDFA,
     edfa_id_dtype,
     edfa_match_at,
+    _edfa_start_after,
 )
 from emberregex.static_rdfa import rdfa_find_start
 from emberregex.static_lfdfa import LF_LIST_CAP, build_lf_dfa
@@ -953,6 +955,15 @@ def test_restart_stop_needs_the_start_state_of_its_context() raises:
     # The merge itself: `a` from the after-non-word start stays there.
     comptime a_step = S._lfdfa.table[nonword * 256 + 97]
     assert_equal(a_step, nonword)
+    # The context is read from a 256-byte table: for every previous byte,
+    # the start state the three-way rule (newline / word / other) names.
+    for b in range(256):
+        var want = nonword
+        if b == 10:
+            want = S._lfdfa.start_after_nl
+        elif is_word_byte(UInt8(b)):
+            want = word
+        assert_equal(_edfa_start_after[S._lfdfa](UInt8(b)), want)
     var re = S()
     var r = re.search(" ac")
     assert_true(r.matched)
