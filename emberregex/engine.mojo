@@ -3442,8 +3442,10 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     def findall(mut self, input: String) -> List[String]:
         """Find all non-overlapping matches and return their text.
 
-        With capture groups, returns group 1's text when it participated
-        (Python-re flavored); use finditer() for full spans and slots.
+        With capture groups, returns group 1's text instead, and "" for
+        a match in which group 1 did not participate (Python's rule for a
+        one-group pattern; several groups do not yield tuples here). Use
+        finditer() for full spans and slots.
 
         Deliberately a direct single-pass sibling of finditer(), not a
         wrapper over it: materializing the intermediate MatchResult list
@@ -3675,14 +3677,16 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         end: Int,
         slots: Array[Int, Self._num_slots],
     ):
-        """findall's per-match string: group 1 when it participated, else
-        the whole span."""
+        """findall's per-match string: the whole span for a pattern
+        without groups; with groups, group 1's text, and "" when group 1
+        did not participate in this match (Python: `re.findall("(a)|b",
+        "ab")` is `["a", ""]`)."""
         var input_bytes = input.as_bytes()
         comptime if Self._num_slots >= 2:
             if slots[0] >= 0 and slots[1] >= 0:
                 results.append(string_of(input_bytes[slots[0] : slots[1]]))
             else:
-                results.append(string_of(input_bytes[pos:end]))
+                results.append(String())
         else:
             results.append(string_of(input_bytes[pos:end]))
 

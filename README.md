@@ -114,7 +114,7 @@ print(r.start, r.end)  # 11 13
 
 ### Find All
 
-`findall()` returns all non-overlapping matches as a list of strings. If the pattern has a capture group, it returns group 1 instead of the full match:
+`findall()` returns all non-overlapping matches as a list of strings. If the pattern has a capture group, it returns group 1's text instead of the full match, and `""` for a match in which group 1 did not participate (as Python does for a one-group pattern):
 
 ```mojo
 var re = Regex["\\d+"]()
@@ -125,6 +125,11 @@ var matches = re.findall("12 apples, 3 bananas, 456 cherries")
 var re2 = Regex["<(\\w+)>"]()
 var tags = re2.findall("<html><body><p>")
 # tags: ["html", "body", "p"]
+
+# A match that did not use group 1 contributes ""
+var re3 = Regex["(a)|b"]()
+var parts = re3.findall("ab")
+# parts: ["a", ""]
 ```
 
 ### Find Iter
@@ -417,7 +422,7 @@ places where it deliberately does not:
 | `match()` must consume the whole input | that is `re.fullmatch`; `re.match` anchors only the start |
 | `$` (without `(?m)`) matches only at the very end of the input: `^a$` does not match `"a\n"` | `$` also matches before a final newline |
 | After an empty match at `p`, iteration (`finditer`, `findall`, `spans`, `replace`, `split`) resumes at `p + 1`: `a*?` over `"a"` gives `(0, 0)`, `(1, 1)` | retries at `p` for a non-empty match first: `(0, 0)`, `(0, 1)`, `(1, 1)` |
-| `findall()` on a pattern with groups returns group 1, or the whole match where group 1 did not participate | `''` for a group that did not participate, and a tuple per match when there are several groups |
+| `findall()` on a pattern with several groups returns group 1's text only | a tuple of all the groups per match |
 | `split()` returns only the pieces between matches | also inserts every capture group's text |
 | `replace()` templates know `\1`-`\9`, `\g<N>`, `\g<name>` and `\\`; anything else — a reference to a group the pattern does not have included — is copied as written (`\n` stays a backslash and an `n`, `\10` is group 1 then `0`) and no template raises | processes string escapes, reads `\10` as group 10, and raises on a bad reference |
 | A repeated group whose body holds a backreference and can match empty keeps RE2's captures (see Quantifiers) | an empty iteration ends the repetition |

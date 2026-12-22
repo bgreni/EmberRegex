@@ -202,6 +202,16 @@ def test_anchors_see_the_real_neighbours() raises:
     assert_equal(len(all), 2)
     assert_equal(all[0].group_str(input, 1), "one")
     assert_equal(all[1].group_str(input, 1), "four")
+    # findall reports group 1, and "" for the match the `q` arm makes
+    # without it (Python) — the capture lane's slot fill and the Pike VM
+    # agree on which matches those are.
+    var mixed = eol.findall("one\n q")
+    assert_equal(len(mixed), 2)
+    assert_equal(mixed[0], "one")
+    assert_equal(mixed[1], "")
+    var mixed_pike = eol._pike_findall("one\n q")
+    assert_equal(len(mixed_pike), 2)
+    assert_equal(mixed_pike[1], "")
     comptime S_wb = Regex["\\b(\\w+)\\b|q"]
     assert_true(S_wb._use_dfa_span)
     var wb = S_wb()

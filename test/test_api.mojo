@@ -78,6 +78,30 @@ def test_findall_with_capture_group() raises:
     assert_equal(results[1], "baz")
 
 
+def _assert_strings(got: List[String], want: List[String]) raises:
+    assert_equal(len(got), len(want))
+    for i in range(len(want)):
+        assert_equal(got[i], want[i])
+
+
+def test_findall_group_that_did_not_participate() raises:
+    """Python's rule: a match in which group 1 did not participate
+    contributes "" — not the whole match, which is what this returned
+    before. Both patterns are the backtracker's; the capture lane's twin
+    is in test_dfa_span_captures."""
+    comptime ALT = Regex["(a)|b"]
+    assert_false(ALT._use_dfa_span)
+    var alt = ALT()
+    _assert_strings(alt.findall("ab"), ["a", ""])
+    _assert_strings(alt._pike_findall("ab"), ["a", ""])
+    comptime OPT = Regex["(a)?b"]
+    assert_false(OPT._use_dfa_span)
+    var opt = OPT()
+    _assert_strings(opt.findall("xaxbx"), [""])
+    _assert_strings(opt._pike_findall("xaxbx"), [""])
+    _assert_strings(opt.findall("ab b"), ["a", ""])
+
+
 def test_findall_no_match() raises:
     var re = Regex["\\d+"]()
     assert_equal(len(re.findall("no numbers here")), 0)
