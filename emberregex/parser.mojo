@@ -80,6 +80,10 @@ from .charset import CharSet, CharRange
 from .utf8 import negate_ranges, unicode_property
 from .flags import RegexFlags
 
+# Bytes of the named-group spellings (?'name'...), \k'name' and \k<name>.
+comptime CHAR_SQUOTE = Byte(39)
+comptime CHAR_K_LOWER = Byte(107)
+
 
 def _regex_error(message: String, position: Int) -> Error:
     return Error(String("RegexError at position ", position, ": ", message))
@@ -645,28 +649,22 @@ struct Parser[origin: Origin](Movable):
                     self._expect(CHAR_RPAREN)
                     return self.ast.add_node(ASTNode.lookbehind(inner, True))
                 else:
-                    raise _regex_error(
-                        "Unknown lookbehind modifier '(?<"
-                        + chr(Int(next_ch))
-                        + "'",
-                        self.pos - 2,
-                    )
+                    # (?<name>...): the PCRE / .NET / JS / Rust spelling
+                    # of (?P<name>...). `(?<=` and `(?<!` were taken
+                    # above, and neither '=' nor '!' can start a name.
+                    group_index = self._open_named_group(CHAR_GREATER_THAN)
+            elif modifier == CHAR_SQUOTE:
+                # (?'name'...): the PCRE / Perl / .NET spelling.
+                self.pos += 1  # consume the opening quote
+                group_index = self._open_named_group(CHAR_SQUOTE)
             elif modifier == CHAR_P_UPPER:
                 self.pos += 1  # consume 'P'
+                if not self._at_end() and self._peek() == CHAR_EQUALS:
+                    # (?P=name): Python's named backreference.
+                    self.pos += 1  # consume '='
+                    return self._parse_named_backref(CHAR_RPAREN, "(?P=...)")
                 self._expect(CHAR_LESS_THAN)
-                var name_pos = self.pos
-                var name = self._parse_group_name()
-                self._expect(CHAR_GREATER_THAN)
-                # Python's rule (and PCRE's without (?J)): one group per
-                # name. A second definition used to replace the first
-                # silently, so `\\g<name>` meant whichever came last.
-                if name in self.ast.group_names:
-                    raise _regex_error(
-                        "Redefinition of group name '" + name + "'", name_pos
-                    )
-                self.ast.group_count += 1
-                group_index = self.ast.group_count
-                self.ast.group_names[name^] = group_index
+                group_index = self._open_named_group(CHAR_GREATER_THAN)
             elif Self._is_flag_char(modifier) or modifier == CHAR_MINUS:
                 # Inline flags: (?i), (?m), (?s), (?x), (?i-m), (?-i), etc.
                 var add_flags, remove_flags = self._parse_inline_flags()
@@ -778,10 +776,111 @@ struct Parser[origin: Origin](Movable):
 
         return (RegexFlags(add_val), RegexFlags(remove_val))
 
-    def _parse_group_name(mut self) raises -> String:
-        """Parse a group name (letters, digits, underscores)."""
+    def _open_named_group(mut self, term: Byte) raises -> Int:
+        """A named group's name and its closing delimiter `term` — `>`
+        for `(?P<name>` and `(?<name>`, a quote for `(?'name'` — with the
+        position just after the opening delimiter. Registers the name and
+        returns the new group's index."""
+        var name_pos = self.pos
+        var name = self._parse_group_name(term)
+        self._expect(term)
+        # Python's rule (and PCRE's without (?J)): one group per name. A
+        # second definition used to replace the first silently, so
+        # `\\g<name>` meant whichever came last.
+        if name in self.ast.group_names:
+            raise _regex_error(
+                "Redefinition of group name '" + name + "'", name_pos
+            )
+        self.ast.group_count += 1
+        self.ast.group_names[name^] = self.ast.group_count
+        return self.ast.group_count
+
+    def _parse_named_backref(mut self, term: Byte, form: String) raises -> Int:
+        """A backreference by name, with the position at the name: reads
+        it through the closing delimiter `term`. `form` spells the
+        construct for the error message. The group must be defined to the
+        left of the reference, as for a numbered one."""
+        var name_pos = self.pos
+        var name = self._parse_group_name(term)
+        self._expect(term)
+        if case .some(idx) = self.ast.group_names.get(name):
+            return self.ast.add_node(ASTNode.backreference(idx))
+        raise _regex_error(
+            "Unknown group name '" + name + "' in " + form, name_pos
+        )
+
+    def _parse_g_reference(mut self) raises -> Int:
+        """`\\g`, after the `g`: a backreference by number, by relative
+        number or by name.
+
+            \\g<N>    \\g{N}    \\gN     group N
+            \\g<-N>   \\g{-N}   \\g-N    the Nth group opened to the left
+            \\g<name> \\g{name}         the group called `name`
+
+        `\\g<...>` is Python's spelling (the `regex` module accepts it in
+        a pattern); the brace, bare and relative forms are PCRE's and
+        Perl's. A relative reference counts groups by their OPENING
+        parenthesis, so inside a group `\\g{-1}` names that group itself
+        (PCRE: "the most recently started group")."""
+        var at = self.pos - 2  # the backslash
+        var term = Byte(0)
+        if not self._at_end() and self._peek() == CHAR_LESS_THAN:
+            term = CHAR_GREATER_THAN
+            self.pos += 1
+        elif not self._at_end() and self._peek() == CHAR_LBRACE:
+            term = CHAR_RBRACE
+            self.pos += 1
+        elif self._at_end() or not (
+            Self._is_digit(self._peek()) or self._peek() == CHAR_MINUS
+        ):
+            raise _regex_error(
+                "Expected '<', '{' or a group number after \\g", self.pos
+            )
+        var relative = False
+        if not self._at_end() and self._peek() == CHAR_MINUS:
+            relative = True
+            self.pos += 1
+            if self._at_end() or not Self._is_digit(self._peek()):
+                raise _regex_error(
+                    "Expected a group number after '-' in \\g", self.pos
+                )
+        if self._at_end() or not Self._is_digit(self._peek()):
+            # Only a delimited form gets here: the bare one needed a digit.
+            return self._parse_named_backref(
+                term, "\\g<>" if term == CHAR_GREATER_THAN else "\\g{}"
+            )
+        var n = self._parse_int()
+        if term != 0:
+            self._expect(term)
+        var written = String(unsafe_from_utf8=self.pattern[at : self.pos])
+        if relative:
+            # group_count is the number of groups OPENED so far.
+            if n < 1 or n > self.ast.group_count:
+                raise _regex_error(
+                    "Invalid relative backreference "
+                    + written
+                    + ": "
+                    + String(self.ast.group_count)
+                    + " group(s) open to its left",
+                    at,
+                )
+            return self.ast.add_node(
+                ASTNode.backreference(self.ast.group_count - n + 1)
+            )
+        if n < 1 or n > self.ast.group_count:
+            raise _regex_error(
+                "Invalid backreference " + written + ": group does not exist",
+                self.pos - 1,
+            )
+        return self.ast.add_node(ASTNode.backreference(n))
+
+    def _parse_group_name(
+        mut self, term: Byte = CHAR_GREATER_THAN
+    ) raises -> String:
+        """Parse a group name (letters, digits, underscores) up to, and
+        not including, its closing delimiter `term`."""
         var start = self.pos
-        while not self._at_end() and self._peek() != CHAR_GREATER_THAN:
+        while not self._at_end() and self._peek() != term:
             var ch = self._peek()
             if not (
                 (ch >= CHAR_A_LOWER and ch <= CHAR_Z_LOWER)
@@ -925,27 +1024,25 @@ struct Parser[origin: Origin](Movable):
                 )
             return self.ast.add_node(ASTNode.backreference(group_index))
 
-        # Named / numeric backreferences: \g<name> or \g<N>
+        # Backreferences by number, relative number or name: \g<...>,
+        # \g{...}, \gN.
         if ch == CHAR_G_LOWER:
-            self._expect(CHAR_LESS_THAN)
-            if not self._at_end() and Self._is_digit(self._peek()):
-                var n = self._parse_int()
-                self._expect(CHAR_GREATER_THAN)
-                if n < 1 or n > self.ast.group_count:
-                    raise _regex_error(
-                        "Invalid backreference \\g<"
-                        + String(n)
-                        + ">: group does not exist",
-                        self.pos - 1,
-                    )
-                return self.ast.add_node(ASTNode.backreference(n))
-            var name = self._parse_group_name()
-            self._expect(CHAR_GREATER_THAN)
-            if case .some(idx) = self.ast.group_names.get(name):
-                return self.ast.add_node(ASTNode.backreference(idx))
+            return self._parse_g_reference()
+
+        # Named backreferences, the PCRE / .NET / JS / Java / Ruby
+        # spellings: \k<name>, \k'name', \k{name}.
+        if ch == CHAR_K_LOWER:
+            if not self._at_end() and self._peek() == CHAR_LESS_THAN:
+                self.pos += 1
+                return self._parse_named_backref(CHAR_GREATER_THAN, "\\k<>")
+            elif not self._at_end() and self._peek() == CHAR_SQUOTE:
+                self.pos += 1
+                return self._parse_named_backref(CHAR_SQUOTE, "\\k''")
+            elif not self._at_end() and self._peek() == CHAR_LBRACE:
+                self.pos += 1
+                return self._parse_named_backref(CHAR_RBRACE, "\\k{}")
             raise _regex_error(
-                "Unknown group name '" + name + "' in \\g<>",
-                self.pos - name.byte_length() - 2,
+                "Expected '<', a quote or '{' after \\k", self.pos
             )
 
         # Hex escapes: \xHH, or PCRE's \x{...}

@@ -416,7 +416,7 @@ def test_parse_backreferences() raises:
     assert_equal(a.nodes[_child(a, a.root, 3)].group_index, 1)
     assert_equal(
         _err("(a)\\g<nope>"),
-        "RegexError at position 5: Unknown group name 'nope' in \\g<>",
+        "RegexError at position 6: Unknown group name 'nope' in \\g<>",
     )
     assert_equal(_err("(a)\\g<1"), "RegexError at position 7: Expected '>'")
     assert_equal(
@@ -433,7 +433,169 @@ def test_parse_backreferences() raises:
             " does not exist"
         ),
     )
-    assert_equal(_err("(a)\\g1>"), "RegexError at position 5: Expected '<'")
+
+
+def _backref(pattern: String, child: Int) raises -> Int:
+    """Group index of the BACKREFERENCE that is child `child` of the
+    root CONCAT."""
+    var a = parse(pattern)
+    var br = _child(a, a.root, child)
+    assert_equal(_kind(a, br), ASTNodeKind.backreference)
+    return a.nodes[br].group_index
+
+
+def test_parse_named_group_spellings() raises:
+    # (?<name>...) and (?'name'...) are (?P<name>...): same GROUP node,
+    # same name table, one numbering.
+    var a = parse("(?<y>a)(?'m'b)(?P<d>c)")
+    assert_equal(a.group_count, 3)
+    assert_equal(a.group_names["y"], 1)
+    assert_equal(a.group_names["m"], 2)
+    assert_equal(a.group_names["d"], 3)
+    for i in range(3):
+        assert_equal(_kind(a, _child(a, a.root, i)), ASTNodeKind.group)
+        assert_equal(a.nodes[_child(a, a.root, i)].group_index, i + 1)
+    # `(?<=` / `(?<!` stay lookbehinds next to a `(?<name>` group.
+    a = parse("(?<a>a)(?<=a)(?<!b)")
+    assert_equal(a.group_count, 1)
+    assert_equal(_kind(a, _child(a, a.root, 1)), ASTNodeKind.lookbehind)
+    assert_false(a.nodes[_child(a, a.root, 1)].negated)
+    assert_true(a.nodes[_child(a, a.root, 2)].negated)
+    # One group per name across the three spellings.
+    assert_equal(
+        _err("(?<n>a)(?'n'b)"),
+        "RegexError at position 10: Redefinition of group name 'n'",
+    )
+    assert_equal(_err("(?<>a)"), "RegexError at position 3: Empty group name")
+    assert_equal(
+        _err("(?<n-1>a)"), "RegexError at position 4: Invalid group name: '-'"
+    )
+    assert_equal(
+        _err("(?'n>a)"), "RegexError at position 4: Invalid group name: '>'"
+    )
+    assert_equal(_err("(?<n"), "RegexError at position 4: Expected '>'")
+    assert_equal(_err("(?'n"), "RegexError at position 4: Expected '''")
+
+
+def test_parse_named_backreferences() raises:
+    # (?P=name) (Python), \k<name> \k'name' \k{name} (PCRE / .NET / JS)
+    # and \g{name} (PCRE) all lower to the BACKREFERENCE node \g<name>
+    # makes; none of them opens a group.
+    assert_equal(_backref("(?P<n>a)(?P=n)", 1), 1)
+    assert_equal(_backref("(a)(?<n>b)\\k<n>", 2), 2)
+    assert_equal(_backref("(a)(?'n'b)\\k'n'", 2), 2)
+    assert_equal(_backref("(a)(?<n>b)\\k{n}", 2), 2)
+    assert_equal(_backref("(a)(?<n>b)\\g{n}", 2), 2)
+    assert_equal(parse("(?P<n>a)(?P=n)").group_count, 1)
+    # The name must be defined to the left; the error carries the name
+    # and its position.
+    assert_equal(
+        _err("(a)(?P=x)"),
+        "RegexError at position 7: Unknown group name 'x' in (?P=...)",
+    )
+    assert_equal(
+        _err("(a)\\k<x>"),
+        "RegexError at position 6: Unknown group name 'x' in \\k<>",
+    )
+    assert_equal(
+        _err("(a)\\k'x'"),
+        "RegexError at position 6: Unknown group name 'x' in \\k''",
+    )
+    assert_equal(
+        _err("(a)\\k{x}"),
+        "RegexError at position 6: Unknown group name 'x' in \\k{}",
+    )
+    assert_equal(
+        _err("(a)\\g{x}"),
+        "RegexError at position 6: Unknown group name 'x' in \\g{}",
+    )
+    assert_equal(
+        _err("\\k<n>(?<n>a)"),
+        "RegexError at position 3: Unknown group name 'n' in \\k<>",
+    )
+    assert_equal(
+        _err("(?<n>a)\\k"),
+        "RegexError at position 9: Expected '<', a quote or '{' after \\k",
+    )
+    assert_equal(
+        _err("(?<n>a)\\k<>"), "RegexError at position 10: Empty group name"
+    )
+    assert_equal(
+        _err("(?<n>a)\\k<n"), "RegexError at position 11: Expected '>'"
+    )
+    assert_equal(
+        _err("(?P<n>a)(?P=n"), "RegexError at position 13: Expected ')'"
+    )
+
+
+def test_parse_g_references() raises:
+    # \g{N} and \gN are group N; a bare \g reads every digit (\g10 is
+    # group 10), which is what the braces are for.
+    assert_equal(_backref("(a)\\g{1}", 1), 1)
+    assert_equal(_backref("(a)\\g1", 1), 1)
+    var a = parse("(a)\\g{1}0")
+    assert_equal(_nchildren(a, a.root), 3)
+    assert_equal(_lit(a, _child(a, a.root, 2)), 48)
+    assert_equal(_backref("(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)\\g10", 10), 10)
+    # Relative: the Nth group OPENED to the left of the reference.
+    assert_equal(_backref("(a)(b)\\g{-1}", 2), 2)
+    assert_equal(_backref("(a)(b)\\g{-2}", 2), 1)
+    assert_equal(_backref("(a)(b)\\g<-1>", 2), 2)
+    assert_equal(_backref("(a)(b)\\g-2", 2), 1)
+    # ...so a group that is still open counts: in `(a(b)\g{-1})` it is
+    # group 2, and in `(a)(b\g{-1}?)` the enclosing group 2 itself.
+    a = parse("(a(b)\\g{-1})")
+    var inner = _child(a, a.root, 0)
+    assert_equal(a.nodes[_child(a, inner, 2)].group_index, 2)
+    a = parse("(a)(b\\g{-1}?)")
+    inner = _child(a, _child(a, a.root, 1), 0)
+    var q = _child(a, inner, 1)
+    assert_equal(a.nodes[_child(a, q, 0)].group_index, 2)
+    assert_equal(
+        _err("(a)\\g{2}"),
+        (
+            "RegexError at position 7: Invalid backreference \\g{2}: group"
+            " does not exist"
+        ),
+    )
+    assert_equal(
+        _err("(a)\\g{-2}"),
+        (
+            "RegexError at position 3: Invalid relative backreference"
+            " \\g{-2}: 1 group(s) open to its left"
+        ),
+    )
+    assert_equal(
+        _err("\\g<-1>(a)"),
+        (
+            "RegexError at position 0: Invalid relative backreference"
+            " \\g<-1>: 0 group(s) open to its left"
+        ),
+    )
+    assert_equal(
+        _err("(a)\\g{-0}"),
+        (
+            "RegexError at position 3: Invalid relative backreference"
+            " \\g{-0}: 1 group(s) open to its left"
+        ),
+    )
+    assert_equal(
+        _err("(a)\\g"),
+        (
+            "RegexError at position 5: Expected '<', '{' or a group number"
+            " after \\g"
+        ),
+    )
+    assert_equal(
+        _err("(a)\\g{-x}"),
+        "RegexError at position 7: Expected a group number after '-' in \\g",
+    )
+    assert_equal(_err("(a)\\g{1"), "RegexError at position 7: Expected '}'")
+    assert_equal(_err("(a)\\g{"), "RegexError at position 6: Empty group name")
+    # PCRE's forward-relative \g{+N} is not supported.
+    assert_equal(
+        _err("(a)\\g{+1}"), "RegexError at position 6: Invalid group name: '+'"
+    )
 
 
 def test_parse_anchors() raises:
@@ -603,10 +765,10 @@ def test_parse_lookaround() raises:
     assert_equal(
         _err("(?<"), "RegexError at position 3: Unexpected end after '(?<'"
     )
-    # No Perl-style (?<name>...) named groups: only (?P<name>...).
+    # Anything else after `(?<` is a group name (see
+    # test_parse_named_group_spellings), and ')' cannot be part of one.
     assert_equal(
-        _err("(?<x)"),
-        "RegexError at position 1: Unknown lookbehind modifier '(?<x'",
+        _err("(?<x)"), "RegexError at position 4: Invalid group name: ')'"
     )
     assert_equal(_err("(?=abc"), "RegexError at position 6: Expected ')'")
     assert_equal(_err("(?<!abc"), "RegexError at position 7: Expected ')'")

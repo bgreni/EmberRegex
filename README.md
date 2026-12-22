@@ -405,11 +405,20 @@ it may keep an earlier iteration's span.
 | --- | --- |
 | `(...)` | Capture group |
 | `(?:...)` | Non-capturing group |
-| `(?P<name>...)` | Named capture group |
+| `(?P<name>...)`, `(?<name>...)`, `(?'name'...)` | Named capture group: Python's spelling and the PCRE / .NET / JavaScript / Rust ones, interchangeable. A name is letters, digits and `_`, and may be defined once |
 | `\1` - `\99` | Backreference to captured group (Python's rule: exactly three octal digits read as an octal escape instead) |
-| `\g<N>`, `\g<name>` | Backreference by number or by name |
+| `\g<N>`, `\g{N}`, `\gN` | Backreference by number. Bare `\gN` reads every digit that follows (`\g10` is group 10); write `\g{1}0` for group 1 and a `0` |
+| `\g<-N>`, `\g{-N}`, `\g-N` | Relative backreference: the Nth group opened to the left of the reference (`(a)(b)\g{-1}` is `(a)(b)\2`) |
+| `(?P=name)`, `\k<name>`, `\k'name'`, `\k{name}`, `\g<name>`, `\g{name}` | Backreference by name |
 | `a\|b` | Alternation |
 | `(?# ...)` | Comment (ignored) |
+
+A reference — by number, relative number or name — must come after the
+opening parenthesis of the group it names; a forward reference, PCRE's
+`\g{+N}` included, is a compile error that gives the name or number and
+its position. `\g<...>` is always a backreference, as in Python's
+replacement templates and the `regex` module; PCRE reads `\g<N>` /
+`\g<name>` as a subroutine call, which this library does not have.
 
 ### Differences from Python `re`
 

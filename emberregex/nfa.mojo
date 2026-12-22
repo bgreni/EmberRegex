@@ -1926,8 +1926,9 @@ def single_class_repeat(pattern: String, flags: Int = 0) -> Bool:
 
 
 def group_name_table(pattern: String, flags: Int = 0) -> String:
-    """Comptime: the pattern's `(?P<name>...)` groups as one packed byte
-    table, for `replace()`'s `\\g<name>` template references.
+    """Comptime: the pattern's named groups — `(?P<name>...)`,
+    `(?<name>...)`, `(?'name'...)` — as one packed byte table, for
+    `replace()`'s `\\g<name>` template references.
 
     One record per named group: name length and group index, each two
     little-endian bytes, then the name. Empty for a pattern without a
@@ -1935,7 +1936,7 @@ def group_name_table(pattern: String, flags: Int = 0) -> String:
     one are parsed a second time (the NFA does not carry names: it is
     copied into every runtime fallback and packed per backtracker state).
     """
-    if "(?P<" not in pattern:
+    if "(?P<" not in pattern and "(?<" not in pattern and "(?'" not in pattern:
         return String()
     try:
         var ast = parse(pattern if flags == 0 else apply_flags(pattern, flags))

@@ -286,5 +286,37 @@ def test_posix_ascii_class() raises:
     assert_equal(m.end, 4)
 
 
+# --- named-group spellings, named and relative references -------------------
+
+
+def test_named_group_spellings_end_to_end() raises:
+    # (?<name>...) and (?'name'...) are (?P<name>...) all the way down:
+    # the capture lane takes the pattern, and a replace() template finds
+    # the names (its table is built from the pattern text).
+    comptime D = Regex["(?<first>\\w+) (?'last'\\w+)"]
+    assert_true(D._use_dfa_span)
+    var re = D()
+    var m = re.search("Jane Doe")
+    assert_equal(m.group_str("Jane Doe", 1), "Jane")
+    assert_equal(m.group_str("Jane Doe", 2), "Doe")
+    assert_equal(re.replace("Jane Doe", "\\g<last>, \\g<first>"), "Doe, Jane")
+    assert_equal(
+        re._pike_replace("Jane Doe", "\\g<last>, \\g<first>"), "Doe, Jane"
+    )
+
+
+def test_named_and_relative_backreferences_end_to_end() raises:
+    # \k<name> and the relative \g{-N} reach the backtracker as the
+    # BACKREF states \1 makes; the spans are PCRE2 10.42's.
+    comptime Q = Regex["(?<q>['\"])\\w+\\k<q>"]
+    assert_true(Q._has_backref)
+    var q = Q()
+    var m = q.search("say \"hi' 'ok' ")
+    assert_equal(m.start, 9)
+    assert_equal(m.end, 13)
+    assert_equal(m.group_str("say \"hi' 'ok' ", 1), "'")
+    assert_equal(_span["(\\w)(\\w)\\g{-1}\\g{-2}"]("xabba"), (1, 5))
+
+
 def main() raises:
     TestSuite.discover_tests[__functions_in_module()]().run()
