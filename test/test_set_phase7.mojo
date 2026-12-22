@@ -181,8 +181,8 @@ def test_backref_confirm_is_exact_past_the_stack_bound() raises:
     # used to KEEP the candidate on exhaustion (superset semantics: a
     # false report). A backreference confirm is now exact, like the
     # single-pattern lane: unbudgeted, and continued on the heap-stack
-    # backtracker when the stack guard trips. Lookaround-only confirms
-    # keep the keep-on-exhaustion policy.
+    # backtracker when the stack guard trips. (A lookaround-only confirm
+    # is finished by the Pike VM instead: the next test.)
     comptime S = RegexSet[["(x|y)(?:ab|c)+\\1"]]
     comptime n_confirm = len(S._confirm_ids)
     assert_equal(n_confirm, 1)
@@ -195,24 +195,32 @@ def test_backref_confirm_is_exact_past_the_stack_bound() raises:
     assert_equal(hit[0].end, 200002)
 
 
-def test_lookaround_confirm_keeps_candidate_on_budget_exhaustion() raises:
+def test_lookaround_confirm_is_exact_past_the_budget() raises:
     # `(?!c)c` never matches, so the exact pattern has no match at all;
     # the widened superset `(?:a+)+c` reports every `c` after a run of
     # `a`. Confirming that candidate walks `(a+)+` — exponential in the
     # run length, unmemoized — and a lookaround-only confirm runs
-    # BUDGETED: a short run is rejected exactly, a run long enough to
-    # exhaust SBT_BUDGET keeps the candidate (superset semantics — an
-    # extra report, never a missing one), unlike a backreference confirm.
-    comptime S = RegexSet[["(a+)+(?!c)c"]]
+    # BUDGETED. A run long enough to exhaust SBT_BUDGET used to KEEP the
+    # candidate (superset semantics): a report of a pattern that cannot
+    # match. The Pike VM now finishes the confirm, lookaround bodies and
+    # all, so the answer stays exact.
+    comptime S = RegexSet[["(a+)+(?!c)c", "(a+)+(?<!aaa)b|(?<=a)ab"]]
     comptime needs = S._needs_confirm
     assert_true(needs)
-    var db = RegexSet[["(a+)+(?!c)c"]]()
+    var db = RegexSet[["(a+)+(?!c)c", "(a+)+(?<!aaa)b|(?<=a)ab"]]()
     assert_reports(db.scan("aaac"), List[SetMatch](), "rejected exactly")
     assert_reports(
         db.scan(String("a") * 30 + "c"),
-        [SetMatch(0, 31)],
-        "kept on budget exhaustion",
+        List[SetMatch](),
+        "rejected past the budget too",
     )
+    # And a real match the Pike VM has to find after the walk gave up at
+    # start 0: the first alternative fails every way ("aaa" is always
+    # behind the "b"), the second one matches "ab" at 29. The kept
+    # candidate carried the superset's start, 0.
+    var som = db.scan_som(String("a") * 30 + "b")
+    assert_equal(len(som), 1, "one report")
+    assert_true(som[0] == SetSpan(1, 29, 31), "start found past the budget")
 
 
 def test_backref_multi_byte_group() raises:

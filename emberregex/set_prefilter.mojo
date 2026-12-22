@@ -40,7 +40,7 @@ from .backtrack import (
     sbt_depth_plan,
     sbt_stack_floor,
 )
-from .executor import heapbt_match
+from .executor import heapbt_match, PikeVM, _VMBuffers
 from .nfa import _build_static_nfa, _nfa_has_backref, NFA, split_cycle_flags
 
 
@@ -197,11 +197,13 @@ def confirm_span[
       alternative was to keep the candidate — a superset report that a
       long enough input (`(x|y)(?:ab|c)+\\1` over 100k iterations) turned
       into a false positive.
-    - **lookaround only** — on budget exhaustion the candidate is KEPT,
-      with the superset's start (`leftmost`). That degrades to the
-      superset — extra reports, never missing ones — which is the safe
-      direction for a pathological backtracking pattern that has a linear
-      engine's worth of alternatives elsewhere.
+    - **lookaround only** — budgeted (`SBT_BUDGET` per start), and when
+      a start exhausts it the rest of the candidate is decided by the Pike
+      VM (`_confirm_pike_continue`): one pass over `[start, end]`, the
+      lookaround bodies by its bounded nested simulation. Still exact.
+      Before the Pike VM could do that, the candidate was KEPT here with
+      the superset's start, which turned a pathological pattern into
+      false reports: `(a+)+(?!y)[xy]` matched "aaaaaaaaaaaaaaaaaaaay".
     """
     # The EXACT (un-widened) NFA of the pattern, re-derived through the
     # memoized comptime call the backtracker's own instantiations use, so
@@ -258,7 +260,9 @@ def confirm_span[
                     input, s, slots, end
                 )
             else:
-                return lo  # pathological: fall back to superset semantics
+                # Starts before `s` are decided (no match); the Pike VM
+                # takes the rest in one pass.
+                return _confirm_pike_continue[pattern=pattern](input, s, end)
         if r >= 0:
             return s
     return -1
@@ -284,3 +288,32 @@ def _confirm_stack_continue[
     return heapbt_match[num_slots=NS](
         rt, input, nfa.start, start, slots, anchored_end=True, end_at=end
     )
+
+
+@no_inline
+def _confirm_pike_continue[
+    origin: Origin, //, pattern: String
+](input: Span[Byte, origin], start: Int, end: Int) -> Int:
+    """Finish a lookaround confirm on the Pike VM after the specialized
+    walk ran out of budget (or stack) at `start`: the leftmost start in
+    `[start, end]` of a match of the exact pattern ending exactly at
+    `end`, or -1.
+
+    One unanchored pass with the end pinned. A fresh thread is seeded at
+    every position at the lowest priority, so the thread lists stay in
+    ascending start order and a state belongs to the leftmost start that
+    reaches it; the first thread at MATCH when the pass stops at `end` is
+    therefore the leftmost start. The full input stays visible to anchors
+    and lookahead. One out-of-line instantiation per pattern, elaborated
+    only for lookaround-only patterns (`confirm_span` names it under
+    `comptime if not unbudgeted`)."""
+    comptime nfa = _build_static_nfa(pattern)
+    comptime VS = 2 * nfa.group_count
+    var rt = materialize[nfa]()
+    var num_states = len(rt.states)
+    var vm = PikeVM[VS](rt^)
+    var bufs = _VMBuffers(num_states, VS)
+    var r = vm._execute_with_bufs(
+        input, start, bufs, unanchored=True, end_at=end
+    )
+    return r.start if r.matched else -1

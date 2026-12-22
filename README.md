@@ -502,8 +502,8 @@ Hyperscan rejects both. EmberRegex accepts them in a set and reports them
 exactly, by widening the pattern into a superset for the fast lanes and
 confirming each candidate on the exact backtracking engine (a backreference
 confirm is unbudgeted and continues on the heap-stack backtracker if it
-exhausts the stack bound, so it is never a superset; a lookaround-only
-confirm that exhausts its work budget keeps the candidate):
+exhausts the stack bound; a lookaround-only confirm that exhausts its work
+budget is finished on the Pike VM — neither ever reports a superset):
 
 ```mojo
 var db = RegexSet[["(\\w)\\1", "foo(?=bar)"]]()
