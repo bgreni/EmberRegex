@@ -1170,6 +1170,7 @@ comptime LF_SBT_ATTEMPT_BUDGET = 2048
 # on: `(\\w+)=(.*);` on `a=a=a=...` walks to the end of the line each time,
 # and steps alone allowed it 400 of those walks.
 comptime LF_FAIL_ALLOWANCE = 256
+comptime LF_FAIL_ALLOWANCE_SPAN = 64
 comptime LF_FAIL_CHARGE = 16
 comptime LF_FAIL_CHARGE_RESCAN = 48
 comptime LF_FAIL_DENSE = 8
@@ -1178,6 +1179,7 @@ comptime LF_FAIL_DENSE = 8
 # failed ones of one call may walk, each counted with
 # LF_CLASSIC_WASTE_BASE more for the hop to the next candidate.
 comptime LF_CLASSIC_WINDOW = 32
+comptime LF_CLASSIC_MIN_REST = 16
 comptime LF_CLASSIC_WASTE = 64
 comptime LF_CLASSIC_WASTE_BASE = 16
 # Largest NFA `_attempts_linear` analyses, and the most alternation or
@@ -2674,7 +2676,13 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 # Capture-free only (`_lf_anchored_classic` is off on
                 # the capture lane), so no slots to fill here.
                 comptime if Self._classic_class_scan:
-                    if pos > 0 and walk.speculate:
+                    if pos > 0 and s0 >= input_len:
+                        return (-1, -1)
+                    if (
+                        pos > 0
+                        and walk.speculate
+                        and input_len - s0 >= LF_CLASSIC_MIN_REST
+                    ):
                         return self._lf_classic_attempts(input, s0, walk, slots)
                 var aend = self._edfa_match_at(input, s0)
                 if aend >= 0:
@@ -2736,7 +2744,14 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                                     return (-1, -1)
                                 if st >= 0:
                                     s0 = st
-                                    continue
+                                    spent += (
+                                        LF_SBT_ATTEMPT_BUDGET
+                                        - budget
+                                        + LF_FAIL_CHARGE
+                                    )
+                                    if spent < LF_FAIL_ALLOWANCE:
+                                        continue
+                                    break
                                 by_lit = False
                         var nxt: Int
                         comptime if Self._lead_loop[0]:
@@ -2759,8 +2774,13 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                                     if nxt - s0 < LF_FAIL_DENSE:
                                         spent += LF_FAIL_CHARGE_RESCAN
                             s0 = nxt
-                            if spent < LF_FAIL_ALLOWANCE:
+                            if fill:
+                                if spent < LF_FAIL_ALLOWANCE:
+                                    continue
+                            elif spent < LF_FAIL_ALLOWANCE_SPAN:
                                 continue
+                            else:
+                                walk.speculate = False
                         else:
                             s0 = nxt
                         break
