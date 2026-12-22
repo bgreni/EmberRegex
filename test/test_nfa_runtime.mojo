@@ -509,6 +509,7 @@ def test_atomic_groups_that_decide_nothing_are_dropped() raises:
         "(?>(?u:.)|.)x",  # one or two bytes: not a fixed width
         # Both arms are live at the end of input, and capture differently.
         "(?>(?:$|b)|(?:$()|c))\\1",
+        "(?>(?:$|b)|(?:(?m:$)()|c))\\1",
     ]
     for p in kept:
         var nfa = _nfa(p)

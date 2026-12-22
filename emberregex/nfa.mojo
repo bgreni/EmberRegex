@@ -1562,6 +1562,7 @@ def _atomic_first_bytes(
                     case .eol:
                         at_end = True
                     case .eol_multiline:
+                        at_end = True
                         bits[1] = bits[1] | 0x04
                     case .bol | .bol_multiline | .none:
                         stack[unsafe_offset=top] = st.out1
