@@ -33,8 +33,9 @@ to one attempt, so later candidate positions start with the bits the
 first one paid for.
 
 Charset membership uses the precomputed 256-bit bitmap extracted at compile
-time — the SIMD bitmap materializes cleanly from comptime to runtime, giving
-O(1) ASCII membership tests with zero runtime overhead.
+time: each distinct bitmap becomes 32 bytes of static data
+(`_sbt_bitmap_check`), so a membership test is one byte load and a bit
+test.
 """
 
 from std.collections import Array
@@ -53,6 +54,7 @@ from .nfa import (
 from .charset import BITMAP_WIDTH
 from .ast import AnchorKind
 from .optimize import _state_bytes, first_byte_bitmap_of, loop_body_bitmap
+from .static_bytes import static_bytes
 from .simd_kernels import (
     HAS_FAST_BYTE_SHUFFLE,
     build_class_masks,
@@ -62,17 +64,33 @@ from .simd_kernels import (
 )
 
 
+def _sbt_bitmap_bytes(bitmap: SIMD[DType.uint8, BITMAP_WIDTH]) -> String:
+    """Comptime: the bitmap's bytes as a String (one vector store), the
+    form `static_bytes` turns into static data."""
+    var out = String(unsafe_uninit_length=BITMAP_WIDTH)
+    Pointer(to=out.unsafe_ptr_mut()[unsafe_offset=0]).unsafe_store(bitmap)
+    return out^
+
+
 @always_inline
-def _sbt_bitmap_check(
-    bitmap: SIMD[DType.uint8, BITMAP_WIDTH], negated: Bool, ch: UInt32
-) -> Bool:
-    """Check charset membership using the 256-bit bitmap."""
+def _sbt_bitmap_check[
+    bitmap: SIMD[DType.uint8, BITMAP_WIDTH]
+](negated: Bool, ch: UInt32) -> Bool:
+    """Check charset membership using the 256-bit bitmap.
+
+    The bitmap is read as a static byte table, not as a SIMD value: a
+    dynamic lane read of a vector constant (`bitmap[byte_idx]`) has no
+    register form, so every test stored the whole 32-byte constant to the
+    stack and loaded one byte back, and under Mojo 1.3 it also masks the
+    index first (`and $31` plus a register copy per test, +8-12 % on a
+    three-class capture match). The table form is one byte load."""
     if ch >= 256:
         return negated
+    comptime table = static_bytes[_sbt_bitmap_bytes(bitmap)]()
     var byte_idx = Int(ch) >> 3
     var bit_idx = Int(ch) & 7
     var mask = UInt8(1) << UInt8(bit_idx)
-    var result = (bitmap[byte_idx] & mask) != 0
+    var result = (table.ptr()[unsafe_offset=byte_idx] & mask) != 0
     if negated:
         return not result
     return result
@@ -647,7 +665,7 @@ def _sbt_body_byte[
         case .char:
             return UInt32(b) == bchar
         case _:
-            return _sbt_bitmap_check(bbits, bneg, UInt32(b))
+            return _sbt_bitmap_check[bbits](bneg, UInt32(b))
 
 
 def _sbt_single_byte(bitmap: SIMD[DType.uint8, BITMAP_WIDTH]) -> Int:
@@ -673,7 +691,7 @@ def _sbt_first_byte_test[
     comptime if single >= 0:
         return Int(b) == single
     else:
-        return _sbt_bitmap_check(bits, False, UInt32(b))
+        return _sbt_bitmap_check[bits](False, UInt32(b))
 
 
 @always_inline
@@ -696,8 +714,8 @@ def _sbt_class_skip[
     else:
         var input_len = len(input)
         var p = cur
-        while p < input_len and not _sbt_bitmap_check(
-            stop_bitmap, False, UInt32(input.unsafe_get(p))
+        while p < input_len and not _sbt_bitmap_check[stop_bitmap](
+            False, UInt32(input.unsafe_get(p))
         ):
             p += 1
         return p
@@ -1823,7 +1841,7 @@ def _sbt_try_match[
             if pos >= len(input):
                 return -1
             var ch = UInt32(input.unsafe_get(pos))
-            if _sbt_bitmap_check(bitmap, negated, ch):
+            if _sbt_bitmap_check[bitmap](negated, ch):
                 return _sbt_try_match[
                     pattern=pattern,
                     state_idx=state.out1,
@@ -1877,8 +1895,8 @@ def _sbt_try_match[
                         comptime cs = nfa.charsets[body.charset_index]
                         comptime bitmap = cs.bitmap
                         comptime negated = cs.negated
-                        while max_pos < input_len and _sbt_bitmap_check(
-                            bitmap, negated, UInt32(input.unsafe_get(max_pos))
+                        while max_pos < input_len and _sbt_bitmap_check[bitmap](
+                            negated, UInt32(input.unsafe_get(max_pos))
                         ):
                             max_pos += 1
                     case _:
@@ -1960,8 +1978,8 @@ def _sbt_try_match[
                             comptime cs = nfa.charsets[body.charset_index]
                             comptime bitmap = cs.bitmap
                             comptime negated = cs.negated
-                            if not _sbt_bitmap_check(
-                                bitmap, negated, UInt32(input.unsafe_get(cur))
+                            if not _sbt_bitmap_check[bitmap](
+                                negated, UInt32(input.unsafe_get(cur))
                             ):
                                 break
                             cur += 1
