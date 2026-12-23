@@ -248,7 +248,7 @@ def _mask_eq(a: List[UInt64], b: List[UInt64]) -> Bool:
     return True
 
 
-def build_bitnfa(nfa: NFA, enabled: Bool) -> BitNFA:
+def build_bitnfa(nfa: NFA, enabled: Bool, out result: BitNFA):
     """Construct the bit-parallel NFA — runs at compile time, linear in
     the union NFA (this is the lane that must always build cheaply).
 
@@ -257,9 +257,9 @@ def build_bitnfa(nfa: NFA, enabled: Bool) -> BitNFA:
     closures contain MATCH states (vacuous patterns under allow_empty:
     a per-step unconditional emit isn't worth the hot-loop cost).
     """
-    var result = BitNFA()
+    result = BitNFA()
     if not enabled:
-        return result^
+        return
     var num_states = len(nfa.states)
 
     # Number the consuming states.
@@ -272,7 +272,7 @@ def build_bitnfa(nfa: NFA, enabled: Bool) -> BitNFA:
             state_of.append(s)
     var num_pos = len(state_of)
     if num_pos == 0 or num_pos > BITNFA_POS_CAP:
-        return result^
+        return
     var lanes = 1
     while lanes * 64 < num_pos:
         lanes *= 2
@@ -316,7 +316,7 @@ def build_bitnfa(nfa: NFA, enabled: Bool) -> BitNFA:
         var wo = _bit_walk(nfa, nfa.states[s].out1, False, False, pos_of)
         var wn = _bit_walk(nfa, nfa.states[s].out1, True, False, pos_of)
         if not wo.ok or not wn.ok:
-            return result^
+            return
 
         var fo = _mask_from(wo.followers, lanes)
         var fnl = _mask_from(wn.followers, lanes)
@@ -401,7 +401,7 @@ def build_bitnfa(nfa: NFA, enabled: Bool) -> BitNFA:
     var wso = _bit_walk(nfa, nfa.start, False, False, pos_of)
     var wsn = _bit_walk(nfa, nfa.start, True, False, pos_of)
     if not we.ok or not wso.ok or not wsn.ok:
-        return result^
+        return
     if (
         len(we.norm_ids) > 0
         or len(we.nl_ids) > 0
@@ -413,7 +413,7 @@ def build_bitnfa(nfa: NFA, enabled: Bool) -> BitNFA:
         or len(wsn.nl_ids) > 0
         or len(wsn.end_ids) > 0
     ):
-        return result^
+        return
 
     result.entry = _mask_from(we.followers, lanes)
     result.entry_gated = _mask_from(we.gated, lanes)
@@ -445,7 +445,6 @@ def build_bitnfa(nfa: NFA, enabled: Bool) -> BitNFA:
     result.has_gated = has_gated
     result.any_nl_accept = any_nl_accept
     result.any_end_accept = any_end_accept
-    return result^
 
 
 # --- Runtime walker ----------------------------------------------------------

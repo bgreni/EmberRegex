@@ -264,7 +264,7 @@ def _rev_wb_resolve(
     return out
 
 
-def build_reverse_dfa(nfa: NFA, enabled: Bool) -> RDFA:
+def build_reverse_dfa(nfa: NFA, enabled: Bool, out result: RDFA):
     """Determinize the reversed NFA, anchored at MATCH — runs at compile
     time. Invalid when disabled, when the NFA cannot ride a DFA, or when
     the state count exceeds RDFA_STATE_CAP.
@@ -275,12 +275,12 @@ def build_reverse_dfa(nfa: NFA, enabled: Bool) -> RDFA:
     slices: the only question per state is whether the single entry is
     live, directly or through a BOL anchor.
     """
-    var result = RDFA()
+    result = RDFA()
     if not enabled or not nfa.can_use_dfa:
-        return result^
+        return
     var n = len(nfa.states)
     if n > EDFA_NFA_CAP:
-        return result^
+        return
     var flat = _FlatNFA(nfa)
     var nclasses = flat.nclasses
     var nl_class = flat.nl_class
@@ -372,7 +372,7 @@ def build_reverse_dfa(nfa: NFA, enabled: Bool) -> RDFA:
         if kinds_p[unsafe_offset=s] == NFAStateKind.match:
             match_states.append(s)
     if len(match_states) == 0:
-        return result^
+        return
 
     # Pending anchors are members that are never stepped past on a
     # transition that does not resolve them: BOL kinds (resolved by the
@@ -624,7 +624,7 @@ def build_reverse_dfa(nfa: NFA, enabled: Bool) -> RDFA:
                 hs = (hs + 1) & (_HT_CAP - 1)
             if tid < 0:
                 if nsets >= RDFA_STATE_CAP + 1:
-                    return result^
+                    return
                 tid = nsets
                 hashv[tid] = h
                 rightv[tid] = Int8(1) if right else Int8(0)
@@ -640,7 +640,7 @@ def build_reverse_dfa(nfa: NFA, enabled: Bool) -> RDFA:
             )
         cur += 1
         if nsets > RDFA_STATE_CAP:
-            return result^
+            return
 
     # Accept flags per state from the member lists.
     var n_sets = len(sets_bits)
@@ -765,7 +765,6 @@ def build_reverse_dfa(nfa: NFA, enabled: Bool) -> RDFA:
     result.seed_at_nl = starts[1]
     result.seed_at_end = starts[2]
     result.seed_other_word = starts[3] if has_wb else starts[0]
-    return result^
 
 
 @always_inline

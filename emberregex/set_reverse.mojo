@@ -872,7 +872,7 @@ def _build_reverse_dfa_list(nfa: NFA) -> ReverseDFA:
     var preds = _reverse_edges(nfa)
     if _eol_behind_bol(nfa, preds, _bol_states(nfa)):
         return result^
-    var class_of = List[Int](fill=-1, length=256)
+    var class_of = List[Int](unsafe_uninit_length=256)
     var reps = _byte_classes(nfa, class_of)
 
     # Seeds: the MATCH states, closed in each end context.

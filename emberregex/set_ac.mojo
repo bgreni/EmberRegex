@@ -242,7 +242,8 @@ def build_ac(
     enabled: Bool,
     pool_cap: Int = AC_POOL_CAP,
     table_cap: Int = AC_TABLE_CAP,
-) -> ACSet:
+    out result: ACSet,
+):
     """Comptime: build the Aho-Corasick automaton for an all-literal set.
 
     Returns an invalid placeholder when disabled, when the set is not
@@ -253,14 +254,14 @@ def build_ac(
     tests can drive the decline paths on a small set instead of building
     a 16k-state NFA to trip a real cap.
     """
-    var result = ACSet()
+    result = ACSet()
     if not enabled:
-        return result^
+        return
     if num_patterns < 1 or num_patterns > AC_MAX:
-        return result^
+        return
     var ls = extract_literal_chains(nfa, num_patterns, AC_MAX, AC_ENTRY_MAX)
     if not ls.valid:
-        return result^
+        return
     var n_entries = len(ls.lits)
 
     # --- Flatten the entries: byte in bits 0-7, caseless in bit 8. -------
@@ -328,7 +329,7 @@ def build_ac(
             ]:
                 k += 1
         if k > AC_CASELESS_POS_MAX:
-            return result^
+            return
 
     # --- Byte classes ---------------------------------------------------
     var class_of = List[Int](fill=0, length=256)
@@ -351,7 +352,7 @@ def build_ac(
                     class_p[unsafe_offset=b - 32] = nclasses
                     nclasses += 1
         if nclasses > AC_CLASS_MAX:
-            return result^
+            return
 
     # --- Trie -----------------------------------------------------------
     # A node's row is read and written a cell at a time through
@@ -406,7 +407,7 @@ def build_ac(
                     # trie: a set that will decline should not build the
                     # whole automaton first.
                     if nxt >= AC_NODE_CAP or (nxt + 1) * nclasses > table_cap:
-                        return result^
+                        return
                     rows.append(_Row(0))
                     cells = rows.unsafe_ptr().unsafe_bitcast[UInt16]()
                     nrows += 1
@@ -476,11 +477,11 @@ def build_ac(
             for id in ids:
                 pool.append(id)
             if len(pool) > pool_cap:
-                return result^  # suffix-chained literals: O(n^2) pool
+                return  # suffix-chained literals: O(n^2) pool
         roff_p[unsafe_offset=s] = loff_p[unsafe_offset=k]
         rlen_p[unsafe_offset=s] = list_lens[k]
     if len(pool) == 0:
-        return result^  # no literal ever reports: nothing to run
+        return  # no literal ever reports: nothing to run
 
     # --- Root acceleration ----------------------------------------------
     # At the root every byte outside the first-byte set leads back to the
@@ -506,7 +507,6 @@ def build_ac(
     result.pool = pool^
     result.rep_off = rep_off^
     result.rep_len = rep_len^
-    return result^
 
 
 # --- Comptime materialization helpers ---------------------------------------

@@ -851,6 +851,14 @@ def _classic_flags(
 comptime _IOTA256_I64 = iota[DType.int64, 256]()
 
 
+@always_inline
+def _mark_byte[o: MutOrigin, //](mark: Pointer[UInt64, o], b: Int):
+    """Set bit `b` (0..256) of the five mask words at `mark`."""
+    mark[unsafe_offset=b >> 6] = mark[unsafe_offset=b >> 6] | (
+        UInt64(1) << UInt64(b & 63)
+    )
+
+
 def _byte_classes(nfa: NFA, mut class_of: List[Int]) -> List[Int]:
     """Partition bytes into classes the determinizer can treat as one column.
 
@@ -869,30 +877,32 @@ def _byte_classes(nfa: NFA, mut class_of: List[Int]) -> List[Int]:
     of seconds in the comptime interpreter for the big Unicode classes —
     `\\p{L}` is ~1250 consuming states — where this is O(states + 256).
 
-    Fills `class_of` (256 entries) and returns one representative byte per
-    class (the first byte of each interval).
+    Fills `class_of` (256 entries, which may come uninitialized) and
+    returns one representative byte per class (the first byte of each
+    interval).
     """
-    # Class boundaries as a 256-lane vector (lane b set = a class starts
-    # at byte b; the boundary at 256 is never read). The prefix sum below
-    # turns it into `class_of` in 8 vector ops plus one vector store,
-    # where the List form paid ~50 us per element for 512 element ops
-    # per builder — four builders per pattern.
-    var mark = SIMD[DType.int64, 256](0)
-    mark[0] = 1
-    mark[Int(CHAR_NEWLINE)] = 1
-    mark[Int(CHAR_NEWLINE) + 1] = 1
+    # Class boundaries as four mask words (bit b set = a class starts at
+    # byte b; bit 256 is dropped): a bit costs the comptime interpreter
+    # ~3 us through a pointer, a lane write into a 256-lane vector ~12, and
+    # the walk at the end meets the boundaries only, where a test of each of
+    # the 256 lanes was ~1 ms per builder — three or four per pattern.
+    var mark_l = List[UInt64](fill=0, length=5)
+    var mark = mark_l.unsafe_ptr()
+    _mark_byte(mark, 0)
+    _mark_byte(mark, Int(CHAR_NEWLINE))
+    _mark_byte(mark, Int(CHAR_NEWLINE) + 1)
     # A word anchor resolves by the class of the byte being consumed, so
     # the word set `[A-Za-z0-9_]` must be a union of classes. Only cut
     # when an anchor exists: `\b`-free tables stay byte-identical.
     if _nfa_has_word_anchor(nfa):
-        mark[0x30] = 1
-        mark[0x3A] = 1
-        mark[0x41] = 1
-        mark[0x5B] = 1
-        mark[0x5F] = 1
-        mark[0x60] = 1
-        mark[0x61] = 1
-        mark[0x7B] = 1
+        _mark_byte(mark, 0x30)
+        _mark_byte(mark, 0x3A)
+        _mark_byte(mark, 0x41)
+        _mark_byte(mark, 0x5B)
+        _mark_byte(mark, 0x5F)
+        _mark_byte(mark, 0x60)
+        _mark_byte(mark, 0x61)
+        _mark_byte(mark, 0x7B)
     # States, charsets and ranges through raw pointers: a pointer read is
     # ~0.5 us in the comptime interpreter where `list[i]` is ~50 (bounds
     # check and all), and a property class brings ~2000 states here.
@@ -904,9 +914,8 @@ def _byte_classes(nfa: NFA, mut class_of: List[Int]) -> List[Int]:
             case .char:
                 var c = Int(st.char_value)
                 if c < 256:
-                    mark[c] = 1
-                    if c + 1 < 256:
-                        mark[c + 1] = 1
+                    _mark_byte(mark, c)
+                    _mark_byte(mark, c + 1)
             case .charset:
                 ref cs = cp[unsafe_offset=st.charset_index]
                 var rp = cs.ranges.unsafe_ptr()
@@ -917,9 +926,8 @@ def _byte_classes(nfa: NFA, mut class_of: List[Int]) -> List[Int]:
                         continue
                     if hi > 255:
                         hi = 255
-                    mark[lo] = 1
-                    if hi + 1 < 256:
-                        mark[hi + 1] = 1
+                    _mark_byte(mark, lo)
+                    _mark_byte(mark, hi + 1)
             case _:
                 # ANY accepts all but newline; newline is already marked.
                 pass
@@ -931,11 +939,14 @@ def _byte_classes(nfa: NFA, mut class_of: List[Int]) -> List[Int]:
     var zero = SIMD[DType.int64, 256](0)
     var cls = SIMD[DType.int64, 256](-1)
     var reps = List[Int]()
-    for b in range(256):
-        if mark[b] != 0:
+    for w in range(4):
+        var word = mark[unsafe_offset=w]
+        while word != 0:
+            var b = 64 * w + Int(count_trailing_zeros(word))
+            word &= word - 1
             reps.append(b)
             cls += iota.ge(SIMD[DType.int64, 256](b)).select(one, zero)
-    Pointer(to=class_of[0]).unsafe_bitcast[Int64]().unsafe_store(cls)
+    class_of.unsafe_ptr().unsafe_bitcast[Int64]().unsafe_store(cls)
     return reps^
 
 
@@ -965,7 +976,7 @@ struct _FlatNFA:
     var has_bol_ml: Bool
 
     def __init__(out self, nfa: NFA):
-        self.class_of = List[Int](fill=-1, length=256)
+        self.class_of = List[Int](unsafe_uninit_length=256)
         self.reps = _byte_classes(nfa, self.class_of)
         var nclasses = len(self.reps)
         var nl_class = self.class_of[Int(CHAR_NEWLINE)]
@@ -1085,11 +1096,12 @@ def _class_ranges(
     """Comptime: class c is the byte interval [rep_lo[c], rep_hi[c]], from
     the first bytes `reps` (`_byte_classes`)."""
     var nclasses = len(reps)
+    var rp = reps.unsafe_ptr()
     for ci in range(nclasses):
-        rep_lo[ci] = Int32(reps[ci])
-        rep_hi[ci] = Int32(reps[ci + 1] - 1) if ci + 1 < nclasses else Int32(
-            255
-        )
+        rep_lo[ci] = Int32(rp[unsafe_offset=ci])
+        rep_hi[ci] = Int32(
+            rp[unsafe_offset=ci + 1] - 1
+        ) if ci + 1 < nclasses else Int32(255)
 
 
 def _class_bounds(reps: List[Int]) -> List[Int]:
@@ -1477,7 +1489,9 @@ def _minimize(
     flags = new_flags^
 
 
-def build_eager_dfa(nfa: NFA, enabled: Bool, minimize: Bool = True) -> EagerDFA:
+def build_eager_dfa(
+    nfa: NFA, enabled: Bool, minimize: Bool = True, out result: EagerDFA
+):
     """Full subset construction — runs at compile time.
 
     Returns an invalid placeholder when `enabled` is False (pattern doesn't
@@ -1494,13 +1508,13 @@ def build_eager_dfa(nfa: NFA, enabled: Bool, minimize: Bool = True) -> EagerDFA:
     `minimize` is a test hook: it defaults on, and turning it off yields
     the raw subset construction so a test can pin what the merge saved.
     """
-    var result = EagerDFA()
+    result = EagerDFA()
     if not enabled:
-        return result^
+        return
 
     var n = len(nfa.states)
     if n > EDFA_NFA_CAP:
-        return result^  # cannot bitset; would blow EDFA_STATE_CAP anyway
+        return  # cannot bitset; would blow EDFA_STATE_CAP anyway
 
     # --- Byte classes + one flat pass over the NFA (see _FlatNFA). ---
     var flat = _FlatNFA(nfa)
@@ -1770,7 +1784,7 @@ def build_eager_dfa(nfa: NFA, enabled: Bool, minimize: Bool = True) -> EagerDFA:
                             accu_p[unsafe_offset=ci] = gv
 
         if work > EDFA_WORK_BUDGET:
-            return result^  # attempt too expensive: stay invalid, use LazyDFA
+            return  # attempt too expensive: stay invalid, use LazyDFA
         rows.append(SIMD[DType.int32, 256](-1))
         var row = _row_cells(rows.unsafe_ptr()).unsafe_offset(cur * 256)
         for ci in range(nclasses):
@@ -1832,7 +1846,7 @@ def build_eager_dfa(nfa: NFA, enabled: Bool, minimize: Bool = True) -> EagerDFA:
                     _classic_flags(n_w, n_n, match_bits, eol_end_ok, eol_nl_ok)
                 )
                 if nsets >= EDFA_STATE_CAP + 1:
-                    return result^  # state blowup: stay invalid, use LazyDFA
+                    return  # state blowup: stay invalid, use LazyDFA
                 found = nsets
                 hashv[found] = h
                 prevv[found] = Int8(1) if prev else Int8(0)
@@ -1848,7 +1862,7 @@ def build_eager_dfa(nfa: NFA, enabled: Bool, minimize: Bool = True) -> EagerDFA:
             )
         cur += 1
         if nsets > EDFA_STATE_CAP:
-            return result^  # state blowup: stay invalid, use LazyDFA
+            return  # state blowup: stay invalid, use LazyDFA
 
     var pstarts = _edfa_finish(
         result,
@@ -1863,7 +1877,6 @@ def build_eager_dfa(nfa: NFA, enabled: Bool, minimize: Bool = True) -> EagerDFA:
     )
     if has_wb:
         result.start_other_word = pstarts[3]
-    return result^
 
 
 def _edfa_finish(

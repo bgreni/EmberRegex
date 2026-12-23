@@ -266,7 +266,7 @@ def _lf_memo_closure(
     return len(clo_vec) - 1
 
 
-def build_lf_dfa(nfa: NFA, enabled: Bool) -> EagerDFA:
+def build_lf_dfa(nfa: NFA, enabled: Bool, out result: EagerDFA):
     """Leftmost-first subset construction — runs at compile time.
 
     The table comes back in EagerDFA form — the same walkers,
@@ -298,12 +298,12 @@ def build_lf_dfa(nfa: NFA, enabled: Bool) -> EagerDFA:
     members, "does member k accept class c" is a bit of the class's
     signature word rather than a List read.
     """
-    var result = EagerDFA()
+    result = EagerDFA()
     if not enabled:
-        return result^
+        return
     var n = len(nfa.states)
     if n >= EDFA_NFA_CAP:
-        return result^
+        return
 
     # --- Byte classes + flat NFA views (shared with build_eager_dfa). ---
     var flat = _FlatNFA(nfa)
@@ -378,7 +378,7 @@ def build_lf_dfa(nfa: NFA, enabled: Bool) -> EagerDFA:
             WbMode.pending,
         )
         if cnt > _LF_MAX_MEMBERS:
-            return result^
+            return
         var fl = 0
         var tr = False
         for k in range(cnt):
@@ -456,7 +456,7 @@ def build_lf_dfa(nfa: NFA, enabled: Bool) -> EagerDFA:
             WbMode.pending,
         )
         if cnt > _LF_MAX_MEMBERS:
-            return result^
+            return
         var acc = _LFList(-1)
         var acc_h = UInt64(0)
         var acc_fl = 0
@@ -569,7 +569,7 @@ def build_lf_dfa(nfa: NFA, enabled: Bool) -> EagerDFA:
     var cur = 0
     while cur < nst:
         if nst > EDFA_STATE_CAP:
-            return result^
+            return
         var lv0 = st_p[unsafe_offset=cur]
         var llen0 = st_len.unsafe_get(cur)
         var lrestart = st_restart.unsafe_get(cur)
@@ -592,7 +592,7 @@ def build_lf_dfa(nfa: NFA, enabled: Bool) -> EagerDFA:
                 if (lbits[x >> 6] >> UInt64(x & 63)) & 1 != 0:
                     continue
                 if llen0 >= _LF_MAX_MEMBERS:
-                    return result^
+                    return
                 lv0[llen0] = Int16(x)
                 llen0 += 1
 
@@ -656,7 +656,7 @@ def build_lf_dfa(nfa: NFA, enabled: Bool) -> EagerDFA:
                             if (rbits[y >> 6] >> UInt64(y & 63)) & 1 != 0:
                                 continue
                             if rlen >= _LF_MAX_MEMBERS:
-                                return result^
+                                return
                             _bs_set(rbits, y)
                             rl[rlen] = Int16(y)
                             rlen += 1
@@ -963,7 +963,7 @@ def build_lf_dfa(nfa: NFA, enabled: Bool) -> EagerDFA:
                         elif (wb_bits[x >> 6] >> UInt64(x & 63)) & 1 != 0:
                             acc_wb = True
                     if overflow:
-                        return result^
+                        return
                 # The restart tail (lowest priority) when the state restarts
                 # and nothing truncated: recorded as a kind, never appended.
                 # Without BOL_MULTILINE the two contexts' closures are the
@@ -1058,7 +1058,7 @@ def build_lf_dfa(nfa: NFA, enabled: Bool) -> EagerDFA:
                     hs = (hs + 1) & (_HT_CAP - 1)
                 if found < 0:
                     if nst >= EDFA_STATE_CAP + 1:
-                        return result^  # state blowup: stay invalid
+                        return  # state blowup: stay invalid
                     found = nst
                     hashv[found] = acc_h
                     htab[hs] = Int16(found + 1)
@@ -1093,7 +1093,7 @@ def build_lf_dfa(nfa: NFA, enabled: Bool) -> EagerDFA:
                 )
         cur += 1
         if nst > EDFA_STATE_CAP:
-            return result^
+            return
 
     for s in range(nst):
         if st_selfloop[s] and not st_genuine[s]:
@@ -1104,4 +1104,3 @@ def build_lf_dfa(nfa: NFA, enabled: Bool) -> EagerDFA:
     )
     if has_wb:
         result.start_other_word = pstarts[3]
-    return result^

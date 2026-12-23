@@ -1064,7 +1064,8 @@ def build_rose(
     enabled: Bool,
     ext: List[Int] = List[Int](),
     confirm_ids: List[Int] = List[Int](),
-) -> RoseSet:
+    out result: RoseSet,
+):
     """Comptime: split a set into a literal-factor group and a residual
     group, building the front end and the confirm automata for the
     former.
@@ -1081,9 +1082,9 @@ def build_rose(
     usable factor, or when coverage is too thin to pay for the extra
     pass.
     """
-    var result = RoseSet()
+    result = RoseSet()
     if not enabled or num_patterns < 1 or not HAS_FAST_BYTE_SHUFFLE:
-        return result^
+        return
     var ranks = _probe_rank_table()
 
     var lits = List[List[Int]]()
@@ -1217,13 +1218,13 @@ def build_rose(
             looks.append(fac.looks[j].copy())
 
     if len(covered) == 0:
-        return result^
+        return
     # Coverage heuristic: with a residual group the per-byte automaton
     # runs anyway, so the Teddy pass only pays when it removes most of the
     # patterns from it. Revisit with measurements (MULTIPATTERN_PLAN.md
     # phase 4.4) rather than by argument.
     if len(covered) * 2 < num_patterns:
-        return result^
+        return
 
     result.lit.lits = lits^
     result.lit.caseless = cls^
@@ -1256,7 +1257,6 @@ def build_rose(
     result.covered = covered^
     result.residual = residual^
     result.valid = True
-    return result^
 
 
 # --- Report ordering --------------------------------------------------------

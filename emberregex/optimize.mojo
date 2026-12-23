@@ -256,6 +256,7 @@ def _alt_heads(nfa: NFA) -> List[Int]:
     filterable CHARSET and there are 2..TEDDY_MAX_LITERALS of them; empty
     otherwise. The expansion budget rejects quantifier cycles (which
     revisit SPLITs indefinitely)."""
+    var sp = nfa.states.unsafe_ptr()
     var num_states = len(nfa.states)
     var heads = List[Int]()
     var stack: List[Int] = [nfa.start]
@@ -267,20 +268,21 @@ def _alt_heads(nfa: NFA) -> List[Int]:
         var s = stack.pop()
         if s < 0 or s >= num_states:
             return List[Int]()
-        var kind = nfa.states[s].kind
+        var kind = sp[unsafe_offset=s].kind
         match kind:
             case .split:
-                if nfa.states[s].out2 == -1:
-                    stack.append(nfa.states[s].out1)
+                if sp[unsafe_offset=s].out2 == -1:
+                    stack.append(sp[unsafe_offset=s].out1)
                 else:
-                    stack.append(nfa.states[s].out2)
-                    stack.append(nfa.states[s].out1)
+                    stack.append(sp[unsafe_offset=s].out2)
+                    stack.append(sp[unsafe_offset=s].out1)
             case .save:
-                stack.append(nfa.states[s].out1)
+                stack.append(sp[unsafe_offset=s].out1)
             case .char:
                 heads.append(s)
             case .charset if (
-                _charset_filter_byte(nfa, nfa.states[s].charset_index)[0] >= 0
+                _charset_filter_byte(nfa, sp[unsafe_offset=s].charset_index)[0]
+                >= 0
             ):
                 heads.append(s)  # (?i) case pair or single-member charset
             case _:
@@ -293,11 +295,12 @@ def _alt_heads(nfa: NFA) -> List[Int]:
 def _chain_byte(nfa: NFA, s: Int) -> Tuple[Int, Int]:
     """Comptime: (byte, fold) of a CHAR / filterable-CHARSET state, or
     (-1, 0)."""
-    var kind = nfa.states[s].kind
-    if kind == NFAStateKind.char and nfa.states[s].char_value < 256:
-        return (Int(nfa.states[s].char_value), 0)
+    var sp = nfa.states.unsafe_ptr()
+    var kind = sp[unsafe_offset=s].kind
+    if kind == NFAStateKind.char and sp[unsafe_offset=s].char_value < 256:
+        return (Int(sp[unsafe_offset=s].char_value), 0)
     if kind == NFAStateKind.charset:
-        var fb = _charset_filter_byte(nfa, nfa.states[s].charset_index)
+        var fb = _charset_filter_byte(nfa, sp[unsafe_offset=s].charset_index)
         if fb[0] >= 0:
             return (fb[0], 0x20 if fb[1] else 0)
     return (-1, 0)
@@ -318,6 +321,7 @@ def _lit_chain[
     position in at most one bit — the (?iu) orbit of `р`, D0 A0 | D1 80,
     becomes D1/0x01, A0/0x20 — at the price of admitting the cross
     product (D0 80); such a chain never reports MATCH."""
+    var sp = nfa.states.unsafe_ptr()
     var num_states = len(nfa.states)
     var s = head
     var steps = 0
@@ -327,19 +331,19 @@ def _lit_chain[
         steps += 1
         if steps > num_states or s < 0 or s >= num_states:
             break
-        var kind = nfa.states[s].kind
+        var kind = sp[unsafe_offset=s].kind
         var cb = _chain_byte(nfa, s)
         if cb[0] >= 0:
             bytes.append(cb[0])
             fold.append(cb[1])
-            s = nfa.states[s].out1
+            s = sp[unsafe_offset=s].out1
         elif kind == NFAStateKind.save:
-            s = nfa.states[s].out1
-        elif kind == NFAStateKind.split and nfa.states[s].out2 == -1:
-            s = nfa.states[s].out1
+            s = sp[unsafe_offset=s].out1
+        elif kind == NFAStateKind.split and sp[unsafe_offset=s].out2 == -1:
+            s = sp[unsafe_offset=s].out1
         elif lossy and kind == NFAStateKind.split:
-            var a = nfa.states[s].out1
-            var b = nfa.states[s].out2
+            var a = sp[unsafe_offset=s].out1
+            var b = sp[unsafe_offset=s].out2
             var rb = List[Int]()
             var rf = List[Int]()
             while a != b and len(rb) < 4 and a >= 0 and b >= 0:
@@ -356,8 +360,8 @@ def _lit_chain[
                     rf.append(d)
                 else:
                     break
-                a = nfa.states[a].out1
-                b = nfa.states[b].out1
+                a = sp[unsafe_offset=a].out1
+                b = sp[unsafe_offset=b].out1
             if a != b or len(rb) == 0:
                 break
             for i in range(len(rb)):
@@ -654,11 +658,12 @@ struct MatchSandwich(Copyable, Movable):
 
 def _is_full_byte_charset(nfa: NFA, state_idx: Int) -> Bool:
     """True if state_idx is a CHARSET state whose bitmap matches every byte."""
+    var sp = nfa.states.unsafe_ptr()
     if state_idx < 0 or state_idx >= len(nfa.states):
         return False
-    if nfa.states[state_idx].kind != NFAStateKind.charset:
+    if sp[unsafe_offset=state_idx].kind != NFAStateKind.charset:
         return False
-    var cs_idx = nfa.states[state_idx].charset_index
+    var cs_idx = sp[unsafe_offset=state_idx].charset_index
     ref cs = nfa.charsets[cs_idx]
     if cs.negated:
         return False
@@ -677,6 +682,7 @@ def extract_match_sandwich(nfa: NFA) -> MatchSandwich:
     When valid, full-input match() reduces to startswith(prefix) and
     endswith(suffix) checks.
     """
+    var sp = nfa.states.unsafe_ptr()
     var info = MatchSandwich(False, List[UInt8]())
     var state_idx = nfa.start
 
@@ -691,37 +697,39 @@ def extract_match_sandwich(nfa: NFA) -> MatchSandwich:
     # endswith check, so the sandwich is invalid.
     var consumed_prefix_char = False
     while state_idx >= 0 and state_idx < len(nfa.states):
-        var kind = nfa.states[state_idx].kind
+        var kind = sp[unsafe_offset=state_idx].kind
         match kind:
             case .char:
                 consumed_prefix_char = True
-                state_idx = nfa.states[state_idx].out1
+                state_idx = sp[unsafe_offset=state_idx].out1
             case .save:
-                state_idx = nfa.states[state_idx].out1
+                state_idx = sp[unsafe_offset=state_idx].out1
             case .anchor:
-                var is_bol = nfa.states[state_idx].anchor_type.is_bol_kind()
+                var is_bol = sp[
+                    unsafe_offset=state_idx
+                ].anchor_type.is_bol_kind()
                 if not is_bol or consumed_prefix_char:
                     return info^
-                state_idx = nfa.states[state_idx].out1
-            case .split if nfa.states[state_idx].out2 == -1:
-                state_idx = nfa.states[state_idx].out1
+                state_idx = sp[unsafe_offset=state_idx].out1
+            case .split if sp[unsafe_offset=state_idx].out2 == -1:
+                state_idx = sp[unsafe_offset=state_idx].out1
             case _:
                 break
 
     if state_idx < 0 or state_idx >= len(nfa.states):
         return info^
-    if nfa.states[state_idx].kind != NFAStateKind.split:
+    if sp[unsafe_offset=state_idx].kind != NFAStateKind.split:
         return info^
-    if not nfa.states[state_idx].greedy:
+    if not sp[unsafe_offset=state_idx].greedy:
         return info^
 
     var split_idx = state_idx
-    var loop_body = nfa.states[split_idx].out1
-    var continuation = nfa.states[split_idx].out2
+    var loop_body = sp[unsafe_offset=split_idx].out1
+    var continuation = sp[unsafe_offset=split_idx].out2
 
     if not _is_full_byte_charset(nfa, loop_body):
         return info^
-    if nfa.states[loop_body].out1 != split_idx:
+    if sp[unsafe_offset=loop_body].out1 != split_idx:
         return info^
 
     # Walk the suffix: CHAR collects, SAVE/no-op SPLIT pass through,
@@ -733,22 +741,24 @@ def extract_match_sandwich(nfa: NFA) -> MatchSandwich:
     state_idx = continuation
     var seen_trailing_eol = False
     while state_idx >= 0 and state_idx < len(nfa.states):
-        var kind = nfa.states[state_idx].kind
+        var kind = sp[unsafe_offset=state_idx].kind
         match kind:
             case .char:
                 if seen_trailing_eol:
                     return info^
-                info.suffix.append(UInt8(nfa.states[state_idx].char_value))
-                state_idx = nfa.states[state_idx].out1
+                info.suffix.append(
+                    UInt8(sp[unsafe_offset=state_idx].char_value)
+                )
+                state_idx = sp[unsafe_offset=state_idx].out1
             case .save:
-                state_idx = nfa.states[state_idx].out1
+                state_idx = sp[unsafe_offset=state_idx].out1
             case .anchor:
-                if not nfa.states[state_idx].anchor_type.is_eol_kind():
+                if not sp[unsafe_offset=state_idx].anchor_type.is_eol_kind():
                     return info^
                 seen_trailing_eol = True
-                state_idx = nfa.states[state_idx].out1
-            case .split if nfa.states[state_idx].out2 == -1:
-                state_idx = nfa.states[state_idx].out1
+                state_idx = sp[unsafe_offset=state_idx].out1
+            case .split if sp[unsafe_offset=state_idx].out2 == -1:
+                state_idx = sp[unsafe_offset=state_idx].out1
             case .match:
                 info.valid = True
                 return info^
@@ -940,25 +950,40 @@ def _arm_reaches(nfa: NFA, arm: Int, target: Int) -> Bool:
     """Comptime: does the subgraph entered at `arm` reach `target`
     (following out1/out2; MATCH is a dead end)? Distinguishes a
     quantifier SPLIT's looping arm from its exit arm — seeded per arm."""
+    var sp = nfa.states.unsafe_ptr()
     var n = len(nfa.states)
-    var visited = SIMD[DType.uint8, _INNER_BITS](0)
-    var stack = List[Int]()
-    stack.append(arm)
-    while len(stack) > 0:
-        var s = stack.pop()
+    # A Bool per state, not a bit in an `_INNER_BITS` vector: a lane write
+    # costs the interpreter in proportion to the lane count.
+    var visited_l = List[Bool](unsafe_uninit_length=n + 1)
+    var visited = visited_l.unsafe_ptr()
+    for i in range(n):
+        visited[unsafe_offset=i] = False
+    # A state is expanded once and pushes at most two.
+    var stack_l = List[Int](unsafe_uninit_length=2 * n + 2)
+    var stack = stack_l.unsafe_ptr()
+    stack[unsafe_offset=0] = arm
+    var top = 1
+    while top > 0:
+        top -= 1
+        var s = stack[unsafe_offset=top]
         if s < 0 or s >= n:
             continue
         if s == target:
             return True
-        if _inner_bit(visited, s):
+        if visited[unsafe_offset=s]:
             continue
-        _inner_set(visited, s)
-        var kind = nfa.states[s].kind
-        if kind == NFAStateKind.match:
-            continue
-        stack.append(nfa.states[s].out1)
-        if kind == NFAStateKind.split:
-            stack.append(nfa.states[s].out2)
+        visited[unsafe_offset=s] = True
+        ref st = sp[unsafe_offset=s]
+        match st.kind:
+            case .match:
+                pass
+            case .split:
+                stack[unsafe_offset=top] = st.out1
+                stack[unsafe_offset=top + 1] = st.out2
+                top += 2
+            case _:
+                stack[unsafe_offset=top] = st.out1
+                top += 1
     return False
 
 
@@ -993,6 +1018,7 @@ def _seg_walk(
     SPLITs are resolved through _alt_join. `ok == False` means the
     subgraph was not understood — callers must treat the segment as
     unknown."""
+    var sp = nfa.states.unsafe_ptr()
     var res = _SegRes(True, -1, 0, 0, SIMD[DType.uint8, _INNER_BITS](0))
     var unbounded = False
     var n = len(nfa.states)
@@ -1008,7 +1034,7 @@ def _seg_walk(
         if _inner_bit(res.spine, s):
             return _seg_fail()  # a cycle the SPLIT logic did not explain
         _inner_set(res.spine, s)
-        var kind = nfa.states[s].kind
+        var kind = sp[unsafe_offset=s].kind
         match kind:
             case .match:
                 res.end = s
@@ -1016,15 +1042,15 @@ def _seg_walk(
             case .char | .charset | .any:
                 res.minb += 1
                 res.maxb += 1
-                s = nfa.states[s].out1
+                s = sp[unsafe_offset=s].out1
             case .save | .anchor | .lookahead | .lookbehind | .atomic | .cut:
-                s = nfa.states[s].out1
+                s = sp[unsafe_offset=s].out1
             case .backref:
                 unbounded = True
-                s = nfa.states[s].out1
+                s = sp[unsafe_offset=s].out1
             case .split:
-                var o1 = nfa.states[s].out1
-                var o2 = nfa.states[s].out2
+                var o1 = sp[unsafe_offset=s].out1
+                var o2 = sp[unsafe_offset=s].out2
                 if o2 < 0:
                     s = o1
                 elif o1 < 0:
@@ -1072,10 +1098,11 @@ def _alt_join(
     to a common continuation, so the first arm-1 spine state that arm 2
     reaches is the join; arm 1 is then re-walked bounded at it for its
     own byte counts. `end` is the join; `spine` is left empty."""
+    var sp = nfa.states.unsafe_ptr()
     if depth <= 0:
         return _seg_fail()
-    var o1 = nfa.states[split_idx].out1
-    var o2 = nfa.states[split_idx].out2
+    var o1 = sp[unsafe_offset=split_idx].out1
+    var o2 = sp[unsafe_offset=split_idx].out2
     var r1 = _seg_walk(nfa, o1, stops, oncycle, depth - 1)
     if not r1.ok:
         return _seg_fail()
@@ -1114,6 +1141,7 @@ def extract_inner_literal[
     single rare byte) wins (score = the run's rarest byte by
     PROBE_RANKS, caseless positions counting both cases; ties
     prefer the longer run)."""
+    var sp = nfa.states.unsafe_ptr()
     var res = InnerLiteral()
     var n = len(nfa.states)
     if n == 0 or n > INNER_LIT_MAX_STATES:
@@ -1137,26 +1165,31 @@ def extract_inner_literal[
     var buf_max = 0
     var buf_state = -1
 
-    var visited = SIMD[DType.uint8, _INNER_BITS](0)
+    var visited_l = List[Bool](unsafe_uninit_length=n)
+    var visited = visited_l.unsafe_ptr()
+    for i in range(n):
+        visited[unsafe_offset=i] = False
     var s = nfa.start
     var steps = 0
     while True:
         steps += 1
         if steps > 2 * n + 8 or s < 0 or s >= n:
             break  # bail; the runs found so far stay sound
-        if _inner_bit(visited, s):
+        if visited[unsafe_offset=s]:
             break
-        _inner_set(visited, s)
-        var kind = nfa.states[s].kind
+        visited[unsafe_offset=s] = True
+        var kind = sp[unsafe_offset=s].kind
 
         # Literal-extendable states.
         var ext_byte = -1
         var ext_cl = False
         match kind:
-            case .char if nfa.states[s].char_value < 256:
-                ext_byte = Int(nfa.states[s].char_value)
+            case .char if sp[unsafe_offset=s].char_value < 256:
+                ext_byte = Int(sp[unsafe_offset=s].char_value)
             case .charset:
-                var fb = _charset_filter_byte(nfa, nfa.states[s].charset_index)
+                var fb = _charset_filter_byte(
+                    nfa, sp[unsafe_offset=s].charset_index
+                )
                 ext_byte = fb[0]
                 ext_cl = fb[1]
             case _:
@@ -1168,21 +1201,21 @@ def extract_inner_literal[
                 buf_state = s
             buf_b.append(UInt8(ext_byte))
             buf_c.append(ext_cl)
-            s = nfa.states[s].out1
+            s = sp[unsafe_offset=s].out1
             continue
 
         # Zero-width pass-throughs that keep the run open.
         if kind == NFAStateKind.save or kind == NFAStateKind.anchor:
-            s = nfa.states[s].out1
+            s = sp[unsafe_offset=s].out1
             continue
         if kind == NFAStateKind.atomic or kind == NFAStateKind.cut:
-            s = nfa.states[s].out1
+            s = sp[unsafe_offset=s].out1
             continue
         if kind == NFAStateKind.split and (
-            nfa.states[s].out1 < 0 or nfa.states[s].out2 < 0
+            sp[unsafe_offset=s].out1 < 0 or sp[unsafe_offset=s].out2 < 0
         ):
-            var o1 = nfa.states[s].out1
-            s = o1 if o1 >= 0 else nfa.states[s].out2
+            var o1 = sp[unsafe_offset=s].out1
+            s = o1 if o1 >= 0 else sp[unsafe_offset=s].out2
             continue
 
         # Everything else closes the open run.
@@ -1207,15 +1240,15 @@ def extract_inner_literal[
                 # accounting is vacuously sound).
                 cur_min += 1
                 cur_max += 1
-                s = nfa.states[s].out1
+                s = sp[unsafe_offset=s].out1
             case .lookahead | .lookbehind:
-                s = nfa.states[s].out1
+                s = sp[unsafe_offset=s].out1
             case .backref:
                 unbounded = True
-                s = nfa.states[s].out1
+                s = sp[unsafe_offset=s].out1
             case .split:
-                var o1 = nfa.states[s].out1
-                var o2 = nfa.states[s].out2
+                var o1 = sp[unsafe_offset=s].out1
+                var o2 = sp[unsafe_offset=s].out2
                 var l1 = False
                 var l2 = False
                 if oncycle[s]:
@@ -1318,7 +1351,8 @@ def prefix_nfa(nfa: NFA, lit_state: Int) -> NFA:
 
 def _state_bytes(nfa: NFA, s: Int) -> SIMD[DType.uint8, 32]:
     """The bytes a consuming state accepts, as a 256-bit set."""
-    ref st = nfa.states[s]
+    var sp = nfa.states.unsafe_ptr()
+    ref st = sp[unsafe_offset=s]
     var bm = SIMD[DType.uint8, 32](0)
     match st.kind:
         case .char:
@@ -1358,6 +1392,7 @@ def rev_inner_safe(nfa: NFA, lit: InnerLiteral) -> Bool:
     literal state (a superset of the co-reachable ones: conservative).
     Lookaround and backreferences answer False.
     """
+    var sp = nfa.states.unsafe_ptr()
     var n = len(nfa.states)
     var ls = lit.lit_state
     if not lit.valid or ls < 0 or ls >= n:
@@ -1379,19 +1414,19 @@ def rev_inner_safe(nfa: NFA, lit: InnerLiteral) -> Bool:
         if s < 0 or s >= n or s == ls or seen[s]:
             continue
         seen[s] = True
-        var k = nfa.states[s].kind
+        var k = sp[unsafe_offset=s].kind
         match k:
             case .split:
-                stack.append(nfa.states[s].out1)
-                stack.append(nfa.states[s].out2)
+                stack.append(sp[unsafe_offset=s].out1)
+                stack.append(sp[unsafe_offset=s].out2)
             case .save | .anchor:
-                stack.append(nfa.states[s].out1)
+                stack.append(sp[unsafe_offset=s].out1)
             case .match:
                 continue
             case .char | .charset | .any:
                 consuming.append(s)
                 consumed |= _state_bytes(nfa, s)
-                stack.append(nfa.states[s].out1)
+                stack.append(sp[unsafe_offset=s].out1)
             case _:
                 return False  # lookaround / backreference
     if (litset & ~consumed).reduce_or() != 0:
@@ -1406,17 +1441,17 @@ def rev_inner_safe(nfa: NFA, lit: InnerLiteral) -> Bool:
         for s in range(n):
             if into[s] or not seen[s]:
                 continue
-            var k = nfa.states[s].kind
+            var k = sp[unsafe_offset=s].kind
             var hit = False
             match k:
                 case .split:
-                    var o1 = nfa.states[s].out1
-                    var o2 = nfa.states[s].out2
+                    var o1 = sp[unsafe_offset=s].out1
+                    var o2 = sp[unsafe_offset=s].out2
                     hit = (o1 >= 0 and o1 < n and into[o1]) or (
                         o2 >= 0 and o2 < n and into[o2]
                     )
                 case .save | .anchor:
-                    var o = nfa.states[s].out1
+                    var o = sp[unsafe_offset=s].out1
                     hit = o >= 0 and o < n and into[o]
                 case _:
                     pass
@@ -1438,13 +1473,13 @@ def rev_inner_safe(nfa: NFA, lit: InnerLiteral) -> Bool:
         if s < 0 or s >= n or s == ls or seen2[s]:
             continue
         seen2[s] = True
-        var k = nfa.states[s].kind
+        var k = sp[unsafe_offset=s].kind
         match k:
             case .split:
-                stack2.append(nfa.states[s].out1)
-                stack2.append(nfa.states[s].out2)
+                stack2.append(sp[unsafe_offset=s].out1)
+                stack2.append(sp[unsafe_offset=s].out2)
             case .save | .anchor:
-                stack2.append(nfa.states[s].out1)
+                stack2.append(sp[unsafe_offset=s].out1)
             case .char | .charset | .any:
                 first[s] = True
             case _:
@@ -1734,40 +1769,45 @@ def extract_first_byte_bitmap(nfa: NFA) -> SIMD[DType.uint8, BITMAP_WIDTH]:
 
     Returns all-ones if the pattern can match any first byte.
     """
+    var sp = nfa.states.unsafe_ptr()
     var bitmap = SIMD[DType.uint8, BITMAP_WIDTH](0)
-    var visited = List[Bool]()
-    for _ in range(len(nfa.states)):
-        visited.append(False)
+    var n = len(nfa.states)
+    var visited_l = List[Bool](unsafe_uninit_length=n + 1)
+    var visited = visited_l.unsafe_ptr()
+    for i in range(n):
+        visited[unsafe_offset=i] = False
+    # A state is expanded once and pushes at most two.
+    var stack_l = List[Int](unsafe_uninit_length=2 * n + 2)
+    var stack = stack_l.unsafe_ptr()
+    stack[unsafe_offset=0] = nfa.start
+    var top = 1
 
-    var stack = List[Int]()
-    stack.append(nfa.start)
-    var stack_top = len(stack)
-
-    while stack_top > 0:
-        stack_top -= 1
-        var s = stack[stack_top]
-        if s < 0 or s >= len(nfa.states) or visited[s]:
+    while top > 0:
+        top -= 1
+        var s = stack[unsafe_offset=top]
+        if s < 0 or s >= n or visited[unsafe_offset=s]:
             continue
-        visited[s] = True
+        visited[unsafe_offset=s] = True
 
-        var kind = nfa.states[s].kind
+        var kind = sp[unsafe_offset=s].kind
         match kind:
             case .split:
-                stack.append(nfa.states[s].out1)
-                stack.append(nfa.states[s].out2)
-                stack_top = len(stack)
+                stack[unsafe_offset=top] = sp[unsafe_offset=s].out1
+                top += 1
+                stack[unsafe_offset=top] = sp[unsafe_offset=s].out2
+                top += 1
             case .save:
-                stack.append(nfa.states[s].out1)
-                stack_top = len(stack)
+                stack[unsafe_offset=top] = sp[unsafe_offset=s].out1
+                top += 1
             case .anchor:
-                stack.append(nfa.states[s].out1)
-                stack_top = len(stack)
+                stack[unsafe_offset=top] = sp[unsafe_offset=s].out1
+                top += 1
             case .lookahead | .lookbehind | .atomic | .cut:
                 # (Through a CUT to what follows: a superset.)
-                stack.append(nfa.states[s].out1)
-                stack_top = len(stack)
+                stack[unsafe_offset=top] = sp[unsafe_offset=s].out1
+                top += 1
             case .char:
-                var ch = Int(nfa.states[s].char_value)
+                var ch = Int(sp[unsafe_offset=s].char_value)
                 if ch < 256:
                     var byte_idx = ch >> 3
                     var bit_idx = ch & 7
@@ -1775,7 +1815,7 @@ def extract_first_byte_bitmap(nfa: NFA) -> SIMD[DType.uint8, BITMAP_WIDTH]:
                         UInt8(1) << UInt8(bit_idx)
                     )
             case .charset:
-                var cs_idx = nfa.states[s].charset_index
+                var cs_idx = sp[unsafe_offset=s].charset_index
                 # Use the pre-built bitmap field — it is a SIMD value that
                 # survives comptime evaluation correctly, whereas the ranges
                 # List is not reliably accessible at comptime.

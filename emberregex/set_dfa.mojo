@@ -924,7 +924,7 @@ def _build_multi_dfa_list(nfa: NFA) -> MultiDFA:
     """
     var result = MultiDFA()
 
-    var class_of = List[Int](fill=-1, length=256)
+    var class_of = List[Int](unsafe_uninit_length=256)
     var reps = _byte_classes(nfa, class_of)
 
     var sets = List[List[Int]]()

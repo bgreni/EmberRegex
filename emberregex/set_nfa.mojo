@@ -195,7 +195,8 @@ def build_union_subset_nfa(
     sel: List[Int],
     allow_empty: Bool = False,
     ext: List[Int] = List[Int](),
-) raises -> NFA:
+    out nfa: NFA,
+) raises:
     """Union NFA over the `sel` subset of `patterns`, tagged with the
     ORIGINAL pattern ids.
 
@@ -207,7 +208,7 @@ def build_union_subset_nfa(
     if len(sel) == 0:
         raise Error("RegexSet: empty pattern list")
 
-    var nfa = NFA()
+    nfa = NFA()
     nfa.group_count = 0
     nfa.pattern_unicode = List[Bool](length=len(patterns), fill=False)
     var starts = List[Int]()
@@ -348,4 +349,3 @@ def build_union_subset_nfa(
     for j in range(len(starts) - 2, -1, -1):
         cur = nfa.add_state(NFAState.split_state(starts[j], cur))
     nfa.start = cur
-    return nfa^

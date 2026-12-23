@@ -413,10 +413,16 @@ struct AccelSet(Copyable, Movable):
                 )
         self.nib_kind.append(AccelKind.shufti if shufti else AccelKind.truffle)
         self.nib_states.append(s)
-        for i in range(NIBBLE_TABLE_SIZE):
-            self.nib_t0.append(Int(t0[i]))
-        for i in range(NIBBLE_TABLE_SIZE):
-            self.nib_t1.append(Int(t1[i]))
+        comptime assert NIBBLE_TABLE_SIZE == 16
+        var at = len(self.nib_t0)
+        self.nib_t0.resize(unsafe_uninit_length=at + 16)
+        self.nib_t1.resize(unsafe_uninit_length=at + 16)
+        self.nib_t0.unsafe_ptr().unsafe_offset(at).unsafe_bitcast[
+            Int64
+        ]().unsafe_store(t0.cast[DType.int64]())
+        self.nib_t1.unsafe_ptr().unsafe_offset(at).unsafe_bitcast[
+            Int64
+        ]().unsafe_store(t1.cast[DType.int64]())
 
     def mask_word(self, word: Int) -> UInt64:
         """Comptime: bitmask of accelerated state ids in

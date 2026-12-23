@@ -195,6 +195,7 @@ def _op_loop_has_alternation(nfa: NFA, body: Int, split_idx: Int) -> Bool:
     returns to `split_idx`? That is where the backtracker re-tries an
     arm per iteration and the one-pass walk does not — the shape the
     walk clearly wins on."""
+    var sp = nfa.states.unsafe_ptr()
     var n = len(nfa.states)
     var seen = List[Bool](fill=False, length=n)
     var stack: List[Int] = [body]
@@ -203,7 +204,7 @@ def _op_loop_has_alternation(nfa: NFA, body: Int, split_idx: Int) -> Bool:
         if s < 0 or s >= n or seen[s] or s == split_idx:
             continue
         seen[s] = True
-        ref st = nfa.states[s]
+        ref st = sp[unsafe_offset=s]
         if st.kind == NFAStateKind.match:
             continue
         if st.kind == NFAStateKind.split and st.out2 != -1:
@@ -237,9 +238,10 @@ def onepass_shape(nfa: NFA, cyclic: List[Bool]) -> Bool:
     lane admission it forces); a simple loop hands its bytes to the
     backtracker's class scan outright (`(?:(\\w+)=(\\w+);)+` 55 vs 30).
     """
+    var sp = nfa.states.unsafe_ptr()
     var found = False
     for i in range(len(nfa.states)):
-        ref st = nfa.states[i]
+        ref st = sp[unsafe_offset=i]
         if st.kind != NFAStateKind.split or st.out2 == -1:
             continue
         if not cyclic[i]:
@@ -272,8 +274,9 @@ def _op_norm_ctx(
 def _op_intern_eps(mut eps_sets: List[UInt64], sl: UInt64) -> Int:
     """Id of the slot-set word, appending a new one when unseen; -1 past
     _OP_MAX_EPS ids."""
+    var ep = eps_sets.unsafe_ptr()
     for i in range(len(eps_sets)):
-        if eps_sets[i] == sl:
+        if ep[unsafe_offset=i] == sl:
             return i
     if len(eps_sets) >= _OP_MAX_EPS:
         return -1
@@ -291,7 +294,7 @@ def _op_intern_state(
     """DFA state id of (NFA state, context), creating it on first use;
     -1 when that would exceed ONEPASS_STATE_CAP."""
     var key = nfa_id * _NUM_CTX + ctx
-    var id = key_to_id[key]
+    var id = key_to_id.unsafe_ptr()[unsafe_offset=key]
     if id >= 0:
         return id
     if len(st_nfa) >= ONEPASS_STATE_CAP:
@@ -303,26 +306,27 @@ def _op_intern_state(
     return id
 
 
-def build_onepass(nfa: NFA, enabled: Bool) -> OnePass:
+def build_onepass(nfa: NFA, enabled: Bool, out result: OnePass):
     """Comptime: the one-pass DFA of `nfa`, or an invalid placeholder
     when `enabled` is False or the pattern is not one-pass (see the
     module docstring for the condition and the encoding)."""
-    var result = OnePass()
+    var sp = nfa.states.unsafe_ptr()
+    result = OnePass()
     if not enabled:
-        return result^
+        return
     var n = len(nfa.states)
     if n == 0 or n > EDFA_NFA_CAP:
-        return result^
+        return
     if 2 * nfa.group_count > ONEPASS_MAX_SLOTS:
-        return result^
+        return
     var has_bol = False
     var has_bol_ml = False
     for i in range(n):
-        match nfa.states[i].kind:
+        match sp[unsafe_offset=i].kind:
             case .lookahead | .lookbehind | .backref | .atomic | .cut:
-                return result^
+                return
             case .anchor:
-                match nfa.states[i].anchor_type:
+                match sp[unsafe_offset=i].anchor_type:
                     case .bol:
                         has_bol = True
                     case .bol_multiline:
@@ -356,9 +360,9 @@ def build_onepass(nfa: NFA, enabled: Bool) -> OnePass:
     ref out2s = flat.out2s
     ref anchors = flat.anchors
     ref cls_mask = flat.cls_mask
-    var save_slots = List[Int]()
+    var save_slots = List[Int](unsafe_uninit_length=n)
     for i in range(n):
-        save_slots.append(nfa.states[i].save_slot)
+        save_slots.unsafe_ptr()[unsafe_offset=i] = sp[unsafe_offset=i].save_slot
     # Class masks of the word classes and of '\n' (classes are pure with
     # respect to the word set when the NFA has a word anchor).
     var word_mask = SIMD[DType.uint64, 4](0)
@@ -412,11 +416,23 @@ def build_onepass(nfa: NFA, enabled: Bool) -> OnePass:
         _op_norm_ctx(_CTX_WORD, has_bol, has_bol_ml, has_wb),
     )
 
+    var kinds_p = kinds.unsafe_ptr()
+    var out1s_p = out1s.unsafe_ptr()
+    var out2s_p = out2s.unsafe_ptr()
+    var anchors_p = anchors.unsafe_ptr()
+    var cls_mask_p = cls_mask.unsafe_ptr()
+    var save_slots_p = save_slots.unsafe_ptr()
+    var class_is_word_p = class_is_word.unsafe_ptr()
     # Closure stack (parallel lists): NFA state, slot set so far, the
     # next-byte conditions collected so far.
-    var stk_s = List[Int]()
-    var stk_sl = List[UInt64]()
-    var stk_need = List[Int]()
+    # Buffers with one height, not `append`/`pop`: a state is expanded once
+    # per closure and pushes at most two.
+    var stk_s_l = List[Int](unsafe_uninit_length=2 * n + 2)
+    var stk_sl_l = List[UInt64](unsafe_uninit_length=2 * n + 2)
+    var stk_need_l = List[Int](unsafe_uninit_length=2 * n + 2)
+    var stk_s = stk_s_l.unsafe_ptr()
+    var stk_sl = stk_sl_l.unsafe_ptr()
+    var stk_need = stk_need_l.unsafe_ptr()
     # The `need` mask each NFA state was FIRST visited with, per closure
     # (only read for states whose `seen` bit is set in the CURRENT
     # closure, so it never needs clearing between states). A duplicate
@@ -426,7 +442,8 @@ def build_onepass(nfa: NFA, enabled: Bool) -> OnePass:
     # automaton stricter than the pattern (`(?:(a)|b)+(?:\B|)` silently
     # failed match("ab") — the unconditional empty arm to MATCH was
     # shadowed by the `\B`-conditioned one).
-    var seen_need = List[Int](fill=-1, length=n)
+    var seen_need_l = List[Int](unsafe_uninit_length=n + 1)
+    var seen_need = seen_need_l.unsafe_ptr()
     var d = 0
     while d < len(st_nfa):
         # Rows are appended as states are created below; make sure this
@@ -438,18 +455,20 @@ def build_onepass(nfa: NFA, enabled: Bool) -> OnePass:
         while len(match_eps) <= d:
             match_eps.append(0)
             match_flags.append(0)
+        # Nothing below grows the two tables.
+        var next_row = trans_next.unsafe_ptr().unsafe_offset(d * nclasses)
+        var eps_row = trans_eps.unsafe_ptr().unsafe_offset(d * nclasses)
         var ctx = st_ctx[d]
         var seen = _StateBits(0)
-        stk_s.clear()
-        stk_sl.clear()
-        stk_need.clear()
-        stk_s.append(st_nfa[d])
-        stk_sl.append(UInt64(0))
-        stk_need.append(0)
-        while len(stk_s) > 0:
-            var s = stk_s.pop()
-            var sl = stk_sl.pop()
-            var need = stk_need.pop()
+        stk_s[unsafe_offset=0] = st_nfa[d]
+        stk_sl[unsafe_offset=0] = UInt64(0)
+        stk_need[unsafe_offset=0] = 0
+        var top = 1
+        while top > 0:
+            top -= 1
+            var s = stk_s[unsafe_offset=top]
+            var sl = stk_sl[unsafe_offset=top]
+            var need = stk_need[unsafe_offset=top]
             if s < 0 or s >= n:
                 continue
             if (seen[s >> 6] >> UInt64(s & 63)) & 1 != 0:
@@ -460,30 +479,33 @@ def build_onepass(nfa: NFA, enabled: Bool) -> OnePass:
                 # disjunction of match conditions; regex-automata
                 # rejects every duplicate — we reject exactly the
                 # unsound subset.
-                if seen_need[s] != need:
-                    return result^
+                if seen_need[unsafe_offset=s] != need:
+                    return
                 continue
             _bs_set(seen, s)
-            seen_need[s] = need
-            var kind = kinds[s]
+            seen_need[unsafe_offset=s] = need
+            var kind = kinds_p[unsafe_offset=s]
             match kind:
                 case .split:
-                    stk_s.append(out2s[s])
-                    stk_sl.append(sl)
-                    stk_need.append(need)
-                    stk_s.append(out1s[s])
-                    stk_sl.append(sl)
-                    stk_need.append(need)
+                    stk_s[unsafe_offset=top] = out2s_p[unsafe_offset=s]
+                    stk_sl[unsafe_offset=top] = sl
+                    stk_need[unsafe_offset=top] = need
+                    top += 1
+                    stk_s[unsafe_offset=top] = out1s_p[unsafe_offset=s]
+                    stk_sl[unsafe_offset=top] = sl
+                    stk_need[unsafe_offset=top] = need
+                    top += 1
                 case .save:
-                    var slot = save_slots[s]
+                    var slot = save_slots_p[unsafe_offset=s]
                     var sl2 = sl
                     if slot >= 0 and slot < ONEPASS_MAX_SLOTS:
                         sl2 = sl | (UInt64(1) << UInt64(slot))
-                    stk_s.append(out1s[s])
-                    stk_sl.append(sl2)
-                    stk_need.append(need)
+                    stk_s[unsafe_offset=top] = out1s_p[unsafe_offset=s]
+                    stk_sl[unsafe_offset=top] = sl2
+                    stk_need[unsafe_offset=top] = need
+                    top += 1
                 case .anchor:
-                    var at = anchors[s]
+                    var at = anchors_p[unsafe_offset=s]
                     var need2 = need
                     var live = True
                     match at:
@@ -521,19 +543,20 @@ def build_onepass(nfa: NFA, enabled: Bool) -> OnePass:
                     ):
                         live = False
                     if live:
-                        stk_s.append(out1s[s])
-                        stk_sl.append(sl)
-                        stk_need.append(need2)
+                        stk_s[unsafe_offset=top] = out1s_p[unsafe_offset=s]
+                        stk_sl[unsafe_offset=top] = sl
+                        stk_need[unsafe_offset=top] = need2
+                        top += 1
                 case .match:
                     # First visit only (`seen`): the highest-priority path to
                     # MATCH from this state.
                     var eid = _op_intern_eps(eps_sets, sl)
                     if eid < 0:
-                        return result^
+                        return
                     match_eps[d] = eid
                     match_flags[d] = Int(OP_MATCH) | need
                 case .char | .charset | .any:
-                    var cm = cls_mask[s]
+                    var cm = cls_mask_p[unsafe_offset=s]
                     if need & Int(OP_NEED_EOL) != 0:
                         cm = SIMD[DType.uint64, 4](0)
                     if need & Int(OP_NEED_EOL_ML) != 0:
@@ -546,33 +569,33 @@ def build_onepass(nfa: NFA, enabled: Bool) -> OnePass:
                         continue
                     var eid = _op_intern_eps(eps_sets, sl)
                     if eid < 0:
-                        return result^
-                    var target = out1s[s]
+                        return
+                    var target = out1s_p[unsafe_offset=s]
                     for c in range(nclasses):
                         if (cm[c >> 6] >> UInt64(c & 63)) & 1 == 0:
                             continue
                         var tctx = _CTX_OTHER
                         if c == nl_class:
                             tctx = _CTX_NL
-                        elif class_is_word[c]:
+                        elif class_is_word_p[unsafe_offset=c]:
                             tctx = _CTX_WORD
                         tctx = _op_norm_ctx(tctx, has_bol, has_bol_ml, has_wb)
                         var tid = _op_intern_state(
                             key_to_id, st_nfa, st_ctx, target, tctx
                         )
                         if tid < 0:
-                            return result^
-                        var cell = d * nclasses + c
-                        if trans_next[cell] < 0:
-                            trans_next[cell] = tid
-                            trans_eps[cell] = eid
-                        elif trans_next[cell] != tid or trans_eps[cell] != eid:
+                            return
+                        var had = next_row[unsafe_offset=c]
+                        if had < 0:
+                            next_row[unsafe_offset=c] = tid
+                            eps_row[unsafe_offset=c] = eid
+                        elif had != tid or eps_row[unsafe_offset=c] != eid:
                             # A lower-priority thread wants a byte an earlier
                             # one already consumes: NOT one-pass.
-                            return result^
+                            return
                 case _:
                     # LOOKAHEAD / LOOKBEHIND / BACKREF were rejected above.
-                    return result^
+                    return
         d += 1
 
     var num_states = len(st_nfa)
@@ -595,13 +618,18 @@ def build_onepass(nfa: NFA, enabled: Bool) -> OnePass:
     var classv = (
         Pointer(to=class_of[0]).unsafe_bitcast[Int64]().unsafe_load[width=256]()
     )
+    var next_p = trans_next.unsafe_ptr()
+    var eps_p = trans_eps.unsafe_ptr()
     for s in range(num_states):
         if match_flags[s] & Int(_OP_NEED_ANY) != 0:
             continue
         var loopb = SIMD[DType.bool, 256](fill=False)
         for c in range(nclasses):
             var cell = s * nclasses + c
-            if trans_next[cell] == s and trans_eps[cell] == 0:
+            if (
+                next_p[unsafe_offset=cell] == s
+                and eps_p[unsafe_offset=cell] == 0
+            ):
                 loopb |= classv.eq(SIMD[DType.int64, 256](c))
         accel.accel.add_lanes(s, ~loopb)
 
@@ -626,7 +654,6 @@ def build_onepass(nfa: NFA, enabled: Bool) -> OnePass:
     result.start_word = s_word
     result.any_need = any_need
     result.accel = accel^
-    return result^
 
 
 # --- Materialization -------------------------------------------------------
@@ -649,14 +676,16 @@ def onepass_table_str[n: Int](op: OnePass) -> String:
     var m = op.num_states * op.nclasses
     if n < m:
         m = n
+    var next_p = op.trans_next.unsafe_ptr()
+    var eps_p = op.trans_eps.unsafe_ptr()
     for i in range(m):
-        var t = op.trans_next[i]
+        var t = next_p[unsafe_offset=i]
         if t < 0:
             continue
         var v = (
             (t * op.nclasses)
             | (t << _OP_SID_SHIFT)
-            | (op.trans_eps[i] << _OP_EPS_SHIFT)
+            | (eps_p[unsafe_offset=i] << _OP_EPS_SHIFT)
         )
         Pointer(to=p[unsafe_offset=i * 4]).unsafe_bitcast[Int32]().unsafe_store(
             Int32(v)

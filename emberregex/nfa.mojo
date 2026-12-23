@@ -386,7 +386,9 @@ struct NFA(Copyable):
                 state.out2 = target
 
 
-def build_nfa(var ast: AST, flags: RegexFlags = RegexFlags()) raises -> NFA:
+def build_nfa(
+    var ast: AST, flags: RegexFlags = RegexFlags(), out nfa: NFA
+) raises:
     """Build an NFA from an AST using Thompson's construction.
 
     `flags` is the merged set of regex flags (explicit + inline).
@@ -396,7 +398,7 @@ def build_nfa(var ast: AST, flags: RegexFlags = RegexFlags()) raises -> NFA:
     - IGNORECASE: LITERAL → CHARSET; charsets gain case-folded ranges; BACKREF.icase = True
     - DOTALL: DOT → CHARSET matching 0..0x10FFFF
     """
-    var nfa = NFA()
+    nfa = NFA()
 
     # Transfer charsets from AST to NFA. IGNORECASE folding happens per
     # CHAR_CLASS node in _build_fragment with the *effective* flags, so
@@ -413,7 +415,7 @@ def build_nfa(var ast: AST, flags: RegexFlags = RegexFlags()) raises -> NFA:
         # Empty pattern — just a match state
         var match_idx = nfa.add_state(NFAState.match_state())
         nfa.start = match_idx
-        return nfa^
+        return
 
     var frag = _build_fragment(nfa, ast, ast.root, flags)
 
@@ -429,8 +431,6 @@ def build_nfa(var ast: AST, flags: RegexFlags = RegexFlags()) raises -> NFA:
 
     # Detect start anchor by walking epsilon transitions from start
     _detect_start_anchor(nfa)
-
-    return nfa^
 
 
 def _split_cycle_flags_list(nfa: NFA) -> List[Bool]:
