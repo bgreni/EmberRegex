@@ -28,7 +28,8 @@ from emberregex.executor import (
     heapbt_match,
     heapbt_match_limited,
 )
-from emberregex.nfa import NFA, NFAState, split_cycle_flags
+from emberregex.fallback import SbtFallback
+from emberregex.nfa import NFA, NFAState, sbt_fallback, split_cycle_flags
 from emberregex.result import MatchResult
 from std.collections import Array
 from std.testing import assert_true, assert_false, assert_equal, TestSuite
@@ -437,6 +438,20 @@ def test_lookaround_pattern_exhausts_to_pike_on_every_verb() raises:
     assert_equal(m.group_str(text, 1), "aa")
     # No candidate byte at all: the scan filter answers before any walk.
     assert_false(re.search("xyz").matched)
+    assert_true(re.is_match(text))
+    assert_false(re.is_match(run))
+    assert_false(re.match_prefix(text).matched)
+    assert_equal(re.match_prefix(text, 31).span(), (31, 34))
+    # ...where the arm behind the exponential one matches.
+    comptime Q = Regex["(?:a|aa)+(?=b)|a"]
+    assert_true(comptime (sbt_fallback(Q.nfa) == SbtFallback.pike))
+    var late = Q()
+    assert_equal(late.match_prefix(run).span(), (0, 1))
+    assert_equal(late.match_prefix("b" + run, 1).span(), (1, 2))
+    # Attempts that end within their budget add up: 40 runs of 14.
+    var runs = (String("a") * 14 + " ") * 40
+    assert_false(re.search(runs).matched)
+    assert_equal(re.search(runs + "aab").span(), (600, 603))
     var two = run + " aab aab"
     var all = re.findall(two)
     assert_equal(len(all), 2)
@@ -448,6 +463,16 @@ def test_lookaround_pattern_exhausts_to_pike_on_every_verb() raises:
     assert_equal(it[1].start, 35)
     assert_equal(it[1].end, 38)
     assert_equal(re.replace(two, "X"), run + " X X")
+    assert_equal(re.replace(two, "X", 1), run + " X aab")
+    # The iterator hands over the same way, or finds no candidate left.
+    var starts = List[Int]()
+    for i in re.iter(two):
+        starts.append(i.start)
+    assert_equal(starts, [31, 35])
+    starts.clear()
+    for i in re.iter("aab xyz"):
+        starts.append(i.start)
+    assert_equal(starts, [0])
     var parts = re.split(two)
     assert_equal(len(parts), 3)
     assert_equal(parts[0], run + " ")
@@ -491,6 +516,7 @@ def test_multiline_backref_search_skips_to_next_bol() raises:
     assert_equal(it[1].start, 3)
     assert_equal(it[1].end, 5)
     assert_false(re.search("xaa").matched)
+    assert_false(re.search("x\nyy\n").matched)  # no `a` to begin with
 
 
 def test_multiline_backref_empty_matches_bump() raises:
@@ -522,7 +548,7 @@ def test_multiline_backref_empty_matches_bump() raises:
 def test_bol_anchored_capture_lane_fills_slots() raises:
     # A `^`-anchored capture pattern has no restart threads: the scan from
     # 0 is the anchored attempt, and the slots are filled on that span.
-    comptime R = Regex["^(\\d+)-(\\d+)"]
+    comptime R = Regex["^(?:(\\d+)-(\\d+)|(\\d+)+x|(\\d+)y)"]
     assert_true(R._use_dfa_span)
     assert_equal(R._strategy.start_anchor, AnchorKind.bol)
     var re = R()
@@ -537,6 +563,14 @@ def test_bol_anchored_capture_lane_fills_slots() raises:
     assert_equal(len(all), 1)
     assert_equal(all[0], "12")
     assert_false(re.search("x12-34").matched)
+    # One attempt on the backtracker comes first. 20 digits are more than
+    # it can split up in its budget: the table then has the end.
+    var run = String("1") * 20
+    assert_false(re.search(run).matched)
+    var m = re.search(run + "y")
+    assert_equal(m.span(), (0, 21))
+    assert_equal(m.group_span(4), (0, 20))
+    assert_false(m.group_matched(1) or m.group_matched(3))
 
 
 def test_span_confirm_concedes_to_pike_when_the_backtracker_gives_up() raises:
@@ -643,6 +677,27 @@ def test_backtracker_skips_a_failed_leading_run() raises:
     var mid = re.search("ab cd, ef", 4)
     assert_equal(mid.start, 4)
     assert_equal(mid.end, 5)
+
+
+def test_match_prefix_past_an_exhausted_attempt() raises:
+    # A lazy pattern's match_prefix() is one budgeted backtracker attempt;
+    # when 40 `x`s run it out (the first arm can deal them out to its 20
+    # loops in C(40, 20) ways), the tables decide, and the classic table's
+    # longest end, the last `z`, is not the answer. Python (on 10 `x`s, for
+    # the time it takes): the match ends at the first `z`.
+    comptime R = Regex["(?:.*?x){20}y|x.*?z|!"]
+    assert_true(R._use_lf_dfa and R._lf_anchored_sbt)
+    var re = R()
+    var run = String("x") * 40
+    var late = run + "zz"
+    assert_equal(re._sbt_match_at(late.as_bytes(), 0), -2)
+    assert_equal(re.match_prefix(late).span(), (0, 41))
+    assert_false(re.match_prefix(run).matched)
+    # is_match() asks the same way, and has no candidate past the end.
+    assert_true(re.is_match(late))
+    assert_false(re.is_match(run))
+    assert_false(re.is_match("xx"))
+    assert_false(re.is_match("xx", 2))
 
 
 def main() raises:

@@ -29,8 +29,16 @@ from emberregex import Regex
 from emberregex.dfa import LazyDFA
 from emberregex.engine import _build_static_nfa
 from emberregex.fallback import EngineGaveUp
-from emberregex.lazy_lf import LazyLF, LLF_MIN_CLEARS
+from emberregex.lazy_lf import (
+    LazyLF,
+    LLF_ID_MASK,
+    LLF_MATCH_TAG,
+    LLF_MIN_CLEARS,
+    LLF_ROW_BYTES,
+    LLF_STATE_CAP,
+)
 from emberregex.nfa import NFA
+from emberregex.optimize import extract_first_byte_bitmap
 from std.testing import assert_equal, assert_false, assert_true, TestSuite
 
 
@@ -177,7 +185,11 @@ def test_hostile_search_still_matches_pike() raises:
     # a new ordered state every few bytes, so after LLF_MIN_CLEARS clears
     # the walk gives up and `_llf_next_match` answers on the Pike VM.
     var input = _lcg_ab(12345, 200 * 1024)
-    var re = Regex[WIDE]()
+    var re = Regex[WIDE + "z"]()
+    # Without the `z` the Pike VM's answer is that there is no match.
+    assert_false(re.search(input).matched)
+    assert_false(re.is_match(input))
+    input += "z"
     var got = re.search(input)
     var want = re._pike_search(input)
     assert_true(want.matched)
@@ -185,8 +197,8 @@ def test_hostile_search_still_matches_pike() raises:
     assert_equal(got.start, want.start)
     assert_equal(got.end, want.end)
     assert_equal(rebind[LazyLF](re._llf).fwd.clears, LLF_MIN_CLEARS)
-    # A verb with a walk of its own hands over the same way. (is_match's
-    # ends at the first match, long before the cache fills.)
+    # A verb with a walk of its own hands over the same way.
+    assert_true(re.is_match(input))
     var prefix = re.match_prefix(input, want.start)
     assert_equal(prefix.span(), want.span())
 
@@ -235,6 +247,49 @@ def test_lazy_lf_reverse_walk_counts_its_bytes() raises:
         assert_true(e == EngineGaveUp.llf_state_cap)
     assert_true(raised)
     assert_equal(lf2.rev.clears, LLF_MIN_CLEARS)
+
+
+def test_a_reverse_clear_keeps_the_state_it_steps_from() raises:
+    # The step that finds the cache full empties it and writes its result
+    # in the row of the state it came from, which is interned again: with
+    # the same members and the same "a match can start here".
+    var nfa = _build_static_nfa("a*b*")
+    var lf = LazyLF()
+    lf.ensure_init(nfa)
+    var row = lf.ncls * LLF_ROW_BYTES
+    var seed = lf.r_seed
+    var members = List[Int]()
+    for i in range(lf.rev.cnt[seed]):
+        members.append(Int(lf.rev.pool[Int(lf.rev.off[seed]) + i]))
+    assert_true(len(members) > 1)
+    assert_true(lf.rev.flag[seed])
+    var t = lf._r_step(nfa, seed, Byte(ord("b")), 0)
+    var fill = 0
+    while lf.rev.count() < LLF_STATE_CAP:
+        _ = lf.rev.intern([fill, fill + 1], False, False, lf.ncls)
+        fill += 1
+    # `a` this time: a transition that is not there yet.
+    var u = lf._r_step(nfa, seed, Byte(ord("a")), 0)
+    assert_equal(lf.rev.clears, 1)
+    assert_equal(lf.r_seed, 0)
+    assert_equal(Int(lf.rev.cnt[0]), len(members))
+    for i in range(len(members)):
+        assert_equal(Int(lf.rev.pool[Int(lf.rev.off[0]) + i]), members[i])
+    assert_true(lf.rev.flag[0])
+    var col = Int(lf.cls[ord("a")])
+    assert_equal(Int(lf.rev.trans[col]), u)
+    assert_true(t & LLF_MATCH_TAG != 0 and u & LLF_MATCH_TAG != 0)
+    assert_true((u & LLF_ID_MASK) // row < lf.rev.count())
+    assert_equal(lf.rev_find_start(nfa, "xaabb".as_bytes(), 5, 0), 1)
+    # From a state other than the seed, the seed is built behind it.
+    while lf.rev.count() < LLF_STATE_CAP:
+        _ = lf.rev.intern([fill, fill + 1], False, False, lf.ncls)
+        fill += 1
+    var other = (u & LLF_ID_MASK) // row
+    _ = lf._r_step(nfa, other, Byte(ord("a")), 0)
+    assert_equal(lf.rev.clears, 2)
+    assert_equal(lf.r_seed, 1)
+    assert_equal(lf.rev_find_start(nfa, "xaabb".as_bytes(), 5, 0), 1)
 
 
 # --- The search-family verbs over a long walk --------------------------
@@ -338,6 +393,19 @@ def test_lazy_dfa_direct_eol_anchors_and_dead_cache() raises:
         assert_equal(
             d0.match_at[earliest=True](first, lines.as_bytes(), i), ends[i]
         )
+    # The first-byte bitmap skips to the starts that can match, or to the
+    # end of the input, where only an empty match is left to find.
+    var bitmap = extract_first_byte_bitmap(first)
+    for i in range(len(lines.as_bytes()) + 1):
+        var plain = d0.search_forward(first, lines.as_bytes(), i, bitmap, False)
+        assert_equal(plain[0], [0, 5, 5, 5, 5, 5, 7, 7, -1][i])
+        assert_equal(
+            d0.search_forward(first, lines.as_bytes(), i, bitmap, True), plain
+        )
+    var empty = _build_static_nfa("(?:ab)*")
+    var d1 = LazyDFA()
+    assert_equal(d1.match_at[earliest=True](empty, lines.as_bytes(), 0), 0)
+    assert_equal(d1.match_at(empty, lines.as_bytes(), 0), 2)
     # A consuming continuation after `$` never reaches MATCH ...
     var cons = _build_static_nfa("a$b")
     var d2 = LazyDFA()
@@ -392,7 +460,9 @@ def test_empty_alternative_bumps_past_empty_matches_on_the_lazy_lane() raises:
     var all = re.findall("cc")
     assert_equal(len(all), 3)
     assert_equal(all[0], "")
+    assert_true(re.is_match("cc", 1))
     assert_equal(re.replace("cc", "X"), "XcXcX")
+    assert_equal(re.replace("cc", "X", 2), "XcXc")
     var parts = re.split("cc")
     assert_equal(len(parts), 4)
     assert_equal(parts[0], "")
@@ -404,6 +474,48 @@ def test_empty_alternative_bumps_past_empty_matches_on_the_lazy_lane() raises:
     assert_true(hit.matched)
     assert_equal(hit.start, 0)
     assert_equal(hit.end, 25)
+
+
+def test_an_anchored_overflow_searches_on_the_lazy_dfa() raises:
+    # The leftmost-first caches model no anchor: with one, the search verbs
+    # keep the LazyDFA, start by start, and its longest end is asked again.
+    # Python's spans.
+    comptime S = Regex["(?m)(?:a|b)*a(?:a|b){12}$|x|xy|^$"]
+    assert_true(S._use_lazy_dfa)
+    assert_false(S._use_lf_lane)
+    var re = S()
+    var text = String("cxy\n\nba") + "ab" * 6 + "\n" + "b" * 12 + "\n\n"
+    var spans = re.spans(text)
+    assert_equal(spans, [(1, 2), (4, 4), (5, 19), (33, 33), (34, 34)])
+    var all = re._pike_finditer(text)
+    assert_equal(len(all), 5)
+    for i in range(5):
+        assert_equal(all[i].span(), spans[i])
+    assert_equal(re.replace(text, "-", 2), "c-y\n-\n" + String(text[byte=5:]))
+    assert_equal(re.search(text, 6).span(), (6, 19))
+    assert_equal(re.search(text, 7).span(), (33, 33))
+    assert_equal(re.match_prefix("xy").span(), (0, 1))
+    assert_true(re.is_match(text, 33))
+    assert_false(re.is_match("ab" * 6 + "\nb"))
+    # A new state per byte: the cache gives up, the Pike VM goes on.
+    var hostile = "x" + _lcg_ab(7, 20 * 1024) + "c\nx"
+    var n = hostile.byte_length()
+    assert_equal(re.search(hostile, 1).span(), (n - 1, n))
+    assert_true(re.is_match(hostile, 1))
+    assert_false(re.is_match(hostile, 1, n - 2))
+    # On a fresh cache the hand-over comes behind the first match.
+    re = S()
+    assert_equal(re.spans(hostile), [(0, 1), (n - 1, n)])
+    # The backtracker runs its budget out on the first arm, with too many
+    # states for the memo: the Pike VM says where the match ends (Python:
+    # (0, 1)), not the walk, whose longest end is the third arm's.
+    comptime T = Regex["(?m)(?:a|aa)+c|a|(?:a|b)*a(?:a|b){60}$"]
+    assert_true(T._use_lazy_dfa)
+    assert_false(T._use_lf_lane)
+    var ret = T()
+    var line = String("a") * 26 + "b" * 60
+    assert_equal(ret.search(line).span(), (0, 1))
+    assert_equal(ret.search(line, 25).span(), (25, 26))
 
 
 def main() raises:

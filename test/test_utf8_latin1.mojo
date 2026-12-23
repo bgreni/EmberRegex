@@ -10,7 +10,7 @@ critical path.
 
 from emberregex import Regex, RegexSet
 from emberregex.set_pike import set_pike_scan
-from emberregex.utf8 import backref_icase_unicode
+from emberregex.utf8 import backref_icase_unicode, case_orbit
 from std.testing import assert_true, assert_false, assert_equal, TestSuite
 
 
@@ -49,6 +49,11 @@ def test_icase_unicode_folds_python_orbits() raises:
     assert_true(re.match("шKS!").matched)
     assert_false(re.match("ШKsП").matched)
     assert_false(re.match("Шxs1").matched)
+    # The orbits themselves. `[` stands between Z and a, U+10FFFF behind
+    # every cased character: neither has another case.
+    assert_equal(case_orbit(0x4B), [0x4B, 0x6B, 0x212A])
+    assert_equal(case_orbit(0x5B), [0x5B])
+    assert_equal(case_orbit(0x10FFFF), [0x10FFFF])
 
 
 def test_icase_unicode_backref_compares_lowercase() raises:
@@ -86,6 +91,12 @@ def test_backref_malformed_bytes_equal_only_themselves() raises:
     assert_false(repeats(e_acute, [0xC3]))
     assert_false(repeats([0xC2, 0xB5], [0xB5]))
     assert_false(repeats([0x61], [0xC1, 0xA1]))  # overlong "a"
+    # Overlong at four bytes is no U+FFFF either.
+    assert_false(repeats([0xF0, 0x8F, 0xBF, 0xBF], [0xEF, 0xBF, 0xBF]))
+    assert_true(repeats([0xF0, 0x90, 0x90, 0x80], [0xF0, 0x90, 0x90, 0xA8]))
+    assert_true(repeats([0x61, 0x62], [0x41, 0x42]))
+    assert_false(repeats([0x61, 0x62], [0x41, 0x43]))
+    assert_false(repeats([0x61, 0x62], [0x41]))  # the input ends first
     assert_true(repeats([0xE9], [0xE9]))
     assert_false(repeats([0xE9], [0xC9]))
     assert_true(repeats([0xED, 0xA0, 0x80], [0xED, 0xA0, 0x80]))

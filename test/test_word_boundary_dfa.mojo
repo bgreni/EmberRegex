@@ -338,6 +338,19 @@ def test_boundaries_at_zero_and_eof() raises:
 def test_adjacent_punctuation_and_newlines() raises:
     _both["\\bfoo\\b"](".foo,foo;foo\nfoo\n", "punct")
     _both["\\b(?:foo|bar)\\b"]("(foo)bar[bar]foo\n\nbar", "alt punct")
+    # Three ways out of the restart region are a class scan, two a byte
+    # scan. Behind a gap, the byte before the exit says which restart state
+    # the walk lands in: `_foo` is no match, `-foo` is.
+    comptime two = Regex["\\b(?:foo|bar)\\b"]._lfdfa.region_exits
+    assert_equal(comptime (len(two.states)), 1)
+    comptime three = Regex["\\b(?:foo|bar|qux)\\b"]._lfdfa.region_exits
+    assert_equal(comptime (len(three.nib_states)), 1)
+    assert_equal(comptime (len(three.states)), 0)
+    for gap in ["-", "_"]:
+        var far = String(gap) * 150
+        _both["\\b(?:foo|bar)\\b"](far + "foo" + far + "-bar", "far")
+        _both["\\b(?:foo|bar|qux)\\b"](far + "foo" + far + "-qux", "far")
+        _both["\\b(?:foo|bar|qux)\\b"](gap + "foo" + far, "one byte on")
     _both["\\Bfoo"]("foo xfoo _foo 9foo", "\\Bfoo")
     _both["\\Bfoo"]("foofoo", "\\Bfoo run")
 
@@ -542,6 +555,11 @@ def test_utf8_non_boundary_never_matches_inside_a_character() raises:
     assert_equal(sp[0][0], 4)
     assert_equal(sp[1][0], 7)
     assert_equal(re.replace("a\u65e5\u65e5", "-"), "a\u65e5-\u65e5-")
+    # "aéaé...": every end the scan offers is inside a character. After
+    # LF_MID_CHAR_REFUSALS of them the Pike VM has the rest of the call.
+    var refused = String("a\u00e9") * 40
+    assert_equal(re.spans(refused), [(118, 120), (120, 120)])
+    assert_equal(re.search(refused + "B").start, -1)
     # A start position the caller puts inside a character is still tried
     # as given, like every other lane does.
     assert_equal(re.search("B\u00e9B", 2).start, 2)

@@ -39,7 +39,10 @@ from emberregex.simd_kernels import (
     NIBBLE_TABLE_SIZE,
 )
 from emberregex.static_dfa import (
+    _eol_continuation_crosses_anchor,
+    _eol_ml_continuation_consumes,
     _minimize,
+    _wb_cont_reaches_bol,
     EDFA_DEAD,
     EDFA_NFA_CAP,
 )
@@ -323,6 +326,30 @@ def test_reverse_dfa_word_anchor_continuation_reaches_multiline_bol() raises:
     assert_false(thru.any_bolnl)
     assert_equal(_find_start(thru, "a\nfoo", 5), 0)
     assert_equal(_find_start(thru, "foo", 3), -1)
+
+
+def test_what_an_anchor_leads_to() raises:
+    # The table lanes resolve a word anchor or a `$` without the context
+    # that a `^` or a consuming state behind it would need: three walks
+    # keep such patterns off, through groups, alternations and loops.
+    def hits(p: String) raises -> Tuple[Bool, Bool, Bool]:
+        var nfa = _nfa(p)
+        return (
+            _wb_cont_reaches_bol(nfa),
+            _eol_ml_continuation_consumes(nfa),
+            _eol_continuation_crosses_anchor(nfa),
+        )
+
+    var no = (False, False, False)
+    assert_equal(hits("\\b(?:a|^)b"), (True, False, False))
+    assert_equal(hits("(?m)\\B(^)b"), (True, False, False))
+    assert_equal(hits("\\b(?:a|b)^"), no)  # behind a byte
+    assert_equal(hits("^\\b(a|)*b"), no)
+    assert_equal(hits("(?m)a$(?:|(\\n))"), (False, True, False))
+    assert_equal(hits("(?m)a$()|b"), no)
+    assert_equal(hits("a$(?:|\\n)"), no)  # holds at the end only
+    assert_equal(hits("(?m)a$(?:$|(\\b))"), (False, False, True))
+    assert_equal(hits("a(?:|b)$$"), no)
 
 
 def test_reverse_dfa_eol_seed_and_newline_closure() raises:

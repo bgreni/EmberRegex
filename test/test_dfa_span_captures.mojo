@@ -337,6 +337,12 @@ def test_failed_attempts_cost_their_run_once() raises:
     assert_equal(lead("(\\w{1,3})=x"), (False, False))
     assert_equal(lead("([^a]\\w*)=x"), (False, False))
     assert_equal(lead("\\b(\\w+)=x"), (False, False))
+    # A backreference makes the attempt depend on where it started
+    # (`ab=b;` holds from the `b` alone), and a chain before the loop is
+    # followed for 32 states, the loop among them.
+    assert_equal(lead("(\\w+)=\\1;"), (False, False))
+    assert_equal(lead("\\w{31,}=x"), (True, True))
+    assert_equal(lead("\\w{32,}=x"), (False, False))
     # Whether the attempts of one call add up to linear time.
     for p in [
         "(\\w+)=(\\d+);",
@@ -345,6 +351,9 @@ def test_failed_attempts_cost_their_run_once() raises:
         "<(.*?)>",
         "(\\d{4})-(\\d{2})",
         "(?m)^(\\w+) (\\w+)",  # one attempt per line
+        "(?:a|b|c|d|e|f|g)-(\\d+)",  # six ways to branch, no more
+        "(x+)(?:yx|!)",
+        "-{251}(\\d+)",  # 256 states, no more
     ]:
         assert_true(_linear(p), p)
     for p in [
@@ -353,11 +362,16 @@ def test_failed_attempts_cost_their_run_once() raises:
         "b-(\\w+)=",  # a candidate can lie inside the run
         "(\\s*)(\\d+)x",  # ...as any digit can start this one
         "(?m)^(\\s+)(\\w+)",  # a run of \\s can hold line starts
+        "(?:a|b|c|d|e|f|g|h)-(\\d+)",
+        "(x+)(?:xy|!)",  # the way on can take the loop's bytes back
+        "-{252}(\\d+)",
     ]:
         assert_false(_linear(p), p)
     # Steps that cannot have entered a loop yet.
     assert_equal(_steps_to_split(_nfa("<(\\w+)[^>]*>")), 3)
     assert_equal(_steps_to_split(_nfa("<\\w{3,}>")), 2)
+    assert_equal(_steps_to_split(_nfa("<()\\w+>")), 5)
+    assert_equal(_steps_to_split(_nfa("ab" * 20)), 32)
     # The candidate after a failed attempt: past the word, scalar and
     # vector arm, and one byte on from a byte outside the class.
     var kv = Regex["(\\w+)=(\\w+)"]()
@@ -409,6 +423,8 @@ def test_slot_free_verbs_take_the_attempt() raises:
     )
     # ...past those whose byte cannot start a match: a few one by one, then
     # to the next byte that can, wherever it stands in its line,
+    for s in ["-", "-\n", "-\n-a", "-\n--\n"]:
+        assert_equal(L()._lf_candidate(s.as_bytes(), len(s.as_bytes()), 0), -1)
     var dash = String("-\n") * 6
     for tail in [("a b", 12), ("-a\nb c", 15), ("-a", -1), ("", -1)]:
         var s = dash + tail[0]
@@ -452,6 +468,13 @@ def test_reverse_inner_start_is_the_attempt_candidate() raises:
     _assert_pike_agreement["(\\w+)@(\\w+)\\.com\\b"](
         "a@b.comx.com q@r.com", "alive at the floor"
     )
+    # is_match() counts such failures as well, and leaves the start where
+    # it stops counting to the scan.
+    var re = R()
+    for n in range(13, 20):
+        var dense = String("a@b.comx ") * n
+        assert_false(re.is_match(dense))
+        assert_true(re.is_match(dense + "zz@y.com"))
     # Not where an attempt may walk its runs again.
     assert_false(Regex["(\\S+)://(\\S+)!"]._ri_attempt)
 

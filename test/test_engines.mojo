@@ -2,6 +2,7 @@
 
 from emberregex import Regex
 from emberregex.engine import LF_PIVOT_ATTEMPTS
+from emberregex.static_dfa import _pivot_forced_chain
 from std.testing import assert_true, assert_false, assert_equal, TestSuite
 from std.sys import simd_width_of
 
@@ -30,6 +31,10 @@ def _do_simd_literal_test[LIT: String, W: Int]() raises:
     assert_true(r.matched)
     assert_equal(r.start, 3)
     assert_false(re.search("XXXXXXXXXXXXXXXX").matched)
+    # The literal's first byte alone, then the literal; and all but its end.
+    var head = String(s[byte = : W - 1]) + "X"
+    assert_equal(re.search(head + s).span(), (W, 2 * W))
+    assert_false(re.search(head + head).matched)
 
     var two = String(s) + s
     var all = re.findall(two)
@@ -195,9 +200,7 @@ def test_pivot_prefilter_email() raises:
 
 
 def test_pivot_forced_chain_url() raises:
-    # `[a-z]+://[a-z.]+` pivots on ':' with forced chain "//": lone colons
-    # (timestamps) are rejected without an anchored attempt. Expected
-    # values are CPython outputs.
+    # Expected values are CPython outputs.
     var re = Regex["[a-z]+://[a-z.]+"]()
     var r1 = re.search("visit http://example.com now")
     assert_equal(r1.start, 6)
@@ -210,6 +213,18 @@ def test_pivot_forced_chain_url() raises:
     assert_equal(len(all), 2)
     assert_equal(all[0], "ftp://x.y")
     assert_equal(all[1], "https://z.w")
+    # "://" is a required literal and takes that pattern. Without one of
+    # two bytes the pivot ':' has the forced chain " ": a colon with
+    # anything else behind it, or nothing, is no candidate.
+    comptime P = Regex["\\w+:(?: \\d+| [a-c])"]
+    assert_true(P._lf_pivot[0] >= 0)
+    assert_false(P._use_rev_literal)
+    comptime chain = _pivot_forced_chain(P._edfa, P._lf_pivot)
+    assert_equal(materialize[chain](), [32])
+    var p = P()
+    assert_equal(p.spans("a:b: 12:30 x: a:c y:"), [(2, 7), (11, 15)])
+    assert_equal(p.spans("log: x 1: 2:\tz: d:"), [(7, 11)])
+    assert_false(p.search("12:30:45 a:").matched)
 
 
 def test_pivot_prefilter_simple_shapes() raises:

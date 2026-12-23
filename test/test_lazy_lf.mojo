@@ -8,7 +8,16 @@ give up) are pinned in test_lazy_dfa_cache.mojo.
 """
 
 from emberregex import Regex
-from emberregex.lazy_lf import LazyLF
+from emberregex.executor import PikeVM, _VMBuffers
+from emberregex.lazy_lf import (
+    LazyLF,
+    LLF_ID_MASK,
+    LLF_JUMP_PROBATION,
+    LLF_MATCH_TAG,
+    LLF_ROW_BYTES,
+    lazy_lf_eligible,
+)
+from emberregex.nfa import NFA, _build_static_nfa
 from std.testing import assert_equal, assert_false, assert_true, TestSuite
 
 
@@ -41,10 +50,18 @@ def test_leftmost_first_priority_and_start() raises:
     assert_equal(len(b), 1)
     assert_equal(b[0].start, 1)
     assert_equal(b[0].end, 2)
+    # Python's match(): the same end, not the classic walk's longest one.
+    assert_equal(re.match_prefix("xy").span(), (0, 1))
+    assert_false(re.match_prefix("cxy").matched)
     var long_in = "ab" * 6 + "a" + "b" * 12 + "z"
     var c = re.search(long_in)
     assert_equal(c.start, 0)
     assert_equal(c.end, 26)
+    # No match, twice: the second walk reads every transition from the
+    # cache, four at a time, up to the end of the input.
+    for _ in range(2):
+        assert_false(re.search("ab" * 6).matched)
+        assert_equal(re.search("ab" * 6 + "x").span(), (12, 13))
 
 
 def test_prefilter_jumps_between_candidates() raises:
@@ -61,6 +78,10 @@ def test_prefilter_jumps_between_candidates() raises:
     assert_equal(ms[1].start, 40)
     assert_equal(ms[1].end, 58)
     assert_equal(re.replace(s, "X"), "hi X hellx Xc")
+    assert_true(re.is_match(s, 40))
+    assert_false(re.is_match(s, 41))  # no candidate left
+    assert_true(re.is_match(s, 0, 21))
+    assert_false(re.is_match(s, 0, 20))
 
 
 def test_dense_prefilter_jumps_stop_being_taken() raises:
@@ -78,6 +99,14 @@ def test_dense_prefilter_jumps_stop_being_taken() raises:
     assert_equal(ms[1].end, 22)
     ref llf = rebind[LazyLF](re._llf)
     assert_false(llf.f_start_tagged)
+    # Candidates 25 bytes apart: the jumps pay, and are counted afresh.
+    var far = Regex[PREFIX]()
+    var gaps = (String("hello") + " " * 20) * (LLF_JUMP_PROBATION + 7)
+    assert_false(far.search(gaps + "helloab").matched)
+    ref lf = rebind[LazyLF](far._llf)
+    assert_true(lf.f_start_tagged)
+    assert_equal(lf.f_jumps, 7)
+    assert_equal(lf.f_skipped, 7 * 19)
 
 
 def test_single_class_repeat_takes_its_start_from_the_walk() raises:
@@ -149,6 +178,77 @@ def test_start_from_the_walk_skips_a_truncated_sequence() raises:
     assert_equal(sp[0][1], 4)
     assert_equal(sp[1][0], 5)
     assert_equal(sp[1][1], 11)
+
+
+def _walk(
+    mut lf: LazyLF, nfa: NFA, input: Span[Byte, _], pos: Int
+) raises -> Tuple[Int, Int]:
+    """The first match from `pos` on: `Regex._llf_find_end` without its
+    prefilter jumps, then the reverse walk."""
+    lf.ensure_init(nfa)
+    var cur = lf.f_start
+    var last = pos if lf.f_is_match(cur) else -1
+    lf.f_begin(pos)
+    var q = pos
+    while q < len(input):
+        var t = Int(lf.fwd.trans[cur * lf.ncls + Int(lf.cls[Int(input[q])])])
+        if t < 0:
+            t = lf.f_step(nfa, cur, input[q], q)
+            if t < 0:
+                break
+        q += 1
+        cur = (t & LLF_ID_MASK) // (lf.ncls * LLF_ROW_BYTES)
+        if t & LLF_MATCH_TAG:
+            last = q
+    lf.f_end(q)
+    if last < 0:
+        return (-1, -1)
+    return (lf.rev_find_start(nfa, input, last, pos), last)
+
+
+def test_every_state_kind_agrees_with_the_pike_vm() raises:
+    # Few overflowing patterns have a `.`, a group or a truncating MATCH in
+    # the middle of a list; the caches take any anchor-free NFA, so the
+    # shapes are run here on runtime ones, from every start, the caches kept
+    # from one walk to the next.
+    var inputs: List[String] = [
+        "",
+        "abcd",
+        "xabcdd.c\nabd",
+        "<a><<b>\n<c",
+        "aaab\nab.b",
+        "\n\nacb",
+        "a\tb\na\nb a\n\tb",
+    ]
+    for p in [
+        "(a|ab)(c|bcd)(d*)",
+        "a.{1,2}b|.c",
+        "<(.*?)>",
+        "(?:(a)|b)*?[^b]",
+        "(a*)|b",
+        "\n.|[^a-c\n]",
+        "(?s:.)b",
+    ]:
+        var nfa = _build_static_nfa(p)
+        assert_true(lazy_lf_eligible(nfa))
+        var lf = LazyLF()
+        var vm = PikeVM[0](nfa.copy())
+        var bufs = _VMBuffers(len(nfa.states), 0)
+        for text in inputs:
+            var input = text.as_bytes()
+            for pos in range(len(input) + 1):
+                var want = vm._execute_with_bufs(
+                    input, pos, bufs, unanchored=True
+                )
+                assert_equal(
+                    _walk(lf, nfa, input, pos),
+                    (want.start, want.end),
+                    String(p, " ", repr(text), " ", pos),
+                )
+    # What they cannot take: a state whose outcome is not a matter of the
+    # next byte.
+    for p in ["^a", "a$", "\\ba", "a(?=b)", "(?<!b)a", "(a)\\1", "(?>a|ab)+c"]:
+        assert_false(lazy_lf_eligible(_build_static_nfa(p)), p)
 
 
 def main() raises:

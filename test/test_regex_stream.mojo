@@ -153,7 +153,7 @@ def test_refusals() raises:
     assert_true("right behind a word" in why("a\\b^b|c"))
     for p in ["(a|b)+?c", "(?m)^a$", "\\ba\\B", "(?u)é+"]:
         assert_equal(why(p), "")
-    # An anchor nobody told the stream about.
+    # An anchor nobody told the stream about, and a flag that says no.
     var ast = parse("^a")
     var flags = ast.flags
     var nfa = build_nfa(ast^, flags)
@@ -161,6 +161,10 @@ def test_refusals() raises:
         if nfa.states[i].kind == NFAStateKind.anchor:
             nfa.states[i].anchor_type = AnchorKind.none
     assert_true("anchor" in _stream_refusal(nfa))
+    var off = build_nfa(parse("ab"), flags)
+    assert_equal(_stream_refusal(off), "")
+    off.can_use_dfa = False
+    assert_true("no DFA" in _stream_refusal(off))
 
 
 def main() raises:

@@ -438,6 +438,13 @@ def test_surrogates_have_no_utf8_encoding() raises:
     valid input contains."""
     var s = utf8_ranges(0xD800, 0xDFFF)
     assert_equal(len(s), 0, "surrogate-only range must emit nothing")
+    # A range that starts or ends inside the block keeps the part outside.
+    var above = utf8_ranges(0xDC00, 0xE000)
+    assert_equal(len(above), 1)
+    assert_equal(above[0], [0xEE, 0xEE, 0x80, 0x80, 0x80, 0x80])
+    var below = utf8_ranges(0xD7FF, 0xDC00)
+    assert_equal(len(below), 1)
+    assert_equal(below[0], [0xED, 0xED, 0x9F, 0x9F, 0xBF, 0xBF])
 
 
 def test_full_space_skips_the_surrogate_block() raises:

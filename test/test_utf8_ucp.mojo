@@ -99,7 +99,12 @@ def test_ucp_word_boundary() raises:
     for m in re.spans("\u00e9 \u00e9a a\u00e9 x\u00e9, \u65e5x x"):
         out += String(m[0], "-", m[1], " ")
     assert_equal(out, "0-2 11-14 21-22 ")
-    # `(x+)+` runs the budget out; the Pike VM has the last word.
+    # The Pike VM reads the word set of the NFA, not the static table.
+    out = String()
+    for m in re._pike_finditer("\u00e9 \u00e9a a\u00e9 x\u00e9, \u65e5x x"):
+        out += String(m.start, "-", m.end, " ")
+    assert_equal(out, "0-2 11-14 21-22 ")
+    # `(x+)+` is what runs a budget out.
     var long = "x" * 40
     assert_false(re.search(long + "\u65e5").matched)
     assert_true(re.search(long + "\u20ac").matched)

@@ -392,6 +392,12 @@ def test_short_token_attempts() raises:
     var long = String("a") * LF_CLASSIC_WINDOW
     assert_false(still_trying(String("ax1 ", long, "x2 cx3")))
     assert_false(still_trying(String("ax1 ", long, " cx3")))
+    # More states than one shuffle holds on x86: the attempts step a table.
+    comptime T = Regex["(?:[a-z][0-9]){1,9}"]
+    assert_true(T._classic_class_scan)
+    _assert_pike_agreement["(?:[a-z][0-9]){1,9}"](
+        "a1b2, c3 d ee4 " + String("f5") * 12 + " g66 (h7)", "pairs"
+    )
     # The attempt itself: an end, the stop of a failure, the two edges.
     comptime F = S._EDFA_FLAGS
 
@@ -832,6 +838,14 @@ def _assert_pike_agreement[
         assert_equal(got_s.end, exp_s.end, String(label, " search.end"))
 
     assert_equal(re.is_match(input), exp_s.matched, String(label, " is_match"))
+    # The verdict from every start of a short input.
+    if input.byte_length() <= 33:
+        for pos in range(input.byte_length() + 1):
+            assert_equal(
+                re.is_match(input, pos),
+                re._pike_search(input, pos).matched,
+                String(label, " is_match @", pos),
+            )
 
     var got_m = re.match(input)
     var exp_m = re._pike_match(input)
@@ -988,6 +1002,38 @@ def test_rare_first_byte_class_stops_the_walk() raises:
     assert_equal(ms[1].end, 27)
     assert_equal(ms[2].start, 82)
     assert_equal(ms[2].end, 87)
+    # What ends a ladder: its last rung, the way out of it, an exit on the
+    # first rung, over and over (then the walk stops asking).
+    for s in [
+        '"' + String("a") * 30 + '?"',
+        '"' + String("a") * 31 + '?"',
+        '"' + String("b") * 40 + '"' + String("c") * 20 + '."' + "x" * 70,
+        String('"ab" ') * 60 + '"' + String("c") * 25 + '!"',
+    ]:
+        _assert_pike_agreement["[\"'][^\"']{0,30}[?!.][\"']"](s, s)
+        assert_equal(
+            re.match_prefix(s).span(), re._pike_prefix(s.as_bytes(), 0).span()
+        )
+    # A ladder whose last rung is dead for its class, behind a match the
+    # walk has already seen, and one that ends in a match.
+    comptime O = Regex['^"(?:[a-z]{0,30}[^a-z]")?']
+    comptime E = Regex['^"[a-z]{20,30}']
+    var olad = materialize[edfa_ladders(O._lfdfa).chains]()
+    var elad = materialize[edfa_ladders(E._lfdfa).chains]()
+    assert_equal(olad[0][len(olad[0]) - 1], -1)
+    assert_equal(elad[0][len(elad[0]) - 1], 0)
+    var o = O()
+    var e = E()
+    for tail in [String(), String("-") * 100]:
+        var word = '"' + String("a") * 30
+        assert_equal(o.search(word + '!"' + tail).span(), (0, 33))
+        assert_equal(o.search(word + 'a!"' + tail).span(), (0, 1))
+        assert_equal(o.search('"abc##' + tail).span(), (0, 1))
+        assert_true(e.is_match(word + tail))
+        # The match ends on the very rung the scan lands on.
+        assert_equal(e.search('"' + String("a") * 20 + tail).span(), (0, 21))
+        assert_equal(e.search(word + tail).span(), (0, 31))
+        assert_false(e.is_match('"' + String("a") * 19 + "!" + tail))
 
 
 def test_restart_stop_needs_the_start_state_of_its_context() raises:

@@ -105,6 +105,11 @@ def test_teddy_different_lengths() raises:
     assert_equal(r2.start, 3)
     assert_equal(r2.end, 8)
     assert_false(re.search("xyzz qrs").matched)
+    # Two bytes of a longer literal are a false candidate: the next one of
+    # the same chunk is tried, whichever loop the length takes.
+    for fill in range(3 * simd_width_of[DType.uint8]()):
+        var s = String("xyzz qrs ") + "-" * fill + "xyz qrst"
+        assert_equal(re.search(s).span(), (13 + fill, 17 + fill))
 
 
 def test_teddy_chunk_boundaries() raises:
@@ -252,6 +257,14 @@ def test_teddy_rare_byte_plan() raises:
     assert_equal(ms[2].start, 103)
     assert_equal(ms[4].start, 125)
     assert_equal(ms[4].end, 133)
+    # Two bytes to look for, in any of the four vectors of a block.
+    comptime Q = Regex["Xerox|Quartz"]
+    assert_equal(comptime (_alt_rare_plan(Q._lit_alt).n), 2)
+    var q = Q()
+    for fill in range(0, 5 * simd_width_of[DType.uint8](), 7):
+        var s = String("Xero Quart ") + "-" * fill + "Quartz" + "-" * 300
+        assert_equal(q.search(s).span(), (11 + fill, 17 + fill))
+        assert_false(q.search(s, 12 + fill).matched)
 
 
 def main() raises:

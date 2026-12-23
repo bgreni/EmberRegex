@@ -13,7 +13,7 @@ from std.testing import (
     TestSuite,
 )
 from emberregex import Regex
-from emberregex.backtrack import split_cycle_flags
+from emberregex.backtrack import sbt_memo_rows_of, split_cycle_flags
 from emberregex.engine import _exists_plan
 from emberregex.nfa import build_nfa
 from emberregex.parser import parse
@@ -227,6 +227,7 @@ def test_match_prefix() raises:
     # `a|ab`: the classic table alone would say (0, 2).
     _prefix[LF]("ab", 0, (0, 1))
     _prefix[LF]("x12y", 1, (1, 3))
+    _prefix[LF]("x12y", 0, (-1, -1))
     # A later match must not be taken for one at pos ("abcx" has "b").
     _prefix[LATER]("abcx", 0, (-1, -1))
     _prefix[LATER]("abcx", 1, (1, 2))
@@ -256,9 +257,15 @@ def test_replace_count_and_subn() raises:
     var one = lit.subn("ababab", "-", 1)
     assert_equal(one[0], "-abab")
     assert_equal(one[1], 1)
-    var none = lit.subn("xyz", "-")
-    assert_equal(none[0], "xyz")
-    assert_equal(none[1], 0)
+    # Nothing replaced: the input comes back, from every overload.
+    assert_equal(lit.subn("xyz", "-"), ("xyz", 0))
+    assert_equal(lit.subn("xyz".as_bytes(), "-"), ("xyz", 0))
+    assert_equal(lit.replace["-"]("xyz"), "xyz")
+    assert_equal(lit.replace["-"]("xyz".as_bytes()), "xyz")
+    assert_equal(lit.subn["-"]("xyz"), ("xyz", 0))
+    # The limit on a lane whose loop ends early for it.
+    var teddy = Regex[TEDDY]()
+    assert_equal(teddy.replace("foofoofoo", "-", 2), "--foo")
     var empty = Regex[EMPTY]()
     var two = empty.subn("abc".as_bytes(), "-", 2)
     assert_equal(two[0], "-a-bc")
@@ -360,6 +367,8 @@ def test_replace_with_a_function() raises:
     assert_equal(pair[0], "b@a d@c")
     assert_equal(pair[1], 2)
     assert_equal(re.replace("none", swap), "none")
+    assert_equal(re.replace(text, swap, -1), text)
+    assert_equal(re.subn("none".as_bytes(), swap), ("none", 0))
 
     # Called once per match in order; the result is not a template.
     var order = List[Int]()
@@ -403,12 +412,17 @@ def test_is_match_window() raises:
     assert_equal(plan("(?:a|bcd)x(?:y|z)*"), (True, 4))
     assert_equal(plan("a{2,5}b{3,}"), (True, 8))
     assert_equal(plan("(?u)é+"), (True, 2))
+    # The longer way in, whichever arm it is on.
+    assert_equal(plan("a??bc*"), (True, 2))
+    assert_equal(plan("(?:a|a?b|abc)d*"), (True, 3))
     # The byte after a `\\b` or a `$` counts: it decides them.
     assert_equal(plan("ab\\b.*"), (True, 3))
     assert_equal(plan("^ab.*"), (True, 2))
     assert_equal(plan("a*b.*"), (True, -1))
     assert_equal(plan("(?=ab)a.*"), (True, -1))
     assert_equal(plan("(a)\\1.*"), (True, -1))
+    # An anchor that looks further than one byte: a whole character.
+    assert_equal(plan("(*UCP)(*UTF8)a\\bb.*"), (True, -1))
     # `$` after the loop: all of it is needed.
     assert_equal(plan("a.*$"), (False, -1))
     assert_equal(plan("abc"), (False, -1))
@@ -421,6 +435,19 @@ def test_is_match_window() raises:
     assert_true(re.is_match("abc xab-" + "y" * 100))
     assert_true(re.is_match("abc ab"))
     assert_false(re.is_match("abc ab", 5))
+    # An attempt that ran its budget out inside its window (2^16 ways to
+    # deal 15 letters out) needed the memo: the rest of the input is then
+    # searched like search() does it, one memo for all attempts. (`$\\n`
+    # keeps the pattern off the tables.)
+    comptime W = Regex["(?m)(?:-$\\n)?(?:\\w?){16}\\w{16}(?:,;)*"]
+    assert_false(W._use_lf_lane or W._strategy.use_dfa)
+    assert_equal(W._im_plan, (True, 35))
+    assert_true(comptime (sbt_memo_rows_of(W.nfa)) > 0)
+    var wide = W()
+    assert_false(wide.is_match("a" * 15))
+    assert_false(wide.is_match("-,;"))
+    assert_true(wide.is_match("a" * 15 + "-" + "a" * 16))
+    assert_false(wide.is_match("a" * 15 + "-" + "a" * 15))
 
 
 def test_window_clamping() raises:
@@ -433,6 +460,7 @@ def test_window_clamping() raises:
     assert_equal(re.search("abc", 2, 2).span(), (2, 2))
     assert_false(re.search("abc", 2, 1).matched)
     assert_false(re.match("abc", 2, 1).matched)
+    assert_false(re.match_prefix("abc", 2, 1).matched)
     assert_equal(len(re.spans("abc", 2, 1)), 0)
     assert_equal(re.split("abc", pos=2, endpos=1), [""])
     assert_equal(re.replace("abc", "-", pos=2, endpos=1), "abc")

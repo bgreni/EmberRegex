@@ -75,7 +75,7 @@ def test_failing_search_stays_linear() raises:
     # The walk gives up on the overlapping loop behind the group; the heap
     # walk then keeps a bit per (SPLIT, position) that failed, and later
     # starts read them. Plain backtracking would never finish this one.
-    comptime R = Regex["(?>a|ab)(?:a|aa)+[bc]"]
+    comptime R = Regex["(?>(a)|ab)(?:a|aa)+[bc]"]
     assert_true(R._has_backref)  # "the fallback is not the Pike VM"
     var re = R()
     var text = String("a") * 600
@@ -86,6 +86,21 @@ def test_failing_search_stays_linear() raises:
     assert_equal(hit.end, 601)
     # Deeper than the stack: the walk trips its guard and continues there.
     assert_equal(re.search(String("a") * 60000 + "c").end, 60001)
+    # Attempts that fail within their budget add up, and the search goes on
+    # with the memo of the walk: that one trips the guard at the long run.
+    # An input too long for its table goes to the heap walk's at once.
+    var runs = (String("a") * 20 + "d") * 14
+    assert_equal(
+        re.spans(runs + "a" * 60000 + "c ab aac"),
+        [(294, 60295), (60299, 60302)],
+    )
+    # The retry starts where the walk did: group 1 is its first byte.
+    var retried = re.search(runs + "a" * 60000 + "c")
+    assert_equal(retried.group_span(1), (294, 295))
+    assert_equal(
+        re.spans(runs + "x" * 2200000 + "a" * 600 + "baab"),
+        [(2200294, 2200895), (2200895, 2200898)],
+    )
 
     # The same walk, driven directly, with and without the bits.
     var nfa = _build_static_nfa("(?>a|ab)(?:(a)|aa)+c")

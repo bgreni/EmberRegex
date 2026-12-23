@@ -500,6 +500,17 @@ def _agree[p: StaticString](input: String, label: String) raises:
             )
 
 
+def _verdicts[p: StaticString](input: String, label: String) raises:
+    """`is_match` from every start of `input` against the Pike VM."""
+    var re = Regex[p]()
+    for pos in range(input.byte_length() + 1):
+        assert_equal(
+            re.is_match(input, pos),
+            re._pike_search(input, pos).matched,
+            String(label, " is_match @", pos),
+        )
+
+
 def test_literal_occurrence_outside_any_match() raises:
     # ".txt" preceded by letters when digits are required: the literal
     # test passes, the scan must still miss.
@@ -561,6 +572,42 @@ def test_reverse_inner_semantics() raises:
         "a Holmes Holmes. b", "probe runs over the next occurrence"
     )
     _agree["\\w+\\s+Holmes\\s+\\w+"]("x Holmes\ty z Holmes", "tab")
+    # The reverse walk from the second literal is alive at the first.
+    comptime A = "\\w+\\s+Holmes\\s+\\w+"
+    _agree[A]("a HolmesX Holmes b", "over the floor")
+    _verdicts[A]("a HolmesX Holmes b", "over the floor")
+    # ...and no start is found up to there: it lies in front of it.
+    comptime D = "\\d\\w*\\s+Holmes"
+    assert_true(Regex[D]._use_rev_inner)
+    _agree[D]("1aHolmesX Holmes", "start before the floor")
+    _verdicts[D]("1aHolmesX Holmes", "start before the floor")
+    # A long word in front: is_match()'s probe has its own walk for that.
+    var far = String("w") * 70 + " Holmes"
+    _verdicts[A](far + ".", "long word, no match")
+    _verdicts[A](far + ". a Holmes b", "... then one")
+    _verdicts[A](far + " b", "long word, match")
+    # A failed probe that has read past the next start: the scan decides.
+    comptime U = "[a-z]+://[a-z:/]+ "
+    assert_true(Regex[U]._use_rev_inner)
+    for s in [" aa://bb://cc", " aa://bb://c9 x://y "]:
+        _agree[U](s, s)
+        _verdicts[U](s, s)
+    # Anchors on both ends of the confirm: `^` decides the reverse walk at
+    # a newline, `\\b` the probe (and the end) at the byte behind.
+    comptime B = "(?m)^\\w+\\s+Holmes\\b"
+    assert_true(Regex[B]._use_rev_inner)
+    for s in [
+        "a b Holmes\nMr Holmesx\nMr Holmes",
+        "x\nMr Holmes, Dr Holmes",
+        "a\nb Holmes",
+    ]:
+        _agree[B](s, s)
+        _verdicts[B](s, s)
+    # Captures, but no attempt at the start: the probe says where to scan.
+    comptime C = "(\\w+)\\s+(?:Holmes)+"
+    assert_true(Regex[C]._use_rev_inner and Regex[C]._use_dfa_span)
+    assert_false(Regex[C]._ri_attempt)
+    _agree[C]("Holmes, Mr HolmesHolmes a Holme", "captures by the scan")
     # First separator, bounded gap.
     _agree["\\s[a-zA-Z]{0,12}ing\\s"](
         " sing along ringing\nthings kingthing inging ", "ing words"
