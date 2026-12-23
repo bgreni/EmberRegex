@@ -15,7 +15,13 @@ pin both the (large) region where they agree and the exact divergence.
 
 from emberregex import SetSpan, RegexSet
 from emberregex.set_nfa import build_union_nfa
-from emberregex.set_engine import _SpanCand, _StartMap, _first_start
+from emberregex.set_engine import (
+    _cand_pop,
+    _cand_push,
+    _first_start,
+    _SpanCand,
+    _StartMap,
+)
 from emberregex.set_pike import PikeReverse, set_pike_scan, set_pike_som_scan
 from std.testing import assert_equal, assert_false, assert_true, TestSuite
 
@@ -350,6 +356,7 @@ def test_window_sees_what_is_before_it() raises:
     assert_spans(
         db.scan_spans("ab ab bz", 2, 7), [SetSpan(0, 3, 5)], "cut before z"
     )
+    assert_equal(len(db.scan_spans("ab ab bz", 3, 2)), 0)
 
 
 # --- Fallback lane ----------------------------------------------------------
@@ -402,6 +409,7 @@ def test_scan_spans_matches_finditer() raises:
         [SetSpan(0, 0, 4), SetSpan(2, 4, 6), SetSpan(1, 6, 9)],
         "spans vs finditer 1",
     )
+    assert_spans(a.scan_spans("zzz"), [SetSpan(2, 0, 2)], "one id only")
     var b = RegexSet[["cat", "at+"]]()
     assert_spans(
         b.scan_spans("cattat catt"),
@@ -503,6 +511,50 @@ def test_scan_spans_one_end_overlapping_several_spans() raises:
         [SetSpan(0, 0, 2), SetSpan(0, 3, 5), SetSpan(0, 6, 8)],
         "ab, ab, ab",
     )
+    # Several ends that reach back wait at once, and come out by start.
+    assert_spans(
+        db.scan_spans("ab ab bz ab bz ab ab abz"),
+        [
+            SetSpan(0, 0, 2),
+            SetSpan(0, 3, 5),
+            SetSpan(0, 6, 8),
+            SetSpan(0, 9, 11),
+            SetSpan(0, 12, 14),
+            SetSpan(0, 15, 17),
+            SetSpan(0, 18, 20),
+            SetSpan(0, 21, 23),
+        ],
+        "three long matches",
+    )
+
+
+def test_candidate_heap_pops_in_order() raises:
+    # (start, end) ascending, whatever the order of the pushes, equal
+    # pairs included, and with pushes between the pops.
+    var heap = List[_SpanCand]()
+    var keys = List[Int]()
+    var x = 5
+    for round in range(12):
+        for _ in range(7):
+            x = (x * 1103515245 + 12345) & 0x7FFFFFFF
+            var start = (x >> 8) % 9
+            var end = start + (x >> 16) % 5
+            _cand_push(heap, _SpanCand(start, end, start, end))
+            keys.append(start * 100 + end)
+        sort(keys)
+        for _ in range(3 if round < 11 else len(keys)):
+            var c = _cand_pop(heap)
+            assert_equal(c.start * 100 + c.end, keys.pop(0))
+            assert_equal(c.bits * 100 + c.base, c.start * 100 + c.end)
+    assert_equal(len(heap), 0)
+    # The starts such a candidate has left: found words further on, and
+    # none past the last word.
+    var bits: List[UInt64] = [99, 1 << 5, 0, 0, 1 << 3]
+    var c = _SpanCand(-1, 10 + 3 * 64 + 9, 1, 10)
+    assert_equal(_first_start(bits, c, 10), 15)
+    assert_equal(_first_start(bits, c, 16), 10 + 3 * 64 + 3)
+    assert_equal(_first_start(bits, c, 10 + 3 * 64 + 4), -1)
+    assert_equal(_first_start(bits, c, 10 + 4 * 64), -1)
 
 
 def test_start_map_keeps_the_longest_end_per_start() raises:

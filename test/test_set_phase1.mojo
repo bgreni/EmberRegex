@@ -11,6 +11,7 @@ from emberregex.set_literal import extract_literal_set
 from emberregex.set_nfa import build_union_nfa
 from emberregex.set_pike import set_pike_scan
 from emberregex.simd_kernels import HAS_FAST_BYTE_SHUFFLE
+from std.sys import simd_width_of
 from std.testing import assert_equal, assert_false, assert_true, TestSuite
 
 
@@ -255,19 +256,28 @@ def test_differential_sparse_hits() raises:
 
 def test_differential_planted_in_quiet_filler() raises:
     # Long candidate-free gaps go to `_teddy_skip`, which tests four chunks
-    # at a time; the LCG sweeps above hit too often to get there. Planting
-    # the literal at every offset of quiet filler lands a hit in each of
-    # the four chunk slots, across every chunk boundary, and in the
-    # overlapping tail chunk.
-    var lit = "needle".as_bytes()
-    for n in [150, 211]:
-        for p in range(n - len(lit) + 1):
-            var data = List[Byte](length=n, fill=Byte(ord("z")))
-            for j in range(len(lit)):
-                data[p + j] = lit[j]
-            _assert_matches_pike[SPARSE_PATS](
-                data, String("planted n=", n, " p=", p)
-            )
+    # at a time after four inline and one alone; the LCG sweeps above hit
+    # too often to get there. Planting at every offset of quiet filler lands
+    # a hit in each of the four chunk slots, across every chunk boundary,
+    # and in the overlapping tail chunk. `needz` in front is a candidate
+    # that does not verify: the literal behind it then depends on the
+    # carries the skip hands back. The lengths are in chunks: 150 and 211
+    # bytes, fixed, were shorter than the first five at 64 lanes.
+    comptime W = simd_width_of[DType.uint8]()
+    var db = RegexSet[SPARSE_PATS]()
+    for s in ["needle", "needzneedle"]:
+        var lit = s.as_bytes()
+        for n in [9 * W + 6, 13 * W + 3]:
+            for p in range(n - len(lit) + 1):
+                var data = List[Byte](length=n, fill=Byte(ord("z")))
+                for j in range(len(lit)):
+                    data[p + j] = lit[j]
+                var end = p + len(lit)
+                var tag = String(s, " n=", n, " p=", p)
+                assert_reports(db.scan(data), [SetMatch(0, end)], tag)
+                # The loop that may stop is another one.
+                assert_true(db.is_match(data), tag)
+                assert_false(db.is_match(Span(data)[: end - 1]), tag)
 
 
 def main() raises:

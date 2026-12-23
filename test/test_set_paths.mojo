@@ -27,8 +27,13 @@ from emberregex.set_bitnfa import (
 )
 from emberregex.set_combine import _eval
 from emberregex.set_dfa import build_multi_dfa
-from emberregex.set_nfa import build_union_nfa, matches_empty_buffer
+from emberregex.set_nfa import (
+    build_union_nfa,
+    build_union_subset_nfa,
+    matches_empty_buffer,
+)
 from emberregex.set_pike import (
+    PikeReverse,
     SetMatch,
     SetSpan,
     set_pike_scan,
@@ -37,6 +42,7 @@ from emberregex.set_pike import (
 from emberregex.set_prefilter import prefilter_ast
 from emberregex.set_reverse import build_reverse_dfa
 from emberregex.set_rose import merge_reports
+from emberregex.set_semantics import expression_info
 from emberregex.static_dfa import EDFA_NFA_CAP
 from std.testing import (
     assert_equal,
@@ -195,6 +201,38 @@ def test_widening_refuses_a_group_it_cannot_copy() raises:
     widened = False
     prefilter_ast(beyond, widened)
     assert_true(widened)
+
+
+def test_conditional_patterns_build_at_runtime() raises:
+    # Lowered on its own and spliced in: the ids stay the patterns', and
+    # nothing is left to confirm.
+    var nfa = build_union_nfa(["c+d", "(a)?(?(1)b|c)"])
+    assert_equal(len(nfa.confirm_ids), 0)
+    assert_reports(
+        set_pike_scan(nfa, "ab accd".as_bytes()),
+        [SetMatch(1, 2), SetMatch(1, 5), SetMatch(1, 6), SetMatch(0, 7)],
+        "(a)?(?(1)b|c)",
+    )
+    with assert_raises(contains="pattern 1 matches the empty buffer (set"):
+        _ = build_union_nfa(["c", "(a)?(?(1)b|)"])
+    with assert_raises(contains="buffer without its lookaround, which"):
+        _ = build_union_nfa(["(a)?(?(1)b|(?=c))"])
+    _ = build_union_nfa(["(a)?(?(1)b|)"], True)
+
+
+def test_subset_builds_leave_holes() raises:
+    # `pattern_starts` goes by the caller's ids: -1 for the ones left out.
+    var nfa = build_union_subset_nfa(["x", "abc"], [1])
+    assert_equal(len(nfa.pattern_starts), 2)
+    assert_equal(nfa.pattern_starts[0], -1)
+    var rd = build_reverse_dfa(nfa, True)
+    assert_equal(rd.num_states, 4)
+    assert_equal(_ids(rd.pool, rd.norm_off[3], rd.norm_len[3]), [1])
+    for id in [0, 2]:  # left out, and never there
+        var none = expression_info(nfa, id)
+        assert_equal(none.min_width, 0)
+        assert_equal(none.max_width, -1)
+    assert_equal(expression_info(nfa, 1).max_width, 3)
 
 
 def test_approximate_patterns_build_at_runtime() raises:
@@ -374,6 +412,15 @@ def test_bitnfa_caps_and_refusals() raises:
     # that gate still refuses, from a position walk and from the seeds.
     assert_false(build_bitnfa(build_union_nfa(["a\\b"]), True).valid)
     assert_false(build_bitnfa(build_union_nfa(["\\ba"]), True).valid)
+    # So do the anchors a union is widened out of.
+    for p in [
+        "a\\B",
+        "(?mR)^a",
+        "(?mR)a$",
+        "(*UTF8)(*UCP)\\ba",
+        "(*UTF8)(*UCP)a\\B",
+    ]:
+        assert_false(build_bitnfa(_tagged(p), True).valid, p)
     # A BACKREF state is consuming but unnumbered: refused.
     assert_false(build_bitnfa(_tagged("(a)\\1"), True).valid)
     # SAVE states are epsilon to the walk: `a$()` still slices at end.
@@ -532,6 +579,12 @@ def test_pike_som_any_and_utf8_gate() raises:
         [SetSpan(0, 0, 3), SetSpan(0, 8, 11)],
         "SOM a.c",
     )
+    # Nor walking backwards from an end: no start for the one at 7.
+    var rev = PikeReverse()
+    for end in [(3, 1), (7, 0), (11, 1 << 8)]:
+        var bits: List[UInt64] = [0]
+        rev.starts(dot, "abc a\nc axc".as_bytes(), 0, end[0], 0, bits, 0)
+        assert_equal(Int(bits[0]), end[1])
     # A byte-mode id may end mid-codepoint and is kept there; the UTF-8
     # id in the same set reports at the codepoint boundary.
     var mixed = build_union_nfa(["(?u)é", "\\xc3"])
@@ -544,6 +597,30 @@ def test_pike_som_any_and_utf8_gate() raises:
         set_pike_scan(mixed, "é".as_bytes()),
         [SetMatch(1, 1), SetMatch(0, 2)],
         "scan mixed unicode gate",
+    )
+    # An empty match in the middle of a character is dropped, start and
+    # all, and does not shift the ones after it.
+    assert_spans(
+        set_pike_som_scan(
+            build_union_nfa(["(?u)x*", "\\xc3"], True), "éx".as_bytes()
+        ),
+        [
+            SetSpan(0, 0, 0),
+            SetSpan(1, 0, 1),
+            SetSpan(0, 2, 2),
+            SetSpan(0, 2, 3),
+        ],
+        "SOM empty matches",
+    )
+    # Within one edit an id can end inside a character with a start of its
+    # own: the one behind it keeps its own start.
+    var near = build_union_nfa(
+        ["(?u)xé", "\\xc3"], False, [-1, -1, -1, 1, -1, -1, -1, -1, -1, -1]
+    )
+    assert_spans(
+        set_pike_som_scan(near, "xé".as_bytes()),
+        [SetSpan(1, 1, 2), SetSpan(0, 0, 3)],
+        "SOM drop moves the starts",
     )
 
 

@@ -23,6 +23,7 @@ from emberregex.set_reverse import (
     _build_reverse_dfa_list,
     ReverseDFA,
 )
+from emberregex.static_dfa import EDFA_NFA_CAP
 from std.testing import assert_equal, assert_false, assert_true, TestSuite
 
 
@@ -160,12 +161,15 @@ def test_counted_ladders_are_known_to_blow_the_cap() raises:
         ("(?m)a{5}$\\na{40}", 5, 42),
         # Every rung in one byte from either end.
         ("(?:a?){40}", 1, 41),
+        # Nothing is behind a class no byte is in, from either side.
+        ("a{20}[^\\x00-\\xff]b{10}", 21, 11),
     ]
     for l in ladders:
         var nfa = build_union_subset_nfa([l[0]], [0], True)
         assert_equal(surely_needed(nfa, False), l[1], l[0])
         assert_equal(surely_needed(nfa, True), l[2], l[0] + " reversed")
     check(["a{1,40}b", "x*a{40}.*b"])
+    check(["a{20}[^\\x00-\\xff]b{10}", "ab"])
     var long = build_union_subset_nfa(["a{1,2000}b"], [0])
     assert_false(build_multi_dfa(long, True).valid)
     assert_false(build_reverse_dfa(long, True).valid)
@@ -206,12 +210,31 @@ def test_parity_anchor_chains() raises:
     # the reverse step on '\n' continues from everything that reaches
     # the anchor without consuming, in both builders.
     check(["a\\n+(?m:^)b", "(?m)\\n^^b", "[a\\n](?:(?m:^)|b)c"])
+    # Through an epsilon cycle, too.
+    check(["(?m)\\n(?:b*)*^c"])
 
 
 def test_parity_over_capacity_fallbacks() raises:
     # Past EDFA_NFA_CAP states both public builders dispatch to the List
-    # form (and this 4600-state union blows both state caps there); a
-    # reverse-only blowup declines identically on both forms.
+    # form, which has to give what the bitsets give for an equal language
+    # (this 4600-state union blows both state caps there); a reverse-only
+    # blowup declines identically on both forms.
+    var few = build_union_subset_nfa(["ab", "(?m)^b$"], [0, 1])
+    var many = build_union_subset_nfa(
+        [String("ab|") * 1400 + "ab", "(?m)^b$"], [0, 1]
+    )
+    assert_true(len(many.states) > EDFA_NFA_CAP)
+    var f = build_multi_dfa(few, True)
+    var g = build_multi_dfa(many, True)
+    assert_true(g.valid)
+    check_lists(f.table, g.table, "mdfa table past the capacity")
+    check_lists(f.pool, g.pool, "mdfa pool past the capacity")
+    var rf = build_reverse_dfa(few, True)
+    var rg = build_reverse_dfa(many, True)
+    assert_true(rg.valid)
+    check_lists(rf.table, rg.table, "rdfa table past the capacity")
+    check_lists(rf.pool, rg.pool, "rdfa pool past the capacity")
+    check_lists(rf.bolnl_len, rg.bolnl_len, "rdfa bolnl past the capacity")
     check(["(?:x{20}|y){210}"])
     check(["[ab]{10}a[ab]*"])
 

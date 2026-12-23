@@ -8,11 +8,12 @@ change or reorder the survivors).
 """
 
 from emberregex import SetFlags, SetMatch, SetSpan, RegexSet
+from emberregex.flags import RegexFlags
 from emberregex.nfa import build_nfa
 from emberregex.parser import parse
 from emberregex.set_nfa import build_union_nfa
-from emberregex.set_pike import set_pike_scan
-from emberregex.set_prefilter import _end_state
+from emberregex.set_pike import set_pike_som_scan
+from emberregex.set_prefilter import _confirmed_anchors, _end_state
 from emberregex.set_semantics import expression_info
 from std.testing import (
     assert_equal,
@@ -222,23 +223,30 @@ def test_lookaround_confirm_is_exact_past_the_budget() raises:
     # candidate (superset semantics): a report of a pattern that cannot
     # match. The Pike VM now finishes the confirm, lookaround bodies and
     # all, so the answer stays exact.
-    comptime S = RegexSet[["(a+)+(?!c)c", "(a+)+(?<!aaa)b|(?<=a)ab"]]
+    comptime S = RegexSet[["(a+)+(?!c)c", "(a+)+(?<!aaa)b|(?<=aa)a+b"]]
     comptime needs = S._needs_confirm
     assert_true(needs)
-    var db = RegexSet[["(a+)+(?!c)c", "(a+)+(?<!aaa)b|(?<=a)ab"]]()
+    var db = RegexSet[["(a+)+(?!c)c", "(a+)+(?<!aaa)b|(?<=aa)a+b"]]()
     assert_reports(db.scan("aaac"), List[SetMatch](), "rejected exactly")
     assert_reports(
         db.scan(String("a") * 30 + "c"),
         List[SetMatch](),
         "rejected past the budget too",
     )
+    # Below that, no start gives up by itself but together they spend as
+    # much, and the Pike VM takes over between two of them.
+    for n in range(12, 24):
+        assert_equal(len(db.scan(String("a") * n + "c")), 0)
+        var one = db.scan_som(String("a") * n + "b")
+        assert_equal(len(one), 1)
+        assert_true(one[0] == SetSpan(1, 2, n + 1), String(n))
     # And a real match the Pike VM has to find after the walk gave up at
     # start 0: the first alternative fails every way ("aaa" is always
-    # behind the "b"), the second one matches "ab" at 29. The kept
+    # behind the "b"), the second one matches from 2. The kept
     # candidate carried the superset's start, 0.
     var som = db.scan_som(String("a") * 30 + "b")
     assert_equal(len(som), 1, "one report")
-    assert_true(som[0] == SetSpan(1, 29, 31), "start found past the budget")
+    assert_true(som[0] == SetSpan(1, 2, 31), "start found past the budget")
 
 
 def test_backref_multi_byte_group() raises:
@@ -269,20 +277,22 @@ def test_backref_with_literal_factor_is_not_a_rose_pattern() raises:
     assert_true(spans[2] == SetSpan(0, 17, 22), "foo22")
 
 
-def _candidate(pattern: String, input: String) raises -> Bool:
-    """Is the end of `input` a candidate of the widened pattern? The
-    tagged Pike over the runtime-built union: no comptime elaboration."""
+def _candidate(pattern: String, input: String) raises -> Int:
+    """Where the widened pattern's candidate that ends with `input` starts,
+    -1 for none. The tagged Pike over the runtime-built union: no comptime
+    elaboration."""
     var nfa = build_union_nfa([pattern])
     assert_equal(nfa.confirm_ids, [0], pattern)
     var n = input.byte_length()
-    for m in set_pike_scan(nfa, input.as_bytes()):
+    for m in set_pike_som_scan(nfa, input.as_bytes()):
         if m.end == n:
-            return True
-    return False
+            return m.start
+    return -1
 
 
 def test_backref_widening_covers_what_the_group_captured() raises:
-    # A widened pattern must accept every string the exact one matches.
+    # A widened pattern must accept every string the exact one matches, all
+    # of it: a start further on loses the match as well.
     # The copy of the group's body used to compile under the flags at the
     # REFERENCE: `(?i:(a))\\1` needed a lowercase second "a".
     var hold: List[Tuple[String, String]] = [
@@ -308,13 +318,26 @@ def test_backref_widening_covers_what_the_group_captured() raises:
         ("(?:(a|bb\\1)c)+", "acbbac"),
         ("(?:(a|b(?i:\\1))c)+", "acbAc"),
         ("(?:(a|(b|c\\1))d)+\\2", "adcadca"),
+        # Such a reference stands for a run of the group's leaves,
+        # whatever they are in and whether or not the walk was there: a
+        # second class, an atomic group, a conditional, none at all.
+        ("(?:([ab]\\1?|[cd])e)+", "ceace"),
+        ("(?:(\\1?(?>a))c)+", "acaac"),
+        ("(?:(\\1?(?(2)b|c))(a)?d)+", "cadcbd"),
+        ("x(\\1?)", "x"),
+        # The folded class already holds both cases.
+        ("(?i:([ab])\\1)", "bB"),
+        # Either branch: the condition may have been set in a lookaround.
+        ("(a)?(?(1)b|c)\\1", "aba"),
+        ("(?=(a))?(?(1)a|c)", "a"),
     ]
     for h in hold:
-        assert_true(_candidate(h[0], h[1]), h[0])
+        assert_equal(_candidate(h[0], h[1]), 0, h[0])
     # Still far from "any bytes".
-    assert_false(_candidate("(?i:(a))\\1", "ab"))
-    assert_false(_candidate("([^a])\\1", "ba"))
-    assert_false(_candidate("(?:(a|bb\\1)c)+", "acbbxc"))
+    assert_equal(_candidate("(?i:(a))\\1", "ab"), -1)
+    assert_equal(_candidate("([^a])\\1", "ba"), -1)
+    assert_equal(_candidate("(?:(a|bb\\1)c)+", "acbbxc"), -1)
+    assert_equal(_candidate("(?:([ab]\\1?)c)+", "acxc"), -1)
 
 
 def test_backref_to_a_group_under_scoped_flags() raises:
@@ -379,6 +402,19 @@ def test_crlf_line_anchors() raises:
         [SetMatch(0, 3), SetMatch(0, 7), SetMatch(1, 24)],
         "crlf anchors",
     )
+    # Which anchors are left out goes by the flags where they stand, and
+    # `\\A` and `\\z` never are.
+    var causes: List[Tuple[String, Int]] = [
+        ("(?mR:^a)", RegexFlags.CRLF),
+        ("(?mR:a)^", 0),
+        ("(?mR)(?-m:^)a(?-R:$)", 0),
+        ("(?mR)\\Aa\\z", 0),
+        ("(*UTF8)(*UCP)\\ba", RegexFlags.UCP),
+        ("(*UTF8)(*UCP)(?mR:\\Ba$)", RegexFlags.UCP | RegexFlags.CRLF),
+        ("(*UTF8)(*UCP)a(?-u:\\b)", 0),
+    ]
+    for c in causes:
+        assert_equal(_confirmed_anchors(parse(c[0])), c[1], c[0])
     # A pattern of such anchors alone has nothing left to scan for, and
     # one of lookaround alone neither: the error names what was left out.
     with assert_raises(
@@ -405,6 +441,11 @@ def test_last_condition_is_asked_before_the_starts() raises:
     # than the end.
     for p in ["a+(?!a)b?", "a$|b\\b", "a$|b(?!c)", "(a+)(?!\\1)", "a*", "a"]:
         assert_equal(last(p), "-", p)
+    # A state nothing leads to does not count: a match that is at its end
+    # from the start passes no condition.
+    var done = build_nfa(parse("a$"))
+    done.start = done.states[_end_state(done)].out1
+    assert_equal(_end_state(done), -1)
 
     # Every `a` is an end of the widened `a+`. A walk back from each made
     # this scan quadratic, minutes at this size.
@@ -437,6 +478,28 @@ def test_atomic_group() raises:
         db.scan("abc ac xxx 12z"),
         [SetMatch(0, 6), SetMatch(1, 10), SetMatch(2, 14)],
         "(?>a|ab)c, x++, \\d++z",
+    )
+    # Exact past the budget, of one start or of all of them: the walk goes
+    # on on the heap, with a memo of what failed. The first alternative
+    # fails every way ("aaa" is always behind the "b"). In the second
+    # pattern it is the lookahead that never ends, asked at every "ab"; the
+    # scan stops asking, and the ends after that are still decided.
+    var deep = RegexSet[
+        [
+            "(?:a|(?>aa?))+(?<!aaa)b|(?<=aa)a+b",
+            "(?<=!)(?:ab)+(?=(?:a|b|ab)*c)",
+        ]
+    ]()
+    for n in range(12, 36):
+        var one = deep.scan_som(String("a") * n + "b")
+        assert_equal(len(one), 1)
+        assert_true(one[0] == SetSpan(0, 2, n + 1), String(n))
+    var never = String("!") + String("ab") * 40 + "x"
+    assert_equal(len(deep.scan(never)), 40)  # id 0 at every b
+    assert_reports(
+        [m for m in deep.scan(never + "!ababc") if m.id == 1],
+        [SetMatch(1, 85), SetMatch(1, 87)],
+        "after the last question",
     )
 
 
@@ -649,6 +712,11 @@ def test_multiple_combinations() raises:
         [SetMatch(1, 0), SetMatch(2, 7), SetMatch(0, 17)],
         "three combinations",
     )
+    # An empty window has the `!2` at its start; an inverted one has none.
+    assert_reports(
+        db.scan_combined("x ERROR y", 3, 3), [SetMatch(1, 3)], "empty window"
+    )
+    assert_equal(len(db.scan_combined("x ERROR y", 4, 3)), 0)
 
 
 # --- Expression info --------------------------------------------------------
