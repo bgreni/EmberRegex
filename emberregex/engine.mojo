@@ -15,6 +15,7 @@ backtrack.mojo for what that does and does not flatten.
 
 from .constants import (
     CHAR_BACKSLASH,
+    CHAR_CR,
     CHAR_GREATER_THAN,
     CHAR_G_LOWER,
     CHAR_LESS_THAN,
@@ -22,6 +23,7 @@ from .constants import (
     CHAR_NINE,
     CHAR_ONE,
     CHAR_ZERO,
+    is_crlf_line_start,
     is_word_byte,
 )
 from .nfa import (
@@ -709,6 +711,7 @@ def _attempts_linear(
     nfa: NFA,
     lead: Tuple[Bool, SIMD[DType.uint8, BITMAP_WIDTH], Bool],
     first: SIMD[DType.uint8, BITMAP_WIDTH],
+    max_arms: Int = LINEAR_MAX_ARMS,
 ) -> Bool:
     """Comptime: do the anchored attempts of one search cost linear time
     together, when each failed one is followed by the next candidate past
@@ -725,12 +728,17 @@ def _attempts_linear(
     loops. `(\\w+)=(\\d+);`, `(\\w+)\\s+(\\w+)`, `"([^"]*)": (\\d+)` and any
     fixed-length pattern pass; `(\\w+)=(.*);` (every attempt walks the
     rest of the line) and `(\\w*)a(b|c)` (one attempt gives the run back
-    a byte at a time) do not."""
+    a byte at a time) do not.
+
+    A `(?m)^` pattern is attempted at line starts, so there a class without
+    `\\n` is enough: its runs hold no second candidate."""
     var n = len(nfa.states)
     if n > LINEAR_MAX_STATES:
         return False
     var sp = nfa.states.unsafe_ptr()
     var arms = 0
+    comptime NL = Int(CHAR_NEWLINE)
+    var by_line = nfa.start_anchor == AnchorKind.bol_multiline
     for i in range(n):
         ref st = sp[unsafe_offset=i]
         if st.kind != NFAStateKind.split or st.out2 < 0:
@@ -739,12 +747,14 @@ def _attempts_linear(
         var e = st.out2 if st.greedy else st.out1
         if not _sbt_is_simple_body(nfa, i, body):
             arms += 1
-            if arms > LINEAR_MAX_ARMS:
+            if arms > max_arms:
                 return False
             continue
         var c = loop_body_bitmap(nfa, body)
-        if (c & first).reduce_or() != 0 and not (
-            lead[0] and (c & ~lead[1]).reduce_or() == 0
+        if (
+            (c & first).reduce_or() != 0
+            and not (lead[0] and (c & ~lead[1]).reduce_or() == 0)
+            and not (by_line and (c[NL >> 3] >> UInt8(NL & 7)) & 1 == 0)
         ):
             return False
         var x = _skip_saves(nfa, e)
@@ -805,6 +815,39 @@ def _scan_bump[
         while p < len(bytes) and (bytes.unsafe_get(p) & 0xC0) == 0x80:
             p += 1
     return p
+
+
+@always_inline
+def _line_start_after[
+    origin: Origin, //, crlf: Bool
+](input: Span[Byte, origin], pos: Int) -> Int:
+    """The first line start past `pos`, or -1: the position behind the next
+    `\\n`, and with `crlf` (`AnchorKind.bol_crlf`) behind a `\\r` too, or
+    behind both bytes of a `\\r\\n`.
+
+    The byte at `pos` is looked at before the scan is called: a blank
+    line, and a match that reached the end of its line, stop there."""
+    var n = len(input)
+    comptime if crlf:
+        var i = pos
+        if i >= n:
+            return -1
+        var b = input.unsafe_get(i)
+        if b != CHAR_NEWLINE and b != CHAR_CR:
+            comptime ends = SIMD[DType.uint8, 4](CHAR_NEWLINE, CHAR_CR, 0, 0)
+            i = simd_find_any[n=2, targets=ends](input, i + 1)
+            if i < 0:
+                return -1
+            b = input.unsafe_get(i)
+        i += 1
+        if b == CHAR_CR and i < n and input.unsafe_get(i) == CHAR_NEWLINE:
+            i += 1
+        return i
+    else:
+        if pos < n and input.unsafe_get(pos) == CHAR_NEWLINE:
+            return pos + 1
+        var i = simd_find_byte(input, CHAR_NEWLINE, pos)
+        return i + 1 if i >= 0 else -1
 
 
 @always_inline
@@ -2039,7 +2082,7 @@ struct MatchIter[
         else:
             try:
                 var slots = materialize[ALL_NEG_ONES[Self._R._num_slots]]()
-                comptime if Self._R._strategy.start_anchor.is_bol_kind():
+                comptime if Self._R._bt_by_line:
                     var rng = re._bt_next_bol[filtered=False](
                         input, self._pos, slots, self._memo, self._loops
                     )
@@ -2497,6 +2540,14 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             )
         )
     )
+    # The backtracker's search loops go from line start to line start
+    # (`_bt_next_bol`) instead of trying every candidate `_bt_candidate`
+    # names. Not under CRLF with a literal prefix to scan for: there the
+    # verbs take the literal's occurrences, as they do without an anchor.
+    comptime _bt_by_line = Self._strategy.start_anchor.is_bol_kind() or (
+        Self._strategy.start_anchor == AnchorKind.bol_crlf
+        and not Self._use_scan_filter
+    )
     comptime _BTL_N = len(Self._bt_lit.bytes)
     comptime _BTL_LIT = list_arr[UInt8, Self._BTL_N](Self._bt_lit.bytes, 0)
     comptime _BTL_CL = list_arr[Bool, Self._BTL_N](Self._bt_lit.caseless, False)
@@ -2570,6 +2621,19 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     comptime _attempts_linear = (
         not Self._sbt_general_loop
         and _attempts_linear(Self.nfa, Self._lead_loop, Self._first_byte_bitmap)
+    )
+    # A `(?m)^` pattern whose attempts cost linear time, one per line: no
+    # two of them read the same bytes, so they need no allowance. Not with
+    # an alternation or a general loop: over short lines the arms cost more
+    # than the scan (`^(?:(\w+)|(\S+)|(\w+ \w)) \d$`, 6-byte lines: 1.9x).
+    comptime _line_attempts = (
+        Self._use_dfa_span
+        and Self._strategy.start_anchor == AnchorKind.bol_multiline
+        and not Self._use_scan_filter
+        and not Self._sbt_general_loop
+        and _attempts_linear(
+            Self.nfa, Self._lead_loop, Self._first_byte_bitmap, 0
+        )
     )
     # The reverse-inner prefilter's start goes to that attempt directly
     # (capture lane; see `_lf_next_match`).
@@ -3052,10 +3116,14 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     ](self, input: Span[Byte, origin], input_len: Int, pos: Int) -> Int:
         """First position >= `pos` where a match can begin according to
         the comptime-selected prefilter (filter prefix / Teddy
-        alternation prefix / pivot class-run start), `pos` itself when
-        there is none, or -1 when no candidate remains."""
+        alternation prefix / line start / pivot class-run start), `pos`
+        itself when there is none, or -1 when no candidate remains."""
         comptime if Self._use_scan_filter:
             return self._scan_candidate(input, input_len, pos)
+        elif Self._strategy.start_anchor == AnchorKind.bol_multiline:
+            if pos == 0 or input.unsafe_get(pos - 1) == CHAR_NEWLINE:
+                return pos
+            return _line_start_after[crlf=False](input, pos)
         elif Self._lf_pivot[0] >= 0:
             comptime if Self._use_dfa_span and Self._strategy.first_byte_useful:
                 # Capture lane, short input: `pos` itself is a sound
@@ -3341,11 +3409,14 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 # The next CHARACTER in UTF-8 mode: a scan that began
                 # inside one would take an empty `\B` match there as its
                 # own first position (see `_lf_scan_match`).
-                s0 = self._lf_candidate(
-                    input, input_len, _scan_bump[Self._is_unicode](input, s0)
-                )
-                if s0 < 0:
-                    return (-1, -1)
+                s0 = _scan_bump[Self._is_unicode](input, s0)
+                comptime if (
+                    Self._strategy.start_anchor != AnchorKind.bol_multiline
+                ):
+                    # (The scan finds the next line start by itself.)
+                    s0 = self._lf_candidate(input, input_len, s0)
+                    if s0 < 0:
+                        return (-1, -1)
             elif Self._lf_anchored_sbt:
                 # Capture lane without `fill` (spans, split, replace
                 # without group references): no slots to save, so the
@@ -3415,7 +3486,10 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                             )
                         if nxt < 0:
                             return (-1, -1)
-                        comptime if Self._use_dfa_span:
+                        comptime if Self._line_attempts:
+                            s0 = nxt
+                            continue
+                        elif Self._use_dfa_span:
                             var steps = LF_SBT_ATTEMPT_BUDGET - budget
                             spent += steps
                             if steps > Self._steps_to_split:
@@ -4483,7 +4557,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         mut self, input: Span[Byte, origin], start_pos: Int
     ) raises EngineGaveUp -> MatchResult[Self._num_slots]:
         """search() on the backtracker lane."""
-        comptime if Self._strategy.start_anchor.is_bol_kind():
+        comptime if Self._bt_by_line:
             var sbt_memo = List[UInt64]()
             var sbt_loops = SbtLoopMemo()
             var slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
@@ -4534,11 +4608,11 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         steps_addr: Int = 0,
     ) raises EngineGaveUp -> Tuple[Int, Int]:
         """The leftmost-first match starting at or after `start_pos` of a
-        `^` or `(?m)^` pattern on the backtracker lane, as (start, end)
-        with its `slots`, or
-        (-1, -1) with every slot -1. `slots` are all -1 on entry, and a
-        failed attempt leaves them so. `sbt_memo` belongs to one input:
-        the caller keeps it for the whole walk (see _sbt_run).
+        `^`, `(?m)^` or `(?mR)^` pattern on the backtracker lane, as
+        (start, end) with its `slots`, or (-1, -1) with every slot -1.
+        `slots` are all -1 on entry, and a failed attempt leaves them so.
+        `sbt_memo` belongs to one input: the caller keeps it for the whole
+        walk (see _sbt_run).
 
         `filtered` puts the literal scan in front of each line start: one
         jump over the lines without the literal, but a second scan per
@@ -4555,31 +4629,55 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             )
             return (min(end, 0), end)
 
-        # BOL_MULTILINE: skip to line starts. When
-        # `post_leading_anchor_start` is set, the loop verifies the
-        # BOL_MULTILINE condition externally and enters the backtracker at
-        # the post-anchor state, eliminating one NFA state transition per
-        # attempt.
+        # `(?m)^`: skip to line starts. When `post_leading_anchor_start` is
+        # set, the loop verifies the condition externally and enters the
+        # backtracker at the post-anchor state, eliminating one NFA state
+        # transition per attempt.
         else:
             # Selecting the entry state must happen at compile time so the
             # backtracker is specialized to it.
             comptime entry_state = Self._strategy.post_leading_anchor_start if Self._strategy.post_leading_anchor_start >= 0 else Self._start
             comptime skip_anchor = Self._strategy.post_leading_anchor_start >= 0
+            comptime crlf = Self._strategy.start_anchor == AnchorKind.bol_crlf
             var pos = start_pos
             while pos <= input_len:
                 comptime if filtered and Self._use_scan_filter:
                     pos = self._scan_candidate(input, input_len, pos)
                     if pos < 0:
                         return (-1, -1)
+                elif crlf and Self._use_bt_window:
+                    # No other lane has this pattern's literal.
+                    pos = self._bt_candidate(input, input_len, pos)
+                    if pos < 0:
+                        return (-1, -1)
                 comptime if skip_anchor:
-                    # Verify BOL_MULTILINE here so the engine can skip the
+                    # Verify the line start here so the engine can skip the
                     # leading ANCHOR state. pos==0 always satisfies it;
                     # otherwise the preceding byte must be a newline.
-                    if pos != 0 and input.unsafe_get(pos - 1) != CHAR_NEWLINE:
-                        var nl = simd_find_byte(input, CHAR_NEWLINE, pos)
-                        if nl < 0:
+                    var at_start: Bool
+                    comptime if crlf:
+                        at_start = is_crlf_line_start(input, input_len, pos)
+                    else:
+                        at_start = (
+                            pos == 0
+                            or input.unsafe_get(pos - 1) == CHAR_NEWLINE
+                        )
+                    if not at_start:
+                        pos = _line_start_after[crlf=crlf](input, pos)
+                        if pos < 0:
                             break
-                        pos = nl + 1
+                        continue
+                comptime if (
+                    crlf
+                    and Self._strategy.first_byte_useful
+                    and not Self._use_bt_window
+                ):
+                    # A run of lines that cannot start a match, blank ones
+                    # say, is crossed in one scan.
+                    if pos < input_len and not self._first_byte_hit(
+                        input.unsafe_get(pos)
+                    ):
+                        pos = self._next_candidate_pos(input, input_len, pos)
                         continue
                 var end = self._bt[state_idx=entry_state, limited=limited](
                     input,
@@ -4591,11 +4689,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 )
                 if end >= 0:
                     return (pos, end)
-                # Skip to next BOL position using SIMD scan for \n
-                var nl = simd_find_byte(input, CHAR_NEWLINE, pos)
-                if nl < 0:
+                pos = _line_start_after[crlf=crlf](input, pos)
+                if pos < 0:
                     break
-                pos = nl + 1
             return (-1, -1)
 
     @always_inline
@@ -4776,7 +4872,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 while pos <= input_len:
                     var slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
                     var end: Int
-                    comptime if Self._strategy.start_anchor.is_bol_kind():
+                    comptime if Self._bt_by_line:
                         var rng = self._bt_next_bol[
                             filtered=False, limited=limited
                         ](input, pos, slots, sbt_memo, sbt_loops, steps_addr)
@@ -6855,7 +6951,11 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                             materialize[Self._inner_lit.caseless](),
                         )
                     )
-                comptime if Self._lf_pivot[0] >= 0:
+                comptime if (
+                    Self._strategy.start_anchor == AnchorKind.bol_multiline
+                ):
+                    prefilter.append("line starts")
+                elif Self._lf_pivot[0] >= 0:
                     prefilter.append("pivot byte")
                 elif (
                     Self._use_dfa_span and Self._strategy.first_byte_useful
@@ -6873,9 +6973,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             elif Self._strategy.first_byte_useful:
                 prefilter.append("first-byte set")
         else:
-            comptime if (
-                Self._strategy.start_anchor == AnchorKind.bol_multiline
-            ):
+            comptime if Self._bt_by_line:
                 prefilter.append("line starts")
                 comptime if Self._use_scan_filter:
                     prefilter.append(prefix_scan)

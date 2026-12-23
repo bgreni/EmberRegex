@@ -344,6 +344,7 @@ def test_failed_attempts_cost_their_run_once() raises:
         '"([^"]*)": (\\d+)',
         "<(.*?)>",
         "(\\d{4})-(\\d{2})",
+        "(?m)^(\\w+) (\\w+)",  # one attempt per line
     ]:
         assert_true(_linear(p), p)
     for p in [
@@ -351,6 +352,7 @@ def test_failed_attempts_cost_their_run_once() raises:
         "(\\w*)a(b|c)",  # one attempt gives the run back byte by byte
         "b-(\\w+)=",  # a candidate can lie inside the run
         "(\\s*)(\\d+)x",  # ...as any digit can start this one
+        "(?m)^(\\s+)(\\w+)",  # a run of \\s can hold line starts
     ]:
         assert_false(_linear(p), p)
     # Steps that cannot have entered a loop yet.
@@ -398,6 +400,15 @@ def test_slot_free_verbs_take_the_attempt() raises:
     # spans / split / literal replace want no slots: they make the
     # anchored attempt where a failed one is cheap (`_attempts_linear`)...
     assert_true(_spans_by_attempt["(\\d+)-(\\d+)"]("12-34 5-x 1- 5-6"))
+    # ...at line starts only for `(?m)^`, and then at all of them...
+    comptime L = Regex["(?m)^(\\w+) (\\w+)"]
+    assert_true(L._line_attempts)
+    var lines = "a b c\nd\n\n" + String("e-f g\n") * 40 + "h i"
+    assert_equal(
+        L()._lf_candidate(lines.as_bytes(), len(lines.as_bytes()), 3), 6
+    )
+    assert_true(_spans_by_attempt["(?m)^(\\w+) (\\w+)"](lines))
+    _assert_pike_agreement["(?m)^(\\w+) (\\w+)"](lines, "lines")
     # ...take the two table walks where it is not, whatever finditer does,
     assert_false(_spans_by_attempt["(a|aa)+c|a+b"]("aac aab"))
     # ...and give up on a call whose failures used the allowance.

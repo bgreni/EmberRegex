@@ -526,9 +526,10 @@ lines.findall("one\r\ntwo\nthree\r\n")   # ["one", "two", "three"]
   compile error.
 
 `.` costs what it always does. `^` and `$` under `(?mR)` do not: no DFA
-table models them, so the pattern runs on the backtracker, and `^` tries
-every position of the input rather than hopping from line to line. On
-input with `\n` line ends only, use `(?m)`.
+table models them, so the pattern runs on the backtracker. A leading `^`
+is tried at line starts only, as under `(?m)`; `$`, or a `^` in one arm of
+an alternation, has no such shortcut. On input with `\n` line ends only,
+use `(?m)`.
 
 ## Capture Groups
 

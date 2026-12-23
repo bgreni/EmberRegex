@@ -155,6 +155,39 @@ def test_crlf_lines() raises:
     assert_false(re.search("a-\r\n-").matched)
 
 
+def _spans_agree_with_pike[p: String](s: String) raises:
+    var re = Regex[p]()
+    var got = re.spans(s)
+    var want = re._pike_finditer(s)
+    assert_equal(len(got), len(want), repr(s))
+    for i in range(len(want)):
+        assert_equal(got[i], want[i].span(), repr(s))
+
+
+def test_crlf_search_hops_from_line_to_line() raises:
+    # The search verbs attempt line starts only, in both modes. Every text
+    # of up to six bytes over a letter, another byte and the two line ends,
+    # for a pattern that can be empty and one with a first-byte class.
+    comptime P = "(?mR)^[a-z]*$"
+    comptime Q = "(?mR)^[a-z]+"
+    assert_true(Regex[P]._bt_by_line and Regex[Q]._bt_by_line)
+    assert_true("prefilter: line starts\n" in Regex[Q].explain())
+    var all = List[String]()
+    all.append("")
+    var i = 0
+    while len(all) < 1 + 4 + 16 + 64 + 256 + 1024 + 4096:
+        for c in ["a", "-", "\r", "\n"]:
+            all.append(all[i] + c)
+        i += 1
+    for s in all:
+        _spans_agree_with_pike[P](s)
+        _spans_agree_with_pike[Q](s)
+    # Line ends either side of a vector's edge.
+    for n in range(56, 72):
+        for e in ["\r\n", "\r", "\n"]:
+            _spans_agree_with_pike[Q]("-" * n + e + "ab" + e + e + "a")
+
+
 def test_crlf_dot_keeps_the_dfa_lane() raises:
     comptime R = Regex["(?R)a.*b"]
     assert_true(R._use_lf_dfa)
