@@ -2129,7 +2129,9 @@ def _owned_states(nfa: NFA, t0: Int, t1: Int) -> List[Bool]:
     `sub_start`: it was patched to a MATCH state of its own, so the walk
     never leaves it, and a nested assertion's hangs off its `sub_start`
     the same way. An atomic body is everything reachable from its entry
-    short of the group's CUT, which is not part of it."""
+    short of the group's CUT, which is not part of it. A nested one stands
+    in front of the state that runs the body around it, so it is walked
+    first and the outer walk stops where it did."""
     var owned = List[Bool]()
     for i in range(t0, t1):
         var entry: Int
@@ -2144,8 +2146,6 @@ def _owned_states(nfa: NFA, t0: Int, t1: Int) -> List[Bool]:
                 continue
         if len(owned) == 0:
             owned = List[Bool](length=t1 - t0, fill=False)
-        if owned[i - t0]:
-            continue  # so is everything it runs
         var stack: List[Int] = [entry]
         while len(stack) > 0:
             var s = stack.pop()
@@ -2228,9 +2228,14 @@ def _split_by_consumed(
                 # The end of the body behind a join of its own (above).
                 consumed.add_out(nfa.states[o].out1, 1)
                 empty.add_out(nfa.states[o].out1, 2)
-            case .split if nfa.states[o].negated and slot == 1:
-                consumed.add_out(o, slot)
             case _:
+                # A join's other edge never dangles here: the loop, or the
+                # next optional copy, that split the inner body took it.
+                assert not (
+                    nfa.states[o].kind == NFAStateKind.split
+                    and nfa.states[o].negated
+                    and slot == 1
+                ), "a has-consumed edge would leave as an empty one"
                 empty.add_out(o, slot)
     return consumed^
 

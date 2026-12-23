@@ -519,14 +519,12 @@ def build_onepass(nfa: NFA, enabled: Bool, out result: OnePass):
                             need2 |= Int(OP_NEED_EOL_ML)
                         case .word_boundary | .not_word_boundary:
                             var prev_word = ctx == _CTX_WORD
-                            var if_word = _wb_holds(at, prev_word, True)
-                            var if_nonword = _wb_holds(at, prev_word, False)
-                            if if_word and not if_nonword:
+                            # Either anchor holds before exactly one of
+                            # the two kinds of next byte.
+                            if _wb_holds(at, prev_word, True):
                                 need2 |= Int(OP_NEED_WORD)
-                            elif if_nonword and not if_word:
+                            else:
                                 need2 |= Int(OP_NEED_NONWORD)
-                            elif not if_word and not if_nonword:
-                                live = False
                         case (
                             .bol_crlf
                             | .eol_crlf
@@ -599,9 +597,6 @@ def build_onepass(nfa: NFA, enabled: Bool, out result: OnePass):
         d += 1
 
     var num_states = len(st_nfa)
-    while len(trans_next) < num_states * nclasses:
-        trans_next.append(-1)
-        trans_eps.append(0)
 
     # Acceleration: states that self-loop, with no slot writes, on all
     # but a few bytes (the eager DFA's rule, over byte classes). A state

@@ -2214,9 +2214,9 @@ def _sbt_required_run(
     costs N steps in all where asking each copy separately cost N^2 / 2
     (16.9 s of interpreter time for `a{400}`).
 
-    `run_n[x] == 0` means "not computed". The walk never follows more
-    than `n` states, so a malformed (cyclic) chain cannot hang it; such a
-    chain gets the unmemoized bounded walk."""
+    `run_n[x] == 0` means "not computed". Every loop of an NFA passes a
+    SPLIT, so the chain ends; the bound of `n` steps is there so that a
+    malformed NFA cannot hang the compiler."""
     var n = len(nfa.states)
     var sp = nfa.states.unsafe_ptr()
     var rn = run_n.unsafe_ptr()
@@ -2226,8 +2226,7 @@ def _sbt_required_run(
     # Forward until the chain ends or meets a state already computed.
     var last = s
     var steps = 1
-    var cyclic = False
-    while True:
+    while steps < n:
         var nxt = sp[unsafe_offset=last].out1
         if nxt < 0 or nxt >= n:
             break
@@ -2235,27 +2234,8 @@ def _sbt_required_run(
             break
         if rn[unsafe_offset=nxt] != 0:
             break
-        if steps >= n:
-            cyclic = True
-            break
         last = nxt
         steps += 1
-    if cyclic:
-        # Not a shape the builder emits. Give every state on the path the
-        # answer of the plain bounded walk.
-        var x = s
-        for _ in range(steps):
-            var lo = 0
-            var cur = x
-            while cur >= 0 and cur < n and lo < n:
-                if not _sbt_same_body(nfa, x, cur):
-                    break
-                lo += 1
-                cur = sp[unsafe_offset=cur].out1
-            rn[unsafe_offset=x] = lo
-            re[unsafe_offset=x] = cur
-            x = sp[unsafe_offset=x].out1
-        return
     # `last` ends the uncomputed stretch: its own answer, then backwards.
     var after = sp[unsafe_offset=last].out1
     var cnt = 1

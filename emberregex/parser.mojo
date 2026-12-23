@@ -2231,7 +2231,9 @@ struct Parser[origin: Origin](Movable):
 
     def _v1_expr(mut self, level: Int) raises -> List[Int]:
         """One precedence level of a V1 set: 0 `||`, 1 `~~`, 2 `&&`,
-        3 `--`, 4 the implicit union of juxtaposed members."""
+        3 `--`, 4 the implicit union of juxtaposed members. Raises at the
+        end of the pattern: level 4 stops only at a `]` or an operator,
+        and every operator has its level, so level 0 returns at a `]`."""
         if level == 4:
             # The first member is unconditional — that is what makes a
             # leading ']' a literal, here as in `[]a]`. `\Q` / `\E`
@@ -2346,8 +2348,6 @@ struct Parser[origin: Origin](Movable):
                 negated = True
                 self.pos += 1
             var inner = self._v1_expr(0)
-            if self._at_end() or self._peek() != CHAR_RBRACKET:
-                raise _regex_error("Unterminated character class", self.pos)
             self.pos += 1  # consume ']'
             if negated:
                 inner = negate_ranges(inner)
@@ -2393,8 +2393,6 @@ struct Parser[origin: Origin](Movable):
             negated = True
             self.pos += 1
         var ranges = self._v1_expr(0)
-        if self._at_end() or self._peek() != CHAR_RBRACKET:
-            raise _regex_error("Unterminated character class", self.pos)
         self.pos += 1  # consume ']'
         var cs = CharSet()
         for i in range(len(ranges) // 2):
@@ -2556,10 +2554,9 @@ struct Parser[origin: Origin](Movable):
                     self._class_property(props)
                     continue
 
-            # Single code-point (literal or single-char escape)
+            # Single code-point (literal or single-char escape). Never
+            # `CC_NONE`: the marks in front of it are consumed above.
             var lo = self._parse_cc_codepoint()
-            if lo == CC_NONE:
-                continue
             # A `\E` that ends no run is nothing: `[a\E-z]` is [a-z].
             _ = self._quote_marks()
 
