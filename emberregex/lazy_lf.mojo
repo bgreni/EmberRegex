@@ -254,6 +254,7 @@ struct LazyLF(Copyable, Movable):
 
     var rev: _Cache
     var r_seed: Int
+    var r_run_start: Int
 
     # `Regex._llf_start_from_walk` in UTF-8 mode: tag the transitions on
     # which a thread born on that very byte replaces every older one
@@ -285,6 +286,7 @@ struct LazyLF(Copyable, Movable):
         self.f_skipped = 0
         self.rev = _Cache()
         self.r_seed = 0
+        self.r_run_start = 0
 
     def ensure_init(mut self, nfa: NFA):
         if self.ready:
@@ -575,8 +577,10 @@ struct LazyLF(Copyable, Movable):
 
     @no_inline
     def _r_step(
-        mut self, nfa: NFA, cur: Int, b: UInt8
+        mut self, nfa: NFA, cur: Int, b: UInt8, pos: Int
     ) raises EngineGaveUp -> Int:
+        """`f_step` for the reverse cache: `b` is the byte that ends at
+        `pos`."""
         var col = Int(self.cls.unsafe_get(Int(b)))
         var cached = self.rev.trans.unsafe_get(cur * self.ncls + col)
         if cached >= 0:
@@ -601,9 +605,13 @@ struct LazyLF(Copyable, Movable):
         self._r_close()
         var src = cur
         if self.rev.count() >= LLF_STATE_CAP:
-            if (
-                self.rev.clears >= LLF_MIN_CLEARS
-                and self.rev.bytes < self.rev.built * LLF_MIN_BYTES_PER_STATE
+            var bytes = self.rev.bytes + (self.r_run_start - pos)
+            # A reverse state of a wide pattern lists hundreds of members,
+            # and building one costs by the member: the stored members set a
+            # floor of their own, or going on is dearer than the Pike VM.
+            if self.rev.clears >= LLF_MIN_CLEARS and bytes < max(
+                self.rev.built * LLF_MIN_BYTES_PER_STATE,
+                len(self.rev.pool) // 4,
             ):
                 raise EngineGaveUp.llf_state_cap
             self.scratch = self.members.copy()
@@ -613,6 +621,7 @@ struct LazyLF(Copyable, Movable):
                 self.members.append(Int(self.rev.pool.unsafe_get(o2 + i)))
             var cur_accept = self.rev.flag.unsafe_get(cur)
             self.rev.reset()
+            self.r_run_start = pos
             src = self.rev.intern(self.members, False, cur_accept, self.ncls)
             self._r_build_seed(nfa)
             self.members = self.scratch.copy()
@@ -636,6 +645,7 @@ struct LazyLF(Copyable, Movable):
         var best = end if self.rev.flag.unsafe_get(self.r_seed) else -1
         var tb = self.rev.trans.unsafe_ptr().unsafe_bitcast[UInt8]()
         var cls = self.cls.unsafe_ptr()
+        self.r_run_start = end
         while pos > floor:
             var b = input.unsafe_get(pos - 1)
             # Byte-offset rows, as in the forward walk (LLF_ROW_BYTES).
@@ -644,7 +654,7 @@ struct LazyLF(Copyable, Movable):
             if t < 0:
                 if t == Int(LLF_DEAD):
                     break
-                t = self._r_step(nfa, cur // row, b)
+                t = self._r_step(nfa, cur // row, b, pos)
                 if t < 0:
                     break
                 tb = self.rev.trans.unsafe_ptr().unsafe_bitcast[UInt8]()
@@ -653,5 +663,5 @@ struct LazyLF(Copyable, Movable):
             cur = t & LLF_ID_MASK
             if (t & LLF_MATCH_TAG) != 0:
                 best = pos
-        self.rev.bytes += end - pos
+        self.rev.bytes += self.r_run_start - pos
         return best

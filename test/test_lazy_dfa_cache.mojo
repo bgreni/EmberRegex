@@ -206,6 +206,37 @@ def test_lazy_lf_search_across_a_clear_matches_pike() raises:
     assert_true(llf.fwd.clears < LLF_MIN_CLEARS)
 
 
+def test_lazy_lf_reverse_walk_counts_its_bytes() raises:
+    # The reverse cache clears by the same rule, and a match found by one
+    # long walk is one long reverse walk: the bytes it has read so far must
+    # count when it fills the cache. They used to be added only at its end,
+    # so the fill after the last free clear always gave up. Backwards the
+    # states of this pattern are 16-byte windows of "was it an `a`".
+    # Called on the cache itself: `Regex` answers on the Pike VM instead.
+    var nfa = _build_static_nfa("(?:a|b){15}a(?:a|b)*")
+    var paying = _burst_ab(7, 1024 * 1024, 300, 17)
+    var lf = LazyLF()
+    lf.ensure_init(nfa)
+    lf.rev.clears = LLF_MIN_CLEARS  # the free ones are used up
+    var n = paying.byte_length()
+    assert_equal(lf.rev_find_start(nfa, paying.as_bytes(), n, 0), 0)
+    assert_true(lf.rev.clears > LLF_MIN_CLEARS)
+    # Only the bytes since the last clear are on the books.
+    assert_true(lf.rev.bytes > 0 and lf.rev.bytes < n)
+    # A walk that mints a state every other byte still gives up.
+    var hostile = _lcg_ab(12345, 200 * 1024)
+    var lf2 = LazyLF()
+    lf2.ensure_init(nfa)
+    var raised = False
+    try:
+        _ = lf2.rev_find_start(nfa, hostile.as_bytes(), 200 * 1024, 0)
+    except e:
+        raised = True
+        assert_true(e == EngineGaveUp.llf_state_cap)
+    assert_true(raised)
+    assert_equal(lf2.rev.clears, LLF_MIN_CLEARS)
+
+
 # --- The search-family verbs over a long walk --------------------------
 #
 # Each verb's lane loop opens with `_lf_next_match` from position 0.
