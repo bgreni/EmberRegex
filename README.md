@@ -398,7 +398,7 @@ raises; `reset()` starts over at offset 0. Copying a stream forks it.
 The stream keeps the text a match could still begin in, because it reads back
 over a match to find its start. Between matches that is nothing, for
 `[a-z]+@` the current word, and for `(?s)a.*z` everything behind the first
-`a`. `held()` says how much it is. The third parameter limits it:
+`a`. The third parameter limits how much of the text that may be:
 
 ```mojo
 RegexStream["(?s)a.*z", max_hold=1 << 20]()    # default: 64 MiB
@@ -406,11 +406,15 @@ RegexStream["(?s)a.*z", max_hold=1 << 20]()    # default: 64 MiB
 
 A stream that would have to keep more than that after a `scan()` lets go of
 the text. The matches it found are still returned, and every later call raises
-`StreamError.hold_exceeded` until `reset()`.
+`StreamError.hold_exceeded` until `reset()`. `held()` is what the stream has
+in memory; text it no longer needs goes only once that is half of it, so
+`held()` can be up to twice the limit.
 
-Backreferences, lookaround, atomic groups and possessive quantifiers, patterns
-that can match the empty string, and patterns too large for the compile-time
-tables do not compile as a stream; the error names the reason. Like
+Backreferences, lookaround, `^` and `$` in CRLF mode, `\b` under `(*UCP)`,
+atomic groups and possessive quantifiers that the compiler cannot
+drop, patterns that can match the empty string, and patterns
+too large for the compile-time tables (`a[^z]{0,9}z` and `(?u)\p{L}+` already
+are) do not compile as a stream; the error names the reason. Like
 `finditer()`, a pattern such as `a.*b|a` can take quadratic time: each `a` is
 only settled at the end of its line, and the text behind it is then read again.
 
@@ -1099,6 +1103,12 @@ same road: `(?mR)^foo$` scans for `foo` and confirms each one. A pattern
 with nothing beside such constructs — `(?mR)^$` — widens to one that
 matches everywhere, and is refused like a pattern that matches the empty
 string.
+
+What a pattern tests last is asked first, so `(?mR)^[a-z ]+$`, `[a-z]+(?=:)`
+and `a+(?!a)` cost one check per candidate end. Without such a last condition
+every end the widened pattern reports is confirmed by a walk from its start:
+`(?mR)^[a-z ]+`, or `(a+)\1`, takes quadratic time on one long line (97 ms for
+8 KB, where the linear `(?m)^[a-z ]+` takes 51 µs).
 
 ## Performance
 

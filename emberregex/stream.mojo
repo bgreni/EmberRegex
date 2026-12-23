@@ -260,7 +260,8 @@ struct RegexStream[
     The stream keeps the text from the first byte at which a match could
     still begin: nothing between matches, the current word for `\\\\w+@`,
     and everything behind an `a` for `(?s)a.*z`. When that is more than
-    `max_hold` bytes after a write, the stream lets go of it. `scan()`
+    `max_hold` bytes after a write, the stream lets go of it (what is in
+    memory, `held()`, can be up to twice that: see `_let_go`). `scan()`
     still returns what it found, and every later call raises
     `StreamError.hold_exceeded` until `reset()`: a match is never dropped
     in silence.
@@ -351,7 +352,8 @@ struct RegexStream[
         return self._offset
 
     def held(self) -> Int:
-        """How many bytes of it the stream keeps a copy of."""
+        """How many bytes of it the stream keeps a copy of: up to twice
+        `max_hold`, because text is only moved once half of it can go."""
         return len(self._buf)
 
     def scan(
