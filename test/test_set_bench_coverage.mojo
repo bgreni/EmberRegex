@@ -474,6 +474,13 @@ def test_bench_pike_wb_sparse() raises:
     var got = _check_against_pike[WB_PATS](make_sparse_haystack(), "wb sparse")
     assert_equal(len(got), 1)
     assert_true(_has_id(got, 0))  # " cat "
+    # set_window_scan_64B: the same hit from a window around it.
+    var input = make_sparse_haystack()
+    var at = input.find(" cat ").value() - 32
+    assert_true(at > 8000)
+    var near = RegexSet[WB_PATS]().scan(input, at, at + 64)
+    assert_equal(len(near), 1)
+    assert_equal(near[0].end, at + 36)
 
 
 def main() raises:

@@ -2229,6 +2229,185 @@ def bench_static_simd_literal_search(mut b: Bench) raises:
 
 
 # ---------------------------------------------------------------------------
+# Atomic groups, conditionals, variable lookbehind, iter / count /
+# match_prefix, and the searches whose attempts share a memo
+# ---------------------------------------------------------------------------
+
+
+def bench_possessive_loop_search_miss(mut b: Bench) raises:
+    # Every word start walks the words in front of it and fails at the
+    # `-`: quadratic, but for the memo the attempts of one walk share.
+    var re = Regex["(\\w++\\s?)+;"]()
+    var input = String("ab ") * 700 + "-;"
+
+    @always_inline
+    def go(mut bench: Bencher) raises {mut re, imm input}:
+        @always_inline
+        def call() raises {mut re, imm input}:
+            var r = re.search(input)
+            keep(Bool(r.matched))
+
+        bench.iter(call)
+
+    b.bench_function(go, BenchId("possessive_loop_search_miss_2KB"))
+
+
+def bench_atomic_group_search(mut b: Bench) raises:
+    # A failing atomic loop per word, and the match in the last one.
+    var re = Regex["(?>[a-z]+)[0-9]"]()
+    var input = repeat_with_sep("plain words", " ", 170) + " code7"
+
+    @always_inline
+    def go(mut bench: Bencher) raises {mut re, imm input}:
+        @always_inline
+        def call() raises {mut re, imm input}:
+            var r = re.search(input)
+            keep(Bool(r.matched))
+
+        bench.iter(call)
+
+    b.bench_function(go, BenchId("atomic_group_search_2KB"))
+
+
+def bench_conditional_match(mut b: Bench) raises:
+    var re = Regex["(<)?[a-z]+(?(1)>|;)"]()
+    var input = "<element>"
+
+    @always_inline
+    def go(mut bench: Bencher) raises {mut re, imm input}:
+        @always_inline
+        def call() raises {mut re, imm input}:
+            for _ in range(ITERS_PER_CALL):
+                var r = re.match(input)
+                keep(Bool(r.matched))
+
+        bench.iter(call)
+
+    b.bench_function(go, BenchId("conditional_match"))
+
+
+def bench_var_lookbehind_findall(mut b: Bench) raises:
+    # Two widths of lookbehind in front of every number, one in three fails.
+    var re = Regex["(?<=USD |\\$)[0-9]+"]()
+    var input = String("12 pcs USD 340 or $77 ") * 90
+
+    @always_inline
+    def go(mut bench: Bencher) raises {mut re, imm input}:
+        @always_inline
+        def call() raises {mut re, imm input}:
+            var r = re.findall(input)
+            keep(len(r))
+
+        bench.iter(call)
+
+    b.bench_function(go, BenchId("var_lookbehind_findall_2KB"))
+
+
+def bench_own_group_backref_match(mut b: Bench) raises:
+    # The reference stands inside its own group: its last completed text.
+    var re = Regex["(?:(a|b\\1)c)+"]()
+    var input = "acbacacbac"
+
+    @always_inline
+    def go(mut bench: Bencher) raises {mut re, imm input}:
+        @always_inline
+        def call() raises {mut re, imm input}:
+            for _ in range(ITERS_PER_CALL):
+                var r = re.match(input)
+                keep(Bool(r.matched))
+
+        bench.iter(call)
+
+    b.bench_function(go, BenchId("own_group_backref_match"))
+
+
+def bench_lookahead_scan_miss(mut b: Bench) raises:
+    # Each position asks for an `x` in the rest of the line. The other line
+    # has one, or the search would end at the required-byte check.
+    var re = Regex["(?=.*x)a"]()
+    var input = String("a") * 5000 + "\nx"
+
+    @always_inline
+    def go(mut bench: Bencher) raises {mut re, imm input}:
+        @always_inline
+        def call() raises {mut re, imm input}:
+            var r = re.search(input)
+            keep(Bool(r.matched))
+
+        bench.iter(call)
+
+    b.bench_function(go, BenchId("lookahead_scan_miss_5KB"))
+
+
+def bench_kv_long_run_spans(mut b: Bench) raises:
+    # `[^;]*` runs to the end of the input from every `=`, and fails.
+    var re = Regex["(\\w+)=([^;]*);|(\\d)!"]()
+    var input = String("a=1!") * 500
+
+    @always_inline
+    def go(mut bench: Bencher) raises {mut re, imm input}:
+        @always_inline
+        def call() raises {mut re, imm input}:
+            var r = re.finditer(input)
+            keep(len(r))
+
+        bench.iter(call)
+
+    b.bench_function(go, BenchId("kv_long_run_finditer_2KB"))
+
+
+def bench_iter_kv(mut b: Bench) raises:
+    # The same matches as a `finditer`, without the List.
+    var re = Regex["(\\w+)=(\\d+)"]()
+    var input = repeat_with_sep("host=1234 port=80", " ", 120)
+
+    @always_inline
+    def go(mut bench: Bencher) raises {mut re, imm input}:
+        @always_inline
+        def call() raises {mut re, imm input}:
+            var n = 0
+            for m in re.iter(input):
+                n += Int(m.end)
+            keep(n)
+
+        bench.iter(call)
+
+    b.bench_function(go, BenchId("iter_key_value_2KB"))
+
+
+def bench_count_words(mut b: Bench) raises:
+    var re = Regex["\\w+"]()
+    var input = repeat_with_sep("plain words", " ", 170)
+
+    @always_inline
+    def go(mut bench: Bencher) raises {mut re, imm input}:
+        @always_inline
+        def call() raises {mut re, imm input}:
+            keep(re.count(input))
+
+        bench.iter(call)
+
+    b.bench_function(go, BenchId("count_words_2KB"))
+
+
+def bench_match_prefix_kv(mut b: Bench) raises:
+    var re = Regex["(\\w+)=(\\d+)"]()
+    var input = "port=8080; and more text behind it"
+
+    @always_inline
+    def go(mut bench: Bencher) raises {mut re, imm input}:
+        @always_inline
+        def call() raises {mut re, imm input}:
+            for _ in range(ITERS_PER_CALL):
+                var r = re.match_prefix(input)
+                keep(Bool(r.matched))
+
+        bench.iter(call)
+
+    b.bench_function(go, BenchId("match_prefix_key_value"))
+
+
+# ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 
@@ -2388,5 +2567,17 @@ def main() raises:
     bench_engine_dfa_simple(b)
     bench_engine_pike_same(b)
     bench_engine_backtrack_same(b)
+
+    # Atomic, conditional, variable lookbehind, newer verbs
+    bench_possessive_loop_search_miss(b)
+    bench_atomic_group_search(b)
+    bench_conditional_match(b)
+    bench_var_lookbehind_findall(b)
+    bench_own_group_backref_match(b)
+    bench_lookahead_scan_miss(b)
+    bench_kv_long_run_spans(b)
+    bench_iter_kv(b)
+    bench_count_words(b)
+    bench_match_prefix_kv(b)
 
     b.dump_report()

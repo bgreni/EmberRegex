@@ -596,6 +596,25 @@ def bench_set_pike_wb_sparse(mut b: Bench) raises:
     b.bench_function(go, BenchId("set_pike_wb_sparse_16k"), _throughput(input))
 
 
+def bench_set_window_scan(mut b: Bench) raises:
+    # A 64-byte window around the one hit of the 16 KB haystack: what a
+    # scan from an offset costs when it has little to read.
+    var db = RegexSet[WB_PATS]()
+    var input = make_sparse_haystack()
+    var at = input.find(" cat ").value() - 32
+
+    @always_inline
+    def go(mut bench: Bencher) raises {imm db, imm input, imm at}:
+        @always_inline
+        def call() raises {imm db, imm input, imm at}:
+            var r = db.scan(input, at, at + 64)
+            keep(len(r))
+
+        bench.iter(call)
+
+    b.bench_function(go, BenchId("set_window_scan_64B"))
+
+
 def main() raises:
     var config = BenchConfig()
     config.verbose_timing = True
@@ -627,5 +646,6 @@ def main() raises:
     bench_set_bitnfa_log_dense(b)
 
     bench_set_pike_wb_sparse(b)
+    bench_set_window_scan(b)
 
     b.dump_report()

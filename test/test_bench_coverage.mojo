@@ -910,5 +910,69 @@ def test_bench_reverse_inner_search() raises:
     assert_equal(r.end, hit.byte_length() - 4)
 
 
+def _repeat(word: String, sep: String, n: Int) -> String:
+    """bench.mojo's `repeat_with_sep`."""
+    var parts = List[String]()
+    for _ in range(n):
+        parts.append(word)
+    return sep.join(parts)
+
+
+def test_bench_atomic_and_conditional_rows() raises:
+    # possessive_loop_search_miss_2KB
+    var loop = Regex["(\\w++\\s?)+;"]()
+    assert_false(loop.search(String("ab ") * 700 + "-;").matched)
+    assert_true(loop.search(String("ab ") * 700 + ";").matched)
+    # atomic_group_search_2KB
+    var words = _repeat("plain words", " ", 170) + " code7"
+    var atom = Regex["(?>[a-z]+)[0-9]"]()
+    var m = atom.search(words)
+    assert_equal(m.start, words.byte_length() - 5)
+    assert_equal(m.end, words.byte_length())
+    # conditional_match
+    var tag = Regex["(<)?[a-z]+(?(1)>|;)"]()
+    assert_true(tag.match("<element>").matched)
+    assert_false(tag.match("<element;").matched)
+    # own_group_backref_match
+    var own = Regex["(?:(a|b\\1)c)+"]()
+    assert_true(own.match("acbacacbac").matched)
+    assert_false(own.match("acbcacbac").matched)
+
+
+def test_bench_lookaround_scan_rows() raises:
+    # var_lookbehind_findall_2KB
+    var money = Regex["(?<=USD |\\$)[0-9]+"]()
+    var found = money.findall(String("12 pcs USD 340 or $77 ") * 90)
+    assert_equal(len(found), 180)
+    assert_equal(found[0], "340")
+    assert_equal(found[179], "77")
+    # lookahead_scan_miss_5KB
+    var look = Regex["(?=.*x)a"]()
+    assert_false(look.search(String("a") * 5000 + "\nx").matched)
+    assert_equal(look.search(String("a") * 5000 + "\nax").start, 5001)
+    # kv_long_run_finditer_2KB
+    var kv = Regex["(\\w+)=([^;]*);|(\\d)!"]()
+    var it = kv.finditer(String("a=1!") * 500)
+    assert_equal(len(it), 500)
+    assert_equal(it[499].start, 1998)
+    assert_equal(it[499].group_span(3), (1998, 1999))
+
+
+def test_bench_newer_verb_rows() raises:
+    # iter_key_value_2KB, match_prefix_key_value
+    var re = Regex["(\\w+)=(\\d+)"]()
+    var n = 0
+    for m in re.iter(_repeat("host=1234 port=80", " ", 120)):
+        assert_true(m.matched)
+        n += 1
+    assert_equal(n, 240)
+    var m = re.match_prefix("port=8080; and more text behind it")
+    assert_true(m.matched)
+    assert_equal(m.end, 9)
+    # count_words_2KB
+    var word = Regex["\\w+"]()
+    assert_equal(word.count(_repeat("plain words", " ", 170)), 340)
+
+
 def main() raises:
     TestSuite.discover_tests[__functions_in_module()]().run()
