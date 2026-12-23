@@ -70,18 +70,50 @@ the include path:
 
 ```bash
 git clone https://github.com/bgreni/EmberRegex.git
-mojo -I /path/to/emberregex your_file.mojo
+mojo -I /path/to/EmberRegex your_file.mojo   # the clone, not its emberregex/ folder
 ```
 
 ## API Reference
 
 `Regex[pattern, flags]` takes the pattern as a compile-time string literal and optional [`RegexFlags`](#flags). All parsing and NFA construction happen during compilation.
 
+The verbs change the state a `Regex` caches, so keep it in a `var`:
+`Regex["a"]().search(text)` on a temporary does not compile. (`RegexSet`'s
+scans change nothing and have no such rule.)
+
+### The verbs
+
+`Match` is `Regex[p].Match`, a [`MatchResult`](#matchresult). No verb raises,
+except the `try_` ones and a `replace` / `subn` whose function does.
+
+| Verb | Returns |
+| --- | --- |
+| `match(input, pos, endpos)` | `Match`: the whole input or window |
+| `match_prefix(input, pos, endpos)` | `Match` that starts at `pos` |
+| `search(input, pos, endpos)` | `Match`: the first one |
+| `is_match(input, pos, endpos)` | `Bool` |
+| `count(input, pos, endpos)` | `Int` |
+| `finditer(input, pos, endpos)` | `List[Match]` |
+| `iter(input, pos, endpos)` | `MatchIter`, for a `for` loop |
+| `spans(input, pos, endpos)` | `List[Tuple[Int, Int]]` |
+| `findall(input, pos, endpos)` | `List[String]` |
+| `findall_groups(input, pos, endpos)` | `List[List[String]]` |
+| `replace(input, replacement, count, *, pos, endpos)` | `String`; `replacement` is a template or a function |
+| `replace[template](input, count, *, pos, endpos)` | `String` |
+| `subn(...)`, `subn[template](...)` | `Tuple[String, Int]`; the arguments of `replace` |
+| `split(input, maxsplit, *, keep_groups, pos, endpos)` | `List[String]` |
+| `try_match`, `try_search`, `try_finditer` | see [Limiting the work](#limiting-the-work-on-untrusted-input) |
+
+Only `input` and `replacement` are required. `count` and `maxsplit` default to
+0, `keep_groups` to `False`, and `pos` and `endpos` to the
+[whole input](#searching-part-of-the-input-pos-and-endpos).
+
 ### Input: `String` or bytes
 
 Every verb takes its input as a `String` or as a `Span[Byte]`, so a slice
 of a file or a network buffer is searched where it lies, without a copy.
-A `List[Byte]` converts to a span by itself. All offsets are byte offsets
+A `List[Byte]` converts to a span by itself; a `StringSpan` needs
+`.as_bytes()`. All offsets are byte offsets
 into the span:
 
 ```mojo
@@ -171,6 +203,14 @@ var parts = re3.findall("ab")
 var kv = Regex["(\\w+)=(\\w+)"]()
 var pairs = kv.findall_groups("a=1 b=2")
 # pairs: [["a", "1"], ["b", "2"]]
+```
+
+Matches do not overlap. For those that do, put the pattern into a capture
+group in a lookahead, as in Python:
+
+```mojo
+var two = Regex["(?=(\\w\\w))"]()
+two.findall("abcd ef")    # ["ab", "bc", "cd", "ef"]
 ```
 
 ### Find Iter
@@ -265,8 +305,9 @@ re.replace(text, shout)                              # "ALICE BOB"
 re.replace("a@b cc@d", lambda m: String(m.end - m.start))   # "3 4"
 ```
 
-A third argument limits the number of replacements, and `subn()` also
-returns how many there were (both take every form of replacement):
+A third argument limits the number of replacements (0 means no limit, a
+negative number no replacement), and `subn()` also returns how many there
+were. Both take every form of replacement:
 
 ```mojo
 var commas = Regex[","]()
@@ -284,17 +325,15 @@ var parts = re.split("one, two; three   four")
 # parts: ["one", "two", "three", "four"]
 ```
 
-A second argument limits the number of splits. `keep_groups=True` also
-returns the text of the capture groups between the pieces, which Python
-always does:
+A second argument limits the number of splits (0 means no limit, a negative
+number no split). `keep_groups=True` also returns the text of the capture
+groups between the pieces, which Python always does:
 
 ```mojo
 var op = Regex["\\s*([-+*/])\\s*"]()
 op.split("a + b*c", 1)                   # ["a", "b*c"]
 op.split("a + b*c", keep_groups=True)    # ["a", "+", "b", "*", "c"]
 ```
-
-For both limits 0 means no limit, and a negative one means none at all.
 
 ### Searching part of the input: `pos` and `endpos`
 
@@ -362,7 +401,8 @@ except e:                       # e is MatchLimitExceeded: no answer
   limit grow with the input. `0` or less allows no attempt and raises.
 - The limit counts steps, not time: a step that scans a run or compares a
   backreference costs up to the length of the input. `(.*)\1b` over 80 KB
-  takes seconds to spend 1,000,000 steps, so bound the input's length too.
+  takes about a second to spend 1,000,000 steps, so bound the input's length
+  too.
 - A call can do up to about twice `max_steps` before it raises, and can hold
   up to about a hundred bytes per step, on the heap.
 - Near the limit, whether a call gets its answer can depend on how much
@@ -393,7 +433,8 @@ st.close()                 # [] - the text ends here
 UTF-8 character. A match is returned by the first call that makes it certain.
 `ERROR` is reported by the piece with its last `R`; `\d+` or `foo\b` needs the
 byte behind it, and `foo$` needs `close()`. After `close()`, another `scan()`
-raises; `reset()` starts over at offset 0. Copying a stream forks it.
+raises `StreamError.closed`; `reset()` starts over at offset 0. `offset()` is
+the number of bytes read so far. Copying a stream forks it.
 
 The stream keeps the text a match could still begin in, because it reads back
 over a match to find its start. Between matches that is nothing, for
@@ -410,17 +451,23 @@ the text. The matches it found are still returned, and every later call raises
 in memory; text it no longer needs goes only once that is half of it, so
 `held()` can be up to twice the limit.
 
-Backreferences, lookaround, `^` and `$` in CRLF mode, `\b` under `(*UCP)`,
-atomic groups and possessive quantifiers that the compiler cannot
-drop, patterns that can match the empty string, and patterns
-too large for the compile-time tables (`a[^z]{0,9}z` and `(?u)\p{L}+` already
-are) do not compile as a stream; the error names the reason. Like
-`finditer()`, a pattern such as `a.*b|a` can take quadratic time: each `a` is
-only settled at the end of its line, and the text behind it is then read again.
+These do not compile as a stream, and the error names the reason:
 
-The scan reads every byte it cannot skip in bulk, 0.2 to 2 ns each on log-like
-text. With the whole text in memory `finditer()` and `spans()` can be five times
-faster, since they look for a literal of the pattern first.
+- backreferences and lookaround;
+- `^` and `$` in CRLF mode, and `\b` under `(*UCP)`;
+- atomic groups and possessive quantifiers that the compiler cannot drop;
+- a pattern that goes on after `(?m)$` (`(?m)a$\nb`);
+- a pattern that can match the empty string;
+- a pattern too large for the compile-time tables, as `a[^z]{0,9}z` and
+  `(?u)\p{L}+` already are.
+
+Like `finditer()`, a pattern such as `a.*b|a` can take quadratic time: each
+`a` is only settled at the end of its line, and the text behind it is then read
+again.
+
+The scan reads every byte it cannot skip in bulk, at up to about 2 ns each on
+log-like text. With the whole text in memory `finditer()` and `spans()` can be
+five times faster, since they look for a literal of the pattern first.
 
 `SetStream` (below) looks for several patterns at once, and answers another
 question:
@@ -431,6 +478,7 @@ question:
 | Reports              | `(start, end)`, no overlaps        | `(id, end)` for every end            |
 | `a+` on `aaa`        | `(0, 3)`                           | ends 1, 2 and 3                      |
 | Keeps text           | where a match could still begin    | never                                |
+| After `close()`      | `scan()` raises until `reset()`    | `scan()` reports nothing until `reset()` |
 | `\b`, `\B`           | yes                                | refused                              |
 | Lazy quantifiers     | decide the end, as in `finditer()` | change nothing: every end is reported |
 
@@ -496,6 +544,9 @@ re4.match("a\nb").matched  # True
 | — | `(?a)` | Python's ASCII flag: switches `(*UCP)` off, whole pattern or scoped (`(?a:\w)`); without `(*UCP)` it has no effect, `\d` `\w` `\s` are ASCII already. `(?-a)` is a compile error |
 | `RegexFlags.UCP` | `(*UCP)` | with UTF-8 mode: `\d \w \s`, `\b` and the POSIX classes mean their Unicode sets (see below); no inline letter, as in PCRE |
 | `RegexFlags.VERSION1` | `(?V1)` | bracket classes take nested sets and the set operators `\|\|` `~~` `&&` `--` (see Class set operations); global only |
+
+`RegexFlags(...).has(RegexFlags.DOTALL)`, or `.dotall()` and so on, asks a value
+for one flag.
 
 Bare inline flag groups like `(?i)` must appear **before any pattern
 content** (Python's rule — `a(?i)b` is a compile error). To apply flags
@@ -614,7 +665,7 @@ print(Regex["(\\d+)-(\\d+)"].explain())
 
 | Line | Values |
 | --- | --- |
-| `flags` | letters of the `RegexFlags` parameter, or `none` (inline flags are part of `pattern`) |
+| `flags` | letters of the `RegexFlags` parameter, or `none` (inline flags are part of `pattern`; `UCP` and `VERSION1` have no letter and are not shown) |
 | `mode` | `bytes`, or `UTF-8` under `(?u)` / `(*UTF8)` |
 | `group names` | `1=year 2=month`, or `none` |
 | `match engine` | what `match()` runs: `literal sandwich`, `SIMD literal`, `Teddy`, `Sheng DFA (N lanes)`, `eager DFA`, `lazy DFA`, `one-pass DFA`, `backtracker` |
@@ -635,7 +686,9 @@ contain it, and one that does builds every table the text mentions.
 
 ## MatchResult
 
-The `MatchResult` type is returned by `match()` and `search()`:
+`match()`, `match_prefix()`, `search()`, `finditer()` and `iter()` give
+`MatchResult` values, and the function form of `replace()` receives one. Its
+type has the name `Regex[p].Match`:
 
 | Method | Returns | Description |
 | --- | --- | --- |
@@ -647,8 +700,11 @@ The `MatchResult` type is returned by `match()` and `search()`:
 | `result.group_span(n)` | `Tuple[Int, Int]` | `(start, end)` of group `n`; `(-1, -1)` when it did not participate |
 | `result.group_matched(n)` | `Bool` | Whether group `n` participated in the match |
 | `result.group_count` | `Int` (comptime) | Number of capture groups |
+| `result.slots` | `Array[Int, 2 * group_count]` | Offsets of groups 1..N as `[start, end]` pairs, -1 where a group did not participate |
+| `Regex[p].Match.no_match()` | `Match` | A result that did not match, to start a variable with |
 
-`MatchResult` is truthy when matched, so you can use it directly in `if` statements.
+`MatchResult` is truthy when matched, so you can use it directly in `if`
+statements, and it prints its span and its number of groups.
 Groups are numbered from 1 and group 0 is the whole match, as in Python; an
 index the pattern has no group for reads like a group that did not
 participate. For groups by name see Named Groups above.
@@ -848,9 +904,9 @@ Two caveats worth knowing:
   Unicode class, or switch them all with `(*UCP)` (above).
 - **Big classes cost compile time.** `\p{L}` is 836 UTF-8 byte-sequences.
   They compile to their minimal byte automaton (968 NFA states), but all
-  of that construction happens at compile time, and a `\p{L}` pattern
-  still costs tens of seconds. Prefer the narrowest property that says
-  what you mean (`\p{Nd}` over `\p{L}` where it fits).
+  of that construction happens at compile time: a `\p{L}` pattern adds
+  about 10 s to a build, `\p{Nd}` about 4 s. Prefer the narrowest property
+  that says what you mean.
 
 ### Quantifiers
 
@@ -873,7 +929,7 @@ iteration, `(2, 2)`, and `(|a)*` searched in `a` matches the empty string
 at 0. A lookaround in the body is one more way to match empty:
 `((?<=a)|a)*` on `aa` matches `a` and reports group 1 as `(1, 1)`. A
 backreference to an empty capture is another: `(x?)(?:\1(y?))+?\2z` on
-`yz` matches with group 2 as `(0, 1)`.
+`yz` matches with group 2 as `(1, 1)`.
 
 ### Anchors and Assertions
 
@@ -965,7 +1021,7 @@ places where it deliberately does not:
 | `^*a` and a backreference inside the group it names (`(?:(a\|b\1)c)+`) compile; the reference means the group's last completed capture, as in PCRE and Perl; a brace with nothing to repeat is text (`{2}`, `x\|{2}`, as in PCRE) | all are errors |
 | A possessive quantifier is the atomic group its documentation says it is: `(?:b{2,}){2}+` matches `bbbb` | each repetition of the body is atomic by itself, so the first `b{2,}` keeps all four |
 | A conditional on the group it stands in stays true once that group has been captured, as in PCRE and Perl: `(?:(a(?(1)b\|c))d)+` on `acdacd` gives `(0, 3)` | false again while the group is open, unless it reopened where it last ended: `(0, 6)`, but `(?:(a(?(1)b\|c)))+` on `acab` gives `(0, 4)` |
-| A conditional on a group captured inside a lookaround or an atomic group before it, and conditionals on more than 8 groups in one pattern, are compile errors | supported |
+| A conditional on a group captured inside a lookaround, or inside an atomic group that stays (`(?>(a+))(?(1)a)`), and conditionals on more than 8 groups in one pattern, are compile errors | supported |
 
 `RegexSet.scan_spans` differs further (leftmost-longest per pattern); see
 Multi-Pattern Scanning.
@@ -988,6 +1044,20 @@ match of that pattern ends, ordered by end then id. That is why id 2 reports
 three times above — `GET /a`, `GET /ap`, and `GET /api` each end somewhere.
 Note this is **not** `re.finditer` — `ab|a` on `"ab"` reports end 1 *and* end 2.
 
+| Member of `RegexSet[patterns, allow_empty, flags, ext, combos]` | Returns |
+| --- | --- |
+| `scan(input, pos, endpos)` | `List[SetMatch]`: every `id`, `end` |
+| `scan_som(input, pos, endpos)` | `List[SetSpan]`: every `id`, `end`, with its leftmost `start` |
+| `scan_spans(input, pos, endpos)` | `List[SetSpan]`: the spans that do not overlap, per id |
+| `scan_combined(input, pos, endpos)` | `List[SetMatch]`: `id` is an index into `combos` |
+| `is_match(input, pos, endpos)` | `Bool` |
+| `matched_ids(input, pos, endpos)` | `List[Int]` |
+| `num_patterns` | `Int` (comptime) |
+| `info[id]()` | `ExprInfo`: `min_width` and `max_width` in bytes (-1: no bound), `matches_at_eod` |
+
+The input is a `String` or a `Span[Byte]`, and `pos` / `endpos` are optional.
+`SetMatch` and `SetSpan` have the fields `id`, `start` (`SetSpan` only) and `end`.
+
 When the offsets do not matter, ask for less and the scan stops early:
 
 ```mojo
@@ -1004,8 +1074,7 @@ Two build-time notes: a pattern that can match the empty string is a compile
 error unless you opt in with `RegexSet[patterns, True]()` (`allow_empty`); and
 large sets that do NOT decompose into literal factors determinize in the
 comptime interpreter, whose cost grows superlinearly — see the warning at the
-top of `emberregex/set_engine.mojo` for current numbers and the two lanes
-(pure-literal, Rose) that avoid it.
+top of `emberregex/set_engine.mojo` for numbers and for the lanes that avoid it.
 
 ### Start of match and spans
 
@@ -1043,7 +1112,11 @@ var b = st.scan(chunk2)
 var c = st.close()
 ```
 
-Also `scan_vectored(chunks)`, `reset()`, and copying to fork a stream.
+`SetStream[patterns, allow_empty]` takes no flags, `ext` or combinations. It
+also has `scan_vectored(chunks)`, which scans a `List` of spans as one text,
+`offset()`, the number of bytes read so far, and `reset()`. Copying a stream
+forks it.
+
 A set stream reports ends, and every one of them. For one pattern and the spans
 `finditer()` gives, see [Searching a stream](#searching-a-stream).
 
@@ -1054,7 +1127,8 @@ boundaries, backreferences, lookaround, atomic groups, the line anchors of
 CRLF mode, or a pattern that can match the
 empty string are refused at compile time (streaming cannot run the
 exact-confirm pass that block mode applies, and its automaton has no
-state for a match that consumes nothing).
+state for a match that consumes nothing). So is a set whose patterns have
+more than 512 byte positions together; `a{100}` has 100.
 
 ### Per-pattern flags and combinations
 
@@ -1072,14 +1146,17 @@ RegexSet[
 ]
 ```
 
-`db.scan_combined(input)` evaluates the boolean combinations (`! > & > |`) over
-the report stream. An operand counts as matched where its pattern matches
-under its own `min_offset` / `max_offset` / `min_length`; `QUIET` and
-`SINGLEMATCH` only hide reports and do not affect it. Compile-time facts are
+`SINGLEMATCH` reports an id once per scan, at its earliest end; `QUIET` never
+reports it. `db.scan_combined(input)` evaluates the boolean combinations
+(`! > & > |`) over the report stream. Each one reports once, at the first offset
+where it is true, which for `!2` is 0. An operand counts as matched where its
+pattern matches under its own `min_offset` / `max_offset` / `min_length`;
+`QUIET` and `SINGLEMATCH` only hide reports and do not affect it. Compile-time facts are
 available too: `RegexSet[...].info[0]().min_width`.
 
 A pattern with an `edit_distance` or a `hamming_distance` matches everything
 within that many single-byte edits (or substitutions) of one of its matches.
+A pattern takes one of the two, not both, and at most 4096 states with its edits.
 Neither can be combined with `\b`, `\B`, lookaround, a backreference, an atomic
 group or a line anchor in CRLF mode in the same pattern: that is a compile error.
 
@@ -1108,8 +1185,9 @@ string.
 What a pattern tests last is asked first, so `(?mR)^[a-z ]+$`, `[a-z]+(?=:)`
 and `a+(?!a)` cost one check per candidate end. Without such a last condition
 every end the widened pattern reports is confirmed by a walk from its start:
-`(?mR)^[a-z ]+`, or `(a+)\1`, takes quadratic time on one long line (97 ms for
-8 KB, where the linear `(?m)^[a-z ]+` takes 51 µs).
+`(?mR)^[a-z ]+` takes quadratic time on one long line (about 0.1 s for 8 KB,
+where the linear `(?m)^[a-z ]+` takes about 50 µs), and `(a+)\1` cubic time on a
+run of `a` (about 3 s for 4 KB).
 
 ## Performance
 
@@ -1123,16 +1201,16 @@ At compile time, EmberRegex selects the fastest engine for the pattern:
 
 | Condition | Engine |
 | --- | --- |
-| pattern is a literal string | SIMD literal scan |
-| `prefix + .* + suffix` | sandwich (startswith/endswith) |
+| pattern is a literal string whose length is a power of two, up to twice the SIMD width | SIMD literal scan |
+| `prefix + .* + suffix` under `(?s)`, `match()` | sandwich (startswith/endswith) |
 | alternation of literals | Teddy nibble shuffles |
 | DFA fits a shuffle tier (16/32/64 states on NEON, 16 on x86) | Sheng |
-| `can_use_dfa`, ≤ `EDFA_STATE_CAP` states, `match()` | eager comptime DFA |
-| the same pattern's search-family verbs | leftmost-first DFA for the end + reverse DFA for the start |
-| `can_use_dfa`, classic table larger than the cap | lazy DFA; its search verbs run a runtime-built leftmost-first DFA + reverse DFA (`lazy_lf.mojo`) |
+| no captures; an alternation, a repeated group, or a loop with something behind it; at most 128 DFA states; `match()` | eager comptime DFA |
+| the same pattern, with or without captures, search-family verbs | leftmost-first DFA for the end + reverse DFA for the start |
+| the same, more than 128 states | lazy DFA; its search verbs run a runtime-built leftmost-first DFA + reverse DFA (`lazy_lf.mojo`) |
 | captures, one-pass NFA with an alternation loop | one-pass DFA |
-| captures, same shape, search-family verbs | DFA-bounded span, then the slots filled on that span |
-| backrefs / lookaround / other capture shapes | specialized backtracker |
+| search-family verbs with captures | the DFA's span, then the slots filled on that span |
+| everything else: backreferences, lookaround, captures in `match()`, and short simple shapes (`hello`, `[a-z]+`, `\d{3}-\d{4}`) | specialized backtracker |
 | backtracker budget or stack bound exhausted | Pike VM (patterns with a backreference or an atomic group: heap-stack backtracker, the Pike VM cannot run either) |
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) for the full selection logic and the
@@ -1144,7 +1222,7 @@ Additional search accelerations applied regardless of engine:
 - **Required literals** — a literal every match must contain after an unbounded gap (`\w+\.txt`) is found with memmem first: no occurrence means no match, and a reverse DFA over the part before it recovers where the match starts (Rust regex's ReverseInner). A required byte, with the bytes that can follow it when those are at most four (`a`, then `b` or `c`, in `(\w*)a(b|c)`), or the set of required literals it sits in (`ASIA|AKIA|...` in the AWS-key pattern), fails a search fast.
 - **First-byte bitmap** — 256-bit SIMD bitmap rejects positions where the first byte can't match; a pattern led by `\b` and a word character only tries word starts.
 - **Position-skip optimization** — when the DFA dies at position P after starting at S, skips directly to P rather than trying every position in between. The backtracker does the same for a pattern led by a greedy class loop: a failed attempt rules out every later start in the same run.
-- **DFA acceleration** — states that self-loop on almost every byte, and bounded counting runs like `[^"]{0,30}`, are skipped with a SIMD scan instead of stepped byte by byte. Each walk drops a kind of skip that stops paying.
+- **DFA acceleration** — states that loop on a byte class, and bounded counting runs like `[^"]{0,30}`, are skipped with a SIMD scan instead of stepped byte by byte. Each walk drops a kind of skip that stops paying.
 - **BOL/MULTILINE position skip** — patterns anchored at `^` with MULTILINE only try positions after each `\n`, reducing O(n) to O(lines).
 
 ## Development & Benchmarks
@@ -1153,8 +1231,13 @@ Additional search accelerations applied regardless of engine:
 # Run tests
 pixi run test
 
-# Run single-pattern benchmarks
+# Run benchmarks: single patterns, sets, both
 pixi run bench
+pixi run bench_set
+pixi run bench_all
+
+# Line coverage of the tests
+pixi run coverage
 
 # Run Python re vs EmberRegex comparison
 pixi run compare

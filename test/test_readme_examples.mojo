@@ -65,6 +65,8 @@ def test_limits_and_groups_examples() raises:
     assert_equal(len(pairs), 2)
     assert_equal(pairs[0], ["a", "1"])
     assert_equal(pairs[1], ["b", "2"])
+    var two = Regex["(?=(\\w\\w))"]()
+    assert_equal(two.findall("abcd ef"), ["ab", "bc", "cd", "ef"])
     var commas = Regex[","]()
     assert_equal(commas.replace("a,b,c,d", ";", 2), "a;b;c,d")
     var r = commas.subn("a,b,c", ";")
@@ -75,6 +77,30 @@ def test_limits_and_groups_examples() raises:
     assert_equal(
         op.split("a + b*c", keep_groups=True), ["a", "+", "b", "*", "c"]
     )
+    # A negative limit allows none.
+    assert_equal(commas.replace("a,b", ";", -1), "a,b")
+    assert_equal(commas.split("a,b", -1), ["a,b"])
+
+
+def test_match_result_members() raises:
+    # README "MatchResult": `slots`, and `no_match()` as a first value.
+    comptime R = Regex["(\\w+)=(\\w+)"]
+    var re = R()
+    var m = R.Match.no_match()
+    assert_true(not m)
+    m = re.search("x a=10")
+    assert_equal(m.span(), (2, 6))
+    assert_equal([m.slots[0], m.slots[1], m.slots[2], m.slots[3]], [2, 3, 4, 6])
+
+
+def test_empty_backreference_iteration() raises:
+    # README "Quantifiers": the backreference to an empty capture. CPython,
+    # the regex module and Perl give the same groups.
+    var re = Regex["(x?)(?:\\1(y?))+?\\2z"]()
+    var m = re.match("yz")
+    assert_true(m.matched)
+    assert_equal(m.group_span(1), (0, 0))
+    assert_equal(m.group_span(2), (1, 1))
 
 
 def test_checked_template_example() raises:
