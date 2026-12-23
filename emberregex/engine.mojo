@@ -4157,7 +4157,11 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 # alternatives that prefer a shorter match (e.g. `(a|ab)`
                 # on "ab") can't mask a valid full match.
                 var end = self._bt[anchored_end=True, limited=limited](
-                    input, start, slots, sbt_memo, sbt_loops,
+                    input,
+                    start,
+                    slots,
+                    sbt_memo,
+                    sbt_loops,
                     steps_addr=steps_addr,
                 )
                 # One result either way: a failed walk returns -1 and
@@ -4578,7 +4582,12 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                         pos = nl + 1
                         continue
                 var end = self._bt[state_idx=entry_state, limited=limited](
-                    input, pos, slots, sbt_memo, sbt_loops, steps_addr=steps_addr
+                    input,
+                    pos,
+                    slots,
+                    sbt_memo,
+                    sbt_loops,
+                    steps_addr=steps_addr,
                 )
                 if end >= 0:
                     return (pos, end)
@@ -4783,7 +4792,12 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                         if pos < 0:
                             return
                         end = self._bt[limited=limited](
-                            input, pos, slots, sbt_memo, sbt_loops, steps_addr=steps_addr
+                            input,
+                            pos,
+                            slots,
+                            sbt_memo,
+                            sbt_loops,
+                            steps_addr=steps_addr,
                         )
                         if end < 0:
                             pos = self._bt_fail_next(input, pos)
@@ -4915,13 +4929,16 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 var near = Span[Byte, origin](
                     unsafe_ptr=input.unsafe_ptr(), length=min(n, pos + WIN)
                 )
+                # Memos belong to one input, and every window is another one.
                 var sbt_loops = SbtLoopMemo()
                 if self._bt(near, pos, slots, sbt_memo, sbt_loops) >= 0:
                     return True
-                # A memo belongs to one input, and the next window is
-                # another one.
-                sbt_memo.clear()
                 pos = self._bt_fail_next(input, pos)
+                # An attempt that needed the memo had spent its whole budget
+                # first, and would again in the next window. search()'s loop
+                # shares one memo among all of its attempts.
+                if len(sbt_memo) > 0:
+                    return self._search_general(input, n, pos).matched
             return False
 
     @always_inline
@@ -5027,8 +5044,20 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                     # As in `_lf_next_match`: a lazy pattern whose match
                     # ends where the attempt first succeeds, and whose
                     # loops the backtracker runs as vector scans.
-                    if self._sbt_match_at(input, p) >= 0:
+                    var r = self._sbt_match_at(input, p)
+                    if r >= 0:
                         return True
+                    if r == -1:
+                        # Decided: the scan starts at the next candidate.
+                        if p >= len(input):
+                            return False
+                        p = self._lf_candidate(
+                            input,
+                            len(input),
+                            _scan_bump[Self._is_unicode](input, p),
+                        )
+                        if p < 0:
+                            return False
             return self._lf_find_end[earliest=True](input, p, accel) >= 0
 
     @always_inline
