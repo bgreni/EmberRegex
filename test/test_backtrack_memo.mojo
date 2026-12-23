@@ -25,7 +25,7 @@ from emberregex.backtrack import (
     sbt_saves_eagerly,
 )
 from emberregex.engine import _sbt_run
-from emberregex.set_prefilter import confirm_span
+from emberregex.set_prefilter import confirm_end_holds, confirm_span
 from emberregex.simd_kernels import HAS_FAST_BYTE_SHUFFLE
 from std.collections import Array
 from std.testing import assert_true, assert_false, assert_equal, TestSuite
@@ -638,6 +638,9 @@ def test_set_confirm_starts_share_the_loop_memo() raises:
         elif end == 68 or end == 69:
             want = 67
         assert_equal(confirm_span[pattern=P](bytes, 0, end), want, String(end))
+        # What stands last decides an end without a start: `(?!a)` does
+        # not here, `b?` can follow it.
+        assert_true(confirm_end_holds[pattern=P](bytes, end))
 
 
 def main() raises:

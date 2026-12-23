@@ -8,8 +8,11 @@ change or reorder the survivors).
 """
 
 from emberregex import SetFlags, SetMatch, SetSpan, RegexSet
+from emberregex.nfa import build_nfa
+from emberregex.parser import parse
 from emberregex.set_nfa import build_union_nfa
 from emberregex.set_pike import set_pike_scan
+from emberregex.set_prefilter import _end_state
 from emberregex.set_semantics import expression_info
 from std.testing import (
     assert_equal,
@@ -386,6 +389,31 @@ def test_crlf_line_anchors() raises:
         _ = build_union_nfa(["(?m)^$"])
     with assert_raises(contains="without its lookaround and atomic groups,"):
         _ = build_union_nfa(["(?=a)(?>a|)"])
+
+
+def test_last_condition_is_asked_before_the_starts() raises:
+    # `_end_state`: the one zero-width state in front of MATCH, or -1.
+    def last(pattern: String) raises -> String:
+        var nfa = build_nfa(parse(pattern))
+        var s = _end_state(nfa)
+        return String(nfa.states[s].kind) if s >= 0 else String("-")
+
+    assert_equal(last("(?mR)^a+$"), "NFAStateKind.anchor")
+    assert_equal(last("(a+(?!a))"), "NFAStateKind.lookahead")
+    assert_equal(last("a+(?<!b)"), "NFAStateKind.lookbehind")
+    # A byte or a second condition can stand last, and `(?!\\1)` reads more
+    # than the end.
+    for p in ["a+(?!a)b?", "a$|b\\b", "a$|b(?!c)", "(a+)(?!\\1)", "a*", "a"]:
+        assert_equal(last(p), "-", p)
+
+    # Every `a` is an end of the widened `a+`. A walk back from each made
+    # this scan quadratic, minutes at this size.
+    var text = String("a") * 100_000 + "b"
+    var db = RegexSet[["a+(?!a)", "b"]]()
+    assert_reports(
+        db.scan(text), [SetMatch(0, 100_000), SetMatch(1, 100_001)], "a run"
+    )
+    assert_true(db.is_match(text))
 
 
 def test_reference_inside_its_own_group() raises:

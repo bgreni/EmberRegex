@@ -115,7 +115,11 @@ from .set_combine import (
     evaluate_combinations,
 )
 from .backtrack import sbt_stack_bounds
-from .set_prefilter import confirm_guarded, confirm_span
+from .set_prefilter import (
+    confirm_end_holds,
+    confirm_guarded,
+    confirm_span,
+)
 from .set_semantics import (
     EXT_STRIDE,
     SEM_FLAG,
@@ -954,11 +958,46 @@ struct RegexSet[
             return self._confirm(
                 input,
                 self._with_starts[ranged=ranged](
-                    input, lo, self._scan_raw_from[ranged=ranged](input, lo)
+                    input,
+                    lo,
+                    self._live_ends(
+                        input, self._scan_raw_from[ranged=ranged](input, lo)
+                    ),
                 ),
             )
         else:
             return self._confirm(input, set_pike_som_scan(self._nfa, input, lo))
+
+    def _live_ends[
+        origin: Origin, //
+    ](self, input: Span[Byte, origin], var reports: List[SetMatch]) -> List[
+        SetMatch
+    ]:
+        """The reports `_end_live` lets through, before a start is looked
+        for: that takes a reverse walk per end."""
+        comptime if not Self._needs_confirm:
+            return reports^
+        else:
+            var w = 0
+            for i in range(len(reports)):
+                if self._end_live(input, reports[i].id, reports[i].end):
+                    reports[w] = reports[i]
+                    w += 1
+            reports.shrink(w)
+            return reports^
+
+    @always_inline
+    def _end_live[
+        origin: Origin, //
+    ](self, input: Span[Byte, origin], id: Int, end: Int) -> Bool:
+        """`confirm_end_holds` of a widened id; True for the others. The
+        reverse-DFA lanes ask it of all their reports (`_live_ends`), the
+        Pike lane, whose spans come with their starts, in the confirm."""
+        comptime for k in range(len(Self._confirm_ids)):
+            comptime cid = Self._confirm_ids[k]
+            if id == cid:
+                return confirm_end_holds[pattern=Self.patterns[cid]](input, end)
+        return True
 
     def _with_starts[
         origin: Origin, //, ranged: Bool
@@ -1549,7 +1588,9 @@ struct RegexSet[
         var stack_lo = 0
         var stack_hi = 0
         comptime if Self._use_rdfa:
-            var reports = self._scan_raw_from[ranged=ranged](input, lo)
+            var reports = self._live_ends(
+                input, self._scan_raw_from[ranged=ranged](input, lo)
+            )
             var starts = List[Int](fill=-1, length=Self.num_patterns)
             var walked = -1
             comptime plain = not Self._needs_confirm and not Self._sem_needs_som
@@ -1586,6 +1627,7 @@ struct RegexSet[
             for sp in set_pike_som_scan(self._nfa, input, lo):
                 if (
                     want.open(sp.id, sp.end)
+                    and self._end_live(input, sp.id, sp.end)
                     and self._gate_start(
                         input, sp.id, sp.start, sp.end, stack_lo, stack_hi
                     )
@@ -1637,6 +1679,9 @@ struct RegexSet[
             var stack_lo = 0
             var stack_hi = 0
             for sp in spans:
+                comptime if not Self._use_rdfa:
+                    if not self._end_live(input, sp.id, sp.end):
+                        continue
                 var start = sp.start
                 var keep = True
                 comptime for k in range(len(Self._confirm_ids)):

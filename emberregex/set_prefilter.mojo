@@ -51,7 +51,7 @@ superset match rather than to the input.
 from std.collections import Array
 from std.math import max
 
-from .ast import AST, ASTNode, ASTNodeKind, AstAnchor
+from .ast import AST, ASTNode, ASTNodeKind, AnchorKind, AstAnchor
 from .charset import CharSet
 from .backtrack import (
     SBT_BUDGET,
@@ -59,6 +59,8 @@ from .backtrack import (
     SBT_WALK_STEPS,
     SbtLoopMemo,
     _SbtSt,
+    _sbt_check_anchor,
+    _sbt_nested_states,
     _sbt_try_match,
     sbt_depth_plan,
     sbt_stack_floor,
@@ -69,7 +71,9 @@ from .flags import RegexFlags
 from .nfa import (
     _ast_nullable,
     _build_static_nfa,
+    _nfa_has_backref,
     NFA,
+    NFAStateKind,
     sbt_fallback,
     split_cycle_flags,
 )
@@ -567,6 +571,103 @@ def prefilter_ast(mut ast: AST, mut needs_confirm: Bool) -> Bool:
 
 
 # --- Confirmation -----------------------------------------------------------
+
+
+def _end_state(nfa: NFA) -> Int:
+    """Comptime: the zero-width state every match of `nfa` passes last, at
+    its end, or -1. All edges into MATCH, SAVEs aside, have to come from one
+    lookaround, or from ANCHOR states of one kind (any of which is the
+    answer).
+
+    What that state says depends on the end alone, except that a
+    lookaround's body may read a capture: -1 with a backreference then."""
+    var n = len(nfa.states)
+    var sp = nfa.states.unsafe_ptr()
+    # A lookaround's body has a MATCH of its own, which is not the end.
+    var nested = _sbt_nested_states(nfa)
+    var np = nested.unsafe_ptr()
+    # One slot more, for the absent outs (-1).
+    var ends = List[Bool](length=n + 1, fill=False)
+    var ep = ends.unsafe_ptr()
+    var changed = True
+    while changed:
+        changed = False
+        for i in range(n):
+            if ep[unsafe_offset=i] or np[unsafe_offset=i]:
+                continue
+            ref st = sp[unsafe_offset=i]
+            match st.kind:
+                case .`match`:
+                    pass
+                case .save:
+                    if st.out1 < 0 or not ep[unsafe_offset=st.out1]:
+                        continue
+                case _:
+                    continue
+            ep[unsafe_offset=i] = True
+            changed = True
+    if nfa.start < 0 or ep[unsafe_offset=nfa.start]:
+        return -1
+    var found = -1
+    for i in range(n):
+        if ep[unsafe_offset=i] or np[unsafe_offset=i]:
+            continue
+        ref st = sp[unsafe_offset=i]
+        var a = st.out1 if st.out1 >= 0 else n
+        var b = st.out2 if st.out2 >= 0 else n
+        if not (ep[unsafe_offset=a] or ep[unsafe_offset=b]):
+            continue
+        match st.kind:
+            case .anchor:
+                if found >= 0 and (
+                    sp[unsafe_offset=found].kind != NFAStateKind.anchor
+                    or sp[unsafe_offset=found].anchor_type != st.anchor_type
+                ):
+                    return -1
+            case .lookahead | .lookbehind:
+                if found >= 0 or _nfa_has_backref(nfa):
+                    return -1
+            case _:
+                return -1
+        found = i
+    return found
+
+
+@always_inline
+def confirm_end_holds[
+    origin: Origin, //, pattern: String
+](input: Span[Byte, origin], end: Int) -> Bool:
+    """False when what the EXACT pattern tests behind everything else, an
+    anchor or a lookaround (`_end_state`), rules out every match ending at
+    `end`. True decides nothing.
+
+    Asked before any walk. `(?mR)^[a-z ]+$` on one long line widens to a
+    report at every byte, and `$` holds at the last one only, as `(?!a)`
+    does for `a+(?!a)`; a walk back from each of them, and an attempt from
+    each start behind that, made such scans quadratic and worse."""
+    comptime nfa = _build_static_nfa(pattern)
+    comptime last = _end_state(nfa)
+    comptime if last < 0:
+        return True
+    else:
+        comptime kind = nfa.states[last].kind
+        comptime if kind == NFAStateKind.anchor:
+            comptime at = nfa.states[last].anchor_type
+            return _sbt_check_anchor[anchor_type=at](input, len(input), end)
+        elif confirm_guarded[pattern]():
+            # The walk would need the thread's stack range here as well.
+            return True
+        else:
+            comptime NS = 2 if nfa.group_count <= 0 else 2 * nfa.group_count
+            var slots = Array[Int, NS](fill=-1)
+            var budget = SBT_BUDGET
+            var r = _sbt_try_match[
+                pattern=pattern,
+                state_idx=last,
+                num_slots=NS,
+                anchored_end=True,
+            ](input, end, slots, budget, memo_addr=0, end_at=end)
+            return r >= 0 or budget < 0
 
 
 def confirm_guarded[pattern: String]() -> Bool:
