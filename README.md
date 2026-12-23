@@ -360,8 +360,11 @@ except e:                       # e is MatchLimitExceeded: no answer
   state of the pattern visited; a run of `[a-z]*` is one step whatever its
   length. A search spends at least one step per position it tries, so let the
   limit grow with the input. `0` or less allows no attempt and raises.
+- The limit counts steps, not time: a step that scans a run or compares a
+  backreference costs up to the length of the input. `(.*)\1b` over 80 KB
+  takes seconds to spend 1,000,000 steps, so bound the input's length too.
 - A call can do up to about twice `max_steps` before it raises, and can hold
-  about 50 bytes per step in the worst case, on the heap.
+  up to about a hundred bytes per step, on the heap.
 - Near the limit, whether a call gets its answer can depend on how much
   stack the thread has left.
 - A pattern without a backreference or an atomic group ignores the limit and

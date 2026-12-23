@@ -957,7 +957,7 @@ def heapbt_match[
 
 
 def heapbt_match_limited[
-    origin: Origin, //, num_slots: Int
+    origin: Origin, //, num_slots: Int, every_state: Bool = False
 ](
     nfa: NFA,
     input: Span[Byte, origin],
@@ -979,7 +979,7 @@ def heapbt_match_limited[
         var wide = List[Int](length=num_slots + nfa.hidden_slots, fill=-1)
         for i in range(num_slots):
             wide[i] = slots[i]
-        var r = _heapbt_core(
+        var r = _heapbt_core[every_state=every_state](
             nfa,
             input,
             start_state,
@@ -993,7 +993,7 @@ def heapbt_match_limited[
         for i in range(num_slots):
             slots[i] = wide[i]
         return r
-    return _heapbt_core(
+    return _heapbt_core[every_state=every_state](
         nfa,
         input,
         start_state,
@@ -1022,7 +1022,7 @@ def hbt_memo_words(num_states: Int, input_len: Int) -> Int:
 
 
 def _heapbt_core[
-    origin: Origin, //
+    origin: Origin, //, every_state: Bool = False
 ](
     nfa: NFA,
     input: Span[Byte, origin],
@@ -1038,8 +1038,11 @@ def _heapbt_core[
     """Leftmost-first backtracking over the runtime NFA with an explicit,
     heap-allocated stack. Returns the match end, or -1 — or `HBT_GAVE_UP`
     once the walk (lookaround sub-walks included: they draw on the same
-    counter) has visited more SPLITs than `steps` allowed, with the slots
-    left as the walk last wrote them. A caller with no engine to concede
+    counter) has visited more SPLITs than `steps` allowed (more states, with
+    `every_state`: the unit of the specialized walk's budget, never fewer
+    than it charges for the same work, so that a `max_steps` that ran out
+    there does not turn into an answer here), with the slots left as the
+    walk last wrote them. A caller with no engine to concede
     to passes `Int.max`. The slots live at
     `slots_addr` (`num_slots` Ints) — an address rather than a container
     so the same walk serves a verb's `Array` (`heapbt_match`) and a
@@ -1125,6 +1128,10 @@ def _heapbt_core[
         while s >= 0 and s < num_states:
             ref state = nfa.states.unsafe_get(s)
             var kind = state.kind
+            comptime if every_state:
+                steps -= 1
+                if steps < 0:
+                    return HBT_GAVE_UP
             match kind:
                 case .match:
                     if anchored_end and pos != target:
@@ -1169,9 +1176,10 @@ def _heapbt_core[
                     # Every unbounded stretch of the walk passes a SPLIT
                     # (the states between two are a straight chain), so
                     # this one counter bounds all of it.
-                    steps -= 1
-                    if steps < 0:
-                        return HBT_GAVE_UP
+                    comptime if not every_state:
+                        steps -= 1
+                        if steps < 0:
+                            return HBT_GAVE_UP
                     stack.append(.leave(s, entry_pos[s]))
                     entry_pos[s] = pos
                     stack.append(.try_(state.out2, pos))
@@ -1218,7 +1226,7 @@ def _heapbt_core[
                         if state.lookbehind_max != state.lookbehind_len:
                             pin = pos
                     while sub_pos <= last_pos and not matched:
-                        var sub_end = _heapbt_core(
+                        var sub_end = _heapbt_core[every_state=every_state](
                             nfa,
                             input,
                             state.sub_start,
@@ -1256,7 +1264,7 @@ def _heapbt_core[
                     var before = List[Int](capacity=num_slots)
                     for i in range(num_slots):
                         before.append(sl[unsafe_offset=i])
-                    var sub_end = _heapbt_core(
+                    var sub_end = _heapbt_core[every_state=every_state](
                         nfa,
                         input,
                         state.out1,

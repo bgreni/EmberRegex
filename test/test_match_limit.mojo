@@ -104,6 +104,23 @@ def test_the_limit_is_for_the_whole_call() raises:
         _ = re.try_search("a-" * 1000 + "b", max_steps=100)
 
 
+def test_a_higher_limit_never_loses_an_answer() raises:
+    # Both walks count in visited states. When the heap walk counted
+    # SPLITs, it answered on a limit the first walk had run out of, and a
+    # limit in between, spent by the first match, raised at the second.
+    var re = Regex[LINES]()
+    var text = "ababax\ncdabax\ncdcdabax"
+    var answered = False
+    for limit in range(1, 400):
+        try:
+            assert_equal(len(re.try_finditer(text, max_steps=limit)), 3)
+            answered = True
+        except e:
+            assert_true(String(e) == "MatchLimitExceeded.steps", String(e))
+            assert_true(not answered, String(limit))
+    assert_true(answered)
+
+
 def test_out_of_stack_is_not_out_of_steps() raises:
     # One frame per iteration: the walk's stack guard trips and the heap
     # walk redoes the attempt, captures included.

@@ -2943,7 +2943,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         left -= 1
         if left >= 0:
             var rt = materialize[Self.nfa]()
-            end = heapbt_match_limited[num_slots=Self._num_slots](
+            end = heapbt_match_limited[
+                num_slots=Self._num_slots, every_state=True
+            ](
                 rt,
                 input,
                 state_idx,
