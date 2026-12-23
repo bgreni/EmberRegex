@@ -86,6 +86,7 @@ from .utf8 import (
     negate_ranges,
     normalize_ranges,
     ranges_combine,
+    ucp_word_ranges,
     unicode_property,
 )
 from .flags import RegexFlags
@@ -1430,20 +1431,6 @@ struct Parser[origin: Origin](Movable):
             return self.ast.add_node(ASTNode.char_class(cs_idx))
 
         # Word boundary anchors
-        if (
-            ch == CHAR_B_LOWER or ch == CHAR_B_UPPER
-        ) and self.inline_flags.ucp():
-            # Every engine resolves \b against the ASCII word bytes (the
-            # DFA tables carry one look-behind byte class per state), so
-            # under UCP it would disagree with the Unicode \w beside it.
-            raise _regex_error(
-                (
-                    "\\b and \\B are not supported with (*UCP): they"
-                    " test ASCII word characters while \\w means the"
-                    " Unicode ones"
-                ),
-                self.pos - 2,
-            )
         if ch == CHAR_B_LOWER:
             return self.ast.add_node(ASTNode.anchor(AstAnchor.word_boundary))
         elif ch == CHAR_B_UPPER:
@@ -1756,17 +1743,12 @@ struct Parser[origin: Origin](Movable):
 
         Python's `\\w` has no marks in it (PCRE2's has Mn, the `regex`
         module's all of M), and its `\\s` has the four information
-        separators the other two leave out."""
+        separators the other two leave out. `\\b` reads the same word set
+        (`ucp_word_ranges`)."""
         if letter == CHAR_D_LOWER or letter == CHAR_D_UPPER:
             return Self._property("gc=nd")
         if letter == CHAR_W_LOWER or letter == CHAR_W_UPPER:
-            return ranges_combine(
-                ranges_combine(
-                    Self._property("gc=l"), Self._property("gc=n"), RANGES_UNION
-                ),
-                [0x5F, 0x5F],
-                RANGES_UNION,
-            )
+            return ucp_word_ranges()
         return ranges_combine(
             Self._property("whitespace=y"), [0x1C, 0x1F], RANGES_UNION
         )

@@ -7,8 +7,16 @@ VM. A file of its own because `\\w` is L | N — as heavy an elaboration as
 `\\p{L}` (see test_utf8.mojo on why the property patterns are sharded).
 """
 
-from emberregex import Regex, RegexFlags
-from std.testing import assert_equal, assert_true, TestSuite
+from emberregex import Regex, RegexFlags, RegexSet
+from emberregex.set_nfa import build_union_nfa
+from emberregex.utf8 import is_unicode_word_boundary
+from std.testing import (
+    assert_equal,
+    assert_false,
+    assert_raises,
+    assert_true,
+    TestSuite,
+)
 
 
 def test_ucp_digits_and_spaces() raises:
@@ -41,6 +49,76 @@ def test_ucp_words() raises:
     assert_equal(words._pike_search("-\u00e9t\u00e9-").span(), (1, 6))
     # Python's \\w has no marks: a combining acute ends the word.
     assert_equal(words.search("e\u0301a").span(), (0, 1))
+
+
+def test_unicode_word_boundary_at_every_kind_of_edge() raises:
+    # `is_unicode_word_boundary` itself: `|` marks where it must hold.
+    # Letters of two, three and four bytes, a digit and a number that
+    # `\d` does not take are word characters; a combining mark is not
+    # (Python's `\w`), nor is anything malformed.
+    def check(parts: List[List[Byte]], edges: List[Int]) raises:
+        var b = List[Byte]()
+        for p in parts:
+            b.extend(Span(p))
+        for pos in range(len(b) + 1):
+            assert_equal(
+                is_unicode_word_boundary(Span(b), len(b), pos), pos in edges
+            )
+
+    def utf(s: String) -> List[Byte]:
+        return List[Byte](s.as_bytes())
+
+    check([utf("")], List[Int]())
+    check([utf("a-b_1")], [0, 1, 2, 5])
+    check([utf("n\u00e9e, \u65e5\u672c")], [0, 4, 6, 12])
+    check([utf("\U00010400\u00b2\u0663-")], [0, 8])
+    check([utf("e\u0301x")], [0, 1, 3, 4])
+    check([utf("\u20ac\U0001f600")], List[Int]())
+    # A lone continuation byte, a cut-off sequence, an overlong `a`, a lone
+    # E9 (not U+00E9), and an `\u00e9` followed by a stray byte.
+    check([utf("a"), [0xA9], utf("a")], [0, 1, 2, 3])
+    check([utf("a"), [0xC3]], [0, 1])
+    check([[0xE6, 0x97], utf("a")], [2, 3])
+    check([[0xC1, 0xA1]], List[Int]())
+    check([[0xE9]], List[Int]())
+    check([utf("\u00e9"), [0xA9]], [0, 2])
+    check([[0xA9, 0xA9, 0xA9, 0xA9, 0xA9], utf("a")], [5, 6])
+    # The end of the window is the end of the input.
+    var cut = utf("a\u00e9")
+    assert_true(is_unicode_word_boundary(Span(cut), 1, 1))
+    assert_false(is_unicode_word_boundary(Span(cut), 3, 1))
+
+
+def test_ucp_word_boundary() raises:
+    # Offsets are CPython's for the str pattern, in bytes. No table models
+    # the anchor: backtracker, then the Pike VM.
+    comptime R = Regex["(*UCP)(*UTF8)\\b(\u00e9|x+)+\\b"]
+    assert_false(R._strategy.use_dfa or R._use_dfa_span or R._use_onepass)
+    var re = R()
+    var out = String()
+    for m in re.spans("\u00e9 \u00e9a a\u00e9 x\u00e9, \u65e5x x"):
+        out += String(m[0], "-", m[1], " ")
+    assert_equal(out, "0-2 11-14 21-22 ")
+    # `(x+)+` runs the budget out; the Pike VM has the last word.
+    var long = "x" * 40
+    assert_false(re.search(long + "\u65e5").matched)
+    assert_true(re.search(long + "\u20ac").matched)
+
+
+def test_ucp_word_boundary_in_a_set() raises:
+    # Left out of the automaton and confirmed; the ASCII one is refused by
+    # the table lanes, so this set runs on a faster lane than its `(?u)`
+    # twin.
+    comptime S = RegexSet[["(*UCP)(*UTF8)\\b\u00e9\\b", "b"]]
+    comptime ids = S._confirm_ids
+    assert_equal(materialize[ids](), [0])
+    var db = S()
+    var out = String()
+    for m in db.scan("\u00e9 \u00e9b a\u00e9 \u00e9"):
+        out += String(m.id, "@", m.end, " ")
+    assert_equal(out, "0@2 1@6 0@13 ")
+    with assert_raises(contains="without its \\b or \\B under (*UCP), which"):
+        _ = build_union_nfa(["(*UCP)(*UTF8)\\B"])
 
 
 def main() raises:

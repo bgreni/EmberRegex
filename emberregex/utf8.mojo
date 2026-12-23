@@ -34,6 +34,7 @@ from .case_tables import (
     CASE_ORBIT_START,
     CASE_W,
 )
+from .constants import is_word_byte
 from .static_bytes import static_bytes, table_bytes
 
 # Largest codepoint encodable in n bytes.
@@ -895,3 +896,104 @@ def backref_icase_unicode(
         if ca != cb and _simple_lower(ca) != _simple_lower(cb):
             return -1
     return q
+
+
+# --- The Unicode word boundary (`\b`, `\B` under UCP) ----------------------
+
+
+def ucp_word_ranges() -> List[Int]:
+    """The word characters of UCP, L | N | `_`, as flat (lo, hi) pairs in
+    order: what `\\w` matches there and what `\\b` tests, so that the two
+    cannot disagree."""
+    var ok = True
+    return ranges_combine(
+        ranges_combine(
+            unicode_property("gc=l", ok),
+            unicode_property("gc=n", ok),
+            RANGES_UNION,
+        ),
+        [0x5F, 0x5F],
+        RANGES_UNION,
+    )
+
+
+comptime _UCP_WORD_CELLS = len(ucp_word_ranges())
+comptime _UCP_WORD_S = table_bytes[DType.int32](
+    ucp_word_ranges(), _UCP_WORD_CELLS
+)
+
+
+@no_inline
+def is_unicode_word_boundary(
+    input: Span[Byte, _], input_len: Int, pos: Int
+) -> Bool:
+    """`AnchorKind.word_boundary_u` at `pos`, on the static table. For the
+    specialized backtracker, whose code for such an anchor names it; an
+    engine every pattern links reads the word set of the NFA instead
+    (`word_boundary_in`), or all of them would carry the table."""
+    return _word_boundary_in(
+        static_bytes[_UCP_WORD_S]().ptr().unsafe_bitcast[Int32](),
+        _UCP_WORD_CELLS // 2,
+        input,
+        input_len,
+        pos,
+    )
+
+
+@no_inline
+def word_boundary_in(
+    words: Pointer[Int32, _],
+    num: Int,
+    input: Span[Byte, _],
+    input_len: Int,
+    pos: Int,
+) -> Bool:
+    """`is_unicode_word_boundary` on `words`, `num` sorted (lo, hi) pairs:
+    for the engines that read the word set of an NFA."""
+    return _word_boundary_in(words, num, input, input_len, pos)
+
+
+@always_inline
+def _word_boundary_in(
+    words: Pointer[Int32, _],
+    num: Int,
+    input: Span[Byte, _],
+    input_len: Int,
+    pos: Int,
+) -> Bool:
+    """Is exactly one of the characters on the two sides of `pos` in
+    `words`, `num` sorted (lo, hi) pairs? The character on the left is the
+    well-formed UTF-8 sequence that ends at `pos`, the one on the right the
+    one that starts there. The edges of the input and malformed bytes are
+    no word characters, and neither is a side of `pos` inside a sequence."""
+    var left = False
+    if pos > 0:
+        var q = pos - 1
+        while q > 0 and pos - q < 4 and Int(input.unsafe_get(q)) & 0xC0 == 0x80:
+            q -= 1
+        var cp = 0
+        if _utf8_decode_at(input, q, pos, cp) == pos - q:
+            left = _in_ranges(words, num, cp)
+    var right = False
+    if pos < input_len:
+        var cp = 0
+        if _utf8_decode_at(input, pos, input_len, cp) > 0:
+            right = _in_ranges(words, num, cp)
+    return left != right
+
+
+@always_inline
+def _in_ranges(ranges: Pointer[Int32, _], num: Int, cp: Int) -> Bool:
+    """Is the codepoint in one of the `num` sorted (lo, hi) pairs? ASCII is
+    answered without the table: this is about word characters."""
+    if cp < 0x80:
+        return is_word_byte(UInt8(cp))
+    var lo = 0
+    var hi = num
+    while lo < hi:
+        var mid = (lo + hi) // 2
+        if Int(ranges[unsafe_offset=2 * mid + 1]) < cp:
+            lo = mid + 1
+        else:
+            hi = mid
+    return lo < num and Int(ranges[unsafe_offset=2 * lo]) <= cp

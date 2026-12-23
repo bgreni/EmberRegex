@@ -50,7 +50,7 @@ from .constants import (
     is_crlf_line_start,
     is_word_byte,
 )
-from .utf8 import backref_icase_unicode
+from .utf8 import backref_icase_unicode, is_unicode_word_boundary
 from .nfa import (
     _build_static_nfa,
     split_cycle_flags,
@@ -134,6 +134,10 @@ def _sbt_check_anchor[
             return is_crlf_line_start(input, input_len, pos)
         case .eol_crlf:
             return is_crlf_line_end(input, input_len, pos)
+        case .word_boundary_u:
+            return is_unicode_word_boundary(input, input_len, pos)
+        case .not_word_boundary_u:
+            return not is_unicode_word_boundary(input, input_len, pos)
         case .none:
             return False
 

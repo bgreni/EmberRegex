@@ -31,6 +31,8 @@ The widening rules, and why each is a superset:
 - **A line anchor in CRLF mode** (`(?mR)^`, `(?mR)$`) is decided by the
   bytes on both sides, which no set automaton keeps. Zero-width and
   purely restrictive, so it is deleted like a lookaround.
+- **`\\b` and `\\B` under UCP** are decided by the characters on both
+  sides, of up to four bytes each. The same.
 - **An atomic group** `(?>X)`, possessive quantifiers included, only
   forbids going back into X: `(?:X)` admits more.
 - **A conditional** `(?(k)yes|no)` is regular, and in a pattern nothing
@@ -376,7 +378,9 @@ def _confirmed_anchor(anchor: AstAnchor, flags: RegexFlags) -> Int:
     match anchor:
         case .bol | .eol:
             return RegexFlags.CRLF if flags.multiline() and flags.crlf() else 0
-        case .bos | .eos | .word_boundary | .not_word_boundary:
+        case .word_boundary | .not_word_boundary:
+            return RegexFlags.UCP if flags.ucp() and flags.unicode() else 0
+        case .bos | .eos:
             return 0
 
 
@@ -410,7 +414,7 @@ def _confirmed_anchors(ast: AST) -> Int:
                 bits |= ast.nodes[i].flags_val
             case _:
                 pass
-    if not anchors or bits & RegexFlags.CRLF == 0:
+    if not anchors or bits & (RegexFlags.CRLF | RegexFlags.UCP) == 0:
         return 0
     return _confirmed_anchors_below(ast, ast.root, ast.flags)
 
@@ -438,6 +442,8 @@ def widened_constructs(ast: AST) -> String:
     if atomic:
         names.append("atomic groups")
     var causes = _confirmed_anchors(ast)
+    if causes & RegexFlags.UCP != 0:
+        names.append("\\b or \\B under (*UCP)")
     if causes & RegexFlags.CRLF != 0:
         names.append("^ or $ in CRLF mode ((?mR), (*ANYCRLF))")
     var out = String()

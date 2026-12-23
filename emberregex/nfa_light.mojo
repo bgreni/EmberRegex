@@ -104,6 +104,10 @@ def _anchor_of_code(code: Int) -> AnchorKind:
             return .bol_crlf
         case 9:
             return .eol_crlf
+        case 6:
+            return .word_boundary_u
+        case 7:
+            return .not_word_boundary_u
         case _:
             abort(String("nfa_light: no AnchorKind has code ", code))
 

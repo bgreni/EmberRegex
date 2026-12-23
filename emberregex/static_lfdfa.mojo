@@ -194,7 +194,13 @@ def _lf_closure(
                                     top += 1
                             case .drop:
                                 pass
-                    case .bol_crlf | .eol_crlf | .none:
+                    case (
+                        .bol_crlf
+                        | .eol_crlf
+                        | .word_boundary_u
+                        | .not_word_boundary_u
+                        | .none
+                    ):
                         # Not an anchor kind, or one that `can_use_dfa`
                         # keeps off the tables: contributes nothing.
                         pass

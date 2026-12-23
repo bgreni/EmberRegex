@@ -387,7 +387,7 @@ re4.match("a\nb").matched  # True
 | `RegexFlags.UNICODE` | `(?u)`, `(*UTF8)` | UTF-8 mode: `.` and classes match one codepoint (see below) |
 | — | `(?U)` | ungreedy mode (PCRE, Rust): quantifiers are lazy and a trailing `?` makes them greedy — `(?U)<.+>` is `<.+?>` |
 | — | `(?a)` | Python's ASCII flag: switches `(*UCP)` off, whole pattern or scoped (`(?a:\w)`); without `(*UCP)` it has no effect, `\d` `\w` `\s` are ASCII already. `(?-a)` is a compile error |
-| `RegexFlags.UCP` | `(*UCP)` | with UTF-8 mode: `\d \w \s` and the POSIX classes mean their Unicode sets (see below); no inline letter, as in PCRE |
+| `RegexFlags.UCP` | `(*UCP)` | with UTF-8 mode: `\d \w \s`, `\b` and the POSIX classes mean their Unicode sets (see below); no inline letter, as in PCRE |
 | `RegexFlags.VERSION1` | `(?V1)` | bracket classes take nested sets and the set operators `\|\|` `~~` `&&` `--` (see Class set operations); global only |
 
 Bare inline flag groups like `(?i)` must appear **before any pattern
@@ -697,7 +697,8 @@ UTF-8 mode alone changes `.` and bracket classes; `\d`, `\w`, `\s` and
 the POSIX classes stay ASCII, so a pattern ported from Python's `str`
 patterns (`\w+` no longer matching `é`) needs one more switch. PCRE's
 `(*UCP)` verb — or `RegexFlags.UCP` — gives them their Unicode sets,
-inside and outside bracket classes, negated forms included:
+inside and outside bracket classes, negated forms included, and `\b` its
+Unicode reading:
 
 ```mojo
 var words = Regex["(*UCP)(*UTF8)\\w+"]()
@@ -724,11 +725,13 @@ what `\p{L}` costs to compile. Under `(?i)` `\d`, `\w` and
 `\s` are not case-folded (they are sets, not listed characters), as in
 Python; `\p{...}` and the POSIX classes are.
 
-**`\b` and `\B` are a compile error under `(*UCP)`.** Every engine
-tests a word boundary against the ASCII word characters; pairing that
-with a Unicode `\w` would match differently from both Python and PCRE,
-which is worse than refusing. Without `(*UCP)` `\b` is the ASCII
-boundary it always was.
+`\b` and `\B` follow: under `(*UCP)` they test the same word characters as
+`\w`, so `\bcaf\b` does not match in `café`. Malformed UTF-8 counts as no
+word character. No DFA table models that boundary — it takes the whole
+character on either side — so such a pattern runs on the backtracker,
+where the ASCII `\b` keeps its pattern on the DFA lanes. `(?a:\b)` is the
+ASCII boundary inside a `(*UCP)` pattern, and without `(*UCP)` `\b` is
+always that one.
 
 Two caveats worth knowing:
 
@@ -772,7 +775,7 @@ backreference to an empty capture is another: `(x?)(?:\1(y?))+?\2z` on
 | `$` | End of string (or line with MULTILINE) |
 | `\A` | Start of string — never promoted by MULTILINE |
 | `\z`, `\Z` | End of string — never promoted by MULTILINE (`\Z` is Python's, not PCRE's before-trailing-newline) |
-| `\b` | Word boundary |
+| `\b` | Word boundary (between ASCII word characters and others; Unicode ones under `(*UCP)`) |
 | `\B` | Non-word boundary |
 | `(?=...)` | Positive lookahead |
 | `(?!...)` | Negative lookahead |
@@ -985,10 +988,11 @@ var db = RegexSet[["(\\w)\\1", "foo(?=bar)"]]()
 db.scan("aa ab foobar")   # (0,2) (0,9) (1,9) — "aa", "oo", "foo"; "ab" is not reported
 ```
 
-`(?mR)^` and `(?mR)$` (CRLF mode) take the same road: `(?mR)^foo$` scans for
-`foo` and confirms each one. A pattern with nothing beside such constructs
-— `(?mR)^$` — widens to one that matches everywhere, and is refused with
-the pattern that matches the empty string.
+`(?mR)^` and `(?mR)$` (CRLF mode) and `\b` and `\B` under `(*UCP)` take the
+same road: `(?mR)^foo$` scans for `foo` and confirms each one. A pattern
+with nothing beside such constructs — `(?mR)^$` — widens to one that
+matches everywhere, and is refused like a pattern that matches the empty
+string.
 
 ## Performance
 

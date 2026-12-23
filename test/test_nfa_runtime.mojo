@@ -256,6 +256,37 @@ def test_crlf_mode_lowering() raises:
     dot("(*ANYCRLF)(*LF).", False, True)
 
 
+def test_ucp_word_boundary_lowering() raises:
+    # Under UCP `\b` and `\B` are kinds of their own that no table models.
+    # They share one word set in the charset pool: the one `\w` matches.
+    var nfa = _nfa("(*UCP)(*UTF8)\\bx\\B")
+    ref left = nfa.states[nfa.start]
+    assert_equal(left.anchor_type, AnchorKind.word_boundary_u)
+    ref right = nfa.states[nfa.states[left.out1].out1]
+    assert_equal(right.anchor_type, AnchorKind.not_word_boundary_u)
+    assert_false(nfa.can_use_dfa)
+    assert_equal(left.charset_index, right.charset_index)
+    assert_equal(len(nfa.charsets), 1)
+    var word = parse("(*UCP)(*UTF8)\\w")
+    ref a = nfa.charsets[0].ranges
+    ref b = word.charsets[word.nodes[word.root].charset_index].ranges
+    assert_equal(len(a), len(b))
+    for i in range(len(a)):
+        assert_equal(a[i].lo, b[i].lo)
+        assert_equal(a[i].hi, b[i].hi)
+    assert_false(build_onepass(_nfa("(*UCP)(*UTF8)\\b(?:(a)|b)*"), True).valid)
+    # ASCII everywhere else: UTF-8 mode alone, `(?a:...)`, and a byte-mode
+    # scope.
+    for p in [
+        "(?u)\\bx",
+        "(*UCP)(*UTF8)(?a:\\bx)",
+        "(*UCP)(*UTF8)(?a)\\bx",
+        "(*UCP)(*UTF8)(?-u:\\bx)",
+    ]:
+        var ascii = _nfa(p)
+        assert_true(ascii.has_word_boundary and ascii.can_use_dfa, p)
+
+
 def test_crlf_line_anchors_at_every_position() raises:
     # Against the lines themselves, split at `\r\n`, `\n` and `\r`: `^`
     # holds where a line starts and `$` where one ends, nowhere else. (The
@@ -1166,6 +1197,7 @@ def test_light_copy_round_trips_every_field() raises:
         "(?m)^[a-z]+\\d*?$",
         "(?mR)^[a-z]+\\d*?$",
         "\\bfoo\\B(?:x|yz){2,4}",
+        "(*UCP)(*UTF8)\\bfoo\\B",
         "(a)(b+)?\\1",
         "(?i)(k)\\1",
         "(?iu)(\\w)\\1",

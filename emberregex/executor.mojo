@@ -17,8 +17,8 @@ from .constants import (
     is_crlf_line_start,
     is_word_byte,
 )
-from .utf8 import backref_icase_unicode
-from .nfa import NFA, NFAStateKind
+from .utf8 import backref_icase_unicode, word_boundary_in
+from .nfa import NFA, NFAState, NFAStateKind
 from .ast import AnchorKind
 from .result import MatchResult
 from std.collections import Array
@@ -488,8 +488,8 @@ struct PikeVM[num_slots: Int](Copyable):
                         state_idx = state.out1
 
                     case .anchor:
-                        if not _bt_check_anchor(
-                            state.anchor_type, input, input_len, pos
+                        if not _nfa_anchor_holds(
+                            self.nfa, state, input, input_len, pos
                         ):
                             break
                         state_idx = state.out1
@@ -770,8 +770,9 @@ struct PikeVM[num_slots: Int](Copyable):
                     if mark.unsafe_get(s) == q:
                         continue
                     ref st = self.nfa.states.unsafe_get(s)
-                    if st.kind == NFAStateKind.anchor and not _bt_check_anchor(
-                        st.anchor_type, input, n, q
+                    if (
+                        st.kind == NFAStateKind.anchor
+                        and not _nfa_anchor_holds(self.nfa, st, input, n, q)
                     ):
                         continue
                     mark.unsafe_set(s, q)
@@ -1159,9 +1160,7 @@ def _heapbt_core[
                         sl[unsafe_offset=slot] = pos
                     s = state.out1
                 case .anchor:
-                    if not _bt_check_anchor(
-                        state.anchor_type, input, input_len, pos
-                    ):
+                    if not _nfa_anchor_holds(nfa, state, input, input_len, pos):
                         break
                     s = state.out1
                 case .lookahead | .lookbehind:
@@ -1322,5 +1321,33 @@ def _bt_check_anchor[
             return is_crlf_line_start(input, input_len, pos)
         case .eol_crlf:
             return is_crlf_line_end(input, input_len, pos)
+        case .word_boundary_u | .not_word_boundary_u:
+            assert False, "needs the NFA's word set: _nfa_anchor_holds"
+            return False
         case .none:
             return False
+
+
+@always_inline
+def _nfa_anchor_holds[
+    origin: Origin, //
+](
+    nfa: NFA,
+    state: NFAState,
+    input: Span[Byte, origin],
+    input_len: Int,
+    pos: Int,
+) -> Bool:
+    """Does the ANCHOR `state` of `nfa` hold at `pos`? `\\b` and `\\B` under
+    UCP come with the word set they test (`NFAState.charset_index`); the
+    others are a matter of the bytes around `pos`."""
+    if state.charset_index < 0:
+        return _bt_check_anchor(state.anchor_type, input, input_len, pos)
+    ref words = nfa.charsets.unsafe_get(state.charset_index).ranges
+    return word_boundary_in(
+        words.unsafe_ptr().unsafe_bitcast[Int32](),
+        len(words),
+        input,
+        input_len,
+        pos,
+    ) == (state.anchor_type == AnchorKind.word_boundary_u)

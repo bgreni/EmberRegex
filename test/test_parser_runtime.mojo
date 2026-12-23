@@ -1490,14 +1490,6 @@ def test_parse_ucp_classes() raises:
     _assert_class(a, a.root, [97, 95], [0xE9])
     a = parse("(*UCP)(*UTF8)(?-u:\\w)")
     assert_equal(len(a.charsets[0].ranges), 4)
-    # \\b and \\B stay ASCII in every engine, so UCP refuses them
-    # rather than pair an ASCII boundary with a Unicode \\w.
-    var wb = (
-        ": \\b and \\B are not supported with (*UCP): they test ASCII word"
-        " characters while \\w means the Unicode ones"
-    )
-    assert_equal(_err("(*UCP)(*UTF8)\\bfoo"), "RegexError at position 13" + wb)
-    assert_equal(_err("(*UCP)(*UTF8)foo\\B"), "RegexError at position 16" + wb)
     # In a class \\b is BACKSPACE, as always.
     cls("[\\b]", [8], [98])
 

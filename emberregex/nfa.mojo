@@ -19,7 +19,7 @@ from .constants import (
     CHAR_Z_UPPER,
     ascii_to_lower,
 )
-from .ast import AST, ASTNode, ASTNodeKind, AnchorKind
+from .ast import AST, ASTNode, ASTNodeKind, AnchorKind, AstAnchor
 from .charset import BITMAP_WIDTH, CharSet, CharRange
 from .utf8 import (
     UTF8_SEQ_LEN_SHIFT,
@@ -28,6 +28,7 @@ from .utf8 import (
     case_orbit,
     negate_ranges,
     normalize_ranges,
+    ucp_word_ranges,
     utf8_encoded_len,
     utf8_seq_table,
 )
@@ -1026,6 +1027,38 @@ def _class_codepoints(ucs: CharSet, flags: RegexFlags) -> List[Int]:
     return cp_ranges^
 
 
+def _ucp_boundary_fragment(mut nfa: NFA, negated: Bool) -> NFAFragment:
+    """`\\b` or `\\B` under UCP: an anchor state that names its word set in
+    the charset pool (one for all of them), which the runtime engines
+    read."""
+    var words = -1
+    for i in range(len(nfa.states)):
+        if (
+            nfa.states[i].kind == NFAStateKind.anchor
+            and nfa.states[i].charset_index >= 0
+        ):
+            words = nfa.states[i].charset_index
+            break
+    if words < 0:
+        var cs = CharSet()
+        var ranges = ucp_word_ranges()
+        for i in range(0, len(ranges), 2):
+            cs.ranges.append(
+                CharRange(UInt32(ranges[i]), UInt32(ranges[i + 1]))
+            )
+        words = len(nfa.charsets)
+        nfa.charsets.append(cs^)
+    var state = NFAState.anchor_state(
+        AnchorKind.not_word_boundary_u if negated else AnchorKind.word_boundary_u
+    )
+    state.charset_index = words
+    var idx = nfa.add_state(state^)
+    nfa.can_use_dfa = False
+    var frag = NFAFragment(idx)
+    frag.add_out(idx, 1)
+    return frag^
+
+
 def _build_fragment(
     mut nfa: NFA, ast: AST, node_idx: Int, flags: RegexFlags
 ) raises -> NFAFragment:
@@ -1259,11 +1292,14 @@ def _build_fragment(
                     anchor_type = AnchorKind.bol
                 case .eos:
                     anchor_type = AnchorKind.eol
-                case .word_boundary:
-                    anchor_type = AnchorKind.word_boundary
-                    nfa.has_word_boundary = True
-                case .not_word_boundary:
-                    anchor_type = AnchorKind.not_word_boundary
+                case .word_boundary | .not_word_boundary:
+                    var neg = node.anchor_type == AstAnchor.not_word_boundary
+                    if flags.ucp() and flags.unicode():
+                        return _ucp_boundary_fragment(nfa, neg)
+                    if neg:
+                        anchor_type = AnchorKind.not_word_boundary
+                    else:
+                        anchor_type = AnchorKind.word_boundary
                     nfa.has_word_boundary = True
             var state_idx = nfa.add_state(NFAState.anchor_state(anchor_type))
             var frag = NFAFragment(state_idx)
@@ -1588,7 +1624,12 @@ def _atomic_first_bytes(
                     case .bol | .bol_multiline | .bol_crlf | .none:
                         stack[unsafe_offset=top] = st.out1
                         top += 1
-                    case .word_boundary | .not_word_boundary:
+                    case (
+                        .word_boundary
+                        | .not_word_boundary
+                        | .word_boundary_u
+                        | .not_word_boundary_u
+                    ):
                         stack[unsafe_offset=top] = st.out1
                         top += 1
             case .match | .lookahead | .lookbehind | .backref:

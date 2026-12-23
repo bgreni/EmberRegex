@@ -18,9 +18,10 @@ What a set is made of:
 
 - members by KIND: `ref` (backreferences, by number and by name, some
   under `(?i:)`), `look` (lookahead, lookbehind), `anch` (`^`, `$`, scoped
-  and global `(?m)`), `crlf` (the same and `.` in CRLF mode, `(?R)`), `name` (named groups), `edit` (edit or Hamming
-  distance 1-2), `v1` (`(?V1)` set operations), `utf` (`(?u)`), `ucp`
-  (`(*UTF8)(*UCP)`), `plain`;
+  and global `(?m)`), `crlf` (the same and `.` in CRLF mode, `(?R)`),
+  `ucpb` (`\b` and `\B` under `(*UCP)`), `name` (named groups), `edit`
+  (edit or Hamming distance 1-2), `v1` (`(?V1)` set operations), `utf`
+  (`(?u)`), `ucp` (classes under `(*UTF8)(*UCP)`), `plain`;
 - fillers that steer it to a LANE: the lanes are a comptime function of
   the patterns, so the summary prints which ones the batch reached and
   which kinds rode on each. Read it: a batch that never leaves one lane
@@ -31,8 +32,9 @@ The reference is CPython's `re` (bytes, or str for the UTF-8 kinds), the
 `regex` module for `v1` (left out when it is not installed), and for
 `edit` a simulation of the layered-edit definition over a pattern this
 script generates as a tree. `$` outside (?m) is rewritten to end of input,
-the library's reading, and CRLF mode, which CPython lacks, into assertions. Not covered: a reference inside its own group
-(CPython rejects it), invalid UTF-8, combinations, SetStream.
+the library's reading, and CRLF mode, which CPython lacks, into
+assertions. Not covered: a reference inside its own group (CPython rejects
+it), invalid UTF-8, combinations, SetStream.
 """
 
 import argparse
@@ -52,7 +54,7 @@ except ImportError:
 
 warnings.simplefilter("ignore")
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-KINDS = ["ref", "ref", "look", "look", "anch", "crlf", "name", "edit", "utf", "plain"]
+KINDS = ["ref", "ref", "look", "look", "anch", "crlf", "ucpb", "name", "edit", "utf", "plain"]
 LANES = ["rose", "rose+mdfa", "rose+bit", "rose+pike", "mdfa", "bit", "pike",
          "literal", "ac", "free", "free", "free"]
 NO_EXT = [-1] * 5
@@ -78,6 +80,8 @@ def spelled(p):
         put = None
         if text == "\\":
             step = 2
+            if p[i:i + 2] == r"\B":  # CPython before 3.14: not in ""
+                put = r"(?:\B|(?<![\s\S])(?![\s\S]))"
         elif text == "[":
             step = p.index("]", i + 2) + 1 - i
         elif text == "(":
@@ -156,6 +160,8 @@ class Grammar:
         if self.kind == "crlf" and r < 0.78:
             return pick(["^", "$", "^", "$", "(?-R:^)", "(?-m:$)", "\\r",
                          "\\r\\n", "\\A", "."])
+        if self.kind == "ucpb" and r < 0.7:
+            return pick(["\\b", "\\B", "\\b", "(?a:\\b)", "é", "é", "[aé]", "a"])
         if depth > 2 or r >= 0.9:
             return pick("abc")
         if r < 0.82:
@@ -164,8 +170,8 @@ class Grammar:
 
     def item(self, depth):
         a = self.atom(depth)
-        zero_width = a in ("^", "$", "\\A") or a.startswith(
-            ("(?m:", "(?-", "(?=", "(?!", "(?<"))
+        zero_width = a in ("^", "$", "\\A", "\\b", "\\B") or a.startswith(
+            ("(?m:", "(?a:", "(?-", "(?=", "(?!", "(?<"))
         if zero_width or self.rng.random() < 0.68:
             return a
         return a + self.rng.choice(
@@ -181,7 +187,7 @@ class Grammar:
 
 
 MARKS = {"ref": r"\\\d|\?P=", "look": r"\(\?<?[=!]", "anch": r"[\^$]|\\A",
-         "crlf": r"[\^$]"}
+         "crlf": r"[\^$]", "ucpb": r"\\[bB]"}
 
 
 def grammar_pattern(rng, kind):
@@ -198,7 +204,7 @@ def grammar_pattern(rng, kind):
         elif rng.random() < 0.1:
             p = "(?i)" + p
         try:
-            re.compile(spelled(p).encode())
+            re.compile(spelled(p) if kind == "ucpb" else spelled(p).encode())
         except re.error:
             continue
         return p
@@ -354,6 +360,9 @@ def member(rng, kind):
     if kind == "ucp":
         p = pick(["\\w+é", "(\\w)\\1", "\\w\\d", "[^\\W\\d]a", "(?i:é)\\s"])
         return Member(kind, "(*UTF8)(*UCP)" + p, matcher(re, p, True))
+    if kind == "ucpb":
+        p = grammar_pattern(rng, kind)
+        return Member(kind, "(*UTF8)(*UCP)" + p, matcher(re, spelled(p), True))
     if kind == "utf":
         p = pick(["", "(?i)"]) + pick([
             ".é", "(.)\\1", "[à-ÿ]+", "[^a]b", "(é|a)b\\1", "é(?=a)", "a.?b"])
@@ -429,7 +438,7 @@ class Case:
 
     def text(self, rng, lane):
         letters = list("aabbc\n")
-        if {m.kind for m in self.members} & {"utf", "ucp"}:
+        if {m.kind for m in self.members} & {"utf", "ucp", "ucpb"}:
             letters += ["é", "é"]
         if "pike" in lane:
             letters.append(" ")

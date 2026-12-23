@@ -23,10 +23,10 @@ be worse than one that refuses):
 
 - sets whose patterns use word boundaries, which keep them off the
   automaton lanes entirely (`can_use_dfa`);
-- sets containing backreferences, lookaround, atomic groups or the
-  line anchors of CRLF mode: block mode confirms the widened superset's
-  candidates on the exact engine, and a stream has no confirm pass, so it
-  would report unconfirmed superset matches;
+- sets containing backreferences, lookaround, atomic groups, the line
+  anchors of CRLF mode or `\\b` under UCP: block mode confirms the
+  widened superset's candidates on the exact engine, and a stream has no
+  confirm pass, so it would report unconfirmed superset matches;
 - sets with a pattern that can match the empty string (`allow_empty`
   admits them to block mode only: the bit-parallel NFA has no position
   for a match that consumes nothing);

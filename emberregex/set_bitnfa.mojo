@@ -192,6 +192,8 @@ def _bit_walk(
                         | .not_word_boundary
                         | .bol_crlf
                         | .eol_crlf
+                        | .word_boundary_u
+                        | .not_word_boundary_u
                         | .none
                     ):
                         # These never reach here (can_use_dfa gates

@@ -75,6 +75,12 @@ enum AnchorKind(Writable):
     """`^` with MULTILINE: matches after a `\\n` too."""
     case eol_multiline
     """`$` with MULTILINE: matches before a `\\n` too."""
+    case word_boundary_u
+    """`\\b` under UCP: between a character of the Unicode `\\w` and one
+    outside it. `can_use_dfa` is off for the two `_u` kinds: the tables
+    keep the class of one byte on the left, not of a character."""
+    case not_word_boundary_u
+    """`\\B` under UCP."""
     case bol_crlf
     """`^` with MULTILINE and CRLF: at 0, after a `\\n`, and after a
     `\\r` no `\\n` follows. `can_use_dfa` is off for the two `_crlf`
@@ -102,6 +108,10 @@ enum AnchorKind(Writable):
                 return 4
             case .eol_multiline:
                 return 5
+            case .word_boundary_u:
+                return 6
+            case .not_word_boundary_u:
+                return 7
             case .bol_crlf:
                 return 8
             case .eol_crlf:
@@ -131,7 +141,8 @@ enum AnchorKind(Writable):
                 return False
 
     def is_word_kind(self) -> Bool:
-        """`word_boundary` or `not_word_boundary`."""
+        """`word_boundary` or `not_word_boundary`: the ASCII kinds, which
+        a class of the byte on either side decides (not the `_u` ones)."""
         match self:
             case .word_boundary | .not_word_boundary:
                 return True

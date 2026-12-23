@@ -130,7 +130,7 @@ def _matches_empty(
                 stack.append(nfa.states[s].out1)
             case .anchor:
                 var at = nfa.states[s].anchor_type
-                if at != AnchorKind.word_boundary:
+                if at != .word_boundary and at != .word_boundary_u:
                     stack.append(nfa.states[s].out1)
             case _:
                 pass
