@@ -407,6 +407,14 @@ def test_slot_free_verbs_take_the_attempt() raises:
     assert_equal(
         L()._lf_candidate(lines.as_bytes(), len(lines.as_bytes()), 3), 6
     )
+    # ...past those whose byte cannot start a match: a few one by one, then
+    # to the next byte that can, wherever it stands in its line,
+    var dash = String("-\n") * 6
+    for tail in [("a b", 12), ("-a\nb c", 15), ("-a", -1), ("", -1)]:
+        var s = dash + tail[0]
+        assert_equal(
+            L()._lf_candidate(s.as_bytes(), len(s.as_bytes()), 0), tail[1]
+        )
     assert_true(_spans_by_attempt["(?m)^(\\w+) (\\w+)"](lines))
     _assert_pike_agreement["(?m)^(\\w+) (\\w+)"](lines, "lines")
     # ...take the two table walks where it is not, whatever finditer does,

@@ -1771,8 +1771,8 @@ def _sbt_slots_alive[n: Int](a: Array[Int, n]):
 # Bytes a loop eats (and gives back) one at a time before a vector scan
 # takes over. Most runs end inside it and pay one compare for the split.
 comptime SBT_LOOP_NEAR = 16
-# A loop with at most this many bytes in front of it, or to give back, is
-# walked one byte at a time to the end.
+# A loop with at most this many bytes to give back hands them back one at a
+# time to the end.
 comptime SBT_LOOP_SCAN = 32
 
 # A class of at most this many bytes is a small one (see `LONG` in
@@ -3342,9 +3342,11 @@ def _sbt_greedy_loop[
     # Set when the outcome is to be written to the memo.
     var row_addr = 0
     comptime if LONG:
-        # With no room for a vector: the plain loop, and no memo.
+        # A short rest of the input: the plain loop, and no memo. The bound is
+        # NEAR, not SCAN: `(\\w*)(\\w*)(\\w*)(\\w*)(?=[!?])` over 32 word
+        # bytes takes 9x as long when their runs are not remembered.
         var near = limit
-        if unlikely(limit - pos > SBT_LOOP_SCAN):
+        if unlikely(limit - pos > SBT_LOOP_NEAR):
             near = pos + SBT_LOOP_NEAR
         while max_pos < near and _sbt_body_byte[
             body.kind, body.char_value, body.cs_bitmap, body.cs_negated

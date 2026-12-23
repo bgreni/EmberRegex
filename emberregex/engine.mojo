@@ -819,6 +819,12 @@ def _scan_bump[
     return p
 
 
+# `Regex._lf_next_line`: lines it crosses one at a time before it scans for
+# a byte that can start a match, and the bytes such a scan has to gain.
+comptime LINE_HOPS = 4
+comptime LINE_SCAN_NEAR = 128
+
+
 @always_inline
 def _line_start_after[
     origin: Origin, //, crlf: Bool
@@ -3120,6 +3126,39 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             return -2
         return end
 
+    @no_inline
+    def _lf_next_line[
+        origin: Origin, //
+    ](self, input: Span[Byte, origin], input_len: Int, pos: Int) -> Int:
+        """`_lf_candidate` of a `(?m)^` pattern from a line start `pos`
+        whose byte cannot start a match: the next line start whose byte
+        can, or -1. It goes line by line for LINE_HOPS lines, then to the
+        next byte that can start a match: one scan when the input has none
+        (`(?m)^(\\d+) (\\w+)` over text without a digit). A scan that ends
+        close by has gained nothing, and the lines get another turn."""
+        var p = pos
+        var hops = 0
+        while p < input_len:
+            if self._first_byte_hit(input.unsafe_get(p)):
+                return p
+            if hops < LINE_HOPS:
+                hops += 1
+                p = _line_start_after[crlf=False](input, p)
+                if p < 0:
+                    return -1
+                continue
+            var q = self._next_candidate_pos(input, input_len, p)
+            if q >= input_len:
+                return -1
+            if q - p < LINE_SCAN_NEAR:
+                hops = 0
+            p = q
+            if input.unsafe_get(q - 1) != CHAR_NEWLINE:
+                p = _line_start_after[crlf=False](input, q)
+                if p < 0:
+                    return -1
+        return -1
+
     @always_inline
     def _lf_candidate[
         origin: Origin, //
@@ -3131,9 +3170,17 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         comptime if Self._use_scan_filter:
             return self._scan_candidate(input, input_len, pos)
         elif Self._strategy.start_anchor == AnchorKind.bol_multiline:
-            if pos == 0 or input.unsafe_get(pos - 1) == CHAR_NEWLINE:
-                return pos
-            return _line_start_after[crlf=False](input, pos)
+            var p = pos
+            if p != 0 and input.unsafe_get(p - 1) != CHAR_NEWLINE:
+                p = _line_start_after[crlf=False](input, p)
+            comptime if Self._use_dfa_span and Self._strategy.first_byte_useful:
+                if (
+                    p >= 0
+                    and p < input_len
+                    and not self._first_byte_hit(input.unsafe_get(p))
+                ):
+                    return self._lf_next_line(input, input_len, p)
+            return p
         elif Self._lf_pivot[0] >= 0:
             comptime if Self._use_dfa_span and Self._strategy.first_byte_useful:
                 # Capture lane, short input: `pos` itself is a sound
@@ -6519,13 +6566,18 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                     < 0
                 )
             elif nexts[0] > 0 and not Self._use_rev_literal:
-                # The byte with what must follow it.
+                # The byte, then the byte with what must follow it: an
+                # input without the byte costs what it always did.
+                var at = simd_find_byte(
+                    input, UInt8(Self._strategy.required_byte), start
+                )
                 return (
-                    simd_find_then[
+                    at < 0
+                    or simd_find_then[
                         first=UInt8(Self._strategy.required_byte),
                         n=nexts[0],
                         nexts=nexts[1],
-                    ](input, start)
+                    ](input, at)
                     < 0
                 )
             else:
