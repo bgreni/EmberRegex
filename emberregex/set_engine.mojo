@@ -116,7 +116,7 @@ from .set_combine import (
     combos_rpn,
     evaluate_combinations,
 )
-from .backtrack import sbt_stack_bounds
+from .backtrack import SBT_BUDGET, sbt_stack_bounds
 from .set_prefilter import (
     confirm_end_holds,
     confirm_guarded,
@@ -961,18 +961,21 @@ struct RegexSet[
         # the query is a /proc/self/maps read on Linux).
         var stack_lo = 0
         var stack_hi = 0
+        var asking = SBT_BUDGET
         comptime if Self._use_rdfa:
             var live = self._live_ends(
                 input,
                 self._scan_raw_from[ranged=ranged](input, lo),
                 stack_lo,
                 stack_hi,
+                asking,
             )
             return self._confirm(
                 input,
                 self._with_starts[ranged=ranged](input, lo, live),
                 stack_lo,
                 stack_hi,
+                asking,
             )
         else:
             return self._confirm(
@@ -980,6 +983,7 @@ struct RegexSet[
                 set_pike_som_scan(self._nfa, input, lo),
                 stack_lo,
                 stack_hi,
+                asking,
             )
 
     def _live_ends[
@@ -990,6 +994,7 @@ struct RegexSet[
         var reports: List[SetMatch],
         mut stack_lo: Int,
         mut stack_hi: Int,
+        mut asking: Int,
     ) -> List[SetMatch]:
         """The reports `_end_live` lets through, before a start is looked
         for: that takes a reverse walk per end."""
@@ -999,7 +1004,12 @@ struct RegexSet[
             var w = 0
             for i in range(len(reports)):
                 if self._end_live(
-                    input, reports[i].id, reports[i].end, stack_lo, stack_hi
+                    input,
+                    reports[i].id,
+                    reports[i].end,
+                    stack_lo,
+                    stack_hi,
+                    asking,
                 ):
                     reports[w] = reports[i]
                     w += 1
@@ -1016,6 +1026,7 @@ struct RegexSet[
         end: Int,
         mut stack_lo: Int,
         mut stack_hi: Int,
+        mut asking: Int,
     ) -> Bool:
         """`confirm_end_holds` of a widened id; True for the others. The
         reverse-DFA lanes ask it of all their reports (`_live_ends`), the
@@ -1025,7 +1036,7 @@ struct RegexSet[
             comptime cid = Self._confirm_ids[k]
             if id == cid:
                 return confirm_end_holds[pattern=Self.patterns[cid]](
-                    input, end, stack_lo, stack_hi
+                    input, end, stack_lo, stack_hi, asking
                 )
         return True
 
@@ -1617,6 +1628,7 @@ struct RegexSet[
         for one id at a time, and only for ids still wanted."""
         var stack_lo = 0
         var stack_hi = 0
+        var asking = SBT_BUDGET
         comptime if Self._use_rdfa:
             var reports = self._scan_raw_from[ranged=ranged](input, lo)
             var starts = List[Int](fill=-1, length=Self.num_patterns)
@@ -1626,7 +1638,9 @@ struct RegexSet[
             for m in reports:
                 if not want.open(m.id, m.end):
                     continue
-                if not self._end_live(input, m.id, m.end, stack_lo, stack_hi):
+                if not self._end_live(
+                    input, m.id, m.end, stack_lo, stack_hi, asking
+                ):
                     continue
                 if walked != m.end:
                     # One walk serves every id reporting at this end.
@@ -1657,7 +1671,9 @@ struct RegexSet[
             for sp in set_pike_som_scan(self._nfa, input, lo):
                 if (
                     want.open(sp.id, sp.end)
-                    and self._end_live(input, sp.id, sp.end, stack_lo, stack_hi)
+                    and self._end_live(
+                        input, sp.id, sp.end, stack_lo, stack_hi, asking
+                    )
                     and self._gate_start(
                         input, sp.id, sp.start, sp.end, stack_lo, stack_hi
                     )
@@ -1691,6 +1707,7 @@ struct RegexSet[
         var spans: List[SetSpan],
         mut stack_lo: Int,
         mut stack_hi: Int,
+        mut asking: Int,
     ) -> List[SetSpan]:
         """Drop candidate reports the exact engine cannot reproduce, and
         move the survivors' starts to the exact pattern's.
@@ -1708,7 +1725,7 @@ struct RegexSet[
             for sp in spans:
                 comptime if not Self._use_rdfa:
                     if not self._end_live(
-                        input, sp.id, sp.end, stack_lo, stack_hi
+                        input, sp.id, sp.end, stack_lo, stack_hi, asking
                     ):
                         continue
                 var start = sp.start

@@ -638,7 +638,11 @@ def _end_state(nfa: NFA) -> Int:
 def confirm_end_holds[
     origin: Origin, //, pattern: String
 ](
-    input: Span[Byte, origin], end: Int, mut stack_lo: Int, mut stack_hi: Int
+    input: Span[Byte, origin],
+    end: Int,
+    mut stack_lo: Int,
+    mut stack_hi: Int,
+    mut asking: Int,
 ) -> Bool:
     """False when what the EXACT pattern tests behind everything else, an
     anchor or a lookaround (`_end_state`), rules out every match ending at
@@ -651,7 +655,10 @@ def confirm_end_holds[
 
     `stack_lo` / `stack_hi` cache the thread's stack range from call to
     call (0, 0 before the first), as in `RegexSet._confirm`: the walk of a
-    lookaround needs it where the pattern can recurse."""
+    lookaround needs it where the pattern can recurse. `asking` is the
+    steps such walks may still end undecided with, per scan: one that runs
+    out of budget rules nothing out, and where the attempts behind it fail
+    at once (`(?<=!)(?:ab)+(?=(?:a|b|ab)*c)`) it is all of the cost."""
     comptime nfa = _build_static_nfa(pattern)
     comptime last = _end_state(nfa)
     comptime if last < 0:
@@ -664,6 +671,8 @@ def confirm_end_holds[
         else:
             comptime guarded = confirm_guarded[pattern]()
             comptime if guarded:
+                if asking <= 0:
+                    return True
                 if stack_hi == 0:
                     var bounds = sbt_stack_bounds()
                     stack_lo = bounds.low
@@ -687,6 +696,9 @@ def confirm_end_holds[
                 stack_floor=sbt_stack_floor[guarded](stack_lo, stack_hi),
                 end_at=end,
             )
+            comptime if guarded:
+                if budget < 0:
+                    asking -= SBT_BUDGET // 4
             return r >= 0 or budget < 0
 
 

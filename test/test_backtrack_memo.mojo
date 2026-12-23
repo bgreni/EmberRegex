@@ -644,6 +644,7 @@ def test_set_confirm_starts_share_the_loop_memo() raises:
     var bytes = text.as_bytes()
     var lo = 0
     var hi = 0
+    var asking = 200_000
     for end in range(len(bytes) + 1):
         var want = -1
         if end == 40 or end == 41:
@@ -655,7 +656,7 @@ def test_set_confirm_starts_share_the_loop_memo() raises:
         assert_equal(confirm_span[pattern=P](bytes, 0, end), want, String(end))
         # What stands last decides an end without a start: `(?!a)` does
         # not here, `b?` can follow it.
-        assert_true(confirm_end_holds[pattern=P](bytes, end, lo, hi))
+        assert_true(confirm_end_holds[pattern=P](bytes, end, lo, hi, asking))
     assert_equal(hi, 0)
     # A lookaround at the end is asked for a pattern that recurses, too,
     # with the thread's stack range at hand. It was not: every end of
@@ -665,7 +666,7 @@ def test_set_confirm_starts_share_the_loop_memo() raises:
     var words = String("ab ab Ab")
     for end in range(words.byte_length() + 1):
         assert_equal(
-            confirm_end_holds[pattern=Q](words.as_bytes(), end, lo, hi),
+            confirm_end_holds[pattern=Q](words.as_bytes(), end, lo, hi, asking),
             end == 6,
         )
     assert_true(hi > lo and lo > 0)
