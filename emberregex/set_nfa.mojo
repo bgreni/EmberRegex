@@ -51,23 +51,6 @@ def _demote_captures(mut ast: AST):
             node.group_index = -1
 
 
-def _widen_unsupported(mut ast: AST, pat_idx: Int, mut widened: Bool) raises:
-    """Widen constructs the set engines cannot run into a superset.
-
-    Backreferences and lookaround used to be rejected here. They are now
-    rewritten into a superset and confirmed afterwards on the exact
-    backtracker (set_prefilter.mojo), which is what lets a set contain
-    them at all — Hyperscan cannot.
-    """
-    if not prefilter_ast(ast, widened):
-        raise Error(
-            "pattern "
-            + String(pat_idx)
-            + ": backreference to a group that cannot be resolved (a"
-            " forward reference?) — cannot build a sound prefilter"
-        )
-
-
 def _empty_buffer_error(
     patterns: List[String], i: Int, widened: Bool
 ) raises -> Error:
@@ -145,8 +128,6 @@ def _grow_seen(mut seen: List[Int], n: Int):
     """Extend a `_matches_empty` visited list to `n` states (0 is never a
     mark: marks start at 1)."""
     var had = len(seen)
-    if n <= had:
-        return
     seen.resize(unsafe_uninit_length=n)
     var p = seen.unsafe_ptr()
     for i in range(had, n):
@@ -222,7 +203,7 @@ def build_union_subset_nfa(
         seen_mark += 1
         var ast = _parse_pattern(patterns, i)
         var widened = False
-        _widen_unsupported(ast, i, widened)
+        prefilter_ast(ast, widened)
         if widened:
             confirm.append(i)
         _demote_captures(ast)

@@ -256,10 +256,6 @@ def _needs_more_sets(nfa: NFA, reverse: Bool, cap: Int) -> Bool:
             case .anchor:
                 ap[unsafe_offset=s] = st.anchor_type
                 all_real = False
-            case .char:
-                if st.char_value > 255:
-                    tp[unsafe_offset=s] = False
-                    all_real = False
             case .charset:
                 ref cs = cp[unsafe_offset=st.charset_index]
                 var bits = ~cs.bitmap if cs.negated else cs.bitmap

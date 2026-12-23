@@ -220,8 +220,6 @@ def expression_info(nfa: NFA, id: Int) -> ExprInfo:
         # EOD-sensitivity: every path into MATCH crosses a strict EOL.
         eod = eod and _only_at_eod(nfa, s)
         found = True
-    if not found:
-        return info^
     info.max_width = -1 if unbounded else longest
     info.matches_at_eod = eod
     return info^

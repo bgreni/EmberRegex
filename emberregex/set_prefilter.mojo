@@ -170,16 +170,13 @@ def _clone_text(
 
     Capturing groups in the copy are demoted to non-capturing: the copy
     stands in for text that was already captured elsewhere, and a second
-    writer to the same slot would corrupt it. Anchors and lookaround held
-    where the text was captured and say nothing about where it is
-    repeated (`(^a)\\1` matches "aa"), so the copy has none.
+    writer to the same slot would corrupt it. Anchors held where the text
+    was captured and say nothing about where it is repeated (`(^a)\\1`
+    matches "aa"), so the copy has none. The other constructs that need
+    more than a copy are gone from the subtree: `_widen` has been there.
     """
     var kind = ast.nodes[node_idx].kind
-    if (
-        kind == ASTNodeKind.anchor
-        or kind == ASTNodeKind.lookahead
-        or kind == ASTNodeKind.lookbehind
-    ):
+    if kind == ASTNodeKind.anchor:
         return ast.add_node(ASTNode.concat(List[Int]()))
     var copy = ASTNode(kind)
     copy.char_value = ast.nodes[node_idx].char_value
@@ -189,10 +186,6 @@ def _clone_text(
     copy.charset_index = ast.nodes[node_idx].charset_index
     copy.flags_val = ast.nodes[node_idx].flags_val
     copy.group_index = -1
-    if kind == ASTNodeKind.conditional:
-        copy.kind = ASTNodeKind.alternation
-    elif kind == ASTNodeKind.atomic:
-        copy.kind = ASTNodeKind.group
     var inner = flags
     if kind == ASTNodeKind.scoped_flags:
         inner = _scoped(flags, copy.flags_val, copy.charset_index)
@@ -464,7 +457,7 @@ def widened_constructs(ast: AST) -> String:
 
 def _widen(
     mut ast: AST, node_idx: Int, flags: RegexFlags, mut groups: _GroupTable
-) -> Bool:
+) raises:
     """`prefilter_ast` below one node that `flags` apply to: children
     first, left to right, so whatever a backreference copies is already
     rewritten."""
@@ -477,7 +470,7 @@ def _widen(
             or groups.node[g] < 0
             or groups.state[g] == _GroupTable.AHEAD
         ):
-            return False
+            raise Error("backreference to a group that is not there yet")
         var body = ast.nodes[groups.node[g]].children[0]
         var fold = _fold_level(flags)
         var left = PREFILTER_COPY_MAX
@@ -498,7 +491,7 @@ def _widen(
         ast.nodes[node_idx].kind = ASTNodeKind.group
         ast.nodes[node_idx].group_index = -1
         ast.nodes[node_idx].children = [text]
-        return True
+        return
 
     var inner = flags
     var g = -1
@@ -510,14 +503,13 @@ def _widen(
         )
     elif kind == ASTNodeKind.group:
         g = ast.nodes[node_idx].group_index
-        if g >= len(groups.node):
-            return False
+        if g >= len(groups.state):
+            g = -1  # not in the table (`_index`)
         if g > 0:
             groups.state[g] = _GroupTable.OPEN
     var kids = ast.nodes[node_idx].children.copy()
     for k in kids:
-        if not _widen(ast, k, inner, groups):
-            return False
+        _widen(ast, k, inner, groups)
     if g > 0:
         groups.state[g] = _GroupTable.DONE
     if (
@@ -540,17 +532,15 @@ def _widen(
         # Its group may have been in a lookaround that is gone now.
         ast.nodes[node_idx].kind = ASTNodeKind.alternation
         ast.nodes[node_idx].group_index = -1
-    return True
 
 
-def prefilter_ast(mut ast: AST, mut needs_confirm: Bool) -> Bool:
+def prefilter_ast(mut ast: AST, mut needs_confirm: Bool) raises:
     """Widen `ast` in place into a superset the set engines can run.
 
     Sets `needs_confirm` when anything was widened — those patterns'
-    reports are candidates until the exact engine agrees. Returns False
-    when a backreference's group cannot be resolved, in which case the
-    caller rejects the set rather than guess. On parsed input this never
-    fires — the parser rejects forward references (`\\2(b)`) and every
+    reports are candidates until the exact engine agrees. Raises when a
+    backreference's group cannot be resolved. On parsed input this never
+    happens — the parser rejects forward references (`\\2(b)`) and every
     GROUP it emits has exactly one child — so it guards a hand-built AST,
     where the alternative is indexing the node pool at -1.
     """
@@ -564,11 +554,11 @@ def prefilter_ast(mut ast: AST, mut needs_confirm: Bool) -> Bool:
             case _:
                 pass
     if not found and _confirmed_anchors(ast) == 0:
-        return True
+        return
     needs_confirm = True
     var groups = _GroupTable(ast)
     var flags = ast.flags
-    return _widen(ast, ast.root, flags, groups)
+    _widen(ast, ast.root, flags, groups)
 
 
 # --- Confirmation -----------------------------------------------------------

@@ -291,8 +291,8 @@ def _keep_id_at(nfa: NFA, id: Int) -> Bool:
 
 
 def _drop_unicode_ids(nfa: NFA, mut ids: List[Int], mut id_som: List[Int]):
-    """Drop the UTF-8-mode ids from one position's reports (and their
-    starts, on the SOM lane)."""
+    """Drop the UTF-8-mode ids from one position's reports. On the SOM lane
+    the starts of the ones kept move along; `id_som` may stay longer."""
     var w = 0
     for i in range(len(ids)):
         if _keep_id_at(nfa, ids[i]):
@@ -301,8 +301,6 @@ def _drop_unicode_ids(nfa: NFA, mut ids: List[Int], mut id_som: List[Int]):
                 id_som[w] = id_som[i]
             w += 1
     ids.shrink(w)
-    if len(id_som) > w:
-        id_som.shrink(w)
 
 
 comptime _PikeOut[som: Bool] = SetSpan if som else SetMatch

@@ -16,6 +16,7 @@ that must treat SAVE as epsilon and BACKREF as unrunnable get pinned too.
 """
 
 from emberregex import RegexSet
+from emberregex.ast import ASTNodeKind
 from emberregex.nfa import build_nfa, NFA, NFAStateKind
 from emberregex.parser import parse
 from emberregex.static_bytes import int_arr, list_arr
@@ -33,6 +34,7 @@ from emberregex.set_pike import (
     set_pike_scan,
     set_pike_som_scan,
 )
+from emberregex.set_prefilter import prefilter_ast
 from emberregex.set_reverse import build_reverse_dfa
 from emberregex.set_rose import merge_reports
 from emberregex.static_dfa import EDFA_NFA_CAP
@@ -169,6 +171,30 @@ def test_backref_widening_clones_the_group_body() raises:
     var copies = build_union_nfa([doubling])
     assert_equal(len(copies.confirm_ids), 1)
     assert_true(len(copies.states) < 20000)
+
+
+def test_widening_refuses_a_group_it_cannot_copy() raises:
+    # The parser lets no such reference through; the node pool must not be
+    # indexed at a missing group all the same.
+    var widened = False
+    var unknown = parse("(a)\\1")
+    for i in range(len(unknown.nodes)):
+        if unknown.nodes[i].kind == ASTNodeKind.backreference:
+            unknown.nodes[i].group_index = 2
+    with assert_raises(contains="group that is not there"):
+        prefilter_ast(unknown, widened)
+    var ahead = parse("(a)\\1")
+    ahead.nodes[ahead.root].children.reverse()
+    with assert_raises(contains="group that is not there"):
+        prefilter_ast(ahead, widened)
+    # A group outside the table that nothing refers to does no harm.
+    var beyond = parse("(a)(?=b)")
+    for i in range(len(beyond.nodes)):
+        if beyond.nodes[i].kind == ASTNodeKind.group:
+            beyond.nodes[i].group_index = 9
+    widened = False
+    prefilter_ast(beyond, widened)
+    assert_true(widened)
 
 
 def test_approximate_patterns_build_at_runtime() raises:

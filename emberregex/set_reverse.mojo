@@ -646,8 +646,6 @@ def build_reverse_dfa(nfa: NFA, enabled: Bool) -> ReverseDFA:
     for s in range(n):
         if kinds_p[unsafe_offset=s] == NFAStateKind.match:
             match_states.append(s)
-    if len(match_states) == 0:
-        return result^
 
     var sets_bits = List[_StateBits]()
     var hashes = List[UInt64]()
@@ -879,8 +877,6 @@ def _build_reverse_dfa_list(nfa: NFA) -> ReverseDFA:
     for s in range(len(nfa.states)):
         if nfa.states[s].kind == NFAStateKind.match:
             match_states.append(s)
-    if len(match_states) == 0:
-        return result^
 
     var sets = List[List[Int]]()
     var fps = List[Int]()
