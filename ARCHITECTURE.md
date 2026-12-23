@@ -1,12 +1,14 @@
 # EmberRegex Architecture
 
-Two public entry points, one shared front end:
+Four public entry points, one shared front end:
 
 - **`Regex[pattern, flags]`** — a single pattern, matched with Python-style
   leftmost-first semantics (`flags` defaults to none; it is compiled as a
   leading inline group, `Regex._pat`).
 - **`RegexSet[patterns]`** — a multi-pattern database in the shape of
   Intel Hyperscan: scan once, report every pattern that matches and where.
+- **`RegexStream[pattern, flags]`** and **`SetStream[patterns]`** — the
+  same two over text that arrives in pieces.
 
 Everything — parsing, NFA construction, determinization, table generation,
 engine selection — happens **at compile time**, inside `comptime` field
@@ -23,8 +25,8 @@ pattern string
      ▼
   parser.mojo      recursive descent; grammar is
      │             alternation > concat > quantified > atom.
-     │             Extracts inline flags ((?i)(?m)(?s)(?x)), named groups,
-     │             POSIX classes, (?# comments).
+     │             Extracts inline flags ((?i)(?m)(?s)(?x)(?u)(?R)...),
+     │             leading verbs ((*UTF8)(*UCP)...), named groups.
      ▼
    ast.mojo        flat pool of ASTNode + CharSet, indexed by integer
      │             rather than pointer (cache locality, and comptime-
@@ -44,9 +46,9 @@ into a two-member charset, `(?s)` turns `.` into a full-byte charset.
 multiline promotion, which is the only difference between them and `^`/`$`.
 
 `CharSet` stores sorted non-overlapping ranges plus a 256-bit SIMD bitmap
-for O(1) byte membership. `MatchResult` stores a flat `slots` list — pairs
-of `[start, end]` byte offsets, one pair per group, group 0 being the whole
-match.
+for O(1) byte membership. `MatchResult` stores a flat `slots` array — pairs
+of `[start, end]` byte offsets for groups 1..N; the whole match is in its
+`start` and `end` fields.
 
 ### UTF-8 mode (`utf8.mojo`, `unicode_tables.mojo`)
 
@@ -74,9 +76,7 @@ Two things make this affordable for the large Unicode classes:
   tails, every final `80-BF` is one node — which yields the minimal DFA
   of that acyclic language; and each node emits one multi-range CHARSET
   per distinct target. `\p{L}` is 968 states, `\p{Ll}` 246 (from 1465
-  with prefix factoring alone). A counted repeat multiplies the class,
-  so this is also what brought `(?u)\p{L}{8,13}` from 8.5 minutes of
-  compile time to about 2.5 (a from-source `-I .` build, 2026-09-25).
+  with prefix factoring alone). A counted repeat multiplies the class.
 - **Surrogates are excluded.** U+D800..U+DFFF are not Unicode scalar values
   and have no UTF-8 encoding, so `utf8_ranges` cuts the block out of any
   range that spans it (`\p{Any}`, `\p{C}`, `.` under DOTALL). Emitting them
@@ -99,17 +99,13 @@ Block value and the binary properties, under every alias (1405 names for
 730 distinct tables), as two string literals: a sorted name index and the
 varint-encoded range tables. `unicode_property` binary-searches the index
 and decodes the one table a pattern names through raw pointers, so a
-pattern that names no property pays nothing for them (as 84 `comptime
-List[Int]` tables they were all evaluated by every build that reached the
-parser). Everything comes
-from ONE source (the `regex` module): deriving categories from CPython's
-`unicodedata` and scripts from `regex` was tried first and is a trap — they
-are independent UCD copies on independent release cadences, and were 15.1.0
-vs 17.0 here, disagreeing on 24 ranges of `\p{L}` alone. The generator
-cross-checks each major category against the union of its subcategories.
+pattern that names no property pays nothing for them. Everything comes
+from ONE source (the `regex` module): CPython's `unicodedata` is an
+independent copy of the UCD at another version. The generator cross-checks
+each major category against the union of its subcategories.
 
-Big classes still cost real compile time (tens of seconds for `\p{L}`),
-because all the automaton construction is comptime work.
+Big classes still cost real compile time (about 10 s for `\p{L}`), because
+all the automaton construction is comptime work.
 
 A lookbehind body has a width interval in bytes (`_ast_width`: `.` is 1-4
 under `(?u)`), stored on its state as `lookbehind_len` / `lookbehind_max`.
@@ -125,19 +121,26 @@ Selected fastest-first at compile time:
 
 | Condition | Engine | File |
 | --- | --- | --- |
-| pattern is a literal string | SIMD literal scan | `simd_scan.mojo` |
-| `prefix + .* + suffix` | sandwich (startswith/endswith) | `optimize.mojo` |
+| pattern is a literal string, its length a power of two up to twice the SIMD width | SIMD literal scan | `simd_scan.mojo` |
+| `prefix + .* + suffix` under `(?s)`, `match()` | sandwich (startswith/endswith) | `optimize.mojo` |
 | alternation of literals | Teddy nibble shuffles | `teddy.mojo` |
 | DFA fits a shuffle tier (16/32/64 states on NEON, 16 on x86) | Sheng | `sheng.mojo` |
-| `can_use_dfa`, ≤ `EDFA_STATE_CAP` | eager comptime DFA (`match()`) | `static_dfa.mojo` |
+| `_dfa_candidate` (below), ≤ `EDFA_STATE_CAP` states | eager comptime DFA (`match()`) | `static_dfa.mojo` |
 | same, search-family verbs | leftmost-first DFA + reverse DFA | `static_lfdfa.mojo`, `static_rdfa.mojo` |
-| `can_use_dfa`, CLASSIC table over `EDFA_STATE_CAP` (or the attempt past `EDFA_WORK_BUDGET` member-class visits) | lazy DFA for `match()`; its search verbs on the lazy leftmost-first DFA + lazy reverse DFA when the pattern has no anchors or lookaround | `dfa.mojo`, `lazy_lf.mojo` |
+| `_dfa_candidate`, CLASSIC table over `EDFA_STATE_CAP` (or the attempt past `EDFA_WORK_BUDGET` member-class visits) | lazy DFA for `match()`; its search verbs on the lazy leftmost-first DFA + lazy reverse DFA when the pattern has no anchors or lookaround | `dfa.mojo`, `lazy_lf.mojo` |
 | captures, one-pass NFA with an alternation loop | one-pass DFA: `match()`, and the span confirm of the lane below (`_use_onepass`) | `onepass.mojo` |
 | captures, same shape, search-family verbs | DFA-bounded span + backtracker on the span (`_use_dfa_span`) | `engine.mojo` |
-| backrefs / lookaround / captures (`match()`, not one-pass); also a greedy pattern whose classic table fits but whose leftmost-first table overflowed | specialized backtracker | `backtrack.mojo` |
+| shapes `_dfa_candidate` refuses; captures in `match()`, not one-pass; also a greedy pattern whose classic table fits but whose leftmost-first table overflowed | specialized backtracker | `backtrack.mojo` |
 | backtracker budget exhausted | Pike VM | `executor.mojo` |
 | backreference pattern (unbudgeted) whose walk exhausts the stack bound | heap-stack backtracker (`heapbt_match`) — the Pike VM has no BACKREF arm | `executor.mojo` |
 | atomic group left in the NFA, budget or stack bound exhausted | heap-stack backtracker with a failure memo (`sbt_fallback` = `heap_memo`) | `executor.mojo` |
+
+A DFA has to be possible (`can_use_dfa`: no lookaround, no CRLF or Unicode
+`\b` anchor; and no backreference) and worth it. `_dfa_candidate` asks for a
+shape on which the backtracker would do real work per candidate: an
+alternation, a loop with something behind it to give back into, or, without
+captures, a general loop. `hello`, `[a-z]+` and `\d{3}-\d{4}` have none of these and stay on the
+backtracker.
 
 **The verbs are thin.** `match`, `match_prefix`, `is_match` and `search`
 each dispatch over the table above once; everything that walks from match
@@ -162,9 +165,10 @@ the result, in this order: **Hopcroft minimization** merges states no input
 can tell apart (subset construction separates state *sets*, not languages,
 so `cat|cot|cut|cit` keeps four tails where one suffices); match states are
 then permuted to ids `[0, num_match_states)` so the per-byte match test is
-an integer compare; and states that self-loop on all but a few bytes are
-**accelerated** — the walker SIMD-scans to the next exit byte instead of
-stepping the table. Minimization comes first because the other two key off
+an integer compare; and states that self-loop are **accelerated** — the
+walker SIMD-scans to the next exit byte instead of stepping the table: byte
+compares for one or two exit bytes, a nibble-table class scan for more (on
+targets with a byte shuffle). Minimization comes first because the other two key off
 final state ids, and because a self-loop is often only visible once the
 duplicate states splitting it are merged.
 
@@ -173,14 +177,14 @@ copy of the table (`edfa_pm_bytes`, tables up to 128 states): each entry
 is its target's row as a byte offset in `UInt16` (`id << 9`,
 `EDFA_PM_DEAD` for a dead transition), so a step is one register-offset
 load from `row(byte) + state` — the byte half is computed ahead from the
-input, and the state chain carries no shift-add (`sherlock/quotes`
-287 → 244 µs; the same encoding took a third off the lazy walker below). Two more skips ride the same walk. A **ladder**
+input, and the state chain carries no shift-add. Two more skips ride the
+same walk. A **ladder**
 (`edfa_ladders`) is a chain of at least `LADDER_MIN` (16) plain states
 that each move to the next on one byte class and leave it on the rest —
 the counting states of `["'][^"']{0,30}[?!.]["']` after the opening
 quote — and from rung *i* one SIMD class scan of the next `L - i` bytes
 finds the exit byte, or proves the run outlasts the chain, in place of up
-to `L - i` table steps (`sherlock/quotes` 206 → 159 µs). And acceleration is **adaptive**: a walk whose
+to `L - i` table steps. And acceleration is **adaptive**: a walk whose
 skips average under `ACCEL_MIN_AVG` bytes after `ACCEL_PROBATION` visits
 (prose, where the restart state of `[a-zA-Z]+x` exits on every letter)
 leaves for the plain loop, and a caller that walks again starts there;
@@ -205,9 +209,7 @@ the first-byte set, so the acceleration scan is the candidate prefilter.
 Where the match *starts* is then recovered by a **reverse DFA** — the
 single-pattern form of the set lane's start-of-match automaton — walking
 leftward from the end, never below the previous match end. Two walks per
-match, both linear; the old lane's per-position anchored attempts were
-quadratic on `[a-z]+x` over a long class run, and its backtracker re-run
-for the leftmost-first end is gone from this lane.
+match, both linear.
 
 The reverse walk is a second pass over every match, and on a short match
 it is most of the per-match cost, so the lane tries the first prefilter
@@ -224,7 +226,7 @@ they die), so the lane stays linear; `a.*?b` over a 64 KB run with no `b`
 is 3.7 µs here against 2.3 s on the backtracker alone. One attempt per
 match, never one per candidate. Every materialized table holds its state
 ids in the narrowest integer type that fits them (`edfa_id_dtype`:
-`Int8`, `Int16` or `Int32` — the table is the walk's hot data) and is
+`Int8`, `Int16` or `Int32` — the table is the walk's hot data) and
 travels as a comptime string literal (`static_bytes.mojo`): a materialized
 `Array` global costs O(n²) in the MLIR→LLVM translation (one folded
 `insertvalue` per cell, ~6 s per 128-state table), while a `!kgen.string`
@@ -308,8 +310,8 @@ group — and a loop has to know whether its iteration was empty, the state is
 followed by a **join**: a SPLIT with a "consumed" and an "empty" edge that
 the walker resolves itself (`NFAState.join_state`).
 
-A conditional (`(?(N)yes|no)`) does not either: `build_nfa` compiles it
-away. The condition asks one bit, "group N has been captured", so
+A **conditional** (`(?(N)yes|no)`) has no state kind: `build_nfa` compiles
+it away. The condition asks one bit, "group N has been captured", so
 `_lower_conditionals` builds the product of the states with those bits and
 replaces each conditional by the branch it takes. A state carries only the
 bits a later condition asks for, so everything behind the last condition
@@ -446,9 +448,8 @@ What it is *not* is one flat function — `_sbt_walk` carries no
 instantiation, which is unflattenable in principle. So the general-SPLIT
 branch is genuine recursion, and the engine carries **two** independent caps:
 `SBT_BUDGET` bounds total work, while `SBT_STACK_BUDGET` bounds the *stack* —
-budget alone does not, since a group loop like `(ab)+` recurses once per byte
-consumed (`(?:ab)+` overflowed the stack on a 50KB input before the bound
-existed; capture-free, it runs on the DFA tables now). Exhausting either falls through to the
+budget alone does not, since a group loop like `(ab)+` recurses once per
+iteration. Exhausting either falls through to the
 Pike VM — except for a pattern with a backreference, which the Pike VM cannot
 execute (a thread's own captures decide the match, so threads cannot be merged
 by state): such a pattern runs unbudgeted, like Python and PCRE, and when its
@@ -462,10 +463,7 @@ elaborates them. The stack bound is measured in **bytes**, not calls: the walk r
 the stack pointer at the checked frames and concedes when it drops below a
 floor taken at `_sbt_run` entry. A call count cannot do the job — the same
 frame measures ~120 B in a release build and 600-1500 B under
-`-D ASSERT=all`, a 12x spread, plus a further 2.4x between pattern shapes, so
-the 10,000-call cap this replaced was 1.2 MB in one build and 14.6 MB in the
-other (which is how `(?:a|a{2,})+b` on 2000 `a`s came to SIGSEGV under the
-test flags).
+`-D ASSERT=all`, plus a further 2.4x between pattern shapes.
 
 The floor is the higher of two rules, and both are needed:
 
@@ -474,11 +472,9 @@ The floor is the higher of two rules, and both are needed:
 - **absolute** — `stack_low + SBT_STACK_RESERVE` (512 KiB) bounds where the
   thread's stack actually ends. `stack_low` comes from
   `pthread_get_stackaddr_np` / `pthread_get_stacksize_np` on macOS and
-  `pthread_getattr_np` / `pthread_attr_getstack` on Linux. Without it the
-  relative rule says nothing about what the *caller* already spent: a caller
-  burning 64 KiB per level around a deep walk returned at 60 levels
-  (~3.9 MiB) and SIGSEGV'd at 64, and a macOS secondary thread (512 KiB by
-  default) never had 4 MiB to give.
+  `pthread_getattr_np` / `pthread_attr_getstack` on Linux. The relative rule
+  says nothing about what the *caller* already spent, and a macOS secondary
+  thread (512 KiB by default) never has 4 MiB to give.
 
 `Regex.__init__` asks for the thread's range once and caches it; the floor
 re-asks only when the current stack pointer falls outside the cached range
@@ -512,8 +508,8 @@ either a star loop or `m-n` optional copies NESTED in `?` SPLITs
 (`x{2,4}` → `xx(x(x)?)?`, every skip leaving through one shared exit, as
 Rust's compiler does) — right for the DFA lanes (one byte class
 determinizes to `m+1` states, linear),
-ruinous for the backtracker, which pays a function instantiation and a
-stack frame per copy: `a{1,2000}` took ~12 minutes to compile.
+ruinous for the backtracker, which would pay a function instantiation and a
+stack frame per copy.
 `_sbt_counted_shape` reads that chain back at compile time and the walker
 runs it as one bounded loop — consume up to `hi`, hand back down to `lo`
 with the same auto-possessification the simple loop uses, or extend up
@@ -555,6 +551,16 @@ stays put. And an unanchored loop whose exit reaches `$` / `(?m)$`
 counts as having a suffix: `(?m)\w+$` fails for every word that does not
 end a line, which the table decides in one pass.
 
+### Streaming (`RegexStream`)
+
+`stream.mojo`. The search verbs' leftmost-first table, walked in a loop that
+can stop at the end of a write and go on in the next, plus the reverse DFA for
+the starts. The reverse walk reads back over a match, so the text a match could
+still begin in is kept: a third table, the reverse DFA of the pattern's
+prefixes (`_prefix_nfa`), finds the leftmost such position. `Regex` pays
+nothing for any of this. What the tables cannot model is refused at compile
+time (`_stream_refusal`).
+
 ---
 
 ## Multi-pattern engines (`RegexSet`)
@@ -577,8 +583,9 @@ finditer — a trap that has bitten this project more than once.
 per-pattern), demotes captures, splices the fragments into one shared state
 pool under a SPLIT chain, and tags each MATCH with its `report_id`.
 
-Backreferences and lookaround are **widened** here rather than rejected —
-see "Exact backrefs and lookaround" below.
+Backreferences, lookaround, atomic groups, the CRLF line anchors and the
+Unicode `\b` are **widened** here rather than rejected — see "Exact backrefs
+and lookaround" below.
 
 ### The engine ladder
 
@@ -683,9 +690,9 @@ second loop for it. Where a report is only a candidate (a widened id,
 ### Streaming (`SetStream`)
 
 `set_stream.mojo`. Runs on the bit-parallel NFA regardless of which lane
-block mode picks — LimEx construction is linear, so every set that can ride
-an automaton can also stream without paying determinization, and the
-measured per-byte cost is at parity with the multi-accept DFA.
+block mode picks — its construction is linear, so a set of up to
+`BITNFA_POS_CAP` (512) positions streams without paying determinization, and
+the measured per-byte cost is at parity with the multi-accept DFA.
 
 Stream state is the automaton's own state plus a global offset. Sets whose
 reports can depend on the byte *after* the match (`$`, `(?m)$`) additionally
@@ -711,16 +718,16 @@ superset you confirm yourself) or the separate Chimera library
 `set_prefilter.mojo` does the whole job in one library:
 
 1. **Widen** the pattern into a superset the set engines can run — drop
-   lookaround (zero-width and purely restrictive, so dropping only admits
-   more), and replace a backreference with a non-capturing *copy* of the
-   referenced group's body (the captured text is always in that group's
-   language). The copy keeps the group's flags, is closed under case if the
-   reference ignores it, and has no anchors; inside its own group a
-   reference becomes a run of what the group's leaves match. Widened ids
-   stay out of Rose's factor group, which builds DFAs of exact patterns.
-   A conditional outside such a pattern needs neither step: the union builder
-   splices in the pattern's own NFA, from which `_lower_conditionals` has
-   removed it.
+   lookaround and the anchors no table models (zero-width and purely
+   restrictive, so dropping only admits more), and replace a backreference
+   with a non-capturing *copy* of the referenced group's body (the captured
+   text is always in that group's language). The copy keeps the group's
+   flags, is closed under case if the reference ignores it, and has no
+   anchors; inside its own group a reference becomes a run of what the
+   group's leaves match. Widened ids stay out of Rose's factor group, which
+   builds DFAs of exact patterns. A conditional outside such a pattern needs
+   neither step: the union builder splices in the pattern's own NFA, from
+   which `_lower_conditionals` has removed it.
 2. **Confirm** each candidate on the exact specialized backtracker, anchored
    at the superset's start-of-match and pinned to the candidate end. A
    backreference confirm is exact all the way down: it runs unbudgeted and,
@@ -730,6 +737,10 @@ superset you confirm yourself) or the separate Chimera library
    lookaround-only confirm that exhausts its work budget is finished by the
    Pike VM.
 
+What a pattern tests last is asked first: a report whose end the pattern's last
+zero-width state rules out is dropped before a start is looked for
+(`_live_ends`, `confirm_end_holds`).
+
 The pin matters: the engine sees the **whole input** with an `end_at`
 target rather than a truncated slice, because truncating would hide the
 right-hand context a lookahead asserts about.
@@ -738,7 +749,7 @@ right-hand context a lookahead asserts about.
 
 ## Comptime realities
 
-Three constraints shape the code more than anything else:
+Four constraints shape the code more than anything else:
 
 - **Determinization cost is superlinear in the comptime interpreter.**
   `tools/compile_dashboard.py` tracks it. Lanes that avoid determinization
@@ -753,14 +764,9 @@ Three constraints shape the code more than anything else:
 - **Walkers that take a table as a comptime parameter are
   `@always_inline`** for the same reason: out of line, `_edfa_walk_from`
   printed its 1 MB table into its own symbol name and the link failed.
-  An inlined callee must not `materialize` a comptime value its caller
-  also materializes, either (a Mojo 1.1.0 bug, reproduced in
-  `tools/repro_inline_materialize_lifetime.mojo`, and no longer
-  reproducing on 1.3.0): the two copies share
-  one stack slot whose lifetime ends at the caller's last use, and the
-  callee reads it anyway. The adaptive walker once handed off to its
-  plain instantiation that way and read garbage flags under
-  `-D ASSERT=all`.
+  An inlined callee does not `materialize` a comptime value its caller
+  also materializes, either: on Mojo 1.1.0 the two copies shared one stack
+  slot (`tools/repro_inline_materialize_lifetime.mojo`; clean on 1.3.0).
 - **Baked lanes hold zero per-instance state**, so `scan` needs no `mut self`
   and no scratch object. Keeping the bit-parallel NFA as the always-builds
   fallback is partly what lets the API stay non-mutating and thread-safe.
