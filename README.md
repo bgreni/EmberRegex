@@ -370,6 +370,63 @@ except e:                       # e is MatchLimitExceeded: no answer
   runs without one, in every scan verb. Do not scan untrusted input with a
   set that has such a pattern.
 
+### Searching a stream
+
+`RegexStream` is `spans()` for text that arrives in pieces: a socket, or a
+file too large to load. The offsets count from the start of the stream, and
+however the text is cut, all calls together return what `spans()` returns
+for the whole.
+
+```mojo
+from emberregex import RegexStream
+
+var st = RegexStream["[a-z]+@[a-z]+"]()
+st.scan("mail bob@exa")    # []
+st.scan("mple, or not")    # [(5, 16)]
+st.close()                 # [] - the text ends here
+```
+
+`scan()` takes a `String` or a `Span[Byte]`, and a piece may end inside a
+UTF-8 character. A match is returned by the first call that makes it certain.
+`ERROR` is reported by the piece with its last `R`; `\d+` or `foo\b` needs the
+byte behind it, and `foo$` needs `close()`. After `close()`, another `scan()`
+raises; `reset()` starts over at offset 0. Copying a stream forks it.
+
+The stream keeps the text a match could still begin in, because it reads back
+over a match to find its start. Between matches that is nothing, for
+`[a-z]+@` the current word, and for `(?s)a.*z` everything behind the first
+`a`. `held()` says how much it is. The third parameter limits it:
+
+```mojo
+RegexStream["(?s)a.*z", max_hold=1 << 20]()    # default: 64 MiB
+```
+
+A stream that would have to keep more than that after a `scan()` lets go of
+the text. The matches it found are still returned, and every later call raises
+`StreamError.hold_exceeded` until `reset()`.
+
+Backreferences, lookaround, atomic groups and possessive quantifiers, patterns
+that can match the empty string, and patterns too large for the compile-time
+tables do not compile as a stream; the error names the reason. Like
+`finditer()`, a pattern such as `a.*b|a` can take quadratic time: each `a` is
+only settled at the end of its line, and the text behind it is then read again.
+
+The scan reads every byte it cannot skip in bulk, 0.2 to 2 ns each on log-like
+text. With the whole text in memory `finditer()` and `spans()` can be five times
+faster, since they look for a literal of the pattern first.
+
+`SetStream` (below) looks for several patterns at once, and answers another
+question:
+
+|                      | `RegexStream`                      | `SetStream`                          |
+| -------------------- | ---------------------------------- | ------------------------------------ |
+| Patterns             | one                                | many                                 |
+| Reports              | `(start, end)`, no overlaps        | `(id, end)` for every end            |
+| `a+` on `aaa`        | `(0, 3)`                           | ends 1, 2 and 3                      |
+| Keeps text           | where a match could still begin    | never                                |
+| `\b`, `\B`           | yes                                | refused                              |
+| Lazy quantifiers     | decide the end, as in `finditer()` | change nothing: every end is reported |
+
 ### Escaping literal text
 
 `escape()` backslash-escapes every regex metacharacter of a string, so the
@@ -980,6 +1037,8 @@ var c = st.close()
 ```
 
 Also `scan_vectored(chunks)`, `reset()`, and copying to fork a stream.
+A set stream reports ends, and every one of them. For one pattern and the spans
+`finditer()` gives, see [Searching a stream](#searching-a-stream).
 
 For sets containing `$` (or `(?m)$`) a match ending exactly at a chunk
 boundary is held until the next `scan()` or `close()` — a stream's total

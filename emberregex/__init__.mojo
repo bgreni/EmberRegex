@@ -9,3 +9,4 @@ from emberregex.set_engine import RegexSet
 from emberregex.set_pike import SetMatch, SetSpan
 from emberregex.set_semantics import ExprInfo, SetFlags
 from emberregex.set_stream import SetStream
+from emberregex.stream import RegexStream, StreamError
