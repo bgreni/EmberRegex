@@ -8,6 +8,7 @@ Children are referenced by index into the AST's node pool.
 
 from .charset import CharSet
 from .flags import RegexFlags
+from std.sys import size_of
 
 
 enum ASTNodeKind(Writable):
@@ -307,6 +308,29 @@ struct AST(Movable):
         var idx = len(self.nodes)
         self.nodes.append(node^)
         return idx
+
+    @always_inline
+    def add_leaf(mut self, node: ASTNode) -> Int:
+        """`add_node` of a copy of `node`, which has no children: the
+        bytes are copied as words, an empty `List` owning nothing. ~10 us
+        in the comptime interpreter, where the moves of `add_node` are
+        ~100."""
+        comptime words = size_of[ASTNode]() // 8
+        comptime assert (
+            size_of[ASTNode]() % 8 == 0 and words >= 8 and words <= 16
+        ), "two 8-word stores no longer cover an ASTNode"
+        assert len(node.children) == 0, "add_leaf of a node with children"
+        var at = len(self.nodes)
+        self.nodes.resize(unsafe_uninit_length=at + 1)
+        var src = Pointer(to=node).unsafe_bitcast[Int64]()
+        var dst = (
+            self.nodes.unsafe_ptr().unsafe_offset(at).unsafe_bitcast[Int64]()
+        )
+        dst.unsafe_store(src.unsafe_load[width=8]())
+        dst.unsafe_offset(words - 8).unsafe_store(
+            src.unsafe_offset(words - 8).unsafe_load[width=8]()
+        )
+        return at
 
     def add_charset(mut self, var cs: CharSet) -> Int:
         """Add a charset to the pool and return its index."""

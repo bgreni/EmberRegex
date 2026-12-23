@@ -37,6 +37,7 @@ from .flags import RegexFlags
 from .parser import parse
 from .static_bytes import filled_string
 from std.os import abort
+from std.sys import size_of
 
 
 enum NFAStateKind(Writable):
@@ -235,6 +236,42 @@ struct NFAState(Copyable, Movable):
         return s^
 
 
+comptime _STATE_WORDS = size_of[NFAState]() // 8
+
+
+@always_inline
+def _new_states(mut nfa: NFA, count: Int) -> Int:
+    """Grow the pool by `count` states for the caller to write (with
+    `_put_state`), and return the index of the first."""
+    var first = len(nfa.states)
+    nfa.states.resize(unsafe_uninit_length=first + count)
+    return first
+
+
+@always_inline
+def _put_state[
+    o: MutOrigin, //
+](states: Pointer[NFAState, o], at: Int, st: NFAState):
+    """Write a copy of `st` at `at`, as words.
+
+    An `NFAState` is plain integers and nothing else, so its bytes are its
+    value. In the comptime interpreter these two loads and stores are
+    ~4 us where `List.append(st.copy())` is ~100, a move per level of it
+    at ~30 us each."""
+    comptime assert (
+        size_of[NFAState]() % 8 == 0
+        and _STATE_WORDS >= 8
+        and _STATE_WORDS <= 16
+    ), "two 8-word stores no longer cover an NFAState"
+    var src = Pointer(to=st).unsafe_bitcast[Int64]()
+    var dst = states.unsafe_offset(at).unsafe_bitcast[Int64]()
+    dst.unsafe_store(src.unsafe_load[width=8]())
+    comptime rest = _STATE_WORDS - 8
+    dst.unsafe_offset(rest).unsafe_store(
+        src.unsafe_offset(rest).unsafe_load[width=8]()
+    )
+
+
 struct NFAFragment(Movable):
     """An NFA fragment produced during Thompson's construction.
 
@@ -338,13 +375,15 @@ struct NFA(Copyable):
 
     def patch(mut self, frag: NFAFragment, target: Int):
         """Patch all dangling outputs in the fragment to point to target."""
+        var outs = frag.outs.unsafe_ptr()
+        var slots = frag.out_slots.unsafe_ptr()
+        var states = self.states.unsafe_ptr()
         for i in range(len(frag.outs)):
-            var state_idx = frag.outs[i]
-            var slot = frag.out_slots[i]
-            if slot == 1:
-                self.states[state_idx].out1 = target
+            ref state = states[unsafe_offset=outs[unsafe_offset=i]]
+            if slots[unsafe_offset=i] == 1:
+                state.out1 = target
             else:
-                self.states[state_idx].out2 = target
+                state.out2 = target
 
 
 def build_nfa(var ast: AST, flags: RegexFlags = RegexFlags()) raises -> NFA:
@@ -367,6 +406,8 @@ def build_nfa(var ast: AST, flags: RegexFlags = RegexFlags()) raises -> NFA:
     nfa.group_count = ast.group_count
     nfa.hidden_slots = len(ast.open_refs)
     nfa.is_unicode = flags.unicode()
+    # Growing moves every state: room for the usual one or two per node.
+    nfa.states.reserve(2 * len(ast.nodes) + 2)
 
     if ast.root == -1:
         # Empty pattern — just a match state
@@ -1059,6 +1100,40 @@ def _ucp_boundary_fragment(mut nfa: NFA, negated: Bool) -> NFAFragment:
     return frag^
 
 
+def _literal_run(
+    mut nfa: NFA, ast: AST, children: List[Int], first: Int, flags: RegexFlags
+) -> Int:
+    """Append one CHAR state per leading literal of `children[first:]`
+    that lowers to its own byte, each leading to the next; return how many
+    (0: `children[first]` is something else). The states are those of
+    `_build_fragment` + `NFA.patch` literal by literal, without a fragment
+    per byte, which cost the comptime interpreter ~1 ms each."""
+    var folds = flags.ignorecase()
+    var limit = UInt32(0x7F if flags.unicode() else 0xFF)
+    var nodes = ast.nodes.unsafe_ptr()
+    var kids = children.unsafe_ptr()
+    var base = len(nfa.states)
+    var count = 0
+    var st = NFAState.char_state(0)
+    while first + count < len(children):
+        ref node = nodes[unsafe_offset=kids[unsafe_offset=first + count]]
+        if node.kind != ASTNodeKind.literal or node.char_value > limit:
+            break
+        var ch = node.char_value
+        # Under (?i) a letter is a class of its cases, and under (?iu) `k`
+        # and `s` are not even ASCII ones.
+        if folds and (flags.unicode() or ascii_to_lower(ch) != _to_upper(ch)):
+            break
+        st.char_value = ch
+        st.out1 = base + count + 1
+        var at = _new_states(nfa, 1)
+        _put_state(nfa.states.unsafe_ptr(), at, st)
+        count += 1
+    if count > 0:
+        nfa.states.unsafe_ptr()[unsafe_offset=base + count - 1].out1 = -1
+    return count
+
+
 def _build_fragment(
     mut nfa: NFA, ast: AST, node_idx: Int, flags: RegexFlags
 ) raises -> NFAFragment:
@@ -1178,19 +1253,29 @@ def _build_fragment(
                 frag.add_out(state_idx, 1)
                 return frag^
 
-            var result = _build_fragment(nfa, ast, node.children[0], flags)
-            for i in range(1, len(node.children)):
-                var next_frag = _build_fragment(
-                    nfa, ast, node.children[i], flags
-                )
-                nfa.patch(result, next_frag.start)
-                # Replace result's outputs with next_frag's outputs
-                result.outs.clear()
-                result.out_slots.clear()
-                for j in range(len(next_frag.outs)):
-                    result.outs.append(next_frag.outs[j])
-                    result.out_slots.append(next_frag.out_slots[j])
-            return result^
+            var n = len(node.children)
+            var i = 0
+            var start = -1
+            # The dangling outs of what has been built so far.
+            var tail = NFAFragment(-1)
+            while i < n:
+                var run = _literal_run(nfa, ast, node.children, i, flags)
+                var next_frag = NFAFragment(len(nfa.states) - run)
+                if run > 0:
+                    next_frag.add_out(len(nfa.states) - 1, 1)
+                    i += run
+                else:
+                    next_frag = _build_fragment(
+                        nfa, ast, node.children[i], flags
+                    )
+                    i += 1
+                if start < 0:
+                    start = next_frag.start
+                else:
+                    nfa.patch(tail, next_frag.start)
+                tail = next_frag^
+            tail.start = start
+            return tail^
 
         case .alternation:
             if len(node.children) == 2:
@@ -2315,6 +2400,94 @@ def _clone_copy(
     return frag^
 
 
+@no_inline
+def _clone_run(
+    mut nfa: NFA,
+    tmpl: NFAFragment,
+    t0: Int,
+    t1: Int,
+    count: Int,
+    optional: Bool,
+    greedy: Bool,
+    mut outs: List[Int],
+    mut out_slots: List[Int],
+    mut skips: List[Int],
+):
+    """`count` more copies of the template block `[t0, t1)`, chained: the
+    dangling `outs` of what stands before a copy lead to its entry, and
+    the last copy's are left in `outs`. An `optional` copy is entered
+    through a SPLIT after its block, whose exit arm dangles and joins
+    `skips` (arm 2 when `greedy`, else arm 1).
+
+    State for state what a loop over `_clone_copy` + `NFA.patch` builds,
+    in one loop over raw pointers. In the comptime interpreter that loop
+    spent ~2 ms per copy on the fragment Lists it threaded through:
+    `a{1,2000}b` took 4.7 s to build, and a `RegexSet` builds each of its
+    patterns up to three times."""
+    if count <= 0:
+        return
+    var width = t1 - t0
+    var step = width + (1 if optional else 0)
+    var first = _new_states(nfa, count * step)
+    skips.reserve(len(skips) + count)
+    # The pool does not move again.
+    var sp = nfa.states.unsafe_ptr()
+    var nouts = len(tmpl.outs)
+    var topo = tmpl.outs.unsafe_ptr()
+    var tslot = tmpl.out_slots.unsafe_ptr()
+    # A copy's entry, from its first state.
+    var entry_off = width if optional else tmpl.start - t0
+    var split = NFAState(NFAStateKind.split)
+    split.greedy = greedy
+    # What stood before this run first; from then on the copy before.
+    for k in range(len(outs)):
+        ref st = sp[unsafe_offset=outs[k]]
+        if out_slots[k] == 1:
+            st.out1 = first + entry_off
+        else:
+            st.out2 = first + entry_off
+    for i in range(width):
+        # The template's state and the edges of it that stay inside a copy.
+        var st = sp[unsafe_offset=t0 + i].copy()
+        var in1 = st.out1 >= t0 and st.out1 < t1
+        var in2 = st.out2 >= t0 and st.out2 < t1
+        var in3 = st.sub_start >= t0 and st.sub_start < t1
+        for c in range(count):
+            var at = first + c * step + i
+            var delta = at - i - t0
+            _put_state(sp, at, st)
+            ref to = sp[unsafe_offset=at]
+            if in1:
+                to.out1 = st.out1 + delta
+            if in2:
+                to.out2 = st.out2 + delta
+            if in3:
+                to.sub_start = st.sub_start + delta
+    for c in range(count):
+        var base = first + c * step
+        var delta = base - t0
+        # The template's own outs were patched when the chain went on.
+        var next = base + step + entry_off if c + 1 < count else -1
+        for k in range(nouts):
+            ref st = sp[unsafe_offset=topo[unsafe_offset=k] + delta]
+            if tslot[unsafe_offset=k] == 1:
+                st.out1 = next
+            else:
+                st.out2 = next
+        if optional:
+            if greedy:
+                split.out1 = tmpl.start + delta
+            else:
+                split.out2 = tmpl.start + delta
+            _put_state(sp, base + width, split)
+            skips.append(base + width)
+    var last = first + (count - 1) * step - t0
+    outs = List[Int](capacity=nouts)
+    out_slots = tmpl.out_slots.copy()
+    for k in range(nouts):
+        outs.append(topo[unsafe_offset=k] + last)
+
+
 def _build_repetition(
     mut nfa: NFA,
     ast: AST,
@@ -2354,23 +2527,25 @@ def _build_repetition(
     var res_out_slots = List[Int]()
 
     # Build required copies (min_rep)
-    for _i in range(min_rep):
+    if min_rep > 0:
         var copy = _rep_copy(nfa, ast, child_idx, flags, tmpl, t0, t1)
-        if has_result:
-            var patch_frag = NFAFragment(res_start)
-            patch_frag.outs = res_outs.copy()
-            patch_frag.out_slots = res_out_slots.copy()
-            nfa.patch(patch_frag, copy.start)
-            res_outs = copy.outs^
-            res_out_slots = copy.out_slots^
-        else:
-            res_start = copy.start
-            res_outs = copy.outs^
-            res_out_slots = copy.out_slots^
-            has_result = True
-        # reinitializing this memory so compiler doesn't complain
-        copy.outs = []
-        copy.out_slots = []
+        res_start = copy.start
+        res_outs = copy.outs.copy()
+        res_out_slots = copy.out_slots.copy()
+        has_result = True
+        var no_skips = List[Int]()
+        _clone_run(
+            nfa,
+            tmpl,
+            t0,
+            t1,
+            min_rep - 1,
+            False,
+            greedy,
+            res_outs,
+            res_out_slots,
+            no_skips,
+        )
 
     if max_rep == -1:
         # {n,} — required copies + star loop. n >= 2 here: the QUANTIFIER
@@ -2416,6 +2591,24 @@ def _build_repetition(
         var optional_count = max_rep - min_rep
         var by_consumed = optional_count > 1 and _ast_nullable(ast, child_idx)
         for k in range(optional_count):
+            if k > 0 and not by_consumed:
+                # Every later copy is the one before it again.
+                var from_ = len(skips)
+                _clone_run(
+                    nfa,
+                    tmpl,
+                    t0,
+                    t1,
+                    optional_count - k,
+                    True,
+                    greedy,
+                    res_outs,
+                    res_out_slots,
+                    skips,
+                )
+                for _ in range(from_, len(skips)):
+                    skip_slots.append(2 if greedy else 1)
+                break
             var b0 = len(nfa.states)
             var body = _rep_copy(nfa, ast, child_idx, flags, tmpl, t0, t1)
             var entry = body.start
@@ -2460,9 +2653,8 @@ def _build_repetition(
         var frag = NFAFragment(res_start)
         frag.outs = res_outs^
         frag.out_slots = res_out_slots^
-        for k in range(len(skips)):
-            frag.outs.append(skips[k])
-            frag.out_slots.append(skip_slots[k])
+        frag.outs.extend(skips^)
+        frag.out_slots.extend(skip_slots^)
         return frag^
 
 

@@ -128,6 +128,20 @@ def _unsupported(construct: String, what: String, position: Int) -> Error:
     )
 
 
+comptime _PLAIN_LO: UInt64 = 0x7FFFB0EFFFFFFFFF
+comptime _PLAIN_HI: UInt64 = 0xE7FFFFFFA7FFFFFF
+"""The ASCII bytes that are themselves outside a class and outside (?x),
+a bit each: all but `. [ ( \\ ^ $ * + ? { | )`."""
+
+
+@always_inline
+def _is_plain(ch: Byte) -> Bool:
+    if ch >= 128:
+        return False
+    var w = _PLAIN_LO if ch < 64 else _PLAIN_HI
+    return (w >> UInt64(ch & 63)) & 1 == 1
+
+
 struct Parser[origin: Origin](Movable):
     """Recursive descent parser for regex patterns."""
 
@@ -165,6 +179,8 @@ struct Parser[origin: Origin](Movable):
         self.pattern = pattern
         self.pos = 0
         self.ast = AST()
+        # Growing moves every node, ~40 us each in the comptime interpreter.
+        self.ast.nodes.reserve(len(pattern) + 1)
         self.inline_flags = RegexFlags()
         self.content_seen = False
         self.bare_group = False
@@ -220,7 +236,9 @@ struct Parser[origin: Origin](Movable):
         pattern."""
         if self.pos >= len(self.pattern):
             return Byte(0)
-        return self.pattern.unsafe_get(self.pos)
+        # Through the pointer: `unsafe_get` is ~30 us in the comptime
+        # interpreter, this ~1.
+        return self.pattern.unsafe_ptr()[unsafe_offset=self.pos]
 
     def _advance(mut self) -> Byte:
         """Consume and return the current character."""
@@ -264,6 +282,7 @@ struct Parser[origin: Origin](Movable):
         """concat = quantified+"""
         var parts = List[Int]()
         while True:
+            self._plain_run(parts)
             if self._quote_marks():
                 # Inside \Q...\E: the next byte is an atom whatever it
                 # is, and (?x) skips nothing.
@@ -289,6 +308,40 @@ struct Parser[origin: Origin](Movable):
 
         var node = ASTNode.concat(parts^)
         return self.ast.add_node(node^)
+
+    def _plain_run(mut self, mut parts: List[Int]):
+        """The literals at the current position that the productions below
+        have nothing to say about: plain bytes followed by another one, by
+        `|` or `)`, or by the end. Anything else after a byte could be its
+        quantifier, a `\\E` or a comment, so that byte is left to
+        `_parse_quantified`. Same nodes in the same order; this exists for
+        the comptime interpreter, where the trip through three productions
+        cost ~1 ms per pattern byte."""
+        if self.in_quote or self.inline_flags.verbose():
+            return
+        var n = len(self.pattern)
+        var pos = self.pos
+        if pos >= n:
+            return
+        var bytes = self.pattern.unsafe_ptr()
+        var literal = ASTNode(ASTNodeKind.literal)
+        var ch = bytes[unsafe_offset=pos]
+        var plain = _is_plain(ch)
+        while plain:
+            pos += 1
+            var next = CHAR_PIPE
+            var next_plain = False
+            if pos < n:
+                next = bytes[unsafe_offset=pos]
+                next_plain = _is_plain(next)
+            if not next_plain and next != CHAR_PIPE and next != CHAR_RPAREN:
+                return
+            literal.char_value = UInt32(ch)
+            parts.append(self.ast.add_leaf(literal))
+            self.pos = pos
+            self.content_seen = True
+            ch = next
+            plain = next_plain
 
     def _parse_quantified(mut self) raises -> Int:
         """quantified = atom ('*' | '+' | '?' | '{n,m}')?  ('?' | '+')?"""

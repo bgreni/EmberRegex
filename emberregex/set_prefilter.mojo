@@ -547,8 +547,9 @@ def prefilter_ast(mut ast: AST, mut needs_confirm: Bool) -> Bool:
     where the alternative is indexing the node pool at -1.
     """
     var found = False
+    var nodes = ast.nodes.unsafe_ptr()
     for i in range(len(ast.nodes)):
-        match ast.nodes[i].kind:
+        match nodes[unsafe_offset=i].kind:
             case .lookahead | .lookbehind | .backreference | .atomic:
                 found = True
                 break

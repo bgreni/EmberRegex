@@ -42,12 +42,14 @@ def _demote_captures(mut ast: AST):
     set the condition (`_lower_conditionals`), and no set engine reads a
     slot.
     """
+    var nodes = ast.nodes.unsafe_ptr()
     for i in range(len(ast.nodes)):
+        ref node = nodes[unsafe_offset=i]
         if (
-            ast.nodes[i].kind == ASTNodeKind.group
-            and ast.nodes[i].group_index not in ast.cond_groups
+            node.kind == ASTNodeKind.group
+            and node.group_index not in ast.cond_groups
         ):
-            ast.nodes[i].group_index = -1
+            node.group_index = -1
 
 
 def _widen_unsupported(mut ast: AST, pat_idx: Int, mut widened: Bool) raises:
@@ -113,25 +115,27 @@ def _matches_empty(
     grows it with the pool and passes a new `mark` per pattern instead.
     """
     var num_states = len(nfa.states)
+    var states = nfa.states.unsafe_ptr()
+    var visited = seen.unsafe_ptr()
     var stack: List[Int] = [start]
     while len(stack) > 0:
         var s = stack.pop()
-        if s < 0 or s >= num_states or seen[s] == mark:
+        if s < 0 or s >= num_states or visited[unsafe_offset=s] == mark:
             continue
-        seen[s] = mark
-        var kind = nfa.states[s].kind
-        match kind:
+        visited[unsafe_offset=s] = mark
+        ref st = states[unsafe_offset=s]
+        match st.kind:
             case .match:
                 return True
             case .split:
-                stack.append(nfa.states[s].out1)
-                stack.append(nfa.states[s].out2)
+                stack.append(st.out1)
+                stack.append(st.out2)
             case .save:
-                stack.append(nfa.states[s].out1)
+                stack.append(st.out1)
             case .anchor:
-                var at = nfa.states[s].anchor_type
+                var at = st.anchor_type
                 if at != .word_boundary and at != .word_boundary_u:
-                    stack.append(nfa.states[s].out1)
+                    stack.append(st.out1)
             case _:
                 pass
         # CHAR/CHARSET/ANY/BACKREF consume — path cannot match empty
@@ -141,8 +145,13 @@ def _matches_empty(
 def _grow_seen(mut seen: List[Int], n: Int):
     """Extend a `_matches_empty` visited list to `n` states (0 is never a
     mark: marks start at 1)."""
-    while len(seen) < n:
-        seen.append(0)
+    var had = len(seen)
+    if n <= had:
+        return
+    seen.resize(unsafe_uninit_length=n)
+    var p = seen.unsafe_ptr()
+    for i in range(had, n):
+        p[unsafe_offset=i] = 0
 
 
 def _union_any_unicode(nfa: NFA) -> Bool:
@@ -294,9 +303,12 @@ def build_union_subset_nfa(
         var cs_offset = len(nfa.charsets)
         for j in range(len(ast.charsets)):
             nfa.charsets.append(ast.charsets[j].copy())
-        for j in range(len(ast.nodes)):
-            if ast.nodes[j].kind == ASTNodeKind.char_class:
-                ast.nodes[j].charset_index += cs_offset
+        if len(ast.charsets) > 0:
+            var nodes = ast.nodes.unsafe_ptr()
+            for j in range(len(ast.nodes)):
+                ref node = nodes[unsafe_offset=j]
+                if node.kind == ASTNodeKind.char_class:
+                    node.charset_index += cs_offset
 
         # `parse()` always sets a root (an empty pattern is an empty
         # CONCAT), so the bare-`AST()` shape build_nfa accepts cannot

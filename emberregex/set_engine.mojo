@@ -210,13 +210,13 @@ def _build_residual_nfa(
     tagged with their ORIGINAL ids so the merged stream stays in the
     caller's id space.
 
-    When there is no residual group this still builds a one-pattern NFA:
-    the downstream engine builders are all disabled, so nothing
-    determinizes, and the materialized arrays stay nonzero-sized.
+    When there is no residual group this is the NFA of "a": the downstream
+    engine builders are all disabled, so nothing reads it, and the
+    materialized arrays stay nonzero-sized.
     """
     try:
         if not enabled:
-            return build_union_subset_nfa(patterns, [0], allow_empty, ext)
+            return build_union_subset_nfa(["a"], [0])
         return build_union_subset_nfa(patterns, sel, allow_empty, ext)
     except e:
         abort(String("RegexSet residual: ", e))
