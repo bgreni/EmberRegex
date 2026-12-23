@@ -28,7 +28,14 @@ from emberregex.engine import _sbt_run
 from emberregex.set_prefilter import confirm_end_holds, confirm_span
 from emberregex.simd_kernels import HAS_FAST_BYTE_SHUFFLE
 from std.collections import Array
+from std.sys import is_defined
 from std.testing import assert_true, assert_false, assert_equal, TestSuite
+
+
+# Bytes the memo tests walk. `run_coverage.py` compiles at -O0, where a frame
+# takes 20 KB and 1500 bytes do not fit the walk's stack budget; without the
+# memo 100 bytes are out of reach just as well.
+comptime LONG = 100 if is_defined["COVERAGE"]() else 1500
 
 
 def _sbt_end[p: String](input: String, pos: Int = 0) raises -> Int:
@@ -60,7 +67,7 @@ def test_ambiguous_alternation_plus_stays_in_backtracker() raises:
     # to make true is unchanged and still asserted: without it this walk
     # cannot finish at any of these sizes.
     comptime P = "(?:a|aa)+b"
-    var text = String("a") * 1500 + "c"
+    var text = String("a") * LONG + "c"
     assert_equal(_sbt_end[P](text), -1)
 
 
@@ -354,8 +361,8 @@ def test_memo_still_collapses_the_shape_it_is_for() raises:
     # past n=1858 under `-D ASSERT=all` — a 19% margin here, and ~9x in
     # the release build the bench row is measured in.
     comptime P = "(a|aa)+b"
-    assert_false(_sbt_concedes[P](String("a") * 1500 + "c"))
-    assert_equal(_sbt_end[P](String("a") * 1500 + "c"), -1)
+    assert_false(_sbt_concedes[P](String("a") * LONG + "c"))
+    assert_equal(_sbt_end[P](String("a") * LONG + "c"), -1)
 
 
 def test_search_reuses_the_memo_across_candidates() raises:
@@ -578,7 +585,9 @@ def test_failing_attempts_add_up() raises:
     # with the memo: the attempts behind that are cheap.
     comptime P = "(?:\\w++\\s?)+!"
     comptime R = Regex[P]
-    var text = String("ab ") * 1000 + "-ab ab!"
+    comptime WORDS = 400 if is_defined["COVERAGE"]() else 1000
+    comptime FIRST = 3 * WORDS + 1
+    var text = String("ab ") * WORDS + "-ab ab!"
     var bytes = text.as_bytes()
     var memo = List[UInt64]()
     var loops = SbtLoopMemo()
@@ -589,14 +598,14 @@ def test_failing_attempts_add_up() raises:
             pattern=R.pattern, state_idx=R._start, num_slots=R._num_slots
         ](bytes, pos, slots, memo, loops_addr=loops.addr())
         loops.alive()
-        var fits = pos in [3001, 3002, 3004, 3005]
+        var fits = pos in [FIRST, FIRST + 1, FIRST + 3, FIRST + 4]
         assert_equal(end, len(bytes) if fits else -1, String(pos))
         if len(memo) > 0 and built_at < 0:
             built_at = pos
     assert_true(built_at > 0 and built_at < 300)
     var re = R()
     var m = re.search(text)
-    assert_equal(m.start, 3001)
+    assert_equal(m.start, FIRST)
     assert_equal(m.end, len(bytes))
 
 

@@ -53,6 +53,7 @@ import glob
 import json
 import os
 import re
+import resource
 import shutil
 import subprocess
 import sys
@@ -337,6 +338,28 @@ SKIP = {
 }
 
 
+# Files compiled above the default -O0.
+OPT_LEVEL = {
+    # `mojo build -O0 --emit llvm` needs over 10 GB for it, -O1 1.6 GB.
+    "test/test_word_boundary_dfa.mojo": 1,
+}
+
+# An -O0 frame is 10-100x a release one (138 KB for `_build_fragment`), so
+# the binaries run on the largest stack macOS grants. Tests whose input is
+# sized to the library's own stack budget ask for `COVERAGE` instead.
+RUN_STACK_BYTES = 64 * 1024 * 1024
+COVERAGE_FLAGS = ("-D", "COVERAGE=1")
+
+
+def _raise_stack_limit():
+    soft, hard = resource.getrlimit(resource.RLIMIT_STACK)
+    want = RUN_STACK_BYTES
+    if hard != resource.RLIM_INFINITY:
+        want = min(want, hard)
+    if soft != resource.RLIM_INFINITY and soft < want:
+        resource.setrlimit(resource.RLIMIT_STACK, (want, hard))
+
+
 def partition_skipped(paths, no_skip=False):
     """(kept, [(path, reason), ...]) -- SKIP applied to a file list."""
     if no_skip:
@@ -441,9 +464,9 @@ def cover_one(path, flags, tools, lib_dir, opt_level, keep):
     os.makedirs(d)
     out = Outcome(path)
 
-    def step(stage, cmd, cwd=ROOT):
+    def step(stage, cmd, cwd=ROOT, **kw):
         t0 = time.monotonic()
-        ret = subprocess.run(cmd, capture_output=True, text=True, cwd=cwd)
+        ret = subprocess.run(cmd, capture_output=True, text=True, cwd=cwd, **kw)
         out.stages[stage] = time.monotonic() - t0
         if ret.returncode != 0:
             out.error = f"{stage} failed for {path}:\n" + (ret.stderr or ret.stdout)[-3000:]
@@ -474,7 +497,7 @@ def cover_one(path, flags, tools, lib_dir, opt_level, keep):
                      "-Wl,-rpath," + lib_dir, "-o", exe, DUMP_C]).returncode:
         return out
 
-    ret = step("run", [exe], cwd=d)
+    ret = step("run", [exe], cwd=d, preexec_fn=_raise_stack_limit)
     out.tests = run_test.parse_test_count(ret.stdout)
     if ret.returncode != 0 or "FAIL" in ret.stdout or out.tests is None:
         out.error = f"tests failed for {path}:\n" + (ret.stdout + ret.stderr)[-3000:]
@@ -565,7 +588,7 @@ def main():
         if not run_test.ensure_package(fp):
             sys.exit("ERROR: mojo precompile failed (output above); try --no-pkg")
         include_dir = os.path.relpath(run_test.CACHE_DIR, ROOT)
-    flags = run_test.mojo_flags(include_dir)
+    flags = run_test.mojo_flags(include_dir) + COVERAGE_FLAGS
     print(f"{ver}; {llvm_ver} ({os.path.dirname(tools['llc'])}); -O{args.opt_level};"
           f" {len(normal)} test files, -j{args.j}")
     for path, reason in skipped:
@@ -576,7 +599,9 @@ def main():
     results = run_test.load_results()
     outcomes = []
     with ThreadPoolExecutor(max_workers=args.j) as pool:
-        futs = [pool.submit(cover_one, p, flags, tools, lib_dir, args.opt_level, args.keep)
+        futs = [pool.submit(cover_one, p, flags, tools, lib_dir,
+                            max(args.opt_level, OPT_LEVEL.get(p.replace(os.sep, "/"), 0)),
+                            args.keep)
                 for p in run_test.order_files(normal, results)]
         for fut in as_completed(futs):
             o = fut.result()
