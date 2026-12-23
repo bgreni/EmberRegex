@@ -53,6 +53,7 @@ from emberregex.optimize import (
     _state_bytes,
     extract_required_byte,
     extract_required_literals,
+    extract_required_next,
     literal_alt_pack,
     literal_alt_unpack_from,
 )
@@ -1149,6 +1150,29 @@ def test_required_literals_from_the_required_byte() raises:
     assert_false(
         extract_required_literals(one, extract_required_byte(one)).valid
     )
+
+
+def test_bytes_behind_the_required_byte() raises:
+    # What a match consumes behind the byte, over all of its states and
+    # through zero-width ones; nothing when that is more than four bytes,
+    # when the match can end there, or when a lookaround decides.
+    for c in [
+        ("(\\w*)a(b|c)", "bc"),
+        ("(\\w+)@(?:gmail|yahoo)", "gy"),
+        ("[xz]-b[^-]-+\\b[de]", "-bde"),
+        ("[xz]-(?:b|c)[^-]-+\\b[de]", ""),
+        ("\\d-[b-e]?[b-e]", "bcde"),
+        ("\\d-[b-f]", ""),
+        ("\\d-b?", ""),
+        ("\\d-(?=\\w)[bc]", ""),
+        ("\\d-.", ""),
+    ]:
+        var nfa = _nfa(c[0])
+        var got = extract_required_next(nfa, extract_required_byte(nfa))
+        var want = c[1].as_bytes()
+        assert_equal(got[0], len(want), c[0])
+        for k in range(got[0]):
+            assert_equal(got[1][k], want[k], c[0])
 
 
 # --- The light copy (nfa_light.mojo) ----------------------------------------

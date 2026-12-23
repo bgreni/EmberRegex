@@ -30,7 +30,7 @@ from emberregex.simd_kernels import (
     table_lookup_32,
     table_lookup_64,
 )
-from emberregex.simd_scan import simd_find_any, simd_find_byte
+from emberregex.simd_scan import simd_find_any, simd_find_byte, simd_find_then
 from emberregex.static_dfa import _find_exit2
 from emberregex.static_rdfa import _rfind_exit2
 from std.sys import simd_width_of
@@ -577,6 +577,48 @@ def test_add_lanes_builds_what_add_builds_from_the_byte_list() raises:
             if k == AccelKind.shufti:
                 n_shufti += 1
         assert_equal(n_shufti, 4)
+
+
+def test_find_then() raises:
+    """A byte with one of several right behind it, against a scalar walk:
+    every start, inputs around both vector widths, half the bytes `a` so
+    that most candidates fail."""
+    comptime nexts = SIMD[DType.uint8, 4](98, 99, 0, 0)  # b, c
+    var seed = UInt64(5)
+    for n in [0, 1, 2, 16, 17, 18, 33, 63, 64, 65, 66, 131]:
+        for r in range(12):
+            var buf = List[UInt8]()
+            for _ in range(n):
+                seed = seed * 6364136223846793005 + 1442695040888963407
+                var x = Int((seed >> 33) % 64)
+                # A pair is rare: the scan has to get to the last bytes.
+                buf.append(
+                    UInt8(
+                        ord("b") if x
+                        == 0 else ord("c") if x
+                        == 1 else ord("a") if x
+                        < 34 else ord("d")
+                    )
+                )
+            if r % 3 == 0 and n >= 2:
+                buf[n - 2] = UInt8(ord("a"))
+                buf[n - 1] = UInt8(ord("c"))
+            var input = Span(buf)
+            for start in range(n + 1):
+                var want = -1
+                for i in range(start, n - 1):
+                    if buf[i] == UInt8(ord("a")) and (
+                        buf[i + 1] == UInt8(ord("b"))
+                        or buf[i + 1] == UInt8(ord("c"))
+                    ):
+                        want = i
+                        break
+                assert_equal(
+                    simd_find_then[first=UInt8(ord("a")), n=2, nexts=nexts](
+                        input, start
+                    ),
+                    want,
+                )
 
 
 def test_backtracker_run_scans() raises:

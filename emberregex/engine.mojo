@@ -60,6 +60,7 @@ from .optimize import (
     extract_first_byte_bitmap,
     extract_required_byte,
     extract_required_literals,
+    extract_required_next,
     extract_match_sandwich,
     is_pure_literal,
     literal_alt_pack,
@@ -82,6 +83,7 @@ from .simd_scan import (
     simd_find_byte,
     simd_find_literal,
     simd_find_literal_rare,
+    simd_find_then,
 )
 from std.math import exp
 from std.sys import simd_width_of
@@ -6482,6 +6484,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             comptime lits = literal_alt_unpack(
                 static_bytes[literal_alt_pack(lits_full)]()
             )
+            comptime nexts = extract_required_next(
+                Self.nfa, Self._strategy.required_byte
+            )
             comptime if (
                 lits.valid
                 and len(lits.lits) >= 2
@@ -6497,6 +6502,16 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                     teddy_search_forward[alt=lits, want_end=False](
                         input, start
                     )[0]
+                    < 0
+                )
+            elif nexts[0] > 0 and not Self._use_rev_literal:
+                # The byte with what must follow it.
+                return (
+                    simd_find_then[
+                        first=UInt8(Self._strategy.required_byte),
+                        n=nexts[0],
+                        nexts=nexts[1],
+                    ](input, start)
                     < 0
                 )
             else:

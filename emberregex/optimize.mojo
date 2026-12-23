@@ -540,6 +540,78 @@ def extract_required_byte(
     return -1
 
 
+def extract_required_next(
+    nfa: NFA, byte: Int
+) -> Tuple[Int, SIMD[DType.uint8, 4]]:
+    """Comptime: the bytes that can follow the required `byte`
+    (extract_required_byte) in a match, as (how many, which), when they
+    are 1 to 4: every match then contains `byte` with one of them behind
+    it. (0, _) when there are more, when a match can end right behind the
+    byte, or when what follows is not a byte set (a lookaround, a
+    backreference). `(\\w*)a(b|c)`: `a`, then `b` or `c`."""
+    var res = SIMD[DType.uint8, 4](0)
+    var n = len(nfa.states)
+    if byte < 0 or n == 0:
+        return (0, res)
+    var sp = nfa.states.unsafe_ptr()
+    var cp = nfa.charsets.unsafe_ptr()
+    # `first_byte_bitmap_of` from behind every state of the byte at once:
+    # one walk, one visited mark per state.
+    var seen_l = List[Bool](unsafe_uninit_length=n)
+    var stack_l = List[Int](unsafe_uninit_length=3 * n + 2)
+    var seen = seen_l.unsafe_ptr()
+    var stack = stack_l.unsafe_ptr()
+    var top = 0
+    for s in range(n):
+        seen[unsafe_offset=s] = False
+        ref st = sp[unsafe_offset=s]
+        match st.kind:
+            case .char:
+                if Int(st.char_value) == byte:
+                    stack[unsafe_offset=top] = st.out1
+                    top += 1
+            case _:
+                pass
+    var after = SIMD[DType.uint8, BITMAP_WIDTH](0)
+    while top > 0:
+        top -= 1
+        var s = stack[unsafe_offset=top]
+        if s < 0 or s >= n:
+            return (0, res)
+        if seen[unsafe_offset=s]:
+            continue
+        seen[unsafe_offset=s] = True
+        ref st = sp[unsafe_offset=s]
+        match st.kind:
+            case .split:
+                stack[unsafe_offset=top] = st.out1
+                top += 1
+                if st.out2 >= 0:
+                    stack[unsafe_offset=top] = st.out2
+                    top += 1
+            case .save | .anchor | .atomic:
+                stack[unsafe_offset=top] = st.out1
+                top += 1
+            case .char:
+                var ch = Int(st.char_value)
+                if ch >= 256:
+                    return (0, res)
+                after[ch >> 3] = after[ch >> 3] | (UInt8(1) << UInt8(ch & 7))
+            case .charset:
+                ref cs = cp[unsafe_offset=st.charset_index]
+                after = after | (~cs.bitmap if cs.negated else cs.bitmap)
+            case _:
+                return (0, res)
+    var k = 0
+    for b in range(256):
+        if (after[b >> 3] >> UInt8(b & 7)) & 1 != 0:
+            if k == 4:
+                return (0, res)
+            res[k] = UInt8(b)
+            k += 1
+    return (k, res)
+
+
 def extract_required_literals(nfa: NFA, byte: Int) -> LiteralAlt:
     """Comptime: a set of literals (2..8 bytes, at most
     TEDDY_MAX_LITERALS of them) one of which every match contains, from

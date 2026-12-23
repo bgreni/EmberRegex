@@ -264,6 +264,67 @@ def _find_byte_narrow[
     return -1
 
 
+def simd_find_then[
+    origin: Origin,
+    //,
+    first: UInt8,
+    n: Int,
+    nexts: SIMD[DType.uint8, 4],
+](input: Span[Byte, origin], start: Int) -> Int:
+    """First position >= `start` of the byte `first` with one of the first
+    `n` (1-4) `nexts` right behind it, or -1. Two loads per vector and no
+    verification, so an input full of `first` costs what any other does.
+    An input too short for that takes 16-byte vectors, and one below 17
+    bytes is walked."""
+    comptime W = simd_width_of[DType.uint8]()
+    if len(input) - start > W:
+        return _find_then_wide[W, first=first, n=n, nexts=nexts](input, start)
+    comptime if W > 16:
+        if len(input) - start > 16:
+            return _find_then_wide[16, first=first, n=n, nexts=nexts](
+                input, start
+            )
+    for i in range(start, len(input) - 1):
+        if input.unsafe_get(i) == first:
+            var b = input.unsafe_get(i + 1)
+            comptime for k in range(n):
+                if b == nexts[k]:
+                    return i
+    return -1
+
+
+@always_inline
+def _find_then_wide[
+    origin: Origin,
+    //,
+    W: Int,
+    first: UInt8,
+    n: Int,
+    nexts: SIMD[DType.uint8, 4],
+](input: Span[Byte, origin], start: Int) -> Int:
+    """`simd_find_then` by vectors of `W` lanes, for at least W + 1 bytes
+    behind `start`."""
+    comptime V = SIMD[DType.uint8, W]
+    var length = len(input)
+    var ptr = Pointer(input.unsafe_ptr())
+    var i = start
+    while True:
+        # The last vector ends one byte in front of the input's end, and
+        # may overlap the one before it: what that saw holds no pair.
+        i = min(i, length - W - 1)
+        var here = ptr.unsafe_offset(i).unsafe_load[width=W]()
+        var behind = ptr.unsafe_offset(i + 1).unsafe_load[width=W]()
+        var m = behind.eq(V(nexts[0]))
+        comptime for k in range(1, n):
+            m = m | behind.eq(V(nexts[k]))
+        var bits = lane_bits(m & here.eq(V(first)))
+        if bits != 0:
+            return i + first_lane_index(bits)
+        i += W
+        if i >= length - 1:
+            return -1
+
+
 def simd_find_any[
     origin: Origin, //, n: Int, targets: SIMD[DType.uint8, 4]
 ](input: Span[Byte, origin], start: Int) -> Int:
