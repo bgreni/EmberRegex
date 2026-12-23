@@ -23,6 +23,7 @@ from emberregex.static_dfa import (
     edfa_full_match,
     edfa_id_dtype,
     edfa_match_at,
+    edfa_match_at_adaptive,
 )
 from emberregex.static_lfdfa import build_lf_dfa
 from emberregex.static_rdfa import (
@@ -230,6 +231,17 @@ def _forced_lane_check[p: StaticString](input: String, label: String) raises:
             String(label, " match_at(0)"),
         )
 
+    # is_match()'s walk stops at the first end of ANY match, before the byte
+    # that decides a pending anchor is consumed: the Pike VM's `earliest`.
+    var accel = True
+    assert_equal(
+        edfa_match_at_adaptive[d=lf, table=ltbl, flags=lfl, earliest=True](
+            bytes, 0, accel
+        ),
+        re._pike_search(bytes, 0, True).end,
+        String(label, " earliest"),
+    )
+
     var exp_f = re._pike_finditer(input)
     var pos = 0
     var i = 0
@@ -260,6 +272,8 @@ def _verb_check[p: StaticString](input: String, label: String) raises:
     if exp_s.matched:
         assert_equal(got_s.start, exp_s.start, String(label, " search.start"))
         assert_equal(got_s.end, exp_s.end, String(label, " search.end"))
+
+    assert_equal(re.is_match(input), exp_s.matched, String(label, " is_match"))
 
     var got_m = re.match(input)
     var exp_m = re._pike_match(input)

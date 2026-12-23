@@ -3,8 +3,9 @@ on bytes, and (optionally) the library's own Pike VM.
 
 One batch = N generated patterns x ~45 inputs each. For every (pattern,
 input) the generated Mojo probe prints what `match`, `search`, `search`
-at pos 1 / n/2 / n, `finditer` (all group spans), `spans`, `findall`,
-`replace` (literal and group template) and `split` return, and `cmp`
+at pos 1 / n/2 / n (with `is_match` checked against each), `finditer`
+(all group spans), `spans`, `findall`, `replace` (literal and group
+template) and `split` return, and `cmp`
 checks each field against what Python's `re` gives for the same bytes.
 With `--pike` the same verbs also run through `Regex._pike_*` and the
 lanes are compared with the Pike VM (patterns it can run: no
@@ -1920,6 +1921,9 @@ def run[p: StaticString](pid: Int, inputs: List[Inp], lo: Int):
         line += _grp(re.match(inp))
         line += " S" + _grp(re.search(inp))
         line += " Q[" + _grp(re.search(inp, 1)) + "][" + _grp(re.search(inp, n // 2)) + "][" + _grp(re.search(inp, n)) + "]"
+        for p in [0, 1, n // 2, n]:
+            if re.is_match(inp, p) != re.search(inp, p).matched:
+                line += "-is_match-disagrees-at-" + String(p)
         var it = re.finditer(inp)
         var items = List[String]()
         for i in range(len(it)):

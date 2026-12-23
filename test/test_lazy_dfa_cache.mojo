@@ -185,8 +185,8 @@ def test_hostile_search_still_matches_pike() raises:
     assert_equal(got.start, want.start)
     assert_equal(got.end, want.end)
     assert_equal(rebind[LazyLF](re._llf).fwd.clears, LLF_MIN_CLEARS)
-    # The verbs with a walk of their own hand over the same way.
-    assert_true(re.is_match(input))
+    # A verb with a walk of its own hands over the same way. (is_match's
+    # ends at the first match, long before the cache fills.)
     var prefix = re.match_prefix(input, want.start)
     assert_equal(prefix.span(), want.span())
 
@@ -297,6 +297,16 @@ def test_lazy_dfa_direct_eol_anchors_and_dead_cache() raises:
         )
         assert_equal(m[0], -1)
         assert_equal(m[1], -1)
+    # The first end met instead of the longest: `b` inside the run, a `$`
+    # at a newline and one at the end of the input. None: -1.
+    var first = _build_static_nfa("(?m)ab+|a$")
+    var d0 = LazyDFA()
+    var lines = String("abbb\na\na")
+    var ends = [2, -1, -1, -1, -1, 6, -1, 8]
+    for i in range(len(ends)):
+        assert_equal(
+            d0.match_at[earliest=True](first, lines.as_bytes(), i), ends[i]
+        )
     # A consuming continuation after `$` never reaches MATCH ...
     var cons = _build_static_nfa("a$b")
     var d2 = LazyDFA()

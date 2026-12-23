@@ -831,6 +831,8 @@ def _assert_pike_agreement[
         assert_equal(got_s.start, exp_s.start, String(label, " search.start"))
         assert_equal(got_s.end, exp_s.end, String(label, " search.end"))
 
+    assert_equal(re.is_match(input), exp_s.matched, String(label, " is_match"))
+
     var got_m = re.match(input)
     var exp_m = re._pike_match(input)
     assert_equal(got_m.matched, exp_m.matched, String(label, " match.matched"))

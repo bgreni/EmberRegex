@@ -132,7 +132,10 @@ if result:
 ```
 
 `is_match()` answers whether there is a match, and skips the work that
-only the match's position needs. `count()` is the number of matches
+only the match's position needs. It also stops as soon as a match is
+certain: `ERROR.*` is decided by the five bytes of `ERROR`, however long
+the line. (A pattern with a lookaround or a backreference still walks to
+the end `search()` would report.) `count()` is the number of matches
 `finditer()` would return:
 
 ```mojo

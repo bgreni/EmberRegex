@@ -13,6 +13,10 @@ from std.testing import (
     TestSuite,
 )
 from emberregex import Regex
+from emberregex.backtrack import split_cycle_flags
+from emberregex.engine import _exists_plan
+from emberregex.nfa import build_nfa
+from emberregex.parser import parse
 from emberregex.result import string_of
 from emberregex.simd_kernels import HAS_FAST_BYTE_SHUFFLE
 
@@ -382,6 +386,41 @@ def test_replace_with_a_function() raises:
     # Empty matches, on another lane.
     var empty = Regex[EMPTY]()
     assert_equal(empty.replace("axb", lambda m: String(m.start)), "0a12b3")
+
+
+def test_is_match_window() raises:
+    # On the backtracker is_match() gives an attempt the bytes that decide
+    # it, no more: (a trailing loop to leave out, how many bytes), -1 where
+    # a loop before it, or a look at the bytes themselves, has no bound.
+    def plan(p: String) raises -> Tuple[Bool, Int]:
+        var ast = parse(p)
+        var flags = ast.flags
+        var nfa = build_nfa(ast^, flags)
+        return _exists_plan(nfa, split_cycle_flags[fast=False](nfa))
+
+    assert_equal(plan("ERROR.*"), (True, 5))
+    assert_equal(plan("(\\d+)"), (True, 1))
+    assert_equal(plan("(?:a|bcd)x(?:y|z)*"), (True, 4))
+    assert_equal(plan("a{2,5}b{3,}"), (True, 8))
+    assert_equal(plan("(?u)é+"), (True, 2))
+    # The byte after a `\\b` or a `$` counts: it decides them.
+    assert_equal(plan("ab\\b.*"), (True, 3))
+    assert_equal(plan("^ab.*"), (True, 2))
+    assert_equal(plan("a*b.*"), (True, -1))
+    assert_equal(plan("(?=ab)a.*"), (True, -1))
+    assert_equal(plan("(a)\\1.*"), (True, -1))
+    # `$` after the loop: all of it is needed.
+    assert_equal(plan("a.*$"), (False, -1))
+    assert_equal(plan("abc"), (False, -1))
+    # ... and with the window one byte short, `\\b` holds inside "abc".
+    comptime R = Regex["ab\\b.*"]
+    assert_false(R._use_lf_lane or R._strategy.use_dfa)
+    assert_equal(R._im_plan, (True, 3))
+    var re = R()
+    assert_false(re.is_match("abc xab_"))
+    assert_true(re.is_match("abc xab-" + "y" * 100))
+    assert_true(re.is_match("abc ab"))
+    assert_false(re.is_match("abc ab", 5))
 
 
 def test_window_clamping() raises:

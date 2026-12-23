@@ -184,6 +184,7 @@ struct PikeVM[num_slots: Int](Copyable):
         unanchored: Bool = False,
         end_at: Int = -1,
         start_state: Int = -1,
+        earliest: Bool = False,
     ) -> MatchResult[Self.num_slots]:
         """Core NFA simulation using pre-allocated buffers.
 
@@ -205,6 +206,9 @@ struct PikeVM[num_slots: Int](Copyable):
         (`_look_pike`) — from that state instead of the pattern's start,
         and seeds its thread with the capture slots the caller left in
         `bufs.init_slots` rather than with -1s.
+
+        `earliest` stops at the first position where any thread matches:
+        whether there is a match, not which (is_match()).
         """
         var input_len = len(input)
         # Where the simulation stops and fullmatch-style acceptance
@@ -280,7 +284,7 @@ struct PikeVM[num_slots: Int](Copyable):
                             bufs.current_slot_data.resize(i * Self._stride, 0)
                         break
 
-            if pos >= stop:
+            if pos >= stop or (earliest and matched):
                 break
 
             var ch = UInt32(ptr.unsafe_offset(pos).unsafe_load())

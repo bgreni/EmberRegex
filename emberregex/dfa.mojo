@@ -260,7 +260,7 @@ struct LazyDFA(Copyable, Movable):
         return final_state.is_match or final_state.eol_at_end
 
     def match_at[
-        origin: Origin, //
+        origin: Origin, //, earliest: Bool = False
     ](
         mut self, nfa: NFA, input: Span[Byte, origin], start: Int
     ) raises EngineGaveUp -> Int:
@@ -270,10 +270,14 @@ struct LazyDFA(Copyable, Movable):
         leftmost-first end must re-resolve it (see Regex._lf_end_at). The
         eager search lane avoids that by determinizing in priority order
         (static_lfdfa.mojo); this engine only backs patterns whose
-        comptime tables overflowed.
+        comptime tables overflowed. With `earliest`, the first end the walk
+        meets.
         """
         self._ensure_init(nfa)
-        return self._longest_end(nfa, input, start)
+        comptime if earliest:
+            return self._first_end(nfa, input, start)
+        else:
+            return self._longest_end(nfa, input, start)
 
     @always_inline
     def _longest_end[
@@ -321,8 +325,59 @@ struct LazyDFA(Copyable, Movable):
 
         return last_match
 
-    def search_forward[
+    @always_inline
+    def _first_end[
         origin: Origin, //
+    ](
+        mut self, nfa: NFA, input: Span[Byte, origin], start: Int
+    ) raises EngineGaveUp -> Int:
+        """`_longest_end`'s walk stopped at the first match end it meets, or
+        -1: is_match()'s question. The runs are reported to the cache like
+        any other (`_end_run`), whose give-up rule counts their bytes. The
+        step that builds a state is out of line here, which leaves the
+        cached ones the registers."""
+        var input_len = len(input)
+        var current = self._init_other
+        if start == 0:
+            current = self._init_start
+        elif input.unsafe_get(start - 1) == CHAR_NEWLINE:
+            current = self._init_after_nl
+        if self.states.unsafe_get(current).is_match:
+            return start
+        self._begin_run(start)
+        var pos = start
+        while pos < input_len:
+            var byte = input.unsafe_get(pos)
+            if (
+                byte == CHAR_NEWLINE
+                and self.states.unsafe_get(current).eol_at_newline
+            ):
+                self._end_run(pos)
+                return pos
+            var next = self.states.unsafe_get(current).transitions[Int(byte)]
+            if next < 0:
+                if next == -1:
+                    next = self._step_uncached(nfa, current, byte, pos)
+                if next < 0:
+                    self._end_run(pos)
+                    return -1
+            current = next
+            pos += 1
+            if self.states.unsafe_get(current).is_match:
+                self._end_run(pos)
+                return pos
+        self._end_run(pos)
+        return pos if self.states.unsafe_get(current).eol_at_end else -1
+
+    @no_inline
+    def _step_uncached(
+        mut self, nfa: NFA, current: Int, byte: UInt8, pos: Int
+    ) raises EngineGaveUp -> Int:
+        """`_step`, out of line."""
+        return self._step(nfa, current, byte, pos)
+
+    def search_forward[
+        origin: Origin, //, earliest: Bool = False
     ](
         mut self,
         nfa: NFA,
@@ -334,7 +389,8 @@ struct LazyDFA(Copyable, Movable):
         """Search for first match from start. Returns (match_start, match_end).
 
         match_start is the leftmost possible start; match_end is
-        leftmost-longest (see match_at).
+        leftmost-longest (see match_at), or with `earliest` the first end
+        met.
         """
         self._ensure_init(nfa)
         var input_len = len(input)
@@ -353,7 +409,11 @@ struct LazyDFA(Copyable, Movable):
                         break
                     pos += 1
 
-            var last_match = self._longest_end(nfa, input, pos)
+            var last_match: Int
+            comptime if earliest:
+                last_match = self._first_end(nfa, input, pos)
+            else:
+                last_match = self._longest_end(nfa, input, pos)
             if last_match >= 0:
                 return (pos, last_match)
 

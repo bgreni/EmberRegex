@@ -2955,6 +2955,7 @@ def _edfa_walk_impl[
     accel: Bool,
     cap: Int,
     stops: SIMD[DType.int32, 4] = SIMD[DType.int32, 4](-1),
+    earliest: Bool = False,
 ](input: Span[Byte, origin], start: Int, mut accel_ok: Bool) -> Int:
     """The walk behind `edfa_match_at` / `sheng_match_at`; `cap` picks the
     transition mechanism as in `_edfa_full_match_impl`. `accel_ok` comes
@@ -2968,6 +2969,8 @@ def _edfa_walk_impl[
     var last_match = -1
     if cur < d.num_match_states:
         last_match = start
+        comptime if earliest:
+            return start
     return _edfa_walk_from[
         d=d,
         table=table,
@@ -2975,6 +2978,7 @@ def _edfa_walk_impl[
         accel=accel,
         cap=cap,
         stops=stops,
+        earliest=earliest,
     ](input, start, cur, last_match, accel_ok)
 
 
@@ -3021,6 +3025,7 @@ def _edfa_walk_from[
     cap: Int,
     stops: SIMD[DType.int32, 4] = SIMD[DType.int32, 4](-1),
     window: Int = 0,
+    earliest: Bool = False,
 ](
     input: Span[Byte, origin],
     start: Int,
@@ -3045,7 +3050,14 @@ def _edfa_walk_from[
 
     `window > 0` walks at most that many bytes: a walk without a match
     then answers `-2 - pos`, `pos` being where it died (or the input's
-    end), and one still alive at the window's edge EDFA_UNDECIDED."""
+    end), and one still alive at the window's edge EDFA_UNDECIDED.
+
+    `earliest` returns the first match end the walk meets, not the last:
+    `is_match`'s question. Sound because a leftmost-first table drops the
+    threads below a MATCH and nothing before one, and because no skip can
+    pass over a match: a state that is one only before some bytes is
+    never accelerated, and the region members and ladder rungs are plain
+    states. The caller answers for a match at `start` itself."""
     comptime pm = cap == 0 and d.num_states <= 128
     comptime SH = EDFA_PM_SHIFT if pm else 0
     comptime dt = edfa_id_dtype(d.num_states)
@@ -3080,85 +3092,102 @@ def _edfa_walk_from[
                     var p0 = pos
                     var id = cur >> SH
                     var counted = _edfa_skip_state[d](id)
-                    pos = _edfa_accel_skip[d=d](input, id, pos, last_match)
-                    comptime if _edfa_has_region(d):
-                        var before = id
-                        pos = _edfa_region_skip[d=d](input, id, pos)
-                        if id != before:
-                            cur = id << SH
-                            comptime if cap > 0:
-                                cur_vec = _ShuffleIndex(UInt8(id))
-                    comptime if LADN > 0:
-                        # A ladder member: scan for the run's next exit
-                        # byte within the rungs left, land on the rung
-                        # (or the chain's end) it leaves from.
-                        var lp = Int(ladp[unsafe_offset=id]) if lad_on else -1
-                        if lp >= 0:
-                            lad_visits += 1
-                            lad_skipped -= pos
-                            var lidx = lp & 0xFF
-                            comptime base = d.num_states
-                            comptime for c in range(LADN):
-                                if (lp >> 8) == c:
-                                    comptime off = base + _ladder_offset(LAD, c)
-                                    comptime L = len(LAD.chains[c]) - 1
-                                    comptime km = build_class_masks(
-                                        LAD.exits[c]
-                                    )
-                                    var lim = min(pos + (L - lidx), input_len)
-                                    var q = find_in_class[
-                                        kind=km[0], t0=km[1], t1=km[2]
-                                    ](input[:lim], pos)
-                                    if q > pos:
-                                        var nid = Int(
-                                            ladp[
-                                                unsafe_offset=off
-                                                + lidx
-                                                + (q - pos)
-                                            ]
+                    # `earliest`: a state with nothing to skip goes straight
+                    # to its table step.
+                    if not earliest or counted or LADN > 0:
+                        pos = _edfa_accel_skip[d=d](input, id, pos, last_match)
+                        comptime if _edfa_has_region(d):
+                            var before = id
+                            pos = _edfa_region_skip[d=d](input, id, pos)
+                            if id != before:
+                                cur = id << SH
+                                comptime if cap > 0:
+                                    cur_vec = _ShuffleIndex(UInt8(id))
+                        comptime if LADN > 0:
+                            # A ladder member: scan for the run's next exit
+                            # byte within the rungs left, land on the rung
+                            # (or the chain's end) it leaves from.
+                            var lp = Int(
+                                ladp[unsafe_offset=id]
+                            ) if lad_on else -1
+                            if lp >= 0:
+                                lad_visits += 1
+                                lad_skipped -= pos
+                                var lidx = lp & 0xFF
+                                comptime base = d.num_states
+                                comptime for c in range(LADN):
+                                    if (lp >> 8) == c:
+                                        comptime off = base + _ladder_offset(
+                                            LAD, c
                                         )
-                                        pos = q
-                                        if nid < 0:
-                                            comptime if window > 0:
+                                        comptime L = len(LAD.chains[c]) - 1
+                                        comptime km = build_class_masks(
+                                            LAD.exits[c]
+                                        )
+                                        var lim = min(
+                                            pos + (L - lidx), input_len
+                                        )
+                                        var q = find_in_class[
+                                            kind=km[0], t0=km[1], t1=km[2]
+                                        ](input[:lim], pos)
+                                        if q > pos:
+                                            var nid = Int(
+                                                ladp[
+                                                    unsafe_offset=off
+                                                    + lidx
+                                                    + (q - pos)
+                                                ]
+                                            )
+                                            pos = q
+                                            if nid < 0:
+                                                comptime if window > 0:
+                                                    if last_match < 0:
+                                                        return -2 - pos
+                                                return last_match
+                                            cur = nid << SH
+                                            comptime if cap > 0:
+                                                cur_vec = _ShuffleIndex(
+                                                    UInt8(nid)
+                                                )
+                                            if nid < d.num_match_states:
+                                                last_match = pos
+                                                comptime if earliest:
+                                                    return pos
+                                            comptime if stops[0] >= 0:
                                                 if last_match < 0:
-                                                    return -2 - pos
-                                            return last_match
-                                        cur = nid << SH
-                                        comptime if cap > 0:
-                                            cur_vec = _ShuffleIndex(UInt8(nid))
-                                        if nid < d.num_match_states:
-                                            last_match = pos
-                                        comptime if stops[0] >= 0:
-                                            if last_match < 0:
-                                                var lad_stop = False
-                                                comptime for k in range(4):
-                                                    comptime if stops[k] >= 0:
-                                                        if nid == Int(stops[k]):
-                                                            lad_stop = True
-                                                if (
-                                                    lad_stop
-                                                    and _edfa_is_fresh_start[
+                                                    var lad_stop = False
+                                                    comptime for k in range(4):
+                                                        comptime if stops[
+                                                            k
+                                                        ] >= 0:
+                                                            if nid == Int(
+                                                                stops[k]
+                                                            ):
+                                                                lad_stop = True
+                                                    if lad_stop and _edfa_is_fresh_start[
                                                         d=d, stops=stops
-                                                    ](input, pos, nid)
-                                                ):
-                                                    return -2 - pos
-                            lad_skipped += pos
+                                                    ](
+                                                        input, pos, nid
+                                                    ):
+                                                        return -2 - pos
+                                lad_skipped += pos
+                                if (
+                                    lad_visits >= ACCEL_PROBATION
+                                    and lad_skipped
+                                    < lad_visits * LADDER_MIN_AVG
+                                ):
+                                    lad_on = False
+                        if counted:
+                            skips += 1
+                            skipped += pos - p0
                             if (
-                                lad_visits >= ACCEL_PROBATION
-                                and lad_skipped < lad_visits * LADDER_MIN_AVG
+                                skips >= ACCEL_PROBATION
+                                and skipped < skips * ACCEL_MIN_AVG
                             ):
-                                lad_on = False
-                    if counted:
-                        skips += 1
-                        skipped += pos - p0
-                        if (
-                            skips >= ACCEL_PROBATION
-                            and skipped < skips * ACCEL_MIN_AVG
-                        ):
-                            # Tell a caller that walks again (a findall's
-                            # next match) to start on the plain loop.
-                            accel_ok = False
-                            break
+                                # Tell a caller that walks again (a findall's
+                                # next match) to start on the plain loop.
+                                accel_ok = False
+                                break
                     if pos >= input_len:
                         break
                 var b = input.unsafe_get(pos)
@@ -3169,6 +3198,8 @@ def _edfa_walk_from[
                         != 0
                     ):
                         last_match = pos
+                        comptime if earliest:
+                            return pos
                 comptime if d.any_wb:
                     # A pending word anchor resolves against this byte: the
                     # state is a match end here iff the byte's class agrees.
@@ -3178,6 +3209,8 @@ def _edfa_walk_from[
                         var f = flg.unsafe_get(id)
                         if ((f & EDFA_MATCH_IF_WORD) != 0) == is_word_byte(b):
                             last_match = pos
+                            comptime if earliest:
+                                return pos
                 # Died mid-input: EOL-at-end flags don't apply (mirrors the
                 # `current >= 0` guard in LazyDFA.match_at).
                 comptime if cap > 0:
@@ -3211,6 +3244,8 @@ def _edfa_walk_from[
                 pos += 1
                 if cur < (d.num_match_states << SH):
                     last_match = pos
+                    comptime if earliest:
+                        return pos
                 comptime if stops[0] >= 0:
                     # Back in a bare restart state with nothing matched: no
                     # thread is live, so the caller's prefilter may jump
@@ -3245,12 +3280,14 @@ def edfa_anchored_probe[
     d: EagerDFA,
     table: StringLiteral,
     flags: Array[UInt8, ns],
+    earliest: Bool = False,
 ](input: Span[Byte, origin], start: Int) -> Tuple[Int, Int]:
     """`edfa_match_at` over the classic table (plain loop) that also says
     where the walk stopped: (leftmost-longest end or -1, stop position).
     The reverse-inner prefilter's forward check — a failed probe's stop
     is a floor for the next candidate (Rust regex's `min_pre_start`),
-    which keeps a run of failed probes from rescanning the same bytes."""
+    which keeps a run of failed probes from rescanning the same bytes.
+    `earliest` stops at the first match end (`_edfa_walk_from`)."""
     comptime dt = edfa_id_dtype(d.num_states)
     var tbl = table.ptr().unsafe_bitcast[Scalar[dt]]()
     var flg = materialize[flags]()
@@ -3262,6 +3299,8 @@ def edfa_anchored_probe[
     var last_match = -1
     if cur < d.num_match_states:
         last_match = start
+        comptime if earliest:
+            return (start, start)
     var pos = start
     var input_len = len(input)
     while pos < input_len:
@@ -3272,11 +3311,15 @@ def edfa_anchored_probe[
                 and (flg.unsafe_get(cur) & EDFA_EOL_AT_NEWLINE) != 0
             ):
                 last_match = pos
+                comptime if earliest:
+                    return (pos, pos)
         comptime if d.any_wb:
             if UInt(cur - d.num_match_states) < UInt(d.num_cond_states):
                 var f = flg.unsafe_get(cur)
                 if ((f & EDFA_MATCH_IF_WORD) != 0) == is_word_byte(b):
                     last_match = pos
+                    comptime if earliest:
+                        return (pos, pos)
         var nxt = Int(tbl[unsafe_offset=cur * 256 + Int(b)])
         if nxt < 0:
             return (last_match, pos)
@@ -3284,6 +3327,8 @@ def edfa_anchored_probe[
         pos += 1
         if cur < d.num_match_states:
             last_match = pos
+            comptime if earliest:
+                return (pos, pos)
     comptime if d.any_eol_end:
         if (flg.unsafe_get(cur) & EDFA_EOL_AT_END) != 0:
             last_match = pos
@@ -3370,6 +3415,7 @@ def edfa_match_at_adaptive[
     flags: Array[UInt8, ns],
     cap: Int = 0,
     stops: SIMD[DType.int32, 4] = SIMD[DType.int32, 4](-1),
+    earliest: Bool = False,
 ](input: Span[Byte, origin], start: Int, mut accel_ok: Bool) -> Int:
     """`edfa_match_at` for a caller that walks repeatedly (a search verb's
     loop): `accel_ok` False skips straight to the plain loop, and the walk
@@ -3377,7 +3423,9 @@ def edfa_match_at_adaptive[
 
     With `stops` (the table's bare restart states, -1 padded) a walk that
     returns to one of them before any match stops and answers `-2 - pos`,
-    so the caller can resume from its prefilter's next candidate."""
+    so the caller can resume from its prefilter's next candidate.
+
+    `earliest`: the first match end met, see `_edfa_walk_from`."""
     comptime if _edfa_accel_beyond(d, stops):
         var worth = accel_class_worth_trying(len(input) - start)
         comptime if _edfa_exit_skips_beyond(d, stops):
@@ -3390,6 +3438,7 @@ def edfa_match_at_adaptive[
                 accel=True,
                 cap=cap,
                 stops=stops,
+                earliest=earliest,
             ](input, start, accel_ok)
     return _edfa_walk_impl[
         d=d,
@@ -3398,7 +3447,52 @@ def edfa_match_at_adaptive[
         accel=False,
         cap=cap,
         stops=stops,
+        earliest=earliest,
     ](input, start, accel_ok)
+
+
+@always_inline
+def edfa_earliest_probe[
+    origin: Origin,
+    ns: Int,
+    //,
+    d: EagerDFA,
+    table: StringLiteral,
+    flags: Array[UInt8, ns],
+    cap: Int = 0,
+](input: Span[Byte, origin], start: Int) -> Int:
+    """`edfa_anchored_probe` for a caller that only asks whether a match
+    starts at `start`: the first match end the classic table meets there,
+    or `-2 - stop`, `stop` being where the walk died (or the input's end).
+    With the table's vector skips, where it has any."""
+    comptime WHOLE = 1 << 62
+    var cur = d.start_at_0
+    if start > 0:
+        cur = _edfa_start_after[d](input.unsafe_get(start - 1))
+    if cur < d.num_match_states:
+        return start
+    var accel_ok = True
+    comptime if _edfa_has_accel(d):
+        var left = len(input) - start
+        if accel_worth_trying(len(input), left):
+            return _edfa_walk_from[
+                d=d,
+                table=table,
+                flags=flags,
+                accel=True,
+                cap=cap,
+                window=WHOLE,
+                earliest=True,
+            ](input, start, cur, -1, accel_ok)
+    return _edfa_walk_from[
+        d=d,
+        table=table,
+        flags=flags,
+        accel=False,
+        cap=cap,
+        window=WHOLE,
+        earliest=True,
+    ](input, start, cur, -1, accel_ok)
 
 
 # Bytes of the class run before a pivot that are walked back one at a time

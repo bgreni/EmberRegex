@@ -114,6 +114,11 @@ def test_single_class_repeat_takes_its_start_from_the_walk() raises:
     assert_equal(re.count(s, 156, 170), 2)
     assert_true(re.is_match(s, 164, 170))
     assert_false(re.is_match(s, 164, 168))
+    # A verdict stops at the first end: 2 bytes of the 160 the run has, and
+    # the cache is told of 2.
+    var one = R()
+    assert_true(one.is_match(s, 5))
+    assert_equal(rebind[LazyLF](one._llf).fwd.bytes, 2)
 
 
 def test_start_from_the_walk_skips_a_truncated_sequence() raises:

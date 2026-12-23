@@ -111,6 +111,8 @@ from .lazy_lf import (
 )
 from .static_dfa import (
     EagerDFA,
+    _edfa_accel_beyond,
+    _edfa_has_accel,
     _edfa_has_region,
     _eol_continuation_crosses_anchor,
     _eol_ml_continuation_consumes,
@@ -121,6 +123,7 @@ from .static_dfa import (
     edfa_id_dtype,
     EDFA_UNDECIDED,
     edfa_anchored_probe,
+    edfa_earliest_probe,
     edfa_attempt_at,
     edfa_full_match,
     edfa_match_at,
@@ -1260,6 +1263,10 @@ comptime LINEAR_MAX_ARMS = 6
 # the byte at the candidate position can start a match (see
 # Regex._lf_candidate).
 comptime LF_SHORT_INPUT = 16
+# `_ri_is_match`: a probe tries the classic table's vector skips when the run
+# from its start to the literal is this long. A shorter one is stepped, as
+# search() steps every one, in less time than two skips take to set up.
+comptime RI_PROBE_ACCEL_MIN = 64
 
 # Empty matches inside a UTF-8 character that one leftmost-first scan
 # refuses, each at the price of a walk, before the Pike VM takes the call
@@ -1351,6 +1358,122 @@ def _min_match_len(nfa: NFA, cap: Int) -> Int:
             return cap
         layer = nxt^
     return cap
+
+
+def _exists_plan(nfa: NFA, cyclic: List[Bool]) -> Tuple[Bool, Int]:
+    """Comptime, for is_match(): (does the pattern end in a loop that a
+    verdict does not need, how many bytes from its start decide whether an
+    attempt succeeds, or -1).
+
+    Call a state DONE when it reaches MATCH through SAVEs and SPLITs alone:
+    the loop of `ERROR.*` after its `R`. A path that gets to one is a match
+    already, so an attempt has an answer after the longest path that has
+    not: 5 bytes there. No such bound when a loop comes before, and none is
+    claimed for lookaround, backreferences or atomic groups. A `$` or a
+    `\\b` looks at the byte after its position, which the bound then
+    includes: cut there, the input must not look ended. An anchor not named
+    below may look further (a CRLF, a whole character): no bound."""
+    var n = len(nfa.states)
+    var sp = nfa.states.unsafe_ptr()
+    var done_l = List[Bool](unsafe_uninit_length=n + 1)
+    var done = done_l.unsafe_ptr()
+    for i in range(n):
+        done[unsafe_offset=i] = False
+    # Backwards passes to a fixpoint: a chain of SPLITs and SAVEs before
+    # MATCH is a few states long.
+    var ahead = 0
+    var bounded = True
+    var grew = True
+    while grew:
+        grew = False
+        for i in range(n - 1, -1, -1):
+            if done[unsafe_offset=i]:
+                continue
+            ref st = sp[unsafe_offset=i]
+            var d = False
+            match st.kind:
+                case .`match`:
+                    d = True
+                case .save:
+                    d = st.out1 >= 0 and done[unsafe_offset=st.out1]
+                case .split:
+                    d = (st.out1 >= 0 and done[unsafe_offset=st.out1]) or (
+                        st.out2 >= 0 and done[unsafe_offset=st.out2]
+                    )
+                case .anchor:
+                    match st.anchor_type:
+                        case .bol | .bol_multiline:
+                            pass
+                        case (
+                            .eol
+                            | .eol_multiline
+                            | .word_boundary
+                            | .not_word_boundary
+                        ):
+                            ahead = 1
+                        case _:
+                            bounded = False
+                case _:
+                    pass
+            if d:
+                done[unsafe_offset=i] = True
+                grew = True
+    var tail = False
+    for i in range(n):
+        if done[unsafe_offset=i] and cyclic[i]:
+            tail = True
+    if not tail or not bounded:
+        return (tail, -1)
+    # The longest path to a DONE state, depth first: `dist` is -1 for a
+    # state not entered, -2 for one on the current path.
+    var dist_l = List[Int](unsafe_uninit_length=n + 1)
+    var dist = dist_l.unsafe_ptr()
+    for i in range(n):
+        dist[unsafe_offset=i] = -1
+    var stack_l = List[Int](unsafe_uninit_length=3 * n + 3)
+    var stack = stack_l.unsafe_ptr()
+    stack[unsafe_offset=0] = nfa.start
+    var top = 1
+    while top > 0:
+        var s = stack[unsafe_offset=top - 1]
+        if s < 0 or dist[unsafe_offset=s] >= 0:
+            top -= 1
+            continue
+        if done[unsafe_offset=s]:
+            dist[unsafe_offset=s] = 0
+            top -= 1
+            continue
+        ref st = sp[unsafe_offset=s]
+        var a = st.out1
+        var b = -1
+        var w = 0
+        match st.kind:
+            case .char | .charset | .any:
+                w = 1
+            case .split:
+                b = st.out2
+            case .save | .anchor:
+                pass
+            case _:
+                return (True, -1)
+        if dist[unsafe_offset=s] == -1:
+            dist[unsafe_offset=s] = -2
+            for t in [a, b]:
+                if t >= 0:
+                    if dist[unsafe_offset=t] == -2:
+                        return (True, -1)
+                    if dist[unsafe_offset=t] == -1:
+                        stack[unsafe_offset=top] = t
+                        top += 1
+        else:
+            var m = 0
+            if a >= 0:
+                m = dist[unsafe_offset=a]
+            if b >= 0:
+                m = max(m, dist[unsafe_offset=b])
+            dist[unsafe_offset=s] = m + w
+            top -= 1
+    return (True, dist[unsafe_offset=nfa.start] + ahead)
 
 
 def _dfa_candidate(nfa: NFA, cyclic: List[Bool]) -> Bool:
@@ -2324,6 +2447,8 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     comptime _ri_attempt = (
         Self._use_dfa_span and Self._use_rev_inner and Self._attempts_linear
     )
+    # What is_match() can leave out of a match; read by that verb alone.
+    comptime _im_plan = _exists_plan(Self.nfa, Self._cyclic)
     # Backtracker (state, pos) memoization is only sound when a subtree's
     # outcome is a function of (state, pos) — see sbt_memo_ok.
     comptime _sbt_memo_ok = sbt_memo_ok(Self.nfa)
@@ -2461,7 +2586,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
 
     @always_inline
     def _dfa_match_at[
-        origin: Origin, //
+        origin: Origin, //, earliest: Bool = False
     ](
         mut self, input: Span[Byte, origin], start: Int
     ) raises EngineGaveUp -> Int:
@@ -2470,11 +2595,11 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         else:
             ref dfa_nfa = rebind[NFA](self._dfa_nfa)
             ref dfa = rebind[LazyDFA](self._dfa)
-            return dfa.match_at(dfa_nfa, input, start)
+            return dfa.match_at[earliest=earliest](dfa_nfa, input, start)
 
     @always_inline
     def _dfa_search_forward[
-        origin: Origin, //
+        origin: Origin, //, earliest: Bool = False
     ](
         mut self, input: Span[Byte, origin], start: Int
     ) raises EngineGaveUp -> Tuple[Int, Int]:
@@ -2483,7 +2608,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         else:
             ref dfa_nfa = rebind[NFA](self._dfa_nfa)
             ref dfa = rebind[LazyDFA](self._dfa)
-            return dfa.search_forward(
+            return dfa.search_forward[earliest=earliest](
                 dfa_nfa,
                 input,
                 start,
@@ -2495,10 +2620,12 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
 
     @always_inline
     def _lf_find_end[
-        origin: Origin, //
+        origin: Origin, //, earliest: Bool = False
     ](self, input: Span[Byte, origin], pos: Int, mut accel: Bool) -> Int:
         """Leftmost-first match END at or after `pos`, or -1. `accel` is
-        the walk's acceleration verdict (see `_LFWalk.accel`).
+        the walk's acceleration verdict (see `_LFWalk.accel`). `earliest`:
+        the end of whichever match the walk meets first, for a caller that
+        asks whether there is one (`_edfa_walk_from`).
 
         With a candidate scanner, the walk stops each time it falls back to
         a bare restart state (one per start context) with nothing live and
@@ -2519,6 +2646,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                         flags=Self._LFDFA_FLAGS,
                         cap=Self._LF_SHENG_CAP,
                         stops=Self._lf_restart_stops,
+                        earliest=earliest,
                     ](input, s, accel)
                 else:
                     r = edfa_match_at_adaptive[
@@ -2526,6 +2654,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                         table=Self._LFDFA_TABLE,
                         flags=Self._LFDFA_FLAGS,
                         stops=Self._lf_restart_stops,
+                        earliest=earliest,
                     ](input, s, accel)
                 if r >= -1:
                     return r
@@ -2545,12 +2674,14 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 table=Self._LF_SHENG_MASKS,
                 flags=Self._LFDFA_FLAGS,
                 cap=Self._LF_SHENG_CAP,
+                earliest=earliest,
             ](input, pos, accel)
         else:
             return edfa_match_at_adaptive[
                 d=Self._lfdfa,
                 table=Self._LFDFA_TABLE,
                 flags=Self._LFDFA_FLAGS,
+                earliest=earliest,
             ](input, pos, accel)
 
     @always_inline
@@ -3296,7 +3427,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             return pos
 
     def _llf_find_end[
-        origin: Origin, //
+        origin: Origin, //, earliest: Bool = False
     ](mut self, input: Span[Byte, origin], p: Int) raises EngineGaveUp -> Tuple[
         Int, Int
     ]:
@@ -3306,7 +3437,8 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         to the next candidate instead of stepping the bytes between.
         Second: where the walk last left that state (from `p`) — the
         match start under `_llf_start_from_walk`, whose walks keep the
-        start tag for it."""
+        start tag for it. `earliest` ends the walk at the first match it
+        meets: is_match()'s question."""
         ref nfa = rebind[NFA](self._dfa_nfa)
         ref llf = rebind[LazyLF](self._llf)
         llf.ensure_init(nfa)
@@ -3316,6 +3448,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         var last = p if llf.f_is_match(llf.f_start) else -1
         var q = p
         var tstart = p
+        comptime if earliest:
+            if last >= 0:
+                return (last, tstart)
         llf.f_begin(q)
         # Raw table pointers carry the lists' interior origins, so every
         # `mut` call on `llf` below invalidates them: both are re-read
@@ -3360,6 +3495,8 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             if t > LLF_ID_MASK:
                 if (t & LLF_MATCH_TAG) != 0:
                     last = q
+                    comptime if earliest:
+                        break
                 comptime if Self._llf_start_from_walk:
                     if (t & LLF_START_TAG) != 0:
                         tstart = q
@@ -4260,15 +4397,15 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     ) raises EngineGaveUp -> Tuple[Int, Int]:
         """The leftmost-first match starting at or after `start_pos` on the
         Teddy / LazyDFA lane, as (start, end), or (-1, -1). Without
-        `want_end` the LazyDFA's longest end stands in for Python's,
-        which it takes a backtracker run to find."""
+        `want_end` (is_match()) the end is the first one the LazyDFA's walk
+        meets, not Python's."""
         var input_len = len(input)
         # BOL anchor: matches can only start at position 0, so one
         # anchored attempt replaces the whole scan.
         comptime if Self._strategy.start_anchor == AnchorKind.bol:
             if start_pos > 0:
                 return (-1, -1)
-            var match_end = self._dfa_match_at(input, 0)
+            var match_end = self._dfa_match_at[earliest=not want_end](input, 0)
             if match_end >= 0:
                 return (0, self._lf_end_at[want_end](input, 0, match_end))
             return (-1, -1)
@@ -4278,7 +4415,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         elif Self._strategy.start_anchor == AnchorKind.bol_multiline:
             var pos = start_pos
             while pos <= input_len:
-                var match_end = self._dfa_match_at(input, pos)
+                var match_end = self._dfa_match_at[earliest=not want_end](
+                    input, pos
+                )
                 if match_end >= 0:
                     return (
                         pos,
@@ -4300,7 +4439,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                     pos = self._scan_candidate(input, input_len, pos)
                     if pos < 0:
                         break
-                    var match_end = self._dfa_match_at(input, pos)
+                    var match_end = self._dfa_match_at[earliest=not want_end](
+                        input, pos
+                    )
                     if match_end >= 0:
                         return (
                             pos,
@@ -4309,7 +4450,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                     pos = _scan_bump[Self._is_unicode](input, pos)
                 return (-1, -1)
             else:
-                var rng = self._dfa_search_forward(input, start_pos)
+                var rng = self._dfa_search_forward[earliest=not want_end](
+                    input, start_pos
+                )
                 if rng[0] < 0:
                     return (-1, -1)
                 return (
@@ -4450,14 +4593,16 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
 
     def is_match(mut self, input: String, pos: Int = 0) -> Bool:
         """Is there a match anywhere in the window? `search(...).matched`,
-        without the work that only the match's position needs: no reverse
-        walk for the start and no capture slots on the DFA lanes, no
-        verified end on the lazy DFA.
+        without the work that only the match's position needs: no start,
+        no capture slots, and no walk to the END search() would report.
+        The scan stops at the first byte at which some match is complete,
+        so `ERROR.*` reads five bytes of a match and not its whole line.
 
-        The literal, Teddy and backtracker lanes stop at the first match.
-        The DFA lanes still walk to that match's END, which for a pattern
-        that ends in a greedy loop (`ERROR.*`) is further than the verdict
-        needs."""
+        Three kinds of pattern answer from the match search() finds, end
+        included. Those that need the backtracker because of a lookaround
+        or a backreference; `(?m)^` patterns on that lane; and those where
+        a loop comes before the last byte a match needs, which on the
+        backtracker is walked as search() walks it."""
         return self._is_match_in[False](input.as_bytes(), pos, Int.max)
 
     def is_match[
@@ -4507,23 +4652,74 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 try:
                     return self._dfa_next[want_end=False](input, start)[0] >= 0
                 except EngineGaveUp:
-                    return self._pike_search(input, start).matched
+                    return self._pike_search(input, start, True).matched
         else:
-            return self._search_in[False](input, start, Int.max).matched
+            if self._required_byte_absent(input, start):
+                return False
+            try:
+                return self._bt_is_match(input, start)
+            except EngineGaveUp:
+                # Dead for a backreference pattern, as in _search_in().
+                comptime if Self._has_backref:
+                    assert False, "backref lane raised"
+                    return False
+                else:
+                    return self._pike_search(input, start, True).matched
+
+    @always_inline
+    def _bt_is_match[
+        origin: Origin, //
+    ](
+        mut self, input: Span[Byte, origin], start: Int
+    ) raises EngineGaveUp -> Bool:
+        """is_match() on the backtracker lane. An attempt runs its whole
+        match, `ERROR.*` to the end of the line; where the pattern has the
+        bound (`_exists_plan`), each attempt is given only as many bytes
+        as decide whether there is one. A `(?m)^` pattern keeps search()'s
+        loop: its match ends with the line, as a rule."""
+        comptime WIN = Self._im_plan[1]
+        comptime if WIN < 0 or Self._strategy.start_anchor.is_bol_kind():
+            comptime if WIN >= 0 and (
+                Self._strategy.start_anchor == AnchorKind.bol
+            ):
+                return self._search_impl(
+                    input[: min(len(input), WIN)], start
+                ).matched
+            else:
+                return self._search_impl(input, start).matched
+        else:
+            # `_search_general`, on a window per candidate.
+            var n = len(input)
+            var sbt_memo = List[UInt64]()
+            var slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
+            var pos = start
+            while pos <= n:
+                pos = self._bt_candidate(input, n, pos)
+                if pos < 0:
+                    return False
+                # Not a slice: its bounds check costs a store and a load.
+                var near = Span[Byte, origin](
+                    unsafe_ptr=input.unsafe_ptr(), length=min(n, pos + WIN)
+                )
+                if self._bt(near, pos, slots, sbt_memo) >= 0:
+                    return True
+                # A memo belongs to one input, and the next window is
+                # another one.
+                sbt_memo.clear()
+                pos = self._bt_fail_next(input, pos)
+            return False
 
     @always_inline
     def _lf_is_match[
         origin: Origin, //
     ](mut self, input: Span[Byte, origin], start: Int) -> Bool:
-        """The leftmost-first lane's verdict: its forward walk finds an end
-        exactly when there is a match, so the walk from the first
-        candidate is the whole answer.
+        """The leftmost-first lane's verdict: its forward walk meets a match
+        end exactly when there is a match, so the walk from the first
+        candidate, stopped at the first end it meets, is the whole answer.
 
-        Where `_lf_next_match` does better than that walk, or must do
-        something else, it is asked instead (with `fill`, see `_count_in`):
-        a reverse-inner pattern scans from the word before its literal, and
-        a UTF-8 pattern with `\\B` has to refuse empty matches inside a
-        character (see `_lf_scan_match`)."""
+        One case asks `_lf_next_match` instead (with `fill`, see
+        `_count_in`): a UTF-8 pattern with an empty match beside a `\\B`
+        has to refuse those inside a character (see `_lf_scan_match`)."""
         var lit_pos = -1
         comptime if (
             Self._use_rev_literal
@@ -4541,8 +4737,10 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             ](input, start + Self._inner_lit.min_offset)
             if lit_pos < 0:
                 return False
-        comptime if Self._use_rev_inner or (
-            Self._is_unicode and Self.nfa.has_word_boundary
+        comptime if (
+            Self._is_unicode
+            and Self.nfa.has_word_boundary
+            and _min_match_len(Self.nfa, 1) == 0
         ):
             var pike = _SpanPike[Self._num_slots, Self._span_lane]()
             var walk = _LFWalk(Pointer(to=pike))
@@ -4558,14 +4756,19 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             if p < 0:
                 return False
             try:
-                return self._llf_find_end(input, p)[0] >= 0
+                return self._llf_find_end[earliest=True](input, p)[0] >= 0
             except EngineGaveUp:
-                return self._pike_search(input, start).matched
+                return self._pike_search(input, start, True).matched
         else:
             var p = start
+            var accel = True
             comptime if Self._strategy.start_anchor == AnchorKind.bol:
                 if start > 0:
                     return False
+            elif Self._use_rev_inner:
+                p = self._ri_is_match(input, start, lit_pos)
+                if p < 0:
+                    return p == -2
             else:
                 comptime if Self._use_rev_literal and (
                     Self._inner_lit.max_offset >= 0
@@ -4574,14 +4777,125 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 p = self._lf_candidate(input, len(input), p)
                 if p < 0:
                     return False
-                comptime if Self._lf_anchored_sbt:
-                    # As in `_lf_next_match`: on short dense matches one
-                    # anchored attempt is half the price of the scan, and
-                    # a failed one is bounded.
+                comptime if Self._lf_anchored_classic:
+                    comptime STARTS = SIMD[DType.int32, 4](
+                        Int32(Self._lfdfa.start_other),
+                        Int32(Self._lfdfa.start_after_nl),
+                        Int32(Self._lfdfa.start_at_0),
+                        Int32(Self._lfdfa.start_other_word),
+                    )
+                    comptime if (
+                        _edfa_has_accel(Self._lfdfa)
+                        and not _edfa_accel_beyond(Self._lfdfa, STARTS)
+                        and not _edfa_has_accel(Self._edfa)
+                    ):
+                        # Only the scan's restart states have something to
+                        # skip, and it asks at every byte. The classic table
+                        # does not ask, and steps a long match at half the
+                        # price. search() makes the same attempt.
+                        if self._classic_probe(input, p) >= 0:
+                            return True
+                        if p >= len(input):
+                            return False
+                        p = self._lf_candidate(
+                            input,
+                            len(input),
+                            _scan_bump[Self._is_unicode](input, p),
+                        )
+                        if p < 0:
+                            return False
+                elif (
+                    Self._lf_anchored_sbt
+                    and not Self._use_dfa_span
+                    and not Self._im_plan[0]
+                ):
+                    # As in `_lf_next_match`: a lazy pattern whose match
+                    # ends where the attempt first succeeds, and whose
+                    # loops the backtracker runs as vector scans.
                     if self._sbt_match_at(input, p) >= 0:
                         return True
-            var accel = True
-            return self._lf_find_end(input, p, accel) >= 0
+            return self._lf_find_end[earliest=True](input, p, accel) >= 0
+
+    @always_inline
+    def _classic_probe[
+        origin: Origin, //
+    ](self, input: Span[Byte, origin], pos: Int) -> Int:
+        """`edfa_earliest_probe` on the classic table: does a match start
+        at `pos`?"""
+        comptime if Self._strategy.use_sheng:
+            return edfa_earliest_probe[
+                d=Self._edfa,
+                table=Self._SHENG_MASKS,
+                flags=Self._EDFA_FLAGS,
+                cap=Self._SHENG_CAP,
+            ](input, pos)
+        else:
+            return edfa_earliest_probe[
+                d=Self._edfa,
+                table=Self._EDFA_TABLE,
+                flags=Self._EDFA_FLAGS,
+            ](input, pos)
+
+    @no_inline
+    def _ri_is_match[
+        origin: Origin, //
+    ](self, input: Span[Byte, origin], pos: Int, first_lit: Int) -> Int:
+        """`_lf_next_match`'s reverse-inner loop (see there) for is_match():
+        from each occurrence of the literal the reverse walk to where the
+        pattern's prefix may begin, and a probe there that stops at the
+        first match end it meets. -2: there is a match. -1: there is none.
+        Otherwise the position the caller's scan has to decide from, the
+        loop having lost its linear bound."""
+        var lit_pos = first_lit
+        var st = rdfa_find_start[
+            d=Self._prdfa,
+            table=Self._PRDFA_TABLE,
+            flags=Self._PRDFA_FLAGS,
+        ](input, lit_pos, pos)
+        var min_pre = pos
+        var probes = 0
+        while True:
+            if st >= 0:
+                if st < min_pre:
+                    return pos
+                comptime if Self._ri_attempt:
+                    # Failures this dense are left to the scan, after as
+                    # many of them as in `_lf_next_match`.
+                    if probes == LF_FAIL_ALLOWANCE // LF_FAIL_CHARGE:
+                        return st
+                    probes += 1
+                if lit_pos - st < RI_PROBE_ACCEL_MIN:
+                    var pr = edfa_anchored_probe[
+                        d=Self._edfa,
+                        table=Self._EDFA_TABLE,
+                        flags=Self._EDFA_FLAGS,
+                        earliest=True,
+                    ](input, st)
+                    if pr[0] >= 0:
+                        return -2
+                    min_pre = pr[1]
+                else:
+                    var r = self._classic_probe(input, st)
+                    if r >= 0:
+                        return -2
+                    min_pre = -2 - r
+            elif st == -2:
+                return pos
+            var floor = lit_pos + 1
+            lit_pos = simd_find_literal_rare[
+                lit=Self._IL_LIT,
+                cl=Self._IL_CL,
+                off_a=Self._IL_PROBES[0],
+                off_b=Self._IL_PROBES[1],
+                alt=Self._IL_PROBES[2],
+            ](input, floor)
+            if lit_pos < 0:
+                return -1
+            st = rdfa_find_start_lim[
+                d=Self._prdfa,
+                table=Self._PRDFA_TABLE,
+                flags=Self._PRDFA_FLAGS,
+            ](input, lit_pos, floor)
 
     def count(
         mut self, input: String, pos: Int = 0, endpos: Int = Int.max
@@ -6527,15 +6841,21 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
 
     def _pike_search[
         origin: Origin, //
-    ](self, input: Span[Byte, origin], start_pos: Int = 0) -> MatchResult[
-        Self._num_slots
-    ]:
-        """PikeVM fallback for search when backtracker exhausts budget."""
+    ](
+        self,
+        input: Span[Byte, origin],
+        start_pos: Int = 0,
+        earliest: Bool = False,
+    ) -> MatchResult[Self._num_slots]:
+        """PikeVM fallback for search when backtracker exhausts budget;
+        `earliest`: for is_match(), see `_execute_with_bufs`."""
         var nfa = materialize[Self.nfa]()
         var num_states = len(nfa.states)
         var vm = PikeVM[Self._num_slots](nfa^)
         var bufs = _VMBuffers(num_states, Self._num_slots)
-        return vm._execute_with_bufs(input, start_pos, bufs, unanchored=True)
+        return vm._execute_with_bufs(
+            input, start_pos, bufs, unanchored=True, earliest=earliest
+        )
 
     @no_inline
     def _pike_each[
