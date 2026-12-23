@@ -349,7 +349,7 @@ def generate(seed, npat, outdir, prof_name, pike, as_bytes):
             ro.PY_MULTILINE[0] = "m" in flags
             fl = "(?%s)" % flags if flags else ""
             lib, py = fl + body, fl + ro.render(node, True)
-            if len(body) > prof.get("maxlen", 90) or lib in seen or ro.has_nullable_loop(node):
+            if len(body) > prof.get("maxlen", 90) or lib in seen:
                 continue
             try:
                 if re.compile(py.encode()).groups != ctx.ngroups:
