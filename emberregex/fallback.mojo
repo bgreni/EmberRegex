@@ -19,6 +19,18 @@ enum EngineGaveUp(Writable):
     (see `LazyDFA._cache_full_gives_up`)."""
     case llf_state_cap
     """The lazy leftmost-first DFA's cache did the same (lazy_lf.mojo)."""
+    case step_limit
+    """The caller's `max_steps` ran out (`Regex._bt_limited`). Never
+    leaves the library: the `try_` verbs raise `MatchLimitExceeded`."""
+
+
+enum MatchLimitExceeded(Writable):
+    """The error of `Regex.try_match`, `try_search` and `try_finditer`:
+    the call spent its `max_steps` before it had an answer, so whether the
+    input matches is not known."""
+
+    case steps
+    """The whole call did more than `max_steps` steps of backtracking."""
 
 
 enum SbtFallback(Writable):

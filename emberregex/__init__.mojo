@@ -2,6 +2,7 @@
 
 from emberregex.engine import MatchIter, Regex
 from emberregex.escape import escape
+from emberregex.fallback import MatchLimitExceeded
 from emberregex.result import MatchResult
 from emberregex.flags import RegexFlags
 from emberregex.set_engine import RegexSet

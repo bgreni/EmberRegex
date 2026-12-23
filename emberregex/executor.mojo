@@ -921,6 +921,7 @@ union _HbtFrame:
     `entry_pos` for a state (first)."""
 
 
+@always_inline
 def heapbt_match[
     origin: Origin, //, num_slots: Int
 ](
@@ -933,14 +934,43 @@ def heapbt_match[
     end_at: Int = -1,
     memo_addr: Int = 0,
 ) -> Int:
+    """`heapbt_match_limited` without a limit: there is no engine behind
+    it to concede to. This is the entry `_sbt_run` continues a
+    backreference pattern on when the specialized walk's stack guard
+    trips. Returns the match end, or -1."""
+    var steps = Int.max
+    return heapbt_match_limited[num_slots=num_slots](
+        nfa,
+        input,
+        start_state,
+        start_pos,
+        slots,
+        steps,
+        anchored_end,
+        end_at,
+        memo_addr,
+    )
+
+
+def heapbt_match_limited[
+    origin: Origin, //, num_slots: Int
+](
+    nfa: NFA,
+    input: Span[Byte, origin],
+    start_state: Int,
+    start_pos: Int,
+    mut slots: Array[Int, num_slots],
+    mut steps: Int,
+    anchored_end: Bool = False,
+    end_at: Int = -1,
+    memo_addr: Int = 0,
+) -> Int:
     """Leftmost-first backtracking over the runtime NFA with an explicit,
     heap-allocated stack, on a `Regex` verb's `Array` slots. See
-    `_heapbt_core` for the walk; this is the entry `_sbt_run` continues
-    a backreference pattern on when the specialized walk's stack guard
-    trips. Returns the match end, or -1. Unbudgeted: there is no engine
-    behind it to concede to. An NFA with hidden slots
-    (`NFA.hidden_slots`) walks a wider copy of `slots`."""
-    var steps = Int.max
+    `_heapbt_core` for the walk. Returns the match end, -1, or
+    `HBT_GAVE_UP` when `steps` ran out; `steps` is what is left of it. An
+    NFA with hidden slots (`NFA.hidden_slots`) walks a wider copy of
+    `slots`."""
     if nfa.hidden_slots > 0:
         var wide = List[Int](length=num_slots + nfa.hidden_slots, fill=-1)
         for i in range(num_slots):

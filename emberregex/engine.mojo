@@ -46,7 +46,7 @@ from .template import (
     static_template,
     template_error,
 )
-from .fallback import EngineGaveUp, SbtFallback
+from .fallback import EngineGaveUp, MatchLimitExceeded, SbtFallback
 from .flags import RegexFlags
 from .optimize import (
     extract_alt_prefix,
@@ -149,7 +149,13 @@ from .simd_kernels import (
     find_word_start,
     stops_from_bitmap,
 )
-from .executor import PikeVM, _VMBuffers, hbt_memo_words, heapbt_match
+from .executor import (
+    PikeVM,
+    _VMBuffers,
+    hbt_memo_words,
+    heapbt_match,
+    heapbt_match_limited,
+)
 from .onepass import (
     ONEPASS_CLASS_LEN,
     build_onepass,
@@ -2574,6 +2580,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         //,
         state_idx: Int = Self._start,
         anchored_end: Bool = False,
+        limited: Bool = False,
     ](
         self,
         input: Span[Byte, origin],
@@ -2581,14 +2588,116 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         mut slots: Array[Int, Self._num_slots],
         mut memo: List[UInt64],
         end_at: Int = -1,
+        steps_addr: Int = 0,
     ) raises EngineGaveUp -> Int:
-        """`_sbt_run` on this pattern with this Regex's cached stack range."""
-        return _sbt_run[
+        """`_sbt_run` on this pattern with this Regex's cached stack range,
+        or `_bt_limited` on the step counter at `steps_addr` when
+        `limited`."""
+        comptime if limited:
+            return self._bt_limited[
+                state_idx=state_idx, anchored_end=anchored_end
+            ](input, pos, slots, memo, steps_addr)
+        else:
+            return _sbt_run[
+                pattern=Self._pat,
+                state_idx=state_idx,
+                num_slots=Self._num_slots,
+                anchored_end=anchored_end,
+            ](input, pos, slots, memo, end_at, self._stack_lo, self._stack_hi)
+
+    def _bt_limited[
+        origin: Origin,
+        //,
+        state_idx: Int,
+        anchored_end: Bool,
+    ](
+        self,
+        input: Span[Byte, origin],
+        pos: Int,
+        mut slots: Array[Int, Self._num_slots],
+        mut memo: List[UInt64],
+        steps_addr: Int,
+    ) raises EngineGaveUp -> Int:
+        """One attempt of a `try_` verb, for a pattern that does not fall
+        back to the Pike VM (`_has_backref`). The counter at `steps_addr`
+        holds what the whole call may still spend; the attempt takes its
+        steps from it, and raises `EngineGaveUp.step_limit` with the
+        counter at -1 once it is spent. Otherwise the answer is
+        `_sbt_run`'s: these are the walks it makes, over the same
+        instantiations, with a smaller budget.
+
+        A walk that ends with a negative budget ran out of steps or of
+        stack; telling the two apart inside the walk measured 1.7x. So the
+        heap-stack walk, which has no stack to run out of, redoes the
+        attempt with the steps the attempt began with, and its count is the
+        one that stands. What the abandoned walk did is not charged, and
+        does not have to be: the heap walk repeats it, so a call does at
+        most about twice `max_steps`.
+
+        With a failure memo (`SbtFallback.heap_memo`) the heap walk need
+        not repeat it. There the first abandoned walk of the call stays
+        uncharged (once, at most SBT_BUDGET and `max_steps`), and the short
+        ones after it are charged."""
+        comptime assert Self._has_backref
+        comptime memoized = sbt_fallback(Self.nfa) == SbtFallback.heap_memo
+        var steps = Pointer[Int, MutAnyOrigin](unsafe_from_address=steps_addr)
+        var allowance = steps[]
+        comptime if memoized:
+            allowance = min(
+                allowance,
+                SBT_BUDGET if len(memo) == 0 else SBT_HEAP_RETRY_BUDGET,
+            )
+        var budget = allowance
+        var end = _sbt_try_match[
             pattern=Self._pat,
             state_idx=state_idx,
             num_slots=Self._num_slots,
             anchored_end=anchored_end,
-        ](input, pos, slots, memo, end_at, self._stack_lo, self._stack_hi)
+            memo_on=False,
+        ](
+            input,
+            pos,
+            slots,
+            budget,
+            memo_addr=0,
+            stack_floor=sbt_stack_floor[Self._sbt_plan.needs_guard](
+                self._stack_lo, self._stack_hi
+            ),
+            end_at=-1,
+        )
+        if budget >= 0:
+            steps[] -= allowance - budget
+            return end
+        var left = steps[]
+        var words = 0
+        comptime if memoized:
+            comptime NST = len(Self.nfa.states)
+            words = hbt_memo_words(NST, len(input))
+            if len(memo) == 0:
+                # One word stands for "too big for a memo", as in _sbt_run.
+                memo = List[UInt64](fill=0, length=max(words, 1))
+            else:
+                left -= allowance
+        # The attempt itself, so that a pattern without a SPLIT counts too.
+        left -= 1
+        if left >= 0:
+            var rt = materialize[Self.nfa]()
+            end = heapbt_match_limited[num_slots=Self._num_slots](
+                rt,
+                input,
+                state_idx,
+                pos,
+                slots,
+                left,
+                anchored_end,
+                -1,
+                Int(memo.unsafe_ptr()) if words > 0 else 0,
+            )
+        if left < 0:
+            steps[] = -1
+            raise EngineGaveUp.step_limit
+        steps[] = left
+        return end
 
     @always_inline
     def _sbt_match_at[
@@ -3549,13 +3658,13 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
 
     @always_inline
     def _match_in[
-        origin: Origin, //, ranged: Bool
-    ](mut self, input: Span[Byte, origin], start: Int) -> MatchResult[
-        Self._num_slots
-    ]:
+        origin: Origin, //, ranged: Bool, limited: Bool = False
+    ](
+        mut self, input: Span[Byte, origin], start: Int, steps_addr: Int = 0
+    ) -> MatchResult[Self._num_slots]:
         """Does a match span exactly `[start, len(input))`? `ranged` is
         False when `start` is the constant 0, which some lanes have a
-        shorter answer for."""
+        shorter answer for. `limited`: see `_try_steps`."""
         # Suffix fast-fail: match() must consume the entire input, so when
         # the pattern has a guaranteed literal suffix the input must end
         # with it — an O(suffix) check that short-circuits misses that
@@ -3702,8 +3811,8 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 # anchored_end: MATCH only accepts at end of input, so
                 # alternatives that prefer a shorter match (e.g. `(a|ab)`
                 # on "ab") can't mask a valid full match.
-                var end = self._bt[anchored_end=True](
-                    input, start, slots, sbt_memo
+                var end = self._bt[anchored_end=True, limited=limited](
+                    input, start, slots, sbt_memo, steps_addr=steps_addr
                 )
                 # One result either way: a failed walk returns -1 and
                 # leaves every slot at -1, which IS `no_match()`. Choosing
@@ -3727,7 +3836,10 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 # lane raises — and the Pike VM could not run it anyway.
                 # Gated so the Pike VM (runtime NFA copy, buffers,
                 # walker) is not elaborated into those binaries.
-                comptime if Self._has_backref:
+                comptime if limited:
+                    # `step_limit`: the counter says so to the verb.
+                    return MatchResult[Self._num_slots].no_match()
+                elif Self._has_backref:
                     assert False, "backref lane raised"
                     return MatchResult[Self._num_slots].no_match()
                 else:
@@ -4058,13 +4170,14 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
 
     @always_inline
     def _bt_next_bol[
-        origin: Origin, //, filtered: Bool
+        origin: Origin, //, filtered: Bool, limited: Bool = False
     ](
         mut self,
         input: Span[Byte, origin],
         start_pos: Int,
         mut slots: Array[Int, Self._num_slots],
         mut sbt_memo: List[UInt64],
+        steps_addr: Int = 0,
     ) raises EngineGaveUp -> Tuple[Int, Int]:
         """The leftmost-first match starting at or after `start_pos` of a
         `^` or `(?m)^` pattern on the backtracker lane, as (start, end)
@@ -4083,7 +4196,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         comptime if Self._strategy.start_anchor == AnchorKind.bol:
             if start_pos > 0:
                 return (-1, -1)
-            var end = self._bt(input, 0, slots, sbt_memo)
+            var end = self._bt[limited=limited](
+                input, 0, slots, sbt_memo, steps_addr=steps_addr
+            )
             return (min(end, 0), end)
 
         # BOL_MULTILINE: skip to line starts. When
@@ -4112,8 +4227,8 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                             break
                         pos = nl + 1
                         continue
-                var end = self._bt[state_idx=entry_state](
-                    input, pos, slots, sbt_memo
+                var end = self._bt[state_idx=entry_state, limited=limited](
+                    input, pos, slots, sbt_memo, steps_addr=steps_addr
                 )
                 if end >= 0:
                     return (pos, end)
@@ -4207,7 +4322,15 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         origin: Origin,
         //,
         F: def(Int, Int, var Array[Int, Self._num_slots]) -> Bool,
-    ](mut self, input: Span[Byte, origin], start: Int, fill: Bool, f: F,):
+        limited: Bool = False,
+    ](
+        mut self,
+        input: Span[Byte, origin],
+        start: Int,
+        fill: Bool,
+        f: F,
+        steps_addr: Int = 0,
+    ):
         """Calls `f(start, end, slots)` for every non-overlapping match
         that starts at or after `start`, left to right, until there is
         none or `f` returns False. The one copy of the lanes' iteration
@@ -4224,7 +4347,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         character in UTF-8 mode), and the byte in between belongs to the
         text between the matches. So an engine that gives up half-way
         hands over to the Pike VM at `pos`, with everything `f` has seen
-        so far still standing."""
+        so far still standing.
+
+        `limited` and `steps_addr`: see `_try_steps`."""
         var input_len = len(input)
         if start > input_len or self._required_byte_absent(input, start):
             return
@@ -4286,9 +4411,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                     var slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
                     var end: Int
                     comptime if Self._strategy.start_anchor.is_bol_kind():
-                        var rng = self._bt_next_bol[filtered=False](
-                            input, pos, slots, sbt_memo
-                        )
+                        var rng = self._bt_next_bol[
+                            filtered=False, limited=limited
+                        ](input, pos, slots, sbt_memo, steps_addr)
                         if rng[0] < 0:
                             return
                         pos = rng[0]
@@ -4300,7 +4425,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                         pos = self._bt_candidate(input, input_len, pos)
                         if pos < 0:
                             return
-                        end = self._bt(input, pos, slots, sbt_memo)
+                        end = self._bt[limited=limited](
+                            input, pos, slots, sbt_memo, steps_addr=steps_addr
+                        )
                         if end < 0:
                             pos = self._bt_fail_next(input, pos)
                             continue
@@ -4313,7 +4440,10 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             except EngineGaveUp:
                 # See match(): dead for a backreference pattern, gated so
                 # the Pike VM is not elaborated into its binary.
-                comptime if Self._has_backref:
+                comptime if limited:
+                    # `step_limit`: the counter says so to the verb.
+                    pass
+                elif Self._has_backref:
                     assert False, "backref lane raised"
                 else:
                     self._pike_each(input, pos, f)
@@ -4563,6 +4693,181 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
 
         self._each_in[windowed](input, pos, endpos, True, add)
         return results^
+
+    # --- Verbs with a step limit --------------------------------------------
+    #
+    # A pattern whose fallback is the Pike VM cannot run away, and these
+    # verbs are the plain ones for it. The others take the plain verbs'
+    # loops with `limited` set: `_bt` then counts in the Int at
+    # `steps_addr` (`_bt_limited`), and a call that ran out leaves it at
+    # -1, whatever the loop returned.
+
+    @staticmethod
+    def _try_steps(max_steps: Int) raises MatchLimitExceeded -> Int:
+        """The counter of a limited call. No steps means no attempt, not
+        no limit."""
+        if max_steps <= 0:
+            raise MatchLimitExceeded.steps
+        return max_steps
+
+    def try_match(
+        mut self,
+        input: String,
+        pos: Int = 0,
+        endpos: Int = Int.max,
+        *,
+        max_steps: Int,
+    ) raises MatchLimitExceeded -> MatchResult[Self._num_slots]:
+        """`match`, or `MatchLimitExceeded` once the call has done
+        `max_steps` steps of backtracking without an answer. See
+        `try_search`."""
+        return self.try_match(
+            input.as_bytes(), pos, endpos, max_steps=max_steps
+        )
+
+    def try_match[
+        origin: Origin, //
+    ](
+        mut self,
+        input: Span[Byte, origin],
+        pos: Int = 0,
+        endpos: Int = Int.max,
+        *,
+        max_steps: Int,
+    ) raises MatchLimitExceeded -> MatchResult[Self._num_slots]:
+        """`try_match` over a byte span."""
+        comptime if not Self._has_backref:
+            return self._match_window(input, pos, endpos)
+        else:
+            var steps = Self._try_steps(max_steps)
+            var w = _window(len(input), pos, endpos)
+            if w[0] > w[1]:
+                return MatchResult[Self._num_slots].no_match()
+            var m = self._match_in[ranged=True, limited=True](
+                input[: w[1]], w[0], Int(Pointer(to=steps))
+            )
+            if steps < 0:
+                raise MatchLimitExceeded.steps
+            return m^
+
+    def try_search(
+        mut self,
+        input: String,
+        pos: Int = 0,
+        endpos: Int = Int.max,
+        *,
+        max_steps: Int,
+    ) raises MatchLimitExceeded -> MatchResult[Self._num_slots]:
+        """`search`, or `MatchLimitExceeded` once the call has done
+        `max_steps` steps of backtracking without an answer: for untrusted
+        input and a pattern with a backreference, whose worst case is
+        exponential. An answer is always the one `search` gives, and a
+        call that ran out never says "no match".
+
+        `max_steps` covers the whole call, not one start position. A step
+        is one state of the pattern visited; a run of `[a-z]*` is one step
+        whatever its length. Give it room to grow with the input: a search
+        spends at least one step per position it tries. A pattern without
+        a backreference or an atomic group is bounded by itself, and never
+        raises here."""
+        return self.try_search(
+            input.as_bytes(), pos, endpos, max_steps=max_steps
+        )
+
+    def try_search[
+        origin: Origin, //
+    ](
+        mut self,
+        input: Span[Byte, origin],
+        pos: Int = 0,
+        endpos: Int = Int.max,
+        *,
+        max_steps: Int,
+    ) raises MatchLimitExceeded -> MatchResult[Self._num_slots]:
+        """`try_search` over a byte span."""
+        comptime if not Self._has_backref:
+            return self._search_in[True](input, pos, endpos)
+        else:
+            var found = MatchResult[Self._num_slots].no_match()
+
+            @always_inline
+            def first(
+                start: Int, end: Int, var slots: Array[Int, Self._num_slots]
+            ) {mut found} -> Bool:
+                found = MatchResult[Self._num_slots](
+                    matched=True, start=start, end=end, slots=slots^
+                )
+                return False
+
+            self._each_limited(input, pos, endpos, max_steps, first)
+            return found^
+
+    def try_finditer(
+        mut self,
+        input: String,
+        pos: Int = 0,
+        endpos: Int = Int.max,
+        *,
+        max_steps: Int,
+    ) raises MatchLimitExceeded -> List[MatchResult[Self._num_slots]]:
+        """`finditer`, or `MatchLimitExceeded` when all its matches
+        together take more than `max_steps` steps of backtracking. See
+        `try_search`."""
+        return self.try_finditer(
+            input.as_bytes(), pos, endpos, max_steps=max_steps
+        )
+
+    def try_finditer[
+        origin: Origin, //
+    ](
+        mut self,
+        input: Span[Byte, origin],
+        pos: Int = 0,
+        endpos: Int = Int.max,
+        *,
+        max_steps: Int,
+    ) raises MatchLimitExceeded -> List[MatchResult[Self._num_slots]]:
+        """`try_finditer` over a byte span."""
+        comptime if not Self._has_backref:
+            return self._finditer_in[True](input, pos, endpos)
+        else:
+            var results = List[MatchResult[Self._num_slots]]()
+
+            @always_inline
+            def add(
+                start: Int, end: Int, var slots: Array[Int, Self._num_slots]
+            ) {mut results} -> Bool:
+                results.append(
+                    MatchResult[Self._num_slots](
+                        matched=True, start=start, end=end, slots=slots^
+                    )
+                )
+                return True
+
+            self._each_limited(input, pos, endpos, max_steps, add)
+            return results^
+
+    @always_inline
+    def _each_limited[
+        origin: Origin,
+        //,
+        F: def(Int, Int, var Array[Int, Self._num_slots]) -> Bool,
+    ](
+        mut self,
+        input: Span[Byte, origin],
+        pos: Int,
+        endpos: Int,
+        max_steps: Int,
+        f: F,
+    ) raises MatchLimitExceeded:
+        """`_each_match` over a window, on a counter of `max_steps`."""
+        var steps = Self._try_steps(max_steps)
+        var w = _window(len(input), pos, endpos)
+        self._each_match[limited=True](
+            input[: w[1]], w[0], True, f, Int(Pointer(to=steps))
+        )
+        if steps < 0:
+            raise MatchLimitExceeded.steps
 
     def iter(
         mut self, input: String, pos: Int = 0, endpos: Int = Int.max

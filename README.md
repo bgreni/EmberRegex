@@ -327,6 +327,46 @@ matches nothing. All reported offsets count from the start of the input.
 In UTF-8 mode the two should fall between characters; inside one, `.` and
 the classes do not match the partial character.
 
+### Limiting the work on untrusted input
+
+Most patterns cannot run away: they run on a DFA, or on a backtracker with
+the linear-time Pike VM behind it. A pattern with a **backreference** has no
+such engine, so its worst case is exponential, as in Python and PCRE. When
+such a pattern meets input you do not trust, use the verbs that take a
+limit. They raise `MatchLimitExceeded` instead of running on:
+
+```mojo
+from emberregex import MatchLimitExceeded, Regex
+
+var re = Regex["(a*)*\\1b"]()
+try:
+    var m = re.try_search(text, max_steps=1_000_000)
+except e:                       # e is MatchLimitExceeded: no answer
+    reject(text)
+```
+
+| Verb | Within the limit |
+| --- | --- |
+| `try_match(input, pos=0, endpos=Int.max, *, max_steps)` | what `match` returns |
+| `try_search(input, pos=0, endpos=Int.max, *, max_steps)` | what `search` returns |
+| `try_finditer(input, pos=0, endpos=Int.max, *, max_steps)` | what `finditer` returns |
+
+- An answer is always the plain verb's answer. A call that ran out raises; it
+  never reports "no match".
+- `max_steps` covers the whole call, not one start position. A step is one
+  state of the pattern visited; a run of `[a-z]*` is one step whatever its
+  length. A search spends at least one step per position it tries, so let the
+  limit grow with the input. `0` or less allows no attempt and raises.
+- A call can do up to about twice `max_steps` before it raises, and can hold
+  about 50 bytes per step in the worst case, on the heap.
+- Near the limit, whether a call gets its answer can depend on how much
+  stack the thread has left.
+- A pattern without a backreference or an atomic group ignores the limit and
+  never raises, so generic code can use these verbs for every pattern.
+- **`RegexSet` has no limit.** The confirm of a pattern with a backreference
+  runs without one, in every scan verb. Do not scan untrusted input with a
+  set that has such a pattern.
+
 ### Escaping literal text
 
 `escape()` backslash-escapes every regex metacharacter of a string, so the
@@ -981,7 +1021,9 @@ exactly, by widening the pattern into a superset for the fast lanes and
 confirming each candidate on the exact backtracking engine (a backreference
 confirm is unbudgeted and continues on the heap-stack backtracker if it
 exhausts the stack bound; a lookaround-only confirm that exhausts its work
-budget is finished on the Pike VM — neither ever reports a superset):
+budget is finished on the Pike VM — neither ever reports a superset). There
+is no step limit for a set, so keep patterns with backreferences away from
+[untrusted input](#limiting-the-work-on-untrusted-input):
 
 ```mojo
 var db = RegexSet[["(\\w)\\1", "foo(?=bar)"]]()
@@ -998,7 +1040,7 @@ string.
 
 `Regex` parses the pattern and builds the NFA at compile time. The backtracking engine is specialized per NFA state via comptime parameters: each state becomes a distinct function instantiation whose body is an exhaustive `comptime match` over the state kind, so every branch belonging to the other kinds is eliminated and what is left is straight-line code for that one state with its fields baked in. There is no runtime dispatch on state kind, the leaf primitives (charset bitmap tests, anchor checks, case folding) are `@always_inline`, and the acyclic parts of the call graph inline aggressively.
 
-Recursion does not disappear entirely: a cyclic split whose body is not a single-character self-loop — `(ab)+`, `(a+)+` — recurses for real (the capture-free `(?:ab)+` is a table walk), which is why the engine carries both a work budget and a stack bound, and falls back to the Pike VM when either is hit. Simple greedy and lazy quantifiers (`a+`, `[a-z]*`, `.*?`) are compiled to iteration instead and never grow the stack. A pattern with a backreference is the exception: the Pike VM cannot execute one (a thread's own captures decide the match), so such a pattern runs unbudgeted — like Python and PCRE, the exponential worst case is inherent — and when its walk exhausts the stack bound it continues on a second backtracker whose frames live on the heap, bounded by memory rather than by the thread's stack. An atomic group rules the Pike VM out too; it has the work budget, and the heap backtracker behind it remembers what failed.
+Recursion does not disappear entirely: a cyclic split whose body is not a single-character self-loop — `(ab)+`, `(a+)+` — recurses for real (the capture-free `(?:ab)+` is a table walk), which is why the engine carries both a work budget and a stack bound, and falls back to the Pike VM when either is hit. Simple greedy and lazy quantifiers (`a+`, `[a-z]*`, `.*?`) are compiled to iteration instead and never grow the stack. A pattern with a backreference is the exception: the Pike VM cannot execute one (a thread's own captures decide the match), so such a pattern runs unbudgeted — like Python and PCRE, the exponential worst case is inherent, and [`try_search`](#limiting-the-work-on-untrusted-input) bounds it — and when its walk exhausts the stack bound it continues on a second backtracker whose frames live on the heap, bounded by memory rather than by the thread's stack. An atomic group rules the Pike VM out too; it has the work budget, and the heap backtracker behind it remembers what failed.
 
 The stack bound is measured in bytes, not in calls: the walk compares the stack pointer against a floor that is the higher of "4 MiB below where this walk started" and "512 KiB above the end of this thread's stack", the latter read from the platform (`pthread_get_stackaddr_np` on macOS, `pthread_getattr_np` on Linux) once per `Regex` and cached. So a pattern that would otherwise recurse per input byte concedes to the linear-time Pike VM rather than overflowing — including when it is called from a caller that has already consumed most of the stack, or on a thread whose stack was never 8 MiB. On a platform that cannot report its stack bounds only the relative rule applies, which bounds the walk's own growth but not the caller's.
 
