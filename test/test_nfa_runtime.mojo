@@ -35,7 +35,7 @@ from emberregex.backtrack import (
     sbt_save_once_bytes,
     sbt_state_plan,
 )
-from emberregex.executor import _bt_check_anchor
+from emberregex.executor import PikeVM, _VMBuffers, _bt_check_anchor
 from emberregex.fallback import SbtFallback
 from emberregex.nfa import (
     NFA,
@@ -1081,6 +1081,22 @@ def test_backref_state_bakes_icase() raises:
     assert_equal(open_.hidden_slots, 1)
     assert_equal(open_.states[2].save_slot, 2)
     assert_equal(open_.states[3].backref_group, 2)
+
+    # A reference that builds no state (`{0}`, an arm no path takes)
+    # leaves nothing to hide the start from, and engines that know no
+    # hidden slot take such a pattern: its SAVEs are the ordinary pair.
+    # The Pike VM reported group 1 as (-1, 4), and the one-pass DFA wrote
+    # past its slots.
+    for pattern in ["(ab\\1{0})+", "(ab(?(2)\\1))+|( )"]:
+        var gone = _nfa(pattern)
+        assert_false(_nfa_has_backref(gone))
+        assert_equal(gone.hidden_slots, 0)
+        var bufs = _VMBuffers(len(gone.states), 4)
+        gone.group_count = 2
+        var m = PikeVM[4](gone^).search_with_bufs("abab", bufs)
+        assert_equal(m.end, 4)
+        assert_equal(m.group_span(1)[0], 2)
+        assert_equal(m.group_span(1)[1], 4)
 
 
 # --- Cycle analysis on hand-built graphs -------------------------------------

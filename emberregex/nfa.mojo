@@ -428,9 +428,28 @@ def build_nfa(
         _lower_atomics(nfa)
     if len(ast.cond_groups) > 0:
         _lower_conditionals(nfa, ast.cond_groups)
+    if nfa.hidden_slots > 0 and not _nfa_has_backref(nfa):
+        _drop_hidden_slots(nfa, ast.open_refs)
 
     # Detect start anchor by walking epsilon transitions from start
     _detect_start_anchor(nfa)
+
+
+def _drop_hidden_slots(mut nfa: NFA, groups: List[Int]):
+    """Give the groups of `groups` (`AST.open_refs`) their ordinary SAVE pair
+    back, once no BACKREF is left to read them from inside: a reference
+    under `{0}` builds no state (`(a\\1{0})+`), and one in a conditional's
+    arm goes when the condition can never hold there. Without a BACKREF the
+    pattern is open to the engines that know no hidden slot (the Pike VM,
+    the one-pass DFA)."""
+    for i in range(len(nfa.states)):
+        ref st = nfa.states[i]
+        if st.kind != NFAStateKind.save:
+            continue
+        st.backref_group = -1
+        if st.save_slot >= 2 * nfa.group_count:
+            st.save_slot = 2 * groups[st.save_slot - 2 * nfa.group_count] - 2
+    nfa.hidden_slots = 0
 
 
 def _split_cycle_flags_list(nfa: NFA) -> List[Bool]:
