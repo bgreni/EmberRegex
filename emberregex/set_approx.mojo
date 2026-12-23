@@ -1,5 +1,4 @@
-"""Approximate matching for pattern sets (phase 7 of
-MULTIPATTERN_PLAN.md) — Hyperscan's `edit_distance` and
+"""Approximate matching for pattern sets — Hyperscan's `edit_distance` and
 `hamming_distance` extended parameters.
 
 A pattern with edit distance `k` matches any string within `k` single

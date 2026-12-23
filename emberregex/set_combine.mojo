@@ -1,5 +1,5 @@
-"""Logical combinations over a set's report stream (phase 7 of
-MULTIPATTERN_PLAN.md) — Hyperscan's `HS_FLAG_COMBINATION`.
+"""Logical combinations over a set's report stream — Hyperscan's
+`HS_FLAG_COMBINATION`.
 
 A combination is a boolean expression over pattern ids:
 

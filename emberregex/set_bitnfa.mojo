@@ -1,5 +1,5 @@
-"""Bit-parallel NFA: the set engine that always builds (phase 3 of
-MULTIPATTERN_PLAN.md — LimEx's structure).
+"""Bit-parallel NFA: the set engine that always builds (LimEx's
+structure).
 
 A Glushkov-style position automaton derived from the tagged union NFA:
 one bit per consuming state ("position"), `SIMD[DType.uint64, K]`
@@ -663,7 +663,7 @@ def bitnfa_scan_until[
     comptime entry_v = _bitvec[K](d.entry)
     comptime entry_gated_v = _bitvec[K](d.entry_gated)
 
-    # Materialized once per scan: a stack copy on Mojo 1.3.0 (see `_bn_emit`'s
+    # Materialized once per scan: a stack copy on Mojo 1.3.0 (see `_emit_bits`'s
     # note), kept because the loop below reads these per byte and the
     # stack copy measured no slower than static memory on 16 KB scans.
     var rch = materialize[reach]()
@@ -700,7 +700,7 @@ def bitnfa_scan_until[
     return out^
 
 
-# --- Streaming (phase 6) ----------------------------------------------------
+# --- Streaming ----------------------------------------------------
 
 
 struct BitStreamState[K: Int](Copyable, Movable):
@@ -800,7 +800,7 @@ def bitnfa_stream_chunk[
     # slices resolve against the byte AFTER the match. Everything else
     # reports in the write where the match ends, with no added latency.
     comptime NEEDS_DELAY = d.any_nl_accept or d.any_end_accept
-    # Materialized once per scan: a stack copy on Mojo 1.3.0 (see `_bn_emit`'s
+    # Materialized once per scan: a stack copy on Mojo 1.3.0 (see `_emit_bits`'s
     # note), kept because the loop below reads these per byte and the
     # stack copy measured no slower than static memory on 16 KB scans.
     var rch = materialize[reach]()

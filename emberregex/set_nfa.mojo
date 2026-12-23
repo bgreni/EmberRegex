@@ -18,12 +18,11 @@ Set semantics contract (Hyperscan's *reporting model*):
 Anchor semantics stay this library's Python-aligned ones, NOT PCRE's:
 `$` holds strictly at end of input (no before-trailing-newline match)
 and `(?m)^` holds after any newline including one that ends the buffer.
-Every set lane agrees with the tagged Pike reference on this; PCRE
-anchor parity is a phase-8 concern.
+Every set lane agrees with the tagged Pike reference on this.
 
-Backreferences and lookaround are rejected here: they cannot run on the
-shared-pool engines and are scoped for the prefilter+confirm path
-(MULTIPATTERN_PLAN.md phase 7).
+Backreferences and lookaround cannot run on the shared-pool engines. A
+pattern with one goes into the union widened, and its reports are confirmed
+(set_prefilter.mojo).
 """
 
 from .ast import AST, ASTNodeKind, AnchorKind
@@ -200,7 +199,7 @@ def build_union_subset_nfa(
     """Union NFA over the `sel` subset of `patterns`, tagged with the
     ORIGINAL pattern ids.
 
-    Phase 4 splits a set into a literal-factor group and a residual
+    The Rose lane splits a set into a literal-factor group and a residual
     group; the residual engine must still report the ids the caller
     knows, so the subset builder tags `report_id = sel[j]` rather than
     the position within the subset.

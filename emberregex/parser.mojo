@@ -1951,9 +1951,8 @@ struct Parser[origin: Origin](Movable):
         var ch = self._advance()
         if ch != CHAR_BACKSLASH:
             # In UTF-8 mode a multi-byte character written directly in the
-            # class is ONE member, not several. Byte mode keeps the old
-            # reading (each byte a member), which is what ROADMAP §3
-            # records as the byte-mode charset question.
+            # class is ONE member, not several. In byte mode each byte is
+            # a member.
             if self.inline_flags.unicode() and ch >= 0xC0:
                 return self._utf8_tail(ch)
             return UInt32(ch)

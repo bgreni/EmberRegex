@@ -3292,7 +3292,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 # anywhere in the run before the literal, and recovering
                 # its start by walking leftward is the quadratic trap
                 # REV_INNER_MAX_BACKSCAN guards against in Rust; this
-                # design has no leftward walk at all.
+                # arm has no leftward walk (`_use_rev_inner` below has).
                 if lit_pos < 0:
                     lit_pos = simd_find_literal_rare[
                         lit=Self._IL_LIT,
@@ -7080,7 +7080,8 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         every table the lines mention.
 
             pattern: (\\d+)-(\\d+)
-            flags: none                    the RegexFlags parameter
+            flags: none                    the RegexFlags parameter,
+                                           less UCP and VERSION1
             mode: bytes                    or UTF-8, for (?u) / (*UTF8)
             groups: 2
             group names: none              or 1=year 2=month
@@ -7091,7 +7092,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             search fallback: Pike VM
             prefilter: pivot byte
             required byte: "-"             a byte every match contains
-            start anchor: none             or ^, (?m)^
+            start anchor: none             or ^, (?m)^, (?mR)^
             dfa states: classic=4 leftmost-first=4 reverse=4
 
         (the comments are not part of the text; on a target with a byte

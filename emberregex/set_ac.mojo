@@ -76,7 +76,7 @@ from .simd_kernels import (
 )
 
 comptime AC_MAX = 4096
-"""Pattern-count ceiling for the lane (the plan's phase-1.3 number)."""
+"""Pattern-count ceiling for the lane."""
 
 comptime AC_ENTRY_MAX = 4 * AC_MAX
 """Literal ENTRY ceiling: one pattern can contribute several arms."""

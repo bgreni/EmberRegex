@@ -1,4 +1,4 @@
-"""Bucketed multi-literal set engine (phase 1 of MULTIPATTERN_PLAN.md).
+"""Bucketed multi-literal set engine.
 
 Generalizes the single-pattern Teddy engine (teddy.mojo) to k literals:
 the candidate mask stays UInt8, but a bucket now holds a *list* of
@@ -46,9 +46,8 @@ from .teddy import _lit_at
 comptime _NibbleTable = SIMD[DType.uint8, NIBBLE_TABLE_SIZE]
 
 # Verification is comptime-unrolled per literal, so the lane caps the
-# set size to keep codegen sane. Larger sets stay on the automata lanes;
-# the FDR-style growth path (plan phase 1.3) lifts this when measured
-# false-candidate rates say Teddy stopped paying.
+# set size to keep codegen sane. Larger sets go to Aho-Corasick
+# (set_ac.mojo).
 comptime LITSET_MAX = 64
 
 comptime _NUM_BUCKETS = 8

@@ -1,8 +1,7 @@
-"""Rose-lite: literal decomposition for pattern sets (phase 4 of
-MULTIPATTERN_PLAN.md).
+"""Rose-lite: literal decomposition for pattern sets.
 
-The phase-2/3 engines touch every byte with one big automaton. Hyperscan's
-real performance move is decomposition: a multi-literal front end drives
+The multi-accept DFA and the bit-parallel NFA touch every byte with one
+big automaton. Hyperscan's real performance move is decomposition: a multi-literal front end drives
 *small* per-pattern automata that run only near candidates. This module is
 that move, cut down to what comptime can bake:
 
@@ -16,7 +15,7 @@ that move, cut down to what comptime can bake:
    `s + offset`, so scanning for factors finds every match start.
 
 2. **Front end.** All factors from all patterns pool into one bucketed
-   Teddy scan (the phase-1 machinery in set_literal.mojo, reused verbatim
+   Teddy scan (the machinery of set_literal.mojo, reused verbatim
    for masks and bucket assignment). A candidate lane names a bucket set;
    each literal in those buckets is verified with `_lit_at`.
 
@@ -126,7 +125,7 @@ comptime ROSE_MIN_FACTOR = 2
 # bytes stop paying for the code they emit.
 comptime ROSE_FACTOR_CAP = 8
 
-# Shares the phase-1 lane's entry budget: same unrolled verification, same
+# Shares the litset lane's entry budget: same unrolled verification, same
 # 8 candidate-mask buckets.
 comptime ROSE_MAX_ENTRIES = LITSET_MAX
 
@@ -166,7 +165,7 @@ struct RoseSet(Copyable, Movable):
     value; the runtime walker reads the materialized forms (RegexSet's
     `_ROSE_*` decls).
 
-    `lit` is entry-indexed and holds exactly what the phase-1 Teddy
+    `lit` is entry-indexed and holds exactly what the litset Teddy
     machinery needs (bytes, caseless flags, report ids, buckets);
     `offsets` and `slots` extend each entry with its distance from the
     match start and its confirm-DFA slot.
@@ -702,8 +701,8 @@ def _var_offset_run(nfa: NFA, head: Int, ranks: List[Int]) -> _Run:
     """Comptime: the `CLASS+ LITERAL` / `CLASS* LITERAL` shape, whose
     literal is required but sits at a VARIABLE distance from the start.
 
-    This is the family the fixed-offset walk gives up on (`\\d+ms`), and
-    ROADMAP §1's motivating case. Two NFA shapes qualify:
+    This is the family the fixed-offset walk gives up on (`\\d+ms`). Two
+    NFA shapes qualify:
 
         `X+ L`   head is the consuming state X, whose successor is a
                  SPLIT looping back to X; the SPLIT's other arm is L.
@@ -1134,8 +1133,7 @@ def build_rose(
         # The confirm engine is a DFA, so it inherits the DFA lane's
         # capability gaps: word boundaries and EOL_MULTILINE anchors whose
         # continuation consumes (`(?m)a$\nb`) cannot be resolved by a
-        # per-state flag. Prefilter+confirm over the NFA engines is the
-        # plan's phase-7 lift; until then those stay resident.
+        # per-state flag. Those stay resident.
         if (
             not nfa.can_use_dfa
             or nfa.has_word_boundary
@@ -1221,8 +1219,7 @@ def build_rose(
         return
     # Coverage heuristic: with a residual group the per-byte automaton
     # runs anyway, so the Teddy pass only pays when it removes most of the
-    # patterns from it. Revisit with measurements (MULTIPATTERN_PLAN.md
-    # phase 4.4) rather than by argument.
+    # patterns from it. Revisit with measurements rather than by argument.
     if len(covered) * 2 < num_patterns:
         return
 

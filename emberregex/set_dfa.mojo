@@ -1,5 +1,4 @@
-"""Multi-accept eager DFA: the general block engine for pattern sets
-(phase 2 of MULTIPATTERN_PLAN.md).
+"""Multi-accept eager DFA: the general block engine for pattern sets.
 
 Determinizes `.*?(P0|P1|...)` at compile time: the unanchored start
 closure is folded into every state, so the automaton never dies and
@@ -18,14 +17,14 @@ States are permuted so slice-carrying states occupy ids
 integer compare. Identical slices share pool storage.
 
 Acceleration mirrors static_dfa.mojo (self-loop states SIMD-scan to
-their next exit byte) under the phase-2 hard rule: a state with ANY
+their next exit byte) under one hard rule: a state with ANY
 report slice is never accelerated, so a skip provably cannot cross a
 reporting position.
 
 Sets whose determinization exceeds MDFA_STATE_CAP, or whose EOL
 continuations hit constructs the build cannot resolve (word boundaries
-already disqualify via can_use_dfa), stay on the fallback ladder
-(bit-parallel NFA in phase 3; tagged Pike today).
+already disqualify via can_use_dfa), go down the ladder:
+the bit-parallel NFA, then the tagged Pike VM.
 """
 
 from std.bit import count_trailing_zeros
@@ -66,10 +65,8 @@ from .static_dfa import (
     WbMode,
 )
 
-# Determinization cap. The plan's open call starts this high: getting
-# sets onto the table walk is worth real compile time, and the
-# compile-time dashboard (tools/compile_dashboard.py) is the check that
-# brings it down only if a measured number turns unreasonable.
+# Determinization cap. This high because getting sets onto the table walk
+# is worth real compile time; tools/compile_dashboard.py measures it.
 comptime MDFA_STATE_CAP = 512
 
 # Bound on the determinization work, in member-class visits (the inner
@@ -1167,7 +1164,7 @@ def mdfa_scan[
     out-of-line instantiation prints both into its symbol name — the
     bench's LOG_PATS union produced a 3.9 MB symbol that macOS ld
     refuses (`name.size() <= maxLength` assertion). Inlined, no symbol
-    is emitted; the callers (`_scan_ladder`, the bench's phase-2 helper)
+    is emitted; the callers (`_scan_ladder`, the bench's mdfa helper)
     each have exactly one call."""
     var gate = KeepScanning()
     return mdfa_scan_until[d=d, table=table, pool=pool, slices=slices](

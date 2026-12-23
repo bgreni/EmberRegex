@@ -1,5 +1,4 @@
-"""Streaming and vectored scanning for pattern sets (phase 6 of
-MULTIPATTERN_PLAN.md).
+"""Streaming and vectored scanning for pattern sets.
 
 Comptime-only costs nothing here: the tables are already baked, and the
 only runtime state is the automaton's own — which is exactly what a
@@ -14,12 +13,10 @@ stream has to carry between writes.
 block mode picks. That is a deliberate choice: the LimEx construction is
 linear, so every set that can ride a DFA at all can also stream without
 paying determinization, and the measured per-byte cost is at parity with
-the multi-accept DFA anyway (0.52 vs 0.49 GB/s on the phase-3 bench).
-One streaming implementation beats two.
+the multi-accept DFA anyway. One streaming implementation beats two.
 
-**What cannot stream** (all refused at COMPILE time, per the plan's "say
-so loudly" — a streaming API that silently under- or over-reports would
-be worse than one that refuses):
+**What cannot stream** (all refused at COMPILE time — a streaming API that
+silently under- or over-reports would be worse than one that refuses):
 
 - sets whose patterns use word boundaries, which keep them off the
   automaton lanes entirely (`can_use_dfa`);
@@ -39,7 +36,7 @@ ending on the final byte of a write is held until the next write or
 `close()`. Sets with no such anchor are detected at compile time and pay
 no latency: their reports arrive in the write where the match ends.
 Either way `close()` is what makes a stream's total output identical to
-block mode's — which the phase-6 tests check exhaustively over every 2-
+block mode's — which test_set_phase6 checks exhaustively over every 2-
 and 3-way split.
 """
 

@@ -2,7 +2,8 @@
 
 
 struct RegexFlags(ImplicitlyCopyable, Movable):
-    """Bitmask flags for regex compilation."""
+    """Bitmask flags for regex compilation. Combine them with `|`; `has()`
+    asks for one, and so does the method named after it (`ignorecase()`)."""
 
     comptime NONE = 0
     comptime IGNORECASE = 1  # (?i) - case-insensitive matching
@@ -24,8 +25,8 @@ struct RegexFlags(ImplicitlyCopyable, Movable):
     """(*UCP) — PCRE's "Unicode character properties" switch, valid only
     in UTF-8 mode: `\\d \\w \\s`, their negations and the POSIX
     classes mean their Unicode sets (Python `str`-pattern `\\d \\w
-    \\s`) instead of the ASCII ones. `\\b` and `\\B` are refused
-    under it: every engine tests them against ASCII word characters."""
+    \\s`) instead of the ASCII ones, and `\\b` and `\\B` test that `\\w`.
+    Such a boundary runs on the backtracker, not on a DFA."""
 
     comptime CRLF = 128
     """(?R) or (*ANYCRLF) - Rust's CRLF mode: `\\r\\n`, a lone `\\r` and a
@@ -43,6 +44,7 @@ struct RegexFlags(ImplicitlyCopyable, Movable):
         return RegexFlags(self.value | other.value)
 
     def has(self, flag: Int) -> Bool:
+        """Whether `flag` (`RegexFlags.IGNORECASE`, ...) is set."""
         return (self.value & flag) != 0
 
     def __eq__(self, other: Self) -> Bool:

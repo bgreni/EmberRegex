@@ -76,7 +76,7 @@ struct _LookMemo(Copyable):
 struct _VMBuffers(Copyable):
     """Pre-allocated buffers for Pike VM execution.
 
-    Avoids re-allocating Lists on every _execute call. The generation
+    Avoids re-allocating Lists on every `_execute_with_bufs` call. The generation
     counter makes gen array reusable without clearing.
     """
 

@@ -1,5 +1,4 @@
-"""Reverse union automaton: start-of-match for pattern sets (phase 5 of
-MULTIPATTERN_PLAN.md, and the machinery ROADMAP §1 wants).
+"""Reverse union automaton: start-of-match for pattern sets.
 
 The forward lanes report `(id, end)` and deliberately know nothing about
 where a match began — that is what lets them fold the unanchored restart

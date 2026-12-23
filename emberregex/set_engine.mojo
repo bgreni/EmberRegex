@@ -12,34 +12,36 @@ set_nfa.mojo for the full contract).
 
 WARNING — compile time for large sets that do NOT decompose: the
 multi-accept DFA determinizes in the comptime interpreter, and its build
-cost grows superlinearly with the pattern mix. There is deliberately NO
-pattern-count limit — scan throughput outranks build cost (decided
-2026-07-23) — but budget compile time accordingly. Two lanes avoid the
-cost entirely: pure-literal sets (Teddy never determinizes), and sets
-whose patterns carry literal factors (the Rose lane determinizes one
-pattern at a time plus the smaller residual union). On the synthetic
-dashboard ladder that took N=32 from 558s to 83s and made N=64 buildable
-at all (267s, previously killed past 27 minutes). See the dashboard
-section of MULTIPATTERN_PLAN.md before growing a set whose patterns
-mostly start with a character class.
+cost grows superlinearly with the pattern mix. There is no pattern-count
+limit, so watch the build time when a set grows whose patterns mostly start
+with a character class. A cold build of one `scan()` program (Mojo 1.3.0,
+one Linux x86 core; ~9 s of it is there for any small set):
 
-Engine ladder (MULTIPATTERN_PLAN.md), fastest first:
+    patterns                             8     16     32     64
+    `[c-t]+[0-9]{1,2}[B-K]`, any ranges 10 s   16 s   42 s    -
+    the mix of compile_dashboard.py     11 s   15 s   14 s   22 s
+
+Three lanes do not determinize the union: litset and ac (sets of
+literals), and rose, which builds one small DFA per pattern that has a
+literal factor, plus one for the patterns that have none.
+
+Engine ladder, fastest first:
 
   litset -> ac -> rose -> mdfa -> bitnfa -> pike
 
-- **litset** (phase 1): the whole set is plain literals — bucketed Teddy,
+- **litset**: the whole set is plain literals — bucketed Teddy,
   no automaton at all.
 - **ac**: still all literals, but more than LITSET_MAX of them — one
   Aho-Corasick automaton (set_ac.mojo), built linearly in the total
   literal length instead of determinized.
-- **rose** (phase 4): every pattern (or most) has a required literal
+- **rose**: every pattern (or most) has a required literal
   factor at a fixed offset — one Teddy front end over all factors plus a
   small per-pattern anchored DFA run only at candidates. Patterns with no
   usable factor stay resident on the ladder below, over their own union
   NFA, and the two report streams merge.
-- **mdfa** (phase 2) / **bitnfa** (phase 3): one big automaton, one step
+- **mdfa** / **bitnfa**: one big automaton, one step
   per byte; the bit-parallel NFA catches what determinization could not.
-- **pike** (phase 0): the tagged reference engine, permanent bottom rung
+- **pike**: the tagged reference engine, permanent bottom rung
   and differential oracle.
 
 `scan` is non-mutating by design — keep it that way.
@@ -634,7 +636,7 @@ struct RegexSet[
         Self._ac.pool, 0
     )
 
-    # --- Rose lane: literal decomposition (phase 4) -------------------------
+    # --- Rose lane: literal decomposition -------------------------
     # Extraction is linear, so this decides before anything determinizes.
     comptime _rose = build_rose(
         Self.patterns,
@@ -787,7 +789,7 @@ struct RegexSet[
         and not Self._use_bitnfa
     )
 
-    # --- Start-of-match (phase 5) ------------------------------------------
+    # --- Start-of-match ------------------------------------------
     # SOM is a post-pass over the report stream, so it is lane-agnostic:
     # `scan` stays exactly as fast, and only `scan_som` pays. One leftward
     # walk of the reverse automaton per distinct reported end recovers the
@@ -814,20 +816,20 @@ struct RegexSet[
     # What a scan from an offset may slice away (`_scan_raw_from`).
     comptime _left_ctx = _left_context(Self.nfa)
 
-    # --- Exact backrefs / lookaround (phase 7) -----------------------------
+    # --- Exact backrefs / lookaround -----------------------------
     # These are widened into a superset at build time (set_prefilter.mojo);
     # their reports are candidates until the exact backtracker agrees.
     comptime _confirm_ids = Self.nfa.confirm_ids
     comptime _needs_confirm = len(Self._confirm_ids) > 0
 
-    # --- Logical combinations (phase 7) ------------------------------------
+    # --- Logical combinations ------------------------------------
     comptime _num_combos = len(Self.combos)
     comptime _combos_ok = _check_combos(Self.combos, Self.num_patterns)
     comptime _COMBO_RPN = int_arr[
         DType.int32, max(1, len(combos_rpn(Self.combos, Self.num_patterns)))
     ](combos_rpn(Self.combos, Self.num_patterns), 0)
 
-    # --- Semantic surface (phase 7) ----------------------------------------
+    # --- Semantic surface ----------------------------------------
     comptime _has_sem = has_semantics(Self.flags, Self.ext, Self.num_patterns)
     comptime _sem_needs_som = needs_som(Self.ext, Self.num_patterns)
     comptime _has_constraints = has_match_constraints(
@@ -854,9 +856,8 @@ struct RegexSet[
     # field's TYPE is elaborated for every instantiation, so that annotation
     # forced `_use_rdfa` — and therefore a second full capped subset
     # construction of the union — onto every set, including one that only ever
-    # calls `scan()`. That is the regression recorded in MULTIPATTERN_PLAN.md's
-    # dashboard when phases 5-8 landed. Dropping the condition lets `_rdfa` and
-    # its tables elaborate only when `_scan_som_confirmed` is instantiated.
+    # calls `scan()`. Without the condition `_rdfa` and its tables elaborate
+    # only when `_scan_som_confirmed` is instantiated.
     #
     # Do NOT reintroduce a "cheap" predicate here. Anything that avoids
     # forcing `_use_rdfa` cannot predict an RDFA_STATE_CAP blowup, and for a

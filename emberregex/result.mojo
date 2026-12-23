@@ -47,6 +47,7 @@ struct MatchResult[num_slots: Int](Copyable, Movable, Writable):
     @staticmethod
     @always_inline
     def no_match() -> MatchResult[Self.num_slots]:
+        """A result that did not match: `start`, `end` and every slot -1."""
         return MatchResult[Self.num_slots](
             matched=False,
             start=-1,
@@ -55,6 +56,7 @@ struct MatchResult[num_slots: Int](Copyable, Movable, Writable):
         )
 
     def __bool__(self) -> Bool:
+        """Whether the pattern matched, for `if result:`."""
         return self.matched
 
     def span(self) -> Tuple[Int, Int]:

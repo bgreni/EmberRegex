@@ -1,5 +1,5 @@
-"""Exact backreferences and lookaround inside pattern sets (phase 7 of
-MULTIPATTERN_PLAN.md) — the thing Hyperscan cannot do.
+"""Exact backreferences and lookaround inside pattern sets — the
+thing Hyperscan cannot do.
 
 Hyperscan rejects both constructs outright; its answers are
 `HS_FLAG_PREFILTER` (a superset you confirm yourself) or the separate
@@ -41,8 +41,8 @@ The widening rules, and why each is a superset:
   may have been in a lookaround that is gone, or captured between the
   group a copy was made of and the reference the copy stands for.
 
-Confirmation needs a start to anchor at, which is what phase 5's
-start-of-match provides: any real match ending at `end` is also a
+Confirmation needs a start to anchor at, which start-of-match
+(set_reverse.mojo) provides: any real match ending at `end` is also a
 superset match ending at `end`, so its start cannot precede the
 superset's leftmost start. That bounds the attempts to the width of the
 superset match rather than to the input.

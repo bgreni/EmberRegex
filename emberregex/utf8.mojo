@@ -1,6 +1,4 @@
-"""UTF-8 mode: codepoint ranges compiled to byte-sequence automata
-(phase 8 of MULTIPATTERN_PLAN.md, and ROADMAP §3's byte-mode charset
-question).
+"""UTF-8 mode: codepoint ranges compiled to byte-sequence automata.
 
 Every engine in this library is byte-oriented, which is what makes the
 DFA tables and the SIMD kernels work at all. UTF-8 mode does not change
@@ -17,9 +15,8 @@ until the range's encoded length is fixed and every trailing byte spans
 its full `80-BF`, then emit one sequence of byte ranges per piece.
 
 Without this, `[α]` compiles to "either UTF-8 byte of α", which matches a
-lone continuation byte mid-character — the exact defect ROADMAP §3
-records. With it, `(?u)` patterns are codepoint-correct while the engines
-stay byte-level.
+lone continuation byte mid-character. With it, `(?u)`
+patterns are codepoint-correct while the engines stay byte-level.
 """
 
 from .case_tables import (

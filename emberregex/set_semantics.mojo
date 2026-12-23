@@ -1,6 +1,6 @@
-"""Per-pattern semantic surface for pattern sets (phase 7 of
-MULTIPATTERN_PLAN.md): Hyperscan's compile flags and extended
-parameters, plus `hs_expression_info` as comptime constants.
+"""Per-pattern semantic surface for pattern sets: Hyperscan's compile
+flags and extended parameters, plus `hs_expression_info` as comptime
+constants.
 
 Everything here is a filter over the report stream rather than a change
 to any engine. That is deliberate: the lanes stay exactly as fast for
@@ -17,7 +17,7 @@ instead of needing five implementations.
 `ext` is `(min_offset, max_offset, min_length, edit_distance,
 hamming_distance)` per pattern, `-1` for unset — the Hyperscan
 `hs_expr_ext` fields. `min_length` constrains `end - start`, so a set
-using it makes `scan` recover start-of-match internally (phase 5); the
+using it makes `scan` recover start-of-match internally; the
 offsets read only `end` and stay free. The two distances are not filters
 at all: they change the AUTOMATON at build time (set_approx.mojo), so
 they cost nothing per byte.
