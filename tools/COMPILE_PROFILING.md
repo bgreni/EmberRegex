@@ -47,6 +47,40 @@ cells, ~90 s at 117k. Tables therefore travel as string literals
 `comptime` field probes (`Regex[P]._EDFA_TABLE[0]`) never materialize, so
 this cost only shows on probes that call a verb.
 
+## A count that does not depend on the machine's load
+
+CPU seconds of a cold build move by up to 20 % on a shared machine, which
+hides a 2 % change. The number of basic blocks the compiler executes moves
+by about 0.1 %:
+
+    MODULAR_CACHE_DIR=$(mktemp -d) valgrind --tool=none --stats=yes \
+        --smc-check=all-non-file mojo build -I PKG file.mojo -o out
+
+and take the largest "event checks" figure. It is several times slower than the
+build, so use it on files of one to ten patterns: one with no pattern, one
+with one pattern per verb, one with ten.
+
+## Interpreter costs found with it (Mojo 1.3.0, 2026-12)
+
+- **A comptime field is substituted as its defining expression.** A field
+  that many others read, defined by a call with thirty argument
+  expressions, is carried and re-hashed at every use. Put it behind one
+  parametric call that takes the pattern (`_strategy_of[pattern, flags]()`):
+  a fifth off the compile of a small file.
+- **A module-level comptime table that the parser or the NFA builder can
+  reach is evaluated by every program with a `Regex`.** The case tables
+  were built from `List` literals that way; as string literals they are
+  0.3-0.5 s cheaper, per build.
+- **Moving a struct is what `append` costs.** Appending an `NFAState` (112
+  bytes) is 100-130 us: each move of it is 30-45. Writing its fields in
+  place is ~20, copying it as machine words (`_STATE_WORDS`, two vector
+  loads and stores) ~4, growing the list by one uninitialized element ~14.
+- **`return r^` of a big struct is a move too**: ~2.3 ms for an `EagerDFA`,
+  disabled placeholders included. A named result (`out result: EagerDFA`,
+  bare `return`) adds nothing to the constructor's ~1.3 ms.
+- `Span.unsafe_get` is ~30 us, a raw pointer read ~1.
+- An unused method of `Regex` costs nothing.
+
 ## Symbolicated profiles of the compiler
 
 The installed 1.0.0 driver has no timing flags and is stripped. A dev build
