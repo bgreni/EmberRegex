@@ -133,6 +133,7 @@ from .static_dfa import (
     edfa_match_at,
     edfa_match_at_adaptive,
     pivot_first_candidate,
+    pivot_first_run,
 )
 from .static_lfdfa import build_lf_dfa
 from .static_rdfa import (
@@ -1340,6 +1341,9 @@ comptime LF_CLASSIC_WINDOW = 32
 comptime LF_CLASSIC_MIN_REST = 16
 comptime LF_CLASSIC_WASTE = 64
 comptime LF_CLASSIC_WASTE_BASE = 16
+# Attempts of that length one call makes behind the pivot prefilter
+# (Regex._pivot_next_match) before the unanchored scan takes over.
+comptime LF_PIVOT_ATTEMPTS = 8
 # Largest NFA `_attempts_linear` analyses, and the most alternation or
 # optional SPLITs it lets through (each can double an attempt's work).
 comptime LINEAR_MAX_STATES = 256
@@ -2361,6 +2365,19 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     # Pivot-anchored prefilter shape (the `[class]+ P …` family), read off
     # the classic table; the leftmost-first scan starts at its candidate.
     comptime _lf_pivot = _pivot_prefilter(Self._edfa)
+    # ...and its anchored attempts and scans begin at the byte before the
+    # pivot (`_pivot_next_match`): one start state for every position, which
+    # the pivot does not leave.
+    comptime _lf_pivot_direct = (
+        Self._lf_pivot[0] >= 0
+        and Self._lf_pivot[1] < 128
+        and Self._lf_anchored_classic
+        and not Self._use_scan_filter
+        and Self._edfa.start_at_0 == Self._edfa.start_other
+        and Self._edfa.start_after_nl == Self._edfa.start_other
+        and Self._edfa.start_other
+        != Self._edfa.accel.nib_states[max(Self._lf_pivot[0], 0)]
+    )
     comptime _match_suffix = _match_suffix_for_fastfail(
         Self.nfa,
         Self._strategy.use_sandwich_match,
@@ -3280,6 +3297,8 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                         ](input, lit_pos, floor)
             var s0 = p
             if not by_lit:
+                comptime if Self._lf_pivot_direct:
+                    return self._pivot_next_match(input, p, walk, slots)
                 s0 = self._lf_candidate(input, input_len, p)
                 if s0 < 0:
                     return (-1, -1)
@@ -3398,8 +3417,67 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                             s0 = nxt
                         break
             return self._lf_scan_match(
-                input, s0, walk.pike, slots, fill, walk.accel
+                input, s0, walk.pike, slots, fill, walk.accel, s0
             )
+
+    @always_inline
+    def _lf_window_attempt[
+        origin: Origin, //
+    ](self, input: Span[Byte, origin], s0: Int) -> Int:
+        """The anchored attempt at `s0` on the classic table, of at most
+        LF_CLASSIC_WINDOW bytes (see `edfa_attempt_at`)."""
+        comptime if Self._strategy.use_sheng:
+            return edfa_attempt_at[
+                d=Self._edfa,
+                table=Self._SHENG_MASKS,
+                flags=Self._EDFA_FLAGS,
+                cap=Self._SHENG_CAP,
+                window=LF_CLASSIC_WINDOW,
+            ](input, s0)
+        else:
+            return edfa_attempt_at[
+                d=Self._edfa,
+                table=Self._EDFA_TABLE,
+                flags=Self._EDFA_FLAGS,
+                cap=0,
+                window=LF_CLASSIC_WINDOW,
+            ](input, s0)
+
+    @always_inline
+    def _pivot_next_match[
+        origin: Origin, wo: MutOrigin, //
+    ](
+        self,
+        input: Span[Byte, origin],
+        pos: Int,
+        mut walk: _LFWalk[Self._num_slots, Self._span_lane, wo],
+        mut slots: Array[Int, Self._num_slots],
+    ) -> Tuple[Int, Int]:
+        """`_lf_next_match` for a `_lf_pivot_direct` pattern (`\\w+ \\d+`).
+
+        A candidate is a class run and the pivot behind it. Every start in
+        the run is in the same state when it reaches the pivot, so all of
+        them match, with one end, or none does. The walks therefore begin
+        at the run's last byte, however long it is, and a failed attempt
+        moves on past the pivot."""
+        var c = pivot_first_run[d=Self._edfa](input, pos)
+        if c[0] < 0:
+            return (-1, -1)
+        var end = self._edfa_match_at(input, c[1] - 1)
+        if end >= 0:
+            return (c[0], end)
+        for _ in range(LF_PIVOT_ATTEMPTS):
+            c = pivot_first_run[d=Self._edfa](input, c[1] + 1)
+            if c[0] < 0:
+                return (-1, -1)
+            end = self._lf_window_attempt(input, c[1] - 1)
+            if end >= 0:
+                return (c[0], end)
+            if end == EDFA_UNDECIDED:
+                break
+        return self._lf_scan_match(
+            input, c[1] - 1, walk.pike, slots, False, walk.accel, c[0]
+        )
 
     @no_inline
     def _lf_classic_attempts[
@@ -3429,23 +3507,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         var waste = 0
         while waste < LF_CLASSIC_WASTE:
             s0 = self._next_candidate_pos(input, input_len, s0)
-            var aend: Int
-            comptime if Self._strategy.use_sheng:
-                aend = edfa_attempt_at[
-                    d=Self._edfa,
-                    table=Self._SHENG_MASKS,
-                    flags=Self._EDFA_FLAGS,
-                    cap=Self._SHENG_CAP,
-                    window=LF_CLASSIC_WINDOW,
-                ](input, s0)
-            else:
-                aend = edfa_attempt_at[
-                    d=Self._edfa,
-                    table=Self._EDFA_TABLE,
-                    flags=Self._EDFA_FLAGS,
-                    cap=0,
-                    window=LF_CLASSIC_WINDOW,
-                ](input, s0)
+            var aend = self._lf_window_attempt(input, s0)
             if aend >= 0:
                 return (s0, aend)
             if s0 >= input_len:
@@ -3456,7 +3518,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             s0 = self._bt_fail_next(input, s0)
         walk.speculate = False
         return self._lf_scan_match(
-            input, s0, walk.pike, slots, False, walk.accel
+            input, s0, walk.pike, slots, False, walk.accel, s0
         )
 
     @no_inline
@@ -3659,9 +3721,10 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         mut slots: Array[Int, Self._num_slots],
         fill: Bool,
         mut accel: Bool,
+        floor: Int,
     ) -> Tuple[Int, Int]:
-        """The unanchored scan from `s0` for the end, the reverse walk for
-        the start, and (capture lane, `fill`) the span confirm — the tail
+        """The unanchored scan from `s0` for the end, the reverse walk, not
+        below `floor`, for the start, and (capture lane, `fill`) the span confirm — the tail
         of `_lf_next_match` after its anchored-first attempt. Out of line
         so the walkers' bodies stay out of the verbs' loops, and handed
         the `_SpanPike` pointer by value (see `_LFWalk`)."""
@@ -3672,7 +3735,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             d=Self._rdfa,
             table=Self._RDFA_TABLE,
             flags=Self._RDFA_FLAGS,
-        ](input, end, s0)
+        ](input, end, floor)
         assert start >= 0, "reverse DFA lost the match start"
         comptime if Self._is_unicode and Self.nfa.has_word_boundary:
             # UTF-8 mode: the scan restarts at every BYTE, and `\B` holds

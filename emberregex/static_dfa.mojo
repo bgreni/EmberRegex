@@ -3504,9 +3504,17 @@ comptime PIVOT_BACK_SCALAR = 32
 def pivot_first_candidate[
     origin: Origin, //, d: EagerDFA
 ](input: Span[Byte, origin], start: Int) -> Int:
+    """The start of `pivot_first_run`'s run."""
+    return pivot_first_run[d](input, start)[0]
+
+
+@always_inline
+def pivot_first_run[
+    origin: Origin, //, d: EagerDFA
+](input: Span[Byte, origin], start: Int) -> Tuple[Int, Int]:
     """First plausible match start >= `start` under the pivot-anchored
-    prefilter (the `[class]+ P …` shape, see _pivot_prefilter), or -1
-    when no pivot occurrence survives.
+    prefilter (the `[class]+ P …` shape, see _pivot_prefilter), and the
+    pivot its run leads to; (-1, -1) when no pivot occurrence survives.
 
     Hops between occurrences of the pivot byte with simd_find_byte,
     rejects those whose forced chain does not follow, and extends the
@@ -3535,7 +3543,7 @@ def pivot_first_candidate[
     while True:
         var p = simd_find_byte(input, pivot_byte, ppos)
         if p < 0:
-            return -1
+            return (-1, -1)
         # Forced-chain rejection: bytes required right after the pivot
         # kill false candidates before the extension.
         comptime fclen = len(fchain)
@@ -3562,4 +3570,4 @@ def pivot_first_candidate[
             if s == p:
                 ppos = p + 1
                 continue
-        return s
+        return (s, p)

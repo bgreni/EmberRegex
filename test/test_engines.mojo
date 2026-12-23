@@ -1,6 +1,7 @@
 """Tests for engine selection paths: DFA, SIMD literal, and PikeVM fallback on pathological patterns."""
 
 from emberregex import Regex
+from emberregex.engine import LF_PIVOT_ATTEMPTS
 from std.testing import assert_true, assert_false, assert_equal, TestSuite
 from std.sys import simd_width_of
 
@@ -220,6 +221,36 @@ def test_pivot_prefilter_simple_shapes() raises:
     var r2 = re2.search("a 12:go b")
     assert_equal(r2.start, 2)
     assert_equal(r2.end, 7)
+
+
+def test_pivot_attempts_begin_at_the_pivot() raises:
+    # All starts of a class run meet its pivot in one state, so the
+    # attempts begin at the run's last byte and a failed one moves on past
+    # the pivot: a few times, then the scan goes on from there.
+    comptime S = Regex["[0-9]+:[a-z]+"]
+    assert_true(S._lf_pivot_direct)
+    var re = S()
+
+    def check(input: String, start: Int, end: Int) raises:
+        var re = S()
+        var r = re.search(input)
+        assert_equal(r.start, start, input)
+        assert_equal(r.end, end, input)
+
+    check("12:ab 3:c", 0, 5)
+    check("x12: :a 345:b", 8, 13)
+    # The run is not the match's when a search starts inside it.
+    var from_two = re.search("12345:b", 2)
+    assert_equal(from_two.start, 2)
+    # One attempt, LF_PIVOT_ATTEMPTS more, and past them.
+    for fails in range(LF_PIVOT_ATTEMPTS + 4):
+        var head = String("77: ") * fails
+        check(head + "123:abc-", 4 * fails, 4 * fails + 7)
+        assert_false(re.search(head + "123:").matched)
+        # A match longer than an attempt may be.
+        var long = String("a") * 40
+        check(head + "123:" + long, 4 * fails, 4 * fails + 44)
+    assert_equal(len(re.findall("1:a 22:bb 3: 4:- 5:c")), 3)
 
 
 def test_pivot_prefilter_needs_a_start_state_nothing_returns_to() raises:
