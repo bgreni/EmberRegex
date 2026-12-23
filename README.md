@@ -911,12 +911,11 @@ counts as unbounded, because case variants differ in length.
 An atomic group or possessive quantifier that cannot change a match is
 dropped when the pattern is compiled: in `\d++[a-z]` or `"(?:\\.|[^"\\])*+"`
 the next byte alone decides every step, so the pattern is `\d+[a-z]` and runs
-on the DFA. One that stays keeps the pattern on the backtracker. If an
-attempt there explores too much, it continues on the heap-stack backtracker
-with one bit per (state, position) that failed, so nothing that failed once
-is explored again. (The body of a group that succeeds is run again from
-every start that reaches it: like Python's, the search for a loop of atomic
-groups that keeps failing behind the loop is quadratic.)
+on the DFA. One that stays keeps the pattern on the backtracker. If one
+attempt there explores too much, or the attempts of one search together do,
+the search continues with one bit per (state, position) that failed, so
+nothing that failed once is explored again: `(\w++\s?)+;` over words without
+a `;` is linear, where Python's is quadratic.
 
 A reference — by number, relative number or name — must come after the
 opening parenthesis of the group it names; a forward reference, PCRE's

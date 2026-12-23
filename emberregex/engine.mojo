@@ -90,7 +90,9 @@ from .backtrack import (
     sbt_stack_floor,
     SBT_BUDGET,
     SBT_HEAP_RETRY_BUDGET,
+    SBT_LOOP_ROWS,
     SBT_MEMO_BITS,
+    SBT_WALK_STEPS,
     SbtGiveback,
     _sbt_is_simple_body,
     _sbt_loop_filter,
@@ -221,19 +223,32 @@ def _sbt_run[
     comptime cyclic = split_cycle_flags(nfa)
     comptime plan = sbt_depth_plan(nfa, cyclic)
     comptime memo_rows = sbt_memo_rows(nfa, plan.needs_guard)
+    comptime fallback = sbt_fallback(nfa)
     comptime if memo_rows > 0:
         if len(memo) != 0:
             # An earlier attempt in this walk already paid for the memo,
             # so stay on the memoized walker. A buffer sized for a
             # different input is stale, not a cache — drop it.
-            if len(memo) == _sbt_memo_words(memo_rows, len(input)):
-                return _sbt_run_memoized[
-                    pattern=pattern,
-                    state_idx=state_idx,
-                    num_slots=num_slots,
-                    anchored_end=anchored_end,
-                ](input, pos, slots, memo, end_at, stack_lo, stack_hi)
-            memo.clear()
+            comptime if fallback == SbtFallback.heap_memo:
+                # The heap walk's memo has the same layout and says the
+                # same thing (every SPLIT's failures, not only those of
+                # the general loops), so the two walkers share it.
+                if len(memo) == _sbt_memo_words(memo_rows, len(input)):
+                    return _sbt_run_memo_or_heap[
+                        pattern=pattern,
+                        state_idx=state_idx,
+                        num_slots=num_slots,
+                        anchored_end=anchored_end,
+                    ](input, pos, slots, memo, end_at, stack_lo, stack_hi)
+            else:
+                if len(memo) == _sbt_memo_words(memo_rows, len(input)):
+                    return _sbt_run_memoized[
+                        pattern=pattern,
+                        state_idx=state_idx,
+                        num_slots=num_slots,
+                        anchored_end=anchored_end,
+                    ](input, pos, slots, memo, end_at, stack_lo, stack_hi)
+                memo.clear()
     # The Pike VM cannot execute BACKREF states, so there is no fallback
     # engine for backreference patterns: run unbudgeted, like Python and
     # PCRE (worst-case exponential is inherent to backreferences).
@@ -242,7 +257,6 @@ def _sbt_run[
     # memo (`SbtFallback.heap_memo`). The memo lives in the caller's `memo`
     # list, so an attempt after the first give-up spends only a little
     # before it goes there.
-    comptime fallback = sbt_fallback(nfa)
     comptime unbudgeted = fallback != SbtFallback.pike
     var budget: Int
     comptime if fallback == SbtFallback.heap_memo:
@@ -311,7 +325,73 @@ def _sbt_run[
                         anchored_end=anchored_end,
                     ](input, pos, slots, memo, end_at, stack_lo, stack_hi)
             raise EngineGaveUp.sbt_budget
+    # An attempt that fails within its budget may still have cost a pass
+    # over the rest of the input, and the next one the same: `(?:\\w++ )+!`
+    # over words. The attempts of one walk that recurse per byte add up
+    # what they spend, and past SBT_WALK_STEPS per byte the walk goes on
+    # with its memo (or, without one, on the Pike VM).
+    comptime if plan.needs_guard and fallback != SbtFallback.heap:
+        if result < 0 and loops_addr != 0:
+            var spent = Pointer[Int, MutAnyOrigin](
+                unsafe_from_address=loops_addr
+            )
+            spent[unsafe_offset=3 * SBT_LOOP_ROWS] += SBT_BUDGET - budget
+            if (
+                spent[unsafe_offset=3 * SBT_LOOP_ROWS]
+                > SBT_BUDGET + SBT_WALK_STEPS * pos
+            ):
+                comptime if memo_rows > 0:
+                    if memo_rows * (len(input) + 1) <= SBT_MEMO_BITS:
+                        memo = List[UInt64](
+                            fill=0,
+                            length=_sbt_memo_words(memo_rows, len(input)),
+                        )
+                comptime if fallback == SbtFallback.pike:
+                    if len(memo) == 0:
+                        raise EngineGaveUp.sbt_budget
     return result
+
+
+@no_inline
+def _sbt_run_memo_or_heap[
+    origin: Origin,
+    //,
+    pattern: String,
+    state_idx: Int,
+    num_slots: Int,
+    anchored_end: Bool,
+](
+    input: Span[Byte, origin],
+    pos: Int,
+    mut slots: Array[Int, num_slots],
+    mut memo: List[UInt64],
+    end_at: Int,
+    stack_lo: Int,
+    stack_hi: Int,
+) -> Int:
+    """`_sbt_run_memoized` for a pattern the Pike VM cannot run (an
+    ATOMIC): where that gives up, it empties the memo, and the attempt is
+    made again on the heap walk over a new one."""
+    try:
+        return _sbt_run_memoized[
+            pattern=pattern,
+            state_idx=state_idx,
+            num_slots=num_slots,
+            anchored_end=anchored_end,
+        ](input, pos, slots, memo, end_at, stack_lo, stack_hi)
+    except:
+        comptime NST = len(_build_static_nfa(pattern).states)
+        var words = hbt_memo_words(NST, len(input))
+        memo = List[UInt64](fill=0, length=max(words, 1))
+        return _sbt_stack_continue[pattern=pattern, num_slots=num_slots](
+            input,
+            state_idx,
+            pos,
+            slots,
+            anchored_end,
+            end_at,
+            Int(memo.unsafe_ptr()) if words > 0 else 0,
+        )
 
 
 @no_inline
@@ -2749,7 +2829,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             comptime info = _SbtSt[Self._pat, state_idx].info
             comptime if (
                 info.loops_again if anchored_end else info.loop_rows
-            ) > 0:
+            ) > 0 or (Self._sbt_general_loop and not anchored_end):
                 loops_addr = loops.addr()
             var end = _sbt_run[
                 pattern=Self._pat,

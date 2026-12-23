@@ -950,6 +950,11 @@ comptime SBT_BUDGET = 200_000
 # every start.
 comptime SBT_HEAP_RETRY_BUDGET = 2_000
 
+# What the failed attempts of one walk may spend together, per byte of input
+# behind them, on top of one SBT_BUDGET (see `_sbt_run`). A linear pattern
+# spends a few steps per byte.
+comptime SBT_WALK_STEPS = 32
+
 # Stack the walk may consume before it concedes to the Pike VM. The
 # budget above does not bound stack: a non-simple loop like `(?:ab)+`
 # recurses once per consumed byte, so a straight-chain walk over a long
@@ -1573,13 +1578,25 @@ def sbt_memo_ok(nfa: NFA) -> Bool:
     BACKREF, which reads them. Lookaround is excluded for a different
     reason: its sub-match re-enters the same states with `anchored_end`
     forced False, so a failure recorded for the outer (anchored) run would
-    be read back by a walk whose MATCH accepts anywhere.
+    be read back by a walk whose MATCH accepts anywhere. An atomic body
+    ends at its CUT, never at MATCH, so "no way to the CUT from here" is as
+    good a fact as any other.
     """
     for i in range(len(nfa.states)):
         match nfa.states[i].kind:
-            case .backref | .lookahead | .lookbehind | .atomic | .cut:
+            case .backref | .lookahead | .lookbehind:
                 return False
-            case .char | .charset | .any | .split | .save | .match | .anchor:
+            case (
+                .char
+                | .charset
+                | .any
+                | .split
+                | .save
+                | .match
+                | .anchor
+                | .atomic
+                | .cut
+            ):
                 pass
     return True
 
@@ -1781,13 +1798,15 @@ struct SbtLoopMemo(Movable):
     rows through an address (its `memo_addr`, when `memo_on` is off): 0
     means no memo."""
 
-    var cells: Array[Int, 3 * SBT_LOOP_ROWS]
-    """The rows, column by column."""
+    var cells: Array[Int, 3 * SBT_LOOP_ROWS + 1]
+    """The rows, column by column, and behind them the steps the failed
+    attempts of this walk have spent (`_sbt_run`)."""
 
     @always_inline
     def __init__(out self):
         # `end` = -1 is an empty row; `low` and `top` are read behind it.
-        self.cells = Array[Int, 3 * SBT_LOOP_ROWS](uninitialized=True)
+        self.cells = Array[Int, 3 * SBT_LOOP_ROWS + 1](uninitialized=True)
+        self.cells[3 * SBT_LOOP_ROWS] = 0
         for i in range(SBT_LOOP_ROWS):
             self.cells[i] = -1
 

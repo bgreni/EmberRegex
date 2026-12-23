@@ -571,5 +571,33 @@ def _loop_rows[p: String]() -> Int:
     return _SbtSt[p, 0].info.loop_rows
 
 
+def test_failing_attempts_add_up() raises:
+    # No attempt of this search spends its budget, but each is a pass over
+    # the words in front of it. The walk counts them together, and goes on
+    # with the memo: the attempts behind that are cheap.
+    comptime P = "(?:\\w++\\s?)+!"
+    comptime R = Regex[P]
+    var text = String("ab ") * 1000 + "-ab ab!"
+    var bytes = text.as_bytes()
+    var memo = List[UInt64]()
+    var loops = SbtLoopMemo()
+    var built_at = -1
+    for pos in range(len(bytes)):
+        var slots = Array[Int, R._num_slots](fill=-1)
+        var end = _sbt_run[
+            pattern=R.pattern, state_idx=R._start, num_slots=R._num_slots
+        ](bytes, pos, slots, memo, loops_addr=loops.addr())
+        loops.alive()
+        var fits = pos in [3001, 3002, 3004, 3005]
+        assert_equal(end, len(bytes) if fits else -1, String(pos))
+        if len(memo) > 0 and built_at < 0:
+            built_at = pos
+    assert_true(built_at > 0 and built_at < 300)
+    var re = R()
+    var m = re.search(text)
+    assert_equal(m.start, 3001)
+    assert_equal(m.end, len(bytes))
+
+
 def main() raises:
     TestSuite.discover_tests[__functions_in_module()]().run()
