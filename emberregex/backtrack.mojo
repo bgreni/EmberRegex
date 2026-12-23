@@ -33,13 +33,19 @@ to one attempt, so later candidate positions start with the bits the
 first one paid for.
 
 Charset membership uses the precomputed 256-bit bitmap extracted at compile
-time: each distinct bitmap becomes 32 bytes of static data
-(`_sbt_bitmap_check`), so a membership test is one byte load and a bit
-test.
+time: each distinct bitmap becomes 256 bytes of static data
+(`_sbt_bitmap_check`), so a membership test is one byte load and a
+compare.
+
+Long runs of a single-byte loop are scanned a vector at a time, and what
+the walk learns about the exits of such a run is kept for the later
+attempts of the same search (`SbtLoopMemo`).
 """
 
 from std.collections import Array
+from std.bit import pop_count
 from std.ffi import external_call
+from std.sys import simd_width_of, size_of
 from std.sys.info import CompilationTarget
 from std.sys.intrinsics import llvm_intrinsic
 
@@ -53,6 +59,7 @@ from .constants import (
 from .utf8 import backref_icase_unicode, is_unicode_word_boundary
 from .nfa import (
     _build_static_nfa,
+    _nfa_has_backref,
     split_cycle_flags,
     NFA,
     NFAStateKind,
@@ -67,21 +74,29 @@ from .optimize import (
     loop_body_bitmap,
 )
 from .nfa_light import _anchor_of_code, _kind_of_code, nfa_pack, nfa_unpack
+from .simd_scan import first_lane_index, lane_bits, last_lane_index
 from .static_bytes import filled_string, static_bytes
 from .simd_kernels import (
+    AccelKind,
     HAS_FAST_BYTE_SHUFFLE,
     build_class_masks,
     find_in_class,
     stops_from_bitmap,
     _class_contains,
+    _class_hit,
+    _NibbleTable,
 )
 
 
-def _sbt_bitmap_bytes(bitmap: SIMD[DType.uint8, BITMAP_WIDTH]) -> String:
-    """Comptime: the bitmap's bytes as a String (one vector store), the
-    form `static_bytes` turns into static data."""
-    var out = String(unsafe_uninit_length=BITMAP_WIDTH)
-    Pointer(to=out.unsafe_ptr_mut()[unsafe_offset=0]).unsafe_store(bitmap)
+def _sbt_byte_table(bitmap: SIMD[DType.uint8, BITMAP_WIDTH]) -> String:
+    """Comptime: the bitmap as 256 bytes, 1 for a member — the form
+    `static_bytes` turns into static data."""
+    var out = String(unsafe_uninit_length=256)
+    var p = out.unsafe_ptr_mut()
+    for i in range(BITMAP_WIDTH):
+        var bits = bitmap[i]
+        for k in range(8):
+            p[unsafe_offset=8 * i + k] = (bits >> UInt8(k)) & 1
     return out^
 
 
@@ -96,14 +111,14 @@ def _sbt_bitmap_check[
     register form, so every test stored the whole 32-byte constant to the
     stack and loaded one byte back, and under Mojo 1.3 it also masks the
     index first (`and $31` plus a register copy per test, +8-12 % on a
-    three-class capture match). The table form is one byte load."""
+    three-class capture match). One byte per byte VALUE (`_sbt_byte_table`):
+    the test is a load and a compare, where the bitmap's own 32 bytes took
+    a shift, a load, a mask and a bit test (`(\\d+)-(\\d+)-(\\d+)` 5.7 ->
+    4.8 ns)."""
     if ch >= 256:
         return negated
-    comptime table = static_bytes[_sbt_bitmap_bytes(bitmap)]()
-    var byte_idx = Int(ch) >> 3
-    var bit_idx = Int(ch) & 7
-    var mask = UInt8(1) << UInt8(bit_idx)
-    var result = (table.ptr()[unsafe_offset=byte_idx] & mask) != 0
+    comptime table = static_bytes[_sbt_byte_table(bitmap)]()
+    var result = table.ptr()[unsafe_offset=Int(ch)] != 0
     if negated:
         return not result
     return result
@@ -790,11 +805,7 @@ def _sbt_arm_admits[
             return True
     if end <= pos:
         return False
-    # A static byte table, not a dynamic SIMD lane read (see
-    # `_sbt_bitmap_check`).
-    comptime table = static_bytes[_sbt_bitmap_bytes(ne)]()
-    var b = Int(input.unsafe_get(end - 1))
-    return ((table.ptr()[unsafe_offset=b >> 3] >> UInt8(b & 7)) & 1) != 0
+    return _sbt_bitmap_check[ne](False, UInt32(input.unsafe_get(end - 1)))
 
 
 def sbt_counted_shapes(nfa: NFA, needs_guard: Bool) -> List[Int]:
@@ -1728,6 +1739,161 @@ def _sbt_slots_alive[n: Int](a: Array[Int, n]):
 
 
 # ---------------------------------------------------------------------------
+# Long runs of a simple loop: the vector scan, and what the walk remembers
+# about the run.
+# ---------------------------------------------------------------------------
+
+# Bytes a loop eats (and gives back) one at a time before a vector scan
+# takes over. Most runs end inside it and pay one compare for the split.
+comptime SBT_LOOP_NEAR = 16
+
+# A class of at most this many bytes is a small one (see `LONG` in
+# `_sbt_greedy_loop`).
+comptime SBT_LOOP_SMALL = 10
+
+# Loops of one pattern that get a row of `SbtLoopMemo`.
+comptime SBT_LOOP_ROWS = 8
+
+
+struct SbtLoopMemo(Movable):
+    """What the attempts on one input have found out about the exits of the
+    pattern's single-byte loops, one row per loop (`SbtInfo.loop_row`).
+
+    A row (`end`, `low`, `top`) says: the loop's body takes every byte from
+    `low` up to `end`; no exit of the loop above `top` and at or above
+    `low` leads to a match, and the one at `top` does (or, for a
+    possessive loop, is the only one that can). `top` is -1 when none
+    does. A row of a lazy loop is about the exits from `low` to `end` in
+    the other direction: the first one that leads to a match is `top`,
+    which is then `end` too.
+
+    That is a fact about positions, whoever asks: the way on from an exit
+    reads no capture (`_sbt_loop_remembers`), and all walks that share a
+    memo share the input, the end pin and `anchored_end` (inside a
+    lookaround or an atomic body neither counts). So a loop entered again
+    inside a run it has been through, by the next attempt of a search or by
+    another iteration of the pattern around it, starts from the answer
+    instead of from the bytes: `(?=.*x)a` over `a`s without an `x`, and
+    `(\\w+)=([^;]*);|(\\d)!` over `a=1!a=1!`, are linear that way.
+
+    Only runs longer than SBT_LOOP_NEAR are recorded, or looked up by a
+    greedy loop, so the others pay nothing for it. The walk reaches the
+    rows through an address (its `memo_addr`, when `memo_on` is off): 0
+    means no memo."""
+
+    var cells: Array[Int, 3 * SBT_LOOP_ROWS]
+    """The rows, column by column."""
+
+    @always_inline
+    def __init__(out self):
+        # `end` = -1 is an empty row; `low` and `top` are read behind it.
+        self.cells = Array[Int, 3 * SBT_LOOP_ROWS](uninitialized=True)
+        for i in range(SBT_LOOP_ROWS):
+            self.cells[i] = -1
+
+    @always_inline
+    def addr(mut self) -> Int:
+        """The address the walk takes. The memo must stay in use until the
+        walk has returned (`alive`)."""
+        return Int(self.cells.unsafe_ptr())
+
+    @always_inline
+    def alive(self):
+        """A use of the memo and nothing else (see `_sbt_slots_alive`)."""
+        pass
+
+
+@always_inline
+def _sbt_body_stops(info: SbtInfo) -> SIMD[DType.uint8, BITMAP_WIDTH]:
+    """Comptime: the bytes at which a loop over this consuming state ends,
+    the complement of `loop_body_bitmap`."""
+    var eats = SIMD[DType.uint8, BITMAP_WIDTH](0)
+    match info.kind:
+        case .any:
+            eats = _any_byte_bitmap()
+        case .char:
+            var ch = Int(info.char_value)
+            if ch < 256:
+                eats[ch >> 3] = UInt8(1) << UInt8(ch & 7)
+        case _:
+            eats = ~info.cs_bitmap if info.cs_negated else info.cs_bitmap
+    return ~eats
+
+
+def _sbt_body_count(info: SbtInfo) -> Int:
+    """Comptime: how many byte values the consuming state takes."""
+    return 256 - Int(
+        pop_count(_sbt_body_stops(info)).cast[DType.int32]().reduce_add()
+    )
+
+
+@always_inline
+def _sbt_eat_run[
+    origin: Origin, //, kind: AccelKind, t0: _NibbleTable, t1: _NibbleTable
+](input: Span[Byte, origin], start: Int, limit: Int) -> Int:
+    """The end of a loop's run below `limit`, from `start` inside it: the
+    class holds the bytes that end it. `find_in_class` cut down to one
+    loop, because it is inlined into the cold arm of every long loop: a
+    call there would cost the short runs the registers it clobbers."""
+    comptime W = simd_width_of[DType.uint8]()
+    var ptr = input.unsafe_ptr()
+    var p = start
+    while p + W <= limit:
+        var v = ptr.unsafe_offset(p).unsafe_load[width=W]()
+        var bits = lane_bits(_class_hit[kind=kind, t0=t0, t1=t1](v))
+        if bits != 0:
+            return p + first_lane_index(bits)
+        p += W
+    while p < limit and not _class_contains[kind=kind, t0=t0, t1=t1](
+        input.unsafe_get(p)
+    ):
+        p += 1
+    return p
+
+
+@always_inline
+def _sbt_row_set(row_addr: Int, end: Int, low: Int, top: Int):
+    """Writes a row of `SbtLoopMemo`."""
+    var row = Pointer[Int, MutAnyOrigin](unsafe_from_address=row_addr)
+    row[unsafe_offset=0] = end
+    row[unsafe_offset=SBT_LOOP_ROWS] = low
+    row[unsafe_offset=2 * SBT_LOOP_ROWS] = top
+
+
+@always_inline
+def _sbt_lazy_known(row_addr: Int, pos: Int) -> Int:
+    """What a lazy loop entered at `pos` finds in its row: the first exit
+    that leads to a match, -1 when none does, -2 when it is not known."""
+    var row = Pointer[Int, MutAnyOrigin](unsafe_from_address=row_addr)
+    if pos > row[unsafe_offset=0] or pos < row[unsafe_offset=SBT_LOOP_ROWS]:
+        return -2
+    return row[unsafe_offset=2 * SBT_LOOP_ROWS]
+
+
+@always_inline
+def _sbt_exit_before[
+    origin: Origin, //, kind: AccelKind, t0: _NibbleTable, t1: _NibbleTable
+](input: Span[Byte, origin], pos: Int, low: Int) -> Int:
+    """The last position in `[low, pos]` whose byte is in the class (a
+    byte that can start a loop's exit), or `low - 1`. `rfind_in_class` in
+    one loop, inlined for the reason `_sbt_eat_run` is."""
+    comptime W = simd_width_of[DType.uint8]()
+    var ptr = input.unsafe_ptr()
+    var p = pos
+    while p - W + 1 >= low:
+        var v = ptr.unsafe_offset(p - W + 1).unsafe_load[width=W]()
+        var bits = lane_bits(_class_hit[kind=kind, t0=t0, t1=t1](v))
+        if bits != 0:
+            return p - W + 1 + last_lane_index(bits)
+        p -= W
+    while p >= low and not _class_contains[kind=kind, t0=t0, t1=t1](
+        input.unsafe_get(p)
+    ):
+        p -= 1
+    return p
+
+
+# ---------------------------------------------------------------------------
 # The per-state plan: everything `_sbt_walk` reads about a state at compile
 # time, computed once per pattern and handed out one small record at a time.
 #
@@ -1748,13 +1914,13 @@ def _sbt_slots_alive[n: Int](a: Array[Int, n]):
 # state. `_SbtSeg` then cuts that string into a radix-4 tree of literals, each
 # sliced from its parent, so the read that reaches a state's record
 # (`_SbtSt[pattern, i].info`) only ever takes a small operand: one decode of
-# 280 bytes plus ~1.3 slices per state, whatever the NFA's size. Struct
+# 296 bytes plus ~1.3 slices per state, whatever the NFA's size. Struct
 # comptime members are evaluated once per instantiation of the struct, so every
 # walker variant of a state (`anchored_end`, `memo_on`) shares them.
 # ---------------------------------------------------------------------------
 
-# Record layout: 23 `Int32` cells, then six 32-byte sets.
-comptime _SP_CELLS = 23
+# Record layout: 26 `Int32` cells, then six 32-byte sets.
+comptime _SP_CELLS = 26
 comptime _SP_SETS = 6
 comptime _SP_STRIDE = 4 * _SP_CELLS + 32 * _SP_SETS
 # log2 of the segment tree's fan-out.
@@ -1783,6 +1949,9 @@ comptime _SPC_RUN_EXIT = 19
 comptime _SPC_RUN_KIND = 20
 comptime _SPC_RUN_OFF = 21
 comptime _SPC_LB_MAX = 22
+comptime _SPC_LOOP_ROW = 23
+comptime _SPC_LOOP_ROWS = 24
+comptime _SPC_LOOP_AGAIN = 25
 
 # A straight run of at least this many consuming states is matched by one
 # loop instead of one instantiation per state (see the run branch of
@@ -1823,6 +1992,7 @@ comptime _SPF_A2_PRUNE = 1 << 13
 comptime _SPF_LB_PRUNABLE = 1 << 14
 comptime _SPF_LB_EP = 1 << 15
 comptime _SPF_BODY_SAVES = 1 << 16
+comptime _SPF_LOOP_AGAIN = 1 << 17
 
 # Byte offsets of the sets within a record.
 comptime _SPS_CHARSET = 4 * _SP_CELLS
@@ -1896,6 +2066,15 @@ struct SbtInfo(Copyable, Movable):
     var run_off: Int
     """Byte offset of this state's entry in the pattern's run table
     (`_SbtPlanOf.runs`), for the LITERAL and SETS kinds."""
+    var loop_row: Int
+    """The row of `SbtLoopMemo` the loop this state owns writes, or -1."""
+    var loop_rows: Int
+    """The rows the whole pattern uses: the same in every record."""
+    var loop_again: Bool
+    """One attempt can enter this state at many positions
+    (`_sbt_entered_again`), so its loop's row serves `match()` too."""
+    var loops_again: Int
+    """The rows of such loops: the same in every record."""
 
 
 def _sbt_giveback_code(m: SbtGiveback) -> Int:
@@ -2212,6 +2391,137 @@ def _sbt_first_bytes_at(
     return FirstByteSet(bitmap, False)
 
 
+def _sbt_entered_again(nfa: NFA, cyclic: List[Bool]) -> List[Bool]:
+    """Comptime: per state, can walks that share a loop memo and an end pin
+    enter it at many positions? True behind a loop that tries its exit more
+    than once, and inside and behind a loop whose body is not one byte."""
+    var n = len(nfa.states)
+    var sp = nfa.states.unsafe_ptr()
+    var again = List[Bool](length=n + 1, fill=False)
+    var ap = again.unsafe_ptr()
+    var stack = List[Int](unsafe_uninit_length=5 * n + 4)
+    var stk = stack.unsafe_ptr()
+    var top = 0
+    for s in range(n):
+        ref st = sp[unsafe_offset=s]
+        match st.kind:
+            case .split:
+                if not cyclic.unsafe_ptr()[unsafe_offset=s]:
+                    continue
+            case _:
+                continue
+        var body = st.out1 if st.greedy else st.out2
+        var exit = st.out2 if st.greedy else st.out1
+        if _sbt_is_simple_body(nfa, s, body):
+            if st.greedy and (
+                _sbt_loop_filter(nfa, body, exit).mode == SbtGiveback.possessive
+            ):
+                continue
+        else:
+            stk[unsafe_offset=top] = body
+            top += 1
+        stk[unsafe_offset=top] = exit
+        top += 1
+    while top > 0:
+        top -= 1
+        var s = stk[unsafe_offset=top]
+        if s < 0 or s >= n or ap[unsafe_offset=s]:
+            continue
+        ap[unsafe_offset=s] = True
+        ref st = sp[unsafe_offset=s]
+        stk[unsafe_offset=top] = st.out1
+        stk[unsafe_offset=top + 1] = st.out2
+        stk[unsafe_offset=top + 2] = st.sub_start
+        top += 3
+    return again^
+
+
+def _sbt_nested_states(nfa: NFA) -> List[Bool]:
+    """Comptime: per state, is it inside a lookaround's body?"""
+    var n = len(nfa.states)
+    var sp = nfa.states.unsafe_ptr()
+    var nested = List[Bool](length=n + 1, fill=False)
+    var np = nested.unsafe_ptr()
+    var stack = List[Int](unsafe_uninit_length=4 * n + 4)
+    var stk = stack.unsafe_ptr()
+    var top = 0
+    for s in range(n):
+        ref st = sp[unsafe_offset=s]
+        match st.kind:
+            case .lookahead | .lookbehind:
+                stk[unsafe_offset=top] = st.sub_start
+                top += 1
+            case _:
+                pass
+    while top > 0:
+        top -= 1
+        var s = stk[unsafe_offset=top]
+        if s < 0 or s >= n or np[unsafe_offset=s]:
+            continue
+        np[unsafe_offset=s] = True
+        ref st = sp[unsafe_offset=s]
+        stk[unsafe_offset=top] = st.out1
+        stk[unsafe_offset=top + 1] = st.out2
+        stk[unsafe_offset=top + 2] = st.sub_start
+        top += 3
+    return nested^
+
+
+def _sbt_loop_remembers(
+    nfa: NFA, exit_idx: Int, greedy: Bool, nested: Bool, backrefs: Bool
+) -> Bool:
+    """Comptime: does the loop with this exit get a row of `SbtLoopMemo`?
+
+    Not when its exit cannot fail (SAVE states and MATCH) or is `$` and
+    MATCH; not a lazy loop of the pattern itself whose exit is one byte and
+    MATCH (`<(.*?)>`: one scan decides it, and the row would cost every
+    short match a look; inside a lookaround (`nested`) that scan is made
+    from every position); and not when the way on from the exit reads a
+    capture: the row says "the exit fails at this position", which has to
+    be true whoever asks."""
+    var n = len(nfa.states)
+    var sp = nfa.states.unsafe_ptr()
+    if exit_idx < 0 or exit_idx >= n or _exit_is_eol_then_match(nfa, exit_idx):
+        return False
+    var s = exit_idx
+    # Bytes read before MATCH; 2 is "too many to rule the row out", and one
+    # that is not a lazy loop of the pattern itself may read none.
+    var bytes = 1 if greedy or nested else 0
+    while s >= 0 and s < n and bytes < 2:
+        ref st = sp[unsafe_offset=s]
+        match st.kind:
+            case .match:
+                return False
+            case .save:
+                pass
+            case .char | .charset | .any:
+                bytes += 1
+            case _:
+                bytes = 2
+        s = st.out1
+    if not backrefs:
+        return True
+    var seen = List[Bool](length=n, fill=False)
+    var stack: List[Int] = [exit_idx]
+    while len(stack) > 0:
+        var s = stack.pop()
+        if s < 0 or s >= n or seen[s]:
+            continue
+        seen[s] = True
+        ref st = sp[unsafe_offset=s]
+        match st.kind:
+            case .backref:
+                return False
+            case .match:
+                continue
+            case _:
+                pass
+        stack.append(st.out1)
+        stack.append(st.out2)
+        stack.append(st.sub_start)
+    return True
+
+
 def sbt_state_plan(nfa: NFA, cyclic: List[Bool], needs_guard: Bool) -> String:
     """Comptime: the per-state plan of `nfa` as `_SP_STRIDE` bytes per
     state (see the section comment): each state's own fields and the
@@ -2453,6 +2763,11 @@ def sbt_state_plan(nfa: NFA, cyclic: List[Bool], needs_guard: Bool) -> String:
                 Pointer(to=p[unsafe_offset=at + 32 * i]).unsafe_store(acc)
 
     var mark = 0
+    var rows = 0
+    var again_rows = 0
+    var backrefs = _nfa_has_backref(nfa)
+    var again = _sbt_entered_again(nfa, cyclic)
+    var nested = _sbt_nested_states(nfa)
     for s in range(n):
         ref st = sp[unsafe_offset=s]
         var base = s * _SP_STRIDE
@@ -2577,7 +2892,27 @@ def sbt_state_plan(nfa: NFA, cyclic: List[Bool], needs_guard: Bool) -> String:
             Pointer(to=p[unsafe_offset=base + _SPS_LF_STOP]).unsafe_store(
                 lf.stop_bits
             )
+            if (
+                rows < SBT_LOOP_ROWS
+                and (not ct.ok or ct.hi < 0)
+                and _sbt_loop_remembers(
+                    nfa,
+                    loop_exit,
+                    ct.greedy if ct.ok else st.greedy,
+                    nested.unsafe_ptr()[unsafe_offset=s],
+                    backrefs,
+                )
+            ):
+                rows += 1
+                cells[unsafe_offset=c0 + _SPC_LOOP_ROW] = Int32(rows)
+                if again.unsafe_ptr()[unsafe_offset=s]:
+                    flags |= _SPF_LOOP_AGAIN
+                    again_rows += 1
         cells[unsafe_offset=c0 + _SPC_FLAGS] = Int32(flags)
+    for s in range(n):
+        var c0 = s * (_SP_STRIDE // 4)
+        cells[unsafe_offset=c0 + _SPC_LOOP_ROWS] = Int32(rows)
+        cells[unsafe_offset=c0 + _SPC_LOOP_AGAIN] = Int32(again_rows)
     return out^
 
 
@@ -2700,6 +3035,10 @@ def sbt_info_at[origin: Origin, //](p: Pointer[Byte, origin]) -> SbtInfo:
         run_exit=Int(cells[unsafe_offset=_SPC_RUN_EXIT]),
         run_kind=Int(cells[unsafe_offset=_SPC_RUN_KIND]),
         run_off=Int(cells[unsafe_offset=_SPC_RUN_OFF]),
+        loop_row=Int(cells[unsafe_offset=_SPC_LOOP_ROW]) - 1,
+        loop_rows=Int(cells[unsafe_offset=_SPC_LOOP_ROWS]),
+        loop_again=(flags & _SPF_LOOP_AGAIN) != 0,
+        loops_again=Int(cells[unsafe_offset=_SPC_LOOP_AGAIN]),
     )
 
 
@@ -2812,7 +3151,7 @@ struct _SbtSt[pattern: String, idx: Int]:
 
 
 @always_inline
-def _sbt_giveback[
+def _sbt_greedy_loop[
     origin: Origin,
     //,
     pattern: String,
@@ -2822,22 +3161,29 @@ def _sbt_giveback[
     anchored_end: Bool,
     memo_on: Bool,
     lf: SbtLoopFilter,
+    row: Int,
+    again: Bool,
 ](
     input: Span[Byte, origin],
+    pos: Int,
     lo_pos: Int,
-    max_pos: Int,
+    limit: Int,
     slots_addr: Int,
     mut budget: Int,
     memo_addr: Int,
     stack_floor: Int,
     end_at: Int,
 ) -> Int:
-    """A greedy loop's exit (`exit_idx`), tried from `max_pos` back down to
-    `lo_pos` once the body (`body_idx`, one consuming state) has eaten
-    everything it can. Shared by the simple loop (`lo_pos` = its entry)
-    and the counted greedy chain (`lo_pos` = past its required copies).
-    `lf` is that loop's filter, from the per-state plan of the state that
+    """A greedy loop entered at `pos`: its body (`body_idx`, one consuming
+    state) eats what it can below `limit`, then its exit (`exit_idx`) is
+    tried from there back down to `lo_pos`. Shared by the simple loop
+    (`lo_pos` = its entry) and the counted greedy chain (`lo_pos` = past
+    its required copies). `lf` is that loop's filter and `row` its row of
+    the loop memo (-1 = none), from the per-state plan of the state that
     owns it.
+
+    Past SBT_LOOP_NEAR bytes the run is scanned, and handed back, a vector
+    at a time, and the walk consults the memo (`SbtLoopMemo`).
 
     `@always_inline` is load-bearing: this is the body of the one
     `_sbt_try_match` state that owns the loop, split out only so both
@@ -2858,6 +3204,77 @@ def _sbt_giveback[
     ) or exit_is_cut
     comptime exit_is_eol_then_match = exit_info.eol_then_match
     var input_len = len(input)
+
+    comptime body = _SbtSt[pattern, body_idx].info
+    var max_pos = pos
+    # The highest exit to try: `max_pos`, unless the memo knows better.
+    var top: Int
+    # Runs of one repeated byte, of digits or of white space are short:
+    # such a loop goes on a byte at a time unless it may have to give the
+    # run back (`(a+)(b+)?c` 2.7 -> 3.6 ns with the split).
+    comptime LONG = HAS_FAST_BYTE_SHUFFLE and not (
+        _sbt_body_count(body) <= SBT_LOOP_SMALL
+        and (row < 0 or lf.mode == SbtGiveback.possessive)
+        and not exit_is_cut
+    )
+    # Pinned to an end there is one attempt per memo.
+    comptime ROW = row if (
+        LONG and not memo_on and (again or not anchored_end)
+    ) else -1
+    # Set when the outcome is to be written to the memo.
+    var row_addr = 0
+    comptime if LONG:
+        var near = min(pos + SBT_LOOP_NEAR, limit)
+        while True:
+            if max_pos >= near:
+                top = max_pos
+                if max_pos >= limit:
+                    break
+                var lim = limit
+                var known_end = -1
+                comptime if ROW >= 0:
+                    if memo_addr != 0:
+                        row_addr = memo_addr + ROW * size_of[Int]()
+                        var m = Pointer[Int, MutAnyOrigin](
+                            unsafe_from_address=row_addr
+                        )
+                        if max_pos <= m[unsafe_offset=0]:
+                            known_end = m[unsafe_offset=0]
+                            top = m[unsafe_offset=2 * SBT_LOOP_ROWS]
+                            if lo_pos >= m[unsafe_offset=SBT_LOOP_ROWS]:
+                                # Inside the recorded run.
+                                max_pos = known_end
+                                break
+                            # In front of it, or in an earlier run.
+                            lim = m[unsafe_offset=SBT_LOOP_ROWS]
+                comptime km = build_class_masks(
+                    stops_from_bitmap(_sbt_body_stops(body))
+                )
+                max_pos = _sbt_eat_run[kind=km[0], t0=km[1], t1=km[2]](
+                    input, max_pos, lim
+                )
+                if known_end >= 0 and max_pos >= lim:
+                    # It reaches the recorded run: only the exits in
+                    # front of that are open.
+                    max_pos = known_end
+                    top = max(top, lim - 1)
+                else:
+                    top = max_pos
+                break
+            if not _sbt_body_byte[
+                body.kind, body.char_value, body.cs_bitmap, body.cs_negated
+            ](input.unsafe_get(max_pos)):
+                top = max_pos
+                break
+            max_pos += 1
+    else:
+        while max_pos < limit and _sbt_body_byte[
+            body.kind, body.char_value, body.cs_bitmap, body.cs_negated
+        ](input.unsafe_get(max_pos)):
+            max_pos += 1
+        top = max_pos
+    if max_pos < lo_pos:
+        return -1
     comptime if exit_is_match and anchored_end and not exit_is_cut:
         # Anchored MATCH accepts only at the target position
         # (`end_at`, else end of input); the loop can stop
@@ -2868,6 +3285,9 @@ def _sbt_giveback[
         return -1
     elif exit_is_match:
         # Greedy `body* MATCH` — max_pos is the longest match.
+        comptime if ROW >= 0:
+            if row_addr != 0:
+                _sbt_row_set(row_addr, max_pos, lo_pos, max_pos)
         return max_pos
     elif exit_is_eol_then_match and anchored_end:
         # With MATCH anchored to the target, success reduces to
@@ -2918,6 +3338,9 @@ def _sbt_giveback[
                 # input cannot match either. No first-byte test
                 # here: the exit's own first state runs exactly
                 # that test, specialized, one call deeper.
+                comptime if ROW >= 0:
+                    if row_addr != 0:
+                        _sbt_row_set(row_addr, max_pos, lo_pos, max_pos)
                 if max_pos < input_len:
                     return _sbt_walk[
                         pattern=pattern,
@@ -2936,18 +3359,36 @@ def _sbt_giveback[
                     )
                 return -1
             case .all | .filter:
-                var p = max_pos
+                var p = top
+                comptime if mode == SbtGiveback.filter:
+                    # The exit needs a byte, and at the end of the input
+                    # there is none left.
+                    if p >= input_len:
+                        p = input_len - 1
                 while p >= lo_pos:
                     if budget < 0:
                         return -1
                     comptime if mode == SbtGiveback.filter:
-                        # p == input_len is skipped too: the exit
-                        # needs a byte and there is none left.
-                        if p >= input_len or not _sbt_first_byte_test[
-                            exit_bits, exit_byte
-                        ](input.unsafe_get(p)):
+                        if not _sbt_first_byte_test[exit_bits, exit_byte](
+                            input.unsafe_get(p)
+                        ):
+                            var near = p - SBT_LOOP_NEAR
                             p -= 1
-                            continue
+                            while p >= lo_pos and not _sbt_first_byte_test[
+                                exit_bits, exit_byte
+                            ](input.unsafe_get(p)):
+                                p -= 1
+                                comptime if LONG:
+                                    if p <= near:
+                                        comptime xm = build_class_masks(
+                                            stops_from_bitmap(exit_bits)
+                                        )
+                                        p = _sbt_exit_before[
+                                            kind=xm[0], t0=xm[1], t1=xm[2]
+                                        ](input, p, lo_pos)
+                                        break
+                            if p < lo_pos:
+                                break
                     var result = _sbt_walk[
                         pattern=pattern,
                         state_idx=exit_idx,
@@ -2964,8 +3405,14 @@ def _sbt_giveback[
                         end_at,
                     )
                     if result >= 0:
+                        comptime if ROW >= 0:
+                            if row_addr != 0:
+                                _sbt_row_set(row_addr, max_pos, lo_pos, p)
                         return result
                     p -= 1
+                comptime if ROW >= 0:
+                    if row_addr != 0 and budget >= 0:
+                        _sbt_row_set(row_addr, max_pos, lo_pos, -1)
                 return -1
 
 
@@ -3185,16 +3632,9 @@ def _sbt_walk[
             comptime if chi >= 0:
                 if pos + chi < limit:
                     limit = pos + chi
-            var max_pos = pos
-            while max_pos < limit and _sbt_body_byte[bkind, bchar, bbits, bneg](
-                input.unsafe_get(max_pos)
-            ):
-                max_pos += 1
-            if max_pos < min_pos:
-                return -1
-            # The simple loop's giveback, floored at `min_pos`: the
-            # chain may not hand back past its required copies.
-            return _sbt_giveback[
+            # The simple loop, floored at `min_pos`: the chain may not
+            # hand back past its required copies.
+            return _sbt_greedy_loop[
                 pattern=pattern,
                 body_idx=counted.body,
                 exit_idx=cexit,
@@ -3202,10 +3642,13 @@ def _sbt_walk[
                 anchored_end=anchored_end,
                 memo_on=memo_on,
                 lf=_SbtSt[pattern, state_idx].counted_lf,
+                row=state.loop_row,
+                again=state.loop_again,
             ](
                 input,
+                pos,
                 min_pos,
-                max_pos,
+                limit,
                 slots_addr,
                 budget,
                 memo_addr,
@@ -3556,33 +3999,7 @@ def _sbt_walk[
             comptime if is_simple_loop:
                 # Greedy: scan forward consuming as many chars as possible,
                 # then try the exit (out2) from rightmost to leftmost position.
-                comptime body = _SbtSt[pattern, out1].info
-                var input_len = len(input)
-                var max_pos = pos
-                comptime match body.kind:
-                    case .any:
-                        while (
-                            max_pos < input_len
-                            and input.unsafe_get(max_pos) != CHAR_NEWLINE
-                        ):
-                            max_pos += 1
-                    case .char:
-                        comptime bv = body.char_value
-                        while (
-                            max_pos < input_len
-                            and UInt32(input.unsafe_get(max_pos)) == bv
-                        ):
-                            max_pos += 1
-                    case .charset:
-                        comptime bitmap = body.cs_bitmap
-                        comptime negated = body.cs_negated
-                        while max_pos < input_len and _sbt_bitmap_check[bitmap](
-                            negated, UInt32(input.unsafe_get(max_pos))
-                        ):
-                            max_pos += 1
-                    case _:
-                        pass
-                return _sbt_giveback[
+                return _sbt_greedy_loop[
                     pattern=pattern,
                     body_idx=out1,
                     exit_idx=out2,
@@ -3590,10 +4007,13 @@ def _sbt_walk[
                     anchored_end=anchored_end,
                     memo_on=memo_on,
                     lf=state.lf,
+                    row=state.loop_row,
+                    again=state.loop_again,
                 ](
                     input,
                     pos,
-                    max_pos,
+                    pos,
+                    len(input),
                     slots_addr,
                     budget,
                     memo_addr,
@@ -3618,13 +4038,25 @@ def _sbt_walk[
                 comptime stop_bits = lf.stop_bits
                 var input_len = len(input)
                 var cur = pos
+                comptime ROW = state.loop_row if (
+                    not memo_on and (state.loop_again or not anchored_end)
+                ) else -1
+                var row_addr = 0
+                comptime if ROW >= 0:
+                    if memo_addr != 0:
+                        row_addr = memo_addr + ROW * size_of[Int]()
+                        var known = _sbt_lazy_known(row_addr, pos)
+                        if known == -1:
+                            return -1
+                        if known >= 0:
+                            cur = known
                 while True:
                     comptime if skip:
                         cur = _sbt_class_skip[stop_bitmap=stop_bits](input, cur)
                         if cur >= input_len:
                             # No byte can start the exit and the body has
                             # nothing left to eat.
-                            return -1
+                            break
                     if budget < 0:
                         return -1
                     var result = _sbt_walk[
@@ -3643,6 +4075,9 @@ def _sbt_walk[
                         end_at,
                     )
                     if result >= 0:
+                        comptime if ROW >= 0:
+                            if row_addr != 0 and cur - pos >= SBT_LOOP_NEAR:
+                                _sbt_row_set(row_addr, cur, pos, cur)
                         return result
                     if cur >= input_len:
                         break
@@ -3666,6 +4101,13 @@ def _sbt_walk[
                             cur += 1
                         case _:
                             pass
+                comptime if ROW >= 0:
+                    if (
+                        row_addr != 0
+                        and cur - pos >= SBT_LOOP_NEAR
+                        and budget >= 0
+                    ):
+                        _sbt_row_set(row_addr, cur, pos, -1)
                 return -1
             else:
                 # General SPLIT (alternation, complex bodies).

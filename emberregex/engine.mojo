@@ -95,6 +95,8 @@ from .backtrack import (
     _sbt_is_simple_body,
     _sbt_loop_filter,
     _sbt_try_match,
+    _SbtSt,
+    SbtLoopMemo,
     sbt_memo_budget,
     sbt_memo_ok,
     sbt_memo_rows,
@@ -189,6 +191,7 @@ def _sbt_run[
     end_at: Int = -1,
     stack_lo: Int = 0,
     stack_hi: Int = 0,
+    loops_addr: Int = 0,
 ) raises EngineGaveUp -> Int:
     """Run backtracker with a fresh budget allocation.
 
@@ -208,6 +211,9 @@ def _sbt_run[
     in the same walk: a subtree that failed at some position fails there
     whatever position the walk started from, so `search` and `findall`
     pay for the memo once instead of once per candidate.
+
+    `loops_addr` is the address of the caller's `SbtLoopMemo`, or 0: like
+    `memo`, it belongs to one walk over one input.
     """
     comptime nfa = _build_static_nfa(pattern)
     # Decl-level applies on the memoized NFA: cache hits on the entries
@@ -256,7 +262,7 @@ def _sbt_run[
         pos,
         slots,
         budget,
-        memo_addr=0,
+        memo_addr=loops_addr,
         stack_floor=sbt_stack_floor[plan.needs_guard](stack_lo, stack_hi),
         end_at=end_at,
     )
@@ -1746,17 +1752,22 @@ struct _SpanPike[num_slots: Int, span: Bool](Movable):
     confirm always exhausts the budget (`(a*)*b`) paid SBT_BUDGET per
     match (measured 64x the whole-input Pike on a 900-byte findall); with
     it the loss on a later, non-pathological span is one Pike pass over
-    that span. The capture-free instantiation is a Bool and two
-    `NoneType` fields.
+    that span. The capture-free instantiation has two `NoneType` fields
+    in their place.
+
+    `loops` — what the walk's anchored attempts found out about the
+    pattern's loops (`SbtLoopMemo`).
     """
 
     var sbt_ok: Bool
+    var loops: SbtLoopMemo
     var vm: List[PikeVM[Self.num_slots]] if Self.span else NoneType
     var bufs: List[_VMBuffers] if Self.span else NoneType
 
     @always_inline
     def __init__(out self):
         self.sbt_ok = True
+        self.loops = SbtLoopMemo()
         comptime if Self.span:
             # Empty Lists: no allocation until the first give-up (an
             # `Optional` of either type measured 86 ns per verb call in
@@ -1838,6 +1849,7 @@ struct MatchIter[
     var _accel: Bool
     var _pike: _SpanPike[Self._R._num_slots, Self._R._span_lane]
     var _memo: List[UInt64]
+    var _loops: SbtLoopMemo
     # The Pike VM the rest of the input is left to once an engine has
     # given up (see `_each_match`); empty until then.
     var _vm: List[PikeVM[Self._R._num_slots]]
@@ -1856,6 +1868,7 @@ struct MatchIter[
         self._accel = True
         self._pike = _SpanPike[Self._R._num_slots, Self._R._span_lane]()
         self._memo = List[UInt64]()
+        self._loops = SbtLoopMemo()
         self._vm = List[PikeVM[Self._R._num_slots]]()
         self._bufs = List[_VMBuffers]()
 
@@ -1927,7 +1940,7 @@ struct MatchIter[
                 var slots = materialize[ALL_NEG_ONES[Self._R._num_slots]]()
                 comptime if Self._R._strategy.start_anchor.is_bol_kind():
                     var rng = re._bt_next_bol[filtered=False](
-                        input, self._pos, slots, self._memo
+                        input, self._pos, slots, self._memo, self._loops
                     )
                     return Self.Element(
                         matched=rng[0] >= 0,
@@ -1941,7 +1954,9 @@ struct MatchIter[
                         pos = re._bt_candidate(input, len(input), pos)
                         if pos < 0:
                             break
-                        var end = re._bt(input, pos, slots, self._memo)
+                        var end = re._bt(
+                            input, pos, slots, self._memo, self._loops
+                        )
                         if end >= 0:
                             return Self.Element(
                                 matched=True, start=pos, end=end, slots=slots^
@@ -2718,23 +2733,41 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         pos: Int,
         mut slots: Array[Int, Self._num_slots],
         mut memo: List[UInt64],
+        mut loops: SbtLoopMemo,
         end_at: Int = -1,
         steps_addr: Int = 0,
     ) raises EngineGaveUp -> Int:
         """`_sbt_run` on this pattern with this Regex's cached stack range,
         or `_bt_limited` on the step counter at `steps_addr` when
-        `limited`."""
+        `limited`. `memo` and `loops` belong to one walk over one input."""
         comptime if limited:
             return self._bt_limited[
                 state_idx=state_idx, anchored_end=anchored_end
             ](input, pos, slots, memo, steps_addr)
         else:
-            return _sbt_run[
+            var loops_addr = 0
+            comptime info = _SbtSt[Self._pat, state_idx].info
+            comptime if (
+                info.loops_again if anchored_end else info.loop_rows
+            ) > 0:
+                loops_addr = loops.addr()
+            var end = _sbt_run[
                 pattern=Self._pat,
                 state_idx=state_idx,
                 num_slots=Self._num_slots,
                 anchored_end=anchored_end,
-            ](input, pos, slots, memo, end_at, self._stack_lo, self._stack_hi)
+            ](
+                input,
+                pos,
+                slots,
+                memo,
+                end_at,
+                self._stack_lo,
+                self._stack_hi,
+                loops_addr,
+            )
+            loops.alive()
+            return end
 
     def _bt_limited[
         origin: Origin,
@@ -2838,7 +2871,8 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         LF_SBT_ATTEMPT_BUDGET."""
         var slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
         var budget = LF_SBT_ATTEMPT_BUDGET
-        return self._sbt_match_at(input, start, slots, budget)
+        var loops = SbtLoopMemo()
+        return self._sbt_match_at(input, start, slots, budget, loops)
 
     @always_inline
     def _sbt_match_at[
@@ -2849,6 +2883,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         start: Int,
         mut slots: Array[Int, Self._num_slots],
         mut budget: Int,
+        mut loops: SbtLoopMemo,
     ) -> Int:
         """Speculative anchored attempt at `start` on the specialized
         backtracker: the leftmost-first end, -1 when nothing matches
@@ -2867,8 +2902,12 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         ~197 us per match under the full budget, 440x the lane).
 
         `budget` is the attempt's step allowance on entry and what is
-        left of it on return (negative after a -2).
+        left of it on return (negative after a -2). `loops` belongs to
+        one walk over one input.
         """
+        var loops_addr = 0
+        comptime if _SbtSt[Self._pat, Self._start].info.loop_rows > 0:
+            loops_addr = loops.addr()
         var end = _sbt_try_match[
             pattern=Self._pat,
             state_idx=Self._start,
@@ -2880,12 +2919,13 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             start,
             slots,
             budget,
-            memo_addr=0,
+            memo_addr=loops_addr,
             stack_floor=sbt_stack_floor[Self._sbt_general_loop](
                 self._stack_lo, self._stack_hi
             ),
             end_at=-1,
         )
+        loops.alive()
         if budget < 0:
             return -2
         return end
@@ -3022,7 +3062,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 # exhausted budget takes the two-pass route below.
                 if fill:
                     var budget = LF_SBT_ATTEMPT_BUDGET
-                    var aend = self._sbt_match_at(input, 0, slots, budget)
+                    var aend = self._sbt_match_at(
+                        input, 0, slots, budget, walk.pike[].loops
+                    )
                     if aend >= 0:
                         return (0, aend)
                     if aend == -1:
@@ -3218,7 +3260,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                     var spent = 0
                     while True:
                         var budget = LF_SBT_ATTEMPT_BUDGET
-                        var aend = self._sbt_match_at(input, s0, slots, budget)
+                        var aend = self._sbt_match_at(
+                            input, s0, slots, budget, walk.pike[].loops
+                        )
                         if aend >= 0:
                             return (s0, aend)
                         if aend == -2:
@@ -3669,8 +3713,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             if pike[].sbt_ok:
                 try:
                     var memo = List[UInt64]()
+                    var loops = SbtLoopMemo()
                     var got = self._bt[anchored_end=True](
-                        input, start, slots, memo, end_at=end
+                        input, start, slots, memo, loops, end_at=end
                     )
                     if got == end:
                         return
@@ -3944,12 +3989,14 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                             return MatchResult[Self._num_slots].no_match()
             try:
                 var sbt_memo = List[UInt64]()
+                var sbt_loops = SbtLoopMemo()
                 var slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
                 # anchored_end: MATCH only accepts at end of input, so
                 # alternatives that prefer a shorter match (e.g. `(a|ab)`
                 # on "ab") can't mask a valid full match.
                 var end = self._bt[anchored_end=True, limited=limited](
-                    input, start, slots, sbt_memo, steps_addr=steps_addr
+                    input, start, slots, sbt_memo, sbt_loops,
+                    steps_addr=steps_addr,
                 )
                 # One result either way: a failed walk returns -1 and
                 # leaves every slot at -1, which IS `no_match()`. Choosing
@@ -4061,8 +4108,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             # slots, and nothing has to be determinized for it.
             try:
                 var sbt_memo = List[UInt64]()
+                var sbt_loops = SbtLoopMemo()
                 var slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
-                var end = self._bt(input, start, slots, sbt_memo)
+                var end = self._bt(input, start, slots, sbt_memo, sbt_loops)
                 if end < 0:
                     return MatchResult[Self._num_slots].no_match()
                 return MatchResult[Self._num_slots](
@@ -4271,9 +4319,10 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         """search() on the backtracker lane."""
         comptime if Self._strategy.start_anchor.is_bol_kind():
             var sbt_memo = List[UInt64]()
+            var sbt_loops = SbtLoopMemo()
             var slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
             var rng = self._bt_next_bol[filtered=True](
-                input, start_pos, slots, sbt_memo
+                input, start_pos, slots, sbt_memo, sbt_loops
             )
             return MatchResult[Self._num_slots](
                 matched=rng[0] >= 0, start=rng[0], end=rng[1], slots=slots^
@@ -4291,13 +4340,14 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         backtracker decides."""
         # One (state, pos) memo for this whole walk — see _sbt_run.
         var sbt_memo = List[UInt64]()
+        var sbt_loops = SbtLoopMemo()
         var pos = start_pos
         while pos <= input_len:
             pos = self._bt_candidate(input, input_len, pos)
             if pos < 0:
                 return MatchResult[Self._num_slots].no_match()
             var slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
-            var end = self._bt(input, pos, slots, sbt_memo)
+            var end = self._bt(input, pos, slots, sbt_memo, sbt_loops)
             if end >= 0:
                 return MatchResult[Self._num_slots](
                     matched=True, start=pos, end=end, slots=slots^
@@ -4314,6 +4364,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         start_pos: Int,
         mut slots: Array[Int, Self._num_slots],
         mut sbt_memo: List[UInt64],
+        mut sbt_loops: SbtLoopMemo,
         steps_addr: Int = 0,
     ) raises EngineGaveUp -> Tuple[Int, Int]:
         """The leftmost-first match starting at or after `start_pos` of a
@@ -4334,7 +4385,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             if start_pos > 0:
                 return (-1, -1)
             var end = self._bt[limited=limited](
-                input, 0, slots, sbt_memo, steps_addr=steps_addr
+                input, 0, slots, sbt_memo, sbt_loops, steps_addr=steps_addr
             )
             return (min(end, 0), end)
 
@@ -4365,7 +4416,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                         pos = nl + 1
                         continue
                 var end = self._bt[state_idx=entry_state, limited=limited](
-                    input, pos, slots, sbt_memo, steps_addr=steps_addr
+                    input, pos, slots, sbt_memo, sbt_loops, steps_addr=steps_addr
                 )
                 if end >= 0:
                     return (pos, end)
@@ -4549,6 +4600,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             #
             # One (state, pos) memo for this whole walk — see _sbt_run.
             var sbt_memo = List[UInt64]()
+            var sbt_loops = SbtLoopMemo()
             try:
                 while pos <= input_len:
                     var slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
@@ -4556,7 +4608,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                     comptime if Self._strategy.start_anchor.is_bol_kind():
                         var rng = self._bt_next_bol[
                             filtered=False, limited=limited
-                        ](input, pos, slots, sbt_memo, steps_addr)
+                        ](input, pos, slots, sbt_memo, sbt_loops, steps_addr)
                         if rng[0] < 0:
                             return
                         pos = rng[0]
@@ -4569,7 +4621,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                         if pos < 0:
                             return
                         end = self._bt[limited=limited](
-                            input, pos, slots, sbt_memo, steps_addr=steps_addr
+                            input, pos, slots, sbt_memo, sbt_loops, steps_addr=steps_addr
                         )
                         if end < 0:
                             pos = self._bt_fail_next(input, pos)
@@ -4701,7 +4753,8 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 var near = Span[Byte, origin](
                     unsafe_ptr=input.unsafe_ptr(), length=min(n, pos + WIN)
                 )
-                if self._bt(near, pos, slots, sbt_memo) >= 0:
+                var sbt_loops = SbtLoopMemo()
+                if self._bt(near, pos, slots, sbt_memo, sbt_loops) >= 0:
                     return True
                 # A memo belongs to one input, and the next window is
                 # another one.
@@ -6789,8 +6842,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 # the DFA lanes, and an empty List still costs a few stores
                 # and a destructor edge on a path that never uses it.
                 var sbt_memo = List[UInt64]()
+                var sbt_loops = SbtLoopMemo()
                 var slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
-                var end = self._bt(input, start, slots, sbt_memo)
+                var end = self._bt(input, start, slots, sbt_memo, sbt_loops)
                 if end >= 0:
                     return end
             except EngineGaveUp:

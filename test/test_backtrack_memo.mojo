@@ -14,7 +14,10 @@ from emberregex.backtrack import (
     SBT_ARM_VISITS,
     SBT_BUDGET,
     SBT_MEMO_BUDGET_FACTOR,
+    SBT_LOOP_ROWS,
     SBT_MEMO_BUDGET_MIN,
+    SbtLoopMemo,
+    _SbtSt,
     _sbt_arm_filter,
     _sbt_try_match,
     sbt_memo_budget,
@@ -22,6 +25,7 @@ from emberregex.backtrack import (
     sbt_saves_eagerly,
 )
 from emberregex.engine import _sbt_run
+from emberregex.simd_kernels import HAS_FAST_BYTE_SHUFFLE
 from std.collections import Array
 from std.testing import assert_true, assert_false, assert_equal, TestSuite
 
@@ -506,6 +510,65 @@ def test_split_arms_filtered_by_first_byte() raises:
     ]("zzz".as_bytes(), 0, slots, budget, 0, 0, -1)
     assert_equal(end, -1)
     assert_true(SBT_BUDGET - budget <= 2)
+
+
+def _loop_memo_steps[p: String](text: String, shared: Bool) raises -> Int:
+    """The steps of one attempt per position of `text`, all with one
+    `SbtLoopMemo` or each without; every answer is checked against the
+    walk without a memo."""
+    comptime R = Regex[p]
+    var bytes = text.as_bytes()
+    var loops = SbtLoopMemo()
+    var steps = 0
+    for pos in range(len(bytes) + 1):
+        var plain = Array[Int, R._num_slots](fill=-1)
+        var slots = Array[Int, R._num_slots](fill=-1)
+        var b0 = SBT_BUDGET
+        var b1 = SBT_BUDGET
+        var e0 = _sbt_try_match[
+            pattern=R.pattern, state_idx=R._start, num_slots=R._num_slots
+        ](bytes, pos, plain, b0, 0, 0, -1)
+        var e1 = _sbt_try_match[
+            pattern=R.pattern, state_idx=R._start, num_slots=R._num_slots
+        ](bytes, pos, slots, b1, loops.addr(), 0, -1)
+        loops.alive()
+        assert_equal(e0, e1, String(p, " at ", pos))
+        for i in range(R._num_slots):
+            assert_equal(plain[i], slots[i], String(p, " at ", pos))
+        steps += SBT_BUDGET - (b1 if shared else b0)
+    return steps
+
+
+def test_loop_memo_answers_once_per_run() raises:
+    # A loop entered again inside a run it has been through starts from what
+    # it learned there: one attempt per position is linear together.
+    comptime LOOK = "(?=(\\w*1)x)a"
+    comptime NEST = "(a.*)b.*cd"
+    var text = String("a1") * 400 + " a1x" + String("a1") * 20 + "x"
+    assert_true(_loop_memo_steps[LOOK](text, shared=False) > 100_000)
+    var words = String("abcz") * 200 + "\nabcd" + String("bcad") * 9
+    assert_true(_loop_memo_steps[NEST](words, shared=False) > 100_000)
+    comptime if HAS_FAST_BYTE_SHUFFLE:
+        assert_true(_loop_memo_steps[LOOK](text, shared=True) < 20_000)
+        assert_true(_loop_memo_steps[NEST](words, shared=True) < 20_000)
+
+    # Which loops get a row: not one whose way on reads a capture, or
+    # cannot fail; not a bounded one; a lazy one whose exit is a byte and
+    # MATCH only inside a lookaround.
+    assert_equal(comptime (_loop_rows["(\\w+)-\\1"]()), 0)
+    assert_equal(comptime (_loop_rows["(\\w+)"]()), 0)
+    assert_equal(comptime (_loop_rows["\\w{2,9}-"]()), 0)
+    assert_true(comptime (_loop_rows["\\w{2,}-"]()) > 0)
+    assert_equal(comptime (_loop_rows["<.*?>"]()), 0)
+    assert_equal(comptime (_loop_rows["(?=.*?>)<"]()), 1)
+    # A pattern past the rows leaves the last loops without one.
+    assert_equal(
+        comptime (_loop_rows["a*b" * (SBT_LOOP_ROWS + 1)]()), SBT_LOOP_ROWS
+    )
+
+
+def _loop_rows[p: String]() -> Int:
+    return _SbtSt[p, 0].info.loop_rows
 
 
 def main() raises:
