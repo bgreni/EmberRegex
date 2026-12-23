@@ -1902,7 +1902,9 @@ struct _SpanPike[num_slots: Int, span: Bool](Movable):
     in their place.
 
     `loops` — what the walk's anchored attempts found out about the
-    pattern's loops (`SbtLoopMemo`).
+    pattern's loops (`SbtLoopMemo`). Set up only when there are such
+    attempts and loops (`Regex._lf_loops`): eight stores that a search
+    from one table walk would feel (`^(?:ab|cd)` on a miss 2.9 -> 3.7 ns).
     """
 
     var sbt_ok: Bool
@@ -1911,9 +1913,9 @@ struct _SpanPike[num_slots: Int, span: Bool](Movable):
     var bufs: List[_VMBuffers] if Self.span else NoneType
 
     @always_inline
-    def __init__(out self):
+    def __init__(out self, loops: Bool = True):
         self.sbt_ok = True
-        self.loops = SbtLoopMemo()
+        self.loops = SbtLoopMemo(loops)
         comptime if Self.span:
             # Empty Lists: no allocation until the first give-up (an
             # `Optional` of either type measured 86 ns per verb call in
@@ -2012,7 +2014,9 @@ struct MatchIter[
         self._pos = pos
         self._speculate = True
         self._accel = True
-        self._pike = _SpanPike[Self._R._num_slots, Self._R._span_lane]()
+        self._pike = _SpanPike[Self._R._num_slots, Self._R._span_lane](
+            Self._R._lf_loops
+        )
         self._memo = List[UInt64]()
         self._loops = SbtLoopMemo()
         self._vm = List[PikeVM[Self._R._num_slots]]()
@@ -2612,6 +2616,10 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     comptime _lf_anchored_sbt = Self._use_dfa_span or (
         Self.nfa.has_lazy and not Self._sbt_general_loop
     )
+    # Do the attempts that share a walk's memo read or write it?
+    comptime _lf_loops = (
+        _SbtSt[Self._pat, Self._start].info.loop_rows > 0
+    ) if Self._lf_anchored_sbt else False
     # The run a failed attempt rules out (see `_bt_fail_next`). UTF-8
     # mode: only for an ASCII class, whose run ends between characters.
     comptime _lead_class = _lead_loop_class(Self.nfa)
@@ -4509,7 +4517,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             # verb: the walk's state lives in the verb's frame and the
             # walk carries a pointer to it — see `_LFWalk`'s docstring
             # for why it is shaped this way.
-            var pike = _SpanPike[Self._num_slots, Self._span_lane]()
+            var pike = _SpanPike[Self._num_slots, Self._span_lane](
+                Self._lf_loops
+            )
             var walk = _LFWalk(Pointer(to=pike))
             var slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
             var rng = self._lf_next_match(
@@ -4829,7 +4839,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                     return
         elif Self._use_lf_lane:
             # Per-walk state in this frame, see `_LFWalk`.
-            var pike = _SpanPike[Self._num_slots, Self._span_lane]()
+            var pike = _SpanPike[Self._num_slots, Self._span_lane](
+                Self._lf_loops
+            )
             var walk = _LFWalk(Pointer(to=pike))
             while pos <= input_len:
                 var slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
@@ -5072,7 +5084,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             and Self.nfa.has_word_boundary
             and _min_match_len(Self.nfa, 1) == 0
         ):
-            var pike = _SpanPike[Self._num_slots, Self._span_lane]()
+            var pike = _SpanPike[Self._num_slots, Self._span_lane](
+                Self._lf_loops
+            )
             var walk = _LFWalk(Pointer(to=pike))
             var slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
             return (

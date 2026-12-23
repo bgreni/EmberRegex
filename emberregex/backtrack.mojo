@@ -1814,12 +1814,15 @@ struct SbtLoopMemo(Movable):
     attempts of this walk have spent (`_sbt_run`)."""
 
     @always_inline
-    def __init__(out self):
+    def __init__(out self, used: Bool = True):
+        """An empty memo; with `used` False (a constant at every caller)
+        one that no walk will look at, which costs nothing to set up."""
         # `end` = -1 is an empty row; `low` and `top` are read behind it.
         self.cells = Array[Int, 3 * SBT_LOOP_ROWS + 1](uninitialized=True)
-        self.cells[3 * SBT_LOOP_ROWS] = 0
-        for i in range(SBT_LOOP_ROWS):
-            self.cells[i] = -1
+        if used:
+            self.cells[3 * SBT_LOOP_ROWS] = 0
+            for i in range(SBT_LOOP_ROWS):
+                self.cells[i] = -1
 
     @always_inline
     def addr(mut self) -> Int:
