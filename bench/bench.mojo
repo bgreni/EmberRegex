@@ -636,6 +636,7 @@ def bench_static_lookahead(mut b: Bench) raises:
             for _ in range(ITERS_PER_CALL):
                 var r = re.search(input)
                 keep(Bool(r.matched))
+                keep(Int(r.end))
 
         bench.iter(call)
 
@@ -653,6 +654,8 @@ def bench_static_lookbehind(mut b: Bench) raises:
             for _ in range(ITERS_PER_CALL):
                 var r = re.search(input)
                 keep(Bool(r.matched))
+                # `matched` alone lets the compiler drop the `\w+` loop.
+                keep(Int(r.end))
 
         bench.iter(call)
 
@@ -1435,6 +1438,7 @@ def bench_neg_lookahead(mut b: Bench) raises:
             for _ in range(ITERS_PER_CALL):
                 var r = re.search(input)
                 keep(Bool(r.matched))
+                keep(Int(r.end))
 
         bench.iter(call)
 
@@ -1452,6 +1456,7 @@ def bench_neg_lookbehind(mut b: Bench) raises:
             for _ in range(ITERS_PER_CALL):
                 var r = re.search(input)
                 keep(Bool(r.matched))
+                keep(Int(r.end))
 
         bench.iter(call)
 
