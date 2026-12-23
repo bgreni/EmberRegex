@@ -25,6 +25,7 @@ from emberregex.backtrack import (
     sbt_saves_eagerly,
 )
 from emberregex.engine import _sbt_run
+from emberregex.set_prefilter import confirm_span
 from emberregex.simd_kernels import HAS_FAST_BYTE_SHUFFLE
 from std.collections import Array
 from std.testing import assert_true, assert_false, assert_equal, TestSuite
@@ -597,6 +598,26 @@ def test_failing_attempts_add_up() raises:
     var m = re.search(text)
     assert_equal(m.start, 3001)
     assert_equal(m.end, len(bytes))
+
+
+def test_set_confirm_starts_share_the_loop_memo() raises:
+    # `confirm_span` tries every start in front of one end, pinned there.
+    comptime P = "a+(?!a)b?"
+    assert_true(comptime (_SbtSt[P, 1].info.loop_again))
+    assert_false(comptime (_SbtSt["a+b", 1].info.loop_again))
+    # No reason for `match()` to set up a memo.
+    assert_equal(comptime (_SbtSt[P, 1].info.loops_again), 0)
+    var text = String("a") * 40 + "b" + String("a") * 25 + "cab"
+    var bytes = text.as_bytes()
+    for end in range(len(bytes) + 1):
+        var want = -1
+        if end == 40 or end == 41:
+            want = 0
+        elif end == 66:
+            want = 41
+        elif end == 68 or end == 69:
+            want = 67
+        assert_equal(confirm_span[pattern=P](bytes, 0, end), want, String(end))
 
 
 def main() raises:

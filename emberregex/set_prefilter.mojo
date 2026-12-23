@@ -56,6 +56,9 @@ from .charset import CharSet
 from .backtrack import (
     SBT_BUDGET,
     SBT_HEAP_RETRY_BUDGET,
+    SBT_WALK_STEPS,
+    SbtLoopMemo,
+    _SbtSt,
     _sbt_try_match,
     sbt_depth_plan,
     sbt_stack_floor,
@@ -659,6 +662,15 @@ def confirm_span[
     # the superset match; `_confirm` now also hands in the bounds it
     # asked for once per scan, which leaves two compares here.
     var stack_floor = sbt_stack_floor[plan.needs_guard](stack_lo, stack_hi)
+    # What one start finds out about the pattern's loops, the next one may
+    # use: they share the input and the end pin. Without it a run of n bytes
+    # in front of `end` was walked from each of its n starts, each a pass
+    # over the run (`a+(?!a)`: a pass per byte handed back, too).
+    var loops = SbtLoopMemo()
+    var loops_addr = 0
+    comptime if _SbtSt[pattern, nfa.start].info.loop_rows > 0:
+        loops_addr = loops.addr()
+    var spent = 0
     for s in range(lo, end + 1):
         var slots = Array[Int, NS](fill=-1)
         var budget: Int
@@ -683,10 +695,11 @@ def confirm_span[
             s,
             slots,
             budget,
-            memo_addr=0,
+            memo_addr=loops_addr,
             stack_floor=stack_floor,
             end_at=end,
         )
+        loops.alive()
         if budget < 0:
             comptime if fallback == SbtFallback.heap_memo:
                 comptime NST = len(nfa.states)
@@ -714,6 +727,19 @@ def confirm_span[
                 return _confirm_pike_continue[pattern=pattern](input, s, end)
         if r >= 0:
             return s
+        # The starts that fail within their budget add up, as in `_sbt_run`.
+        comptime if fallback != SbtFallback.heap:
+            if len(memo) == 0:
+                spent += SBT_BUDGET - budget
+                if spent > SBT_BUDGET + SBT_WALK_STEPS * (s - lo):
+                    comptime if fallback == SbtFallback.heap_memo:
+                        comptime NST = len(nfa.states)
+                        var words = hbt_memo_words(NST, len(input))
+                        memo = List[UInt64](fill=0, length=max(words, 1))
+                    else:
+                        return _confirm_pike_continue[pattern=pattern](
+                            input, s + 1, end
+                        )
     return -1
 
 

@@ -2090,10 +2090,12 @@ struct SbtInfo(Copyable, Movable):
     var loop_rows: Int
     """The rows the whole pattern uses: the same in every record."""
     var loop_again: Bool
-    """One attempt can enter this state at many positions
-    (`_sbt_entered_again`), so its loop's row serves `match()` too."""
+    """Walks pinned to one end can enter this state at many positions
+    (`_sbt_entered_again`, or a set's confirm), so its loop's row serves
+    those too."""
     var loops_again: Int
-    """The rows of such loops: the same in every record."""
+    """The rows that a single attempt can use again, a set's confirm not
+    counted: the same in every record."""
 
 
 def _sbt_giveback_code(m: SbtGiveback) -> Int:
@@ -2411,9 +2413,9 @@ def _sbt_first_bytes_at(
 
 
 def _sbt_entered_again(nfa: NFA, cyclic: List[Bool]) -> List[Bool]:
-    """Comptime: per state, can walks that share a loop memo and an end pin
-    enter it at many positions? True behind a loop that tries its exit more
-    than once, and inside and behind a loop whose body is not one byte."""
+    """Comptime: per state, can one attempt of the walk enter it at many
+    positions? True behind a loop that tries its exit more than once, and
+    inside and behind a loop whose body is not one byte."""
     var n = len(nfa.states)
     var sp = nfa.states.unsafe_ptr()
     var again = List[Bool](length=n + 1, fill=False)
@@ -2453,6 +2455,18 @@ def _sbt_entered_again(nfa: NFA, cyclic: List[Bool]) -> List[Bool]:
         stk[unsafe_offset=top + 2] = st.sub_start
         top += 3
     return again^
+
+
+def _sbt_set_confirms(nfa: NFA) -> Bool:
+    """Comptime: does the pattern have a lookaround or an atomic group?"""
+    var sp = nfa.states.unsafe_ptr()
+    for s in range(len(nfa.states)):
+        match sp[unsafe_offset=s].kind:
+            case .lookahead | .lookbehind | .atomic:
+                return True
+            case _:
+                pass
+    return False
 
 
 def _sbt_nested_states(nfa: NFA) -> List[Bool]:
@@ -2787,6 +2801,11 @@ def sbt_state_plan(nfa: NFA, cyclic: List[Bool], needs_guard: Bool) -> String:
     var backrefs = _nfa_has_backref(nfa)
     var again = _sbt_entered_again(nfa, cyclic)
     var nested = _sbt_nested_states(nfa)
+    # The set lane confirms these from every start in front of one end
+    # (`confirm_span`), so all their loops can be entered again. For
+    # `match()` that is no reason to set up a memo: `again_rows` leaves
+    # them out.
+    var confirmed = _sbt_set_confirms(nfa)
     for s in range(n):
         ref st = sp[unsafe_offset=s]
         var base = s * _SP_STRIDE
@@ -2927,6 +2946,8 @@ def sbt_state_plan(nfa: NFA, cyclic: List[Bool], needs_guard: Bool) -> String:
                 if again.unsafe_ptr()[unsafe_offset=s]:
                     flags |= _SPF_LOOP_AGAIN
                     again_rows += 1
+                elif confirmed:
+                    flags |= _SPF_LOOP_AGAIN
         cells[unsafe_offset=c0 + _SPC_FLAGS] = Int32(flags)
     for s in range(n):
         var c0 = s * (_SP_STRIDE // 4)
