@@ -98,7 +98,7 @@ except the `try_` ones and a `replace` / `subn` whose function does.
 | `spans(input, pos, endpos)` | `List[Tuple[Int, Int]]` |
 | `findall(input, pos, endpos)` | `List[String]` |
 | `findall_groups(input, pos, endpos)` | `List[List[String]]` |
-| `replace(input, replacement, count, *, pos, endpos)` | `String`; `replacement` is a template or a function |
+| `replace(input, replacement, count, *, pos, endpos)` | `String`; `replacement` is a template, or a function (then the argument is named `f`) |
 | `replace[template](input, count, *, pos, endpos)` | `String` |
 | `subn(...)`, `subn[template](...)` | `Tuple[String, Int]`; the arguments of `replace` |
 | `split(input, maxsplit, *, keep_groups, pos, endpos)` | `List[String]` |
@@ -166,8 +166,8 @@ if result:
 `is_match()` answers whether there is a match, and skips the work that
 only the match's position needs. It also stops as soon as a match is
 certain: `ERROR.*` is decided by the five bytes of `ERROR`, however long
-the line. (A pattern with a lookaround or a backreference still walks to
-the end `search()` would report.) `count()` is the number of matches
+the line. (A pattern with a lookaround, a backreference or a line
+anchor such as `(?m)^` may still walk to the end `search()` would report.) `count()` is the number of matches
 `finditer()` would return:
 
 ```mojo
@@ -478,7 +478,7 @@ question:
 | Reports              | `(start, end)`, no overlaps        | `(id, end)` for every end            |
 | `a+` on `aaa`        | `(0, 3)`                           | ends 1, 2 and 3                      |
 | Keeps text           | where a match could still begin    | never                                |
-| After `close()`      | `scan()` raises until `reset()`    | `scan()` reports nothing until `reset()` |
+| After `close()`      | `scan()` raises until `reset()`    | `scan()` goes on as if the text had not ended: call `reset()` first |
 | `\b`, `\B`           | yes                                | refused                              |
 | Lazy quantifiers     | decide the end, as in `finditer()` | change nothing: every end is reported |
 
@@ -905,7 +905,7 @@ Two caveats worth knowing:
 - **Big classes cost compile time.** `\p{L}` is 836 UTF-8 byte-sequences.
   They compile to their minimal byte automaton (968 NFA states), but all
   of that construction happens at compile time: a `\p{L}` pattern adds
-  about 10 s to a build, `\p{Nd}` about 4 s. Prefer the narrowest property
+  about 10 s to a build, `\p{Nd}` about 3 s. Prefer the narrowest property
   that says what you mean.
 
 ### Quantifiers
@@ -1149,10 +1149,11 @@ RegexSet[
 `SINGLEMATCH` reports an id once per scan, at its earliest end; `QUIET` never
 reports it. `db.scan_combined(input)` evaluates the boolean combinations
 (`! > & > |`) over the report stream. Each one reports once, at the first offset
-where it is true, which for `!2` is 0. An operand counts as matched where its
-pattern matches under its own `min_offset` / `max_offset` / `min_length`;
-`QUIET` and `SINGLEMATCH` only hide reports and do not affect it. Compile-time facts are
-available too: `RegexSet[...].info[0]().min_width`.
+where it is true, which for `!2` is the start of the scan. An operand counts
+as matched where its pattern matches under its own `min_offset` /
+`max_offset` / `min_length`; `QUIET` and `SINGLEMATCH` only hide reports and
+do not affect it. Compile-time facts are available too:
+`RegexSet[...].info[0]().min_width`.
 
 A pattern with an `edit_distance` or a `hamming_distance` matches everything
 within that many single-byte edits (or substitutions) of one of its matches.
@@ -1205,7 +1206,7 @@ At compile time, EmberRegex selects the fastest engine for the pattern:
 | `prefix + .* + suffix` under `(?s)`, `match()` | sandwich (startswith/endswith) |
 | alternation of literals | Teddy nibble shuffles |
 | DFA fits a shuffle tier (16/32/64 states on NEON, 16 on x86) | Sheng |
-| no captures; an alternation, a repeated group, or a loop with something behind it; at most 128 DFA states; `match()` | eager comptime DFA |
+| no captures; an alternation, an optional part (`x?`, `x{1,3}`), a repeated group, a loop with something behind it, or `\b` around at least 8 bytes; at most 128 DFA states; `match()` | eager comptime DFA |
 | the same pattern, with or without captures, search-family verbs | leftmost-first DFA for the end + reverse DFA for the start |
 | the same, more than 128 states | lazy DFA; its search verbs run a runtime-built leftmost-first DFA + reverse DFA (`lazy_lf.mojo`) |
 | captures, one-pass NFA with an alternation loop | one-pass DFA |

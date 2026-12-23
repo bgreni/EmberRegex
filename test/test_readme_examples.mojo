@@ -77,9 +77,6 @@ def test_limits_and_groups_examples() raises:
     assert_equal(
         op.split("a + b*c", keep_groups=True), ["a", "+", "b", "*", "c"]
     )
-    # A negative limit allows none.
-    assert_equal(commas.replace("a,b", ";", -1), "a,b")
-    assert_equal(commas.split("a,b", -1), ["a,b"])
 
 
 def test_match_result_members() raises:

@@ -138,9 +138,11 @@ Selected fastest-first at compile time:
 A DFA has to be possible (`can_use_dfa`: no lookaround, no CRLF or Unicode
 `\b` anchor; and no backreference) and worth it. `_dfa_candidate` asks for a
 shape on which the backtracker would do real work per candidate: an
-alternation, a loop with something behind it to give back into, or, without
-captures, a general loop. `hello`, `[a-z]+` and `\d{3}-\d{4}` have none of these and stay on the
-backtracker.
+alternation or an optional part (any SPLIT that is not a loop: `a|b`, `x?`,
+`x{1,3}`), a loop with something behind it to give back into, a `\b` around
+at least `WB_DFA_MIN_LEN` (8) bytes, or, without captures, a general loop.
+Patterns that go on after `(?m)$` are refused. `hello`, `[a-z]+` and
+`\d{3}-\d{4}` have none of these and stay on the backtracker.
 
 **The verbs are thin.** `match`, `match_prefix`, `is_match` and `search`
 each dispatch over the table above once; everything that walks from match

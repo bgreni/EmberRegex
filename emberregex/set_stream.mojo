@@ -224,7 +224,8 @@ struct SetStream[patterns: List[String], allow_empty: Bool = False](
     def close(mut self) -> List[SetMatch]:
         """Finish the stream: resolve end-of-stream anchors and flush the
         held step. A stream is only equivalent to block mode once this
-        has been called."""
+        has been called. A `scan()` after it is not refused, it goes on as
+        if the text had not ended: call `reset()` first."""
         var out = List[SetMatch]()
         bitnfa_stream_close[
             d=Self._bn,
