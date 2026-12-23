@@ -954,6 +954,9 @@ comptime SBT_HEAP_RETRY_BUDGET = 2_000
 # behind them, on top of one SBT_BUDGET (see `_sbt_run`). A linear pattern
 # spends a few steps per byte.
 comptime SBT_WALK_STEPS = 32
+# The same where the walk has no memo and concedes to the Pike VM, which
+# costs a few hundred of the walk's steps per byte (more with a lookaround).
+comptime SBT_WALK_STEPS_PIKE = 256
 
 # Stack the walk may consume before it concedes to the Pike VM. The
 # budget above does not bound stack: a non-simple loop like `(?:ab)+`
@@ -2012,6 +2015,7 @@ comptime _SPF_LB_PRUNABLE = 1 << 14
 comptime _SPF_LB_EP = 1 << 15
 comptime _SPF_BODY_SAVES = 1 << 16
 comptime _SPF_LOOP_AGAIN = 1 << 17
+comptime _SPF_LOOP_ROUND = 1 << 18
 
 # Byte offsets of the sets within a record.
 comptime _SPS_CHARSET = 4 * _SP_CELLS
@@ -2093,6 +2097,8 @@ struct SbtInfo(Copyable, Movable):
     """Walks pinned to one end can enter this state at many positions
     (`_sbt_entered_again`, or a set's confirm), so its loop's row serves
     those too."""
+    var loop_round: Bool
+    """The loop stands inside a general loop: its exit leads back to it."""
     var loops_again: Int
     """The rows that a single attempt can use again, a set's confirm not
     counted: the same in every record."""
@@ -2455,6 +2461,31 @@ def _sbt_entered_again(nfa: NFA, cyclic: List[Bool]) -> List[Bool]:
         stk[unsafe_offset=top + 2] = st.sub_start
         top += 3
     return again^
+
+
+def _sbt_reaches(nfa: NFA, start: Int, goal: Int) -> Bool:
+    """Comptime: does some path from `start` lead to `goal`?"""
+    var n = len(nfa.states)
+    var sp = nfa.states.unsafe_ptr()
+    var seen = List[Bool](length=n + 1, fill=False)
+    var vp = seen.unsafe_ptr()
+    var stack = List[Int](unsafe_uninit_length=2 * n + 4)
+    var stk = stack.unsafe_ptr()
+    stk[unsafe_offset=0] = start
+    var top = 1
+    while top > 0:
+        top -= 1
+        var s = stk[unsafe_offset=top]
+        if s == goal:
+            return True
+        if s < 0 or s >= n or vp[unsafe_offset=s]:
+            continue
+        vp[unsafe_offset=s] = True
+        ref st = sp[unsafe_offset=s]
+        stk[unsafe_offset=top] = st.out1
+        stk[unsafe_offset=top + 1] = st.out2
+        top += 2
+    return False
 
 
 def _sbt_set_confirms(nfa: NFA) -> Bool:
@@ -2930,13 +2961,18 @@ def sbt_state_plan(nfa: NFA, cyclic: List[Bool], needs_guard: Bool) -> String:
             Pointer(to=p[unsafe_offset=base + _SPS_LF_STOP]).unsafe_store(
                 lf.stop_bits
             )
+            var greedy = ct.greedy if ct.ok else st.greedy
+            var round = needs_guard and _sbt_reaches(nfa, loop_exit, s)
+            if round:
+                flags |= _SPF_LOOP_ROUND
             if (
                 rows < SBT_LOOP_ROWS
                 and (not ct.ok or ct.hi < 0)
+                and not (round and greedy)
                 and _sbt_loop_remembers(
                     nfa,
                     loop_exit,
-                    ct.greedy if ct.ok else st.greedy,
+                    greedy,
                     nested.unsafe_ptr()[unsafe_offset=s],
                     backrefs,
                 )
@@ -3078,6 +3114,7 @@ def sbt_info_at[origin: Origin, //](p: Pointer[Byte, origin]) -> SbtInfo:
         loop_row=Int(cells[unsafe_offset=_SPC_LOOP_ROW]) - 1,
         loop_rows=Int(cells[unsafe_offset=_SPC_LOOP_ROWS]),
         loop_again=(flags & _SPF_LOOP_AGAIN) != 0,
+        loop_round=(flags & _SPF_LOOP_ROUND) != 0,
         loops_again=Int(cells[unsafe_offset=_SPC_LOOP_AGAIN]),
     )
 
@@ -3203,6 +3240,7 @@ def _sbt_greedy_loop[
     lf: SbtLoopFilter,
     row: Int,
     again: Bool,
+    round: Bool,
 ](
     input: Span[Byte, origin],
     pos: Int,
@@ -3252,7 +3290,10 @@ def _sbt_greedy_loop[
     # Runs of one repeated byte, of digits or of white space are short:
     # such a loop goes on a byte at a time unless it may have to give the
     # run back (`(a+)(b+)?c` 2.7 -> 3.6 ns with the split).
-    comptime LONG = HAS_FAST_BYTE_SHUFFLE and not (
+    # A loop inside a general loop stays scalar as well: the scan's constants
+    # and spills land in the frame every iteration of that loop sets up
+    # (`(\\w+(?:-\\w+)*)` match() 16.3 -> 22.2 ns with it).
+    comptime LONG = HAS_FAST_BYTE_SHUFFLE and not round and not (
         _sbt_body_count(body) <= SBT_LOOP_SMALL
         and (row < 0 or lf.mode == SbtGiveback.possessive)
         and not exit_is_cut
@@ -3684,6 +3725,7 @@ def _sbt_walk[
                 lf=_SbtSt[pattern, state_idx].counted_lf,
                 row=state.loop_row,
                 again=state.loop_again,
+                round=state.loop_round,
             ](
                 input,
                 pos,
@@ -4049,6 +4091,7 @@ def _sbt_walk[
                     lf=state.lf,
                     row=state.loop_row,
                     again=state.loop_again,
+                    round=state.loop_round,
                 ](
                     input,
                     pos,

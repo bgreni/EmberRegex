@@ -600,6 +600,26 @@ def test_failing_attempts_add_up() raises:
     assert_equal(m.end, len(bytes))
 
 
+def test_linear_search_stays_off_the_pike_vm() raises:
+    # Each failing attempt walks at most the rest of its 40-word sentence.
+    # That is linear, and there is no memo here (lookaround), only the Pike
+    # VM, which takes twice as long: the attempts' shared allowance has to
+    # leave this search alone.
+    comptime P = "(?:(\\w+) )+(?!\\.)(?=[A-Z])"
+    comptime R = Regex[P]
+    var text = (String("ab ") * 40 + ". ") * 100
+    var bytes = text.as_bytes()
+    var memo = List[UInt64]()
+    var loops = SbtLoopMemo()
+    for pos in range(len(bytes)):
+        var slots = Array[Int, R._num_slots](fill=-1)
+        var end = _sbt_run[
+            pattern=R.pattern, state_idx=R._start, num_slots=R._num_slots
+        ](bytes, pos, slots, memo, loops_addr=loops.addr())
+        loops.alive()
+        assert_equal(end, -1)
+
+
 def test_set_confirm_starts_share_the_loop_memo() raises:
     # `confirm_span` tries every start in front of one end, pinned there.
     comptime P = "a+(?!a)b?"

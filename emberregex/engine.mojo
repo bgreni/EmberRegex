@@ -93,6 +93,7 @@ from .backtrack import (
     SBT_LOOP_ROWS,
     SBT_MEMO_BITS,
     SBT_WALK_STEPS,
+    SBT_WALK_STEPS_PIKE,
     SbtGiveback,
     _sbt_is_simple_body,
     _sbt_loop_filter,
@@ -337,9 +338,17 @@ def _sbt_run[
                 unsafe_from_address=loops_addr
             )
             spent[unsafe_offset=3 * SBT_LOOP_ROWS] += SBT_BUDGET - budget
+            # Where only the Pike VM is left, it has to be worth its price.
+            var per_byte = SBT_WALK_STEPS
+            comptime if fallback == SbtFallback.pike:
+                if (
+                    memo_rows == 0
+                    or memo_rows * (len(input) + 1) > SBT_MEMO_BITS
+                ):
+                    per_byte = SBT_WALK_STEPS_PIKE
             if (
                 spent[unsafe_offset=3 * SBT_LOOP_ROWS]
-                > SBT_BUDGET + SBT_WALK_STEPS * pos
+                > SBT_BUDGET + per_byte * pos
             ):
                 comptime if memo_rows > 0:
                     if memo_rows * (len(input) + 1) <= SBT_MEMO_BITS:
@@ -350,6 +359,14 @@ def _sbt_run[
                 comptime if fallback == SbtFallback.pike:
                     if len(memo) == 0:
                         raise EngineGaveUp.sbt_budget
+                else:
+                    if len(memo) == 0:
+                        # No memoized walker (a lookaround), or the bitset
+                        # is too big for it: the heap walk's.
+                        comptime NST = len(nfa.states)
+                        var words = hbt_memo_words(NST, len(input))
+                        if words > 0:
+                            memo = List[UInt64](fill=0, length=words)
     return result
 
 
@@ -1343,7 +1360,7 @@ comptime LF_CLASSIC_WASTE = 64
 comptime LF_CLASSIC_WASTE_BASE = 16
 # Attempts of that length one call makes behind the pivot prefilter
 # (Regex._pivot_next_match) before the unanchored scan takes over.
-comptime LF_PIVOT_ATTEMPTS = 8
+comptime LF_PIVOT_ATTEMPTS = 2
 # Largest NFA `_attempts_linear` analyses, and the most alternation or
 # optional SPLITs it lets through (each can double an attempt's work).
 comptime LINEAR_MAX_STATES = 256

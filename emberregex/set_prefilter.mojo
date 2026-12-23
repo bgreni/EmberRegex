@@ -666,10 +666,15 @@ def confirm_span[
     # use: they share the input and the end pin. Without it a run of n bytes
     # in front of `end` was walked from each of its n starts, each a pass
     # over the run (`a+(?!a)`: a pass per byte handed back, too).
-    var loops = SbtLoopMemo()
+    # A pattern without such a loop sets none up: `foo(?!bar)` 1.1x with it.
+    comptime ROWS = _SbtSt[pattern, nfa.start].info.loop_rows > 0
+    var loops: SbtLoopMemo if ROWS else NoneType
     var loops_addr = 0
-    comptime if _SbtSt[pattern, nfa.start].info.loop_rows > 0:
+    comptime if ROWS:
+        loops = SbtLoopMemo()
         loops_addr = loops.addr()
+    else:
+        loops = None
     var spent = 0
     for s in range(lo, end + 1):
         var slots = Array[Int, NS](fill=-1)
@@ -699,7 +704,8 @@ def confirm_span[
             stack_floor=stack_floor,
             end_at=end,
         )
-        loops.alive()
+        comptime if ROWS:
+            loops.alive()
         if budget < 0:
             comptime if fallback == SbtFallback.heap_memo:
                 comptime NST = len(nfa.states)
@@ -728,7 +734,8 @@ def confirm_span[
         if r >= 0:
             return s
         # The starts that fail within their budget add up, as in `_sbt_run`.
-        comptime if fallback != SbtFallback.heap:
+        # Without a recursive or a simple loop they cannot.
+        comptime if fallback != SbtFallback.heap and (plan.needs_guard or ROWS):
             if len(memo) == 0:
                 spent += SBT_BUDGET - budget
                 if spent > SBT_BUDGET + SBT_WALK_STEPS * (s - lo):
