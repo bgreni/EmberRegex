@@ -954,25 +954,42 @@ struct RegexSet[
         the output, which only works if the combination sees the stream
         before QUIET is applied.
         """
+        # The thread's stack range, asked for at most once per scan and
+        # only when a candidate of a pattern whose walk is stack-guarded
+        # turns up (a set holds no per-instance state to cache it in, and
+        # the query is a /proc/self/maps read on Linux).
+        var stack_lo = 0
+        var stack_hi = 0
         comptime if Self._use_rdfa:
+            var live = self._live_ends(
+                input,
+                self._scan_raw_from[ranged=ranged](input, lo),
+                stack_lo,
+                stack_hi,
+            )
             return self._confirm(
                 input,
-                self._with_starts[ranged=ranged](
-                    input,
-                    lo,
-                    self._live_ends(
-                        input, self._scan_raw_from[ranged=ranged](input, lo)
-                    ),
-                ),
+                self._with_starts[ranged=ranged](input, lo, live),
+                stack_lo,
+                stack_hi,
             )
         else:
-            return self._confirm(input, set_pike_som_scan(self._nfa, input, lo))
+            return self._confirm(
+                input,
+                set_pike_som_scan(self._nfa, input, lo),
+                stack_lo,
+                stack_hi,
+            )
 
     def _live_ends[
         origin: Origin, //
-    ](self, input: Span[Byte, origin], var reports: List[SetMatch]) -> List[
-        SetMatch
-    ]:
+    ](
+        self,
+        input: Span[Byte, origin],
+        var reports: List[SetMatch],
+        mut stack_lo: Int,
+        mut stack_hi: Int,
+    ) -> List[SetMatch]:
         """The reports `_end_live` lets through, before a start is looked
         for: that takes a reverse walk per end."""
         comptime if not Self._needs_confirm:
@@ -980,7 +997,9 @@ struct RegexSet[
         else:
             var w = 0
             for i in range(len(reports)):
-                if self._end_live(input, reports[i].id, reports[i].end):
+                if self._end_live(
+                    input, reports[i].id, reports[i].end, stack_lo, stack_hi
+                ):
                     reports[w] = reports[i]
                     w += 1
             reports.shrink(w)
@@ -989,14 +1008,24 @@ struct RegexSet[
     @always_inline
     def _end_live[
         origin: Origin, //
-    ](self, input: Span[Byte, origin], id: Int, end: Int) -> Bool:
+    ](
+        self,
+        input: Span[Byte, origin],
+        id: Int,
+        end: Int,
+        mut stack_lo: Int,
+        mut stack_hi: Int,
+    ) -> Bool:
         """`confirm_end_holds` of a widened id; True for the others. The
         reverse-DFA lanes ask it of all their reports (`_live_ends`), the
-        Pike lane, whose spans come with their starts, in the confirm."""
+        Pike lane, whose spans come with their starts, in the confirm, and
+        `_want_confirmed`, which may stop early, of one at a time."""
         comptime for k in range(len(Self._confirm_ids)):
             comptime cid = Self._confirm_ids[k]
             if id == cid:
-                return confirm_end_holds[pattern=Self.patterns[cid]](input, end)
+                return confirm_end_holds[pattern=Self.patterns[cid]](
+                    input, end, stack_lo, stack_hi
+                )
         return True
 
     def _with_starts[
@@ -1588,15 +1617,15 @@ struct RegexSet[
         var stack_lo = 0
         var stack_hi = 0
         comptime if Self._use_rdfa:
-            var reports = self._live_ends(
-                input, self._scan_raw_from[ranged=ranged](input, lo)
-            )
+            var reports = self._scan_raw_from[ranged=ranged](input, lo)
             var starts = List[Int](fill=-1, length=Self.num_patterns)
             var walked = -1
             comptime plain = not Self._needs_confirm and not Self._sem_needs_som
             var left = WINDOW_WALK_BUDGET * (len(input) - lo + 1)
             for m in reports:
                 if not want.open(m.id, m.end):
+                    continue
+                if not self._end_live(input, m.id, m.end, stack_lo, stack_hi):
                     continue
                 if walked != m.end:
                     # One walk serves every id reporting at this end.
@@ -1627,7 +1656,7 @@ struct RegexSet[
             for sp in set_pike_som_scan(self._nfa, input, lo):
                 if (
                     want.open(sp.id, sp.end)
-                    and self._end_live(input, sp.id, sp.end)
+                    and self._end_live(input, sp.id, sp.end, stack_lo, stack_hi)
                     and self._gate_start(
                         input, sp.id, sp.start, sp.end, stack_lo, stack_hi
                     )
@@ -1655,9 +1684,13 @@ struct RegexSet[
 
     def _confirm[
         origin: Origin, //
-    ](self, input: Span[Byte, origin], var spans: List[SetSpan]) -> List[
-        SetSpan
-    ]:
+    ](
+        self,
+        input: Span[Byte, origin],
+        var spans: List[SetSpan],
+        mut stack_lo: Int,
+        mut stack_hi: Int,
+    ) -> List[SetSpan]:
         """Drop candidate reports the exact engine cannot reproduce, and
         move the survivors' starts to the exact pattern's.
 
@@ -1671,16 +1704,11 @@ struct RegexSet[
             return spans^
         else:
             var out = List[SetSpan](capacity=len(spans))
-            # The thread's stack range, asked for at most once per scan
-            # and only when a candidate of a pattern whose walk is
-            # stack-guarded turns up (a set holds no per-instance state
-            # to cache it in, and the query is a /proc/self/maps read on
-            # Linux).
-            var stack_lo = 0
-            var stack_hi = 0
             for sp in spans:
                 comptime if not Self._use_rdfa:
-                    if not self._end_live(input, sp.id, sp.end):
+                    if not self._end_live(
+                        input, sp.id, sp.end, stack_lo, stack_hi
+                    ):
                         continue
                 var start = sp.start
                 var keep = True

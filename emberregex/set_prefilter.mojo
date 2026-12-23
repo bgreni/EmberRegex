@@ -63,6 +63,7 @@ from .backtrack import (
     _sbt_nested_states,
     _sbt_try_match,
     sbt_depth_plan,
+    sbt_stack_bounds,
     sbt_stack_floor,
 )
 from .executor import hbt_memo_words, heapbt_match, PikeVM, _VMBuffers
@@ -636,7 +637,9 @@ def _end_state(nfa: NFA) -> Int:
 @always_inline
 def confirm_end_holds[
     origin: Origin, //, pattern: String
-](input: Span[Byte, origin], end: Int) -> Bool:
+](
+    input: Span[Byte, origin], end: Int, mut stack_lo: Int, mut stack_hi: Int
+) -> Bool:
     """False when what the EXACT pattern tests behind everything else, an
     anchor or a lookaround (`_end_state`), rules out every match ending at
     `end`. True decides nothing.
@@ -644,7 +647,11 @@ def confirm_end_holds[
     Asked before any walk. `(?mR)^[a-z ]+$` on one long line widens to a
     report at every byte, and `$` holds at the last one only, as `(?!a)`
     does for `a+(?!a)`; a walk back from each of them, and an attempt from
-    each start behind that, made such scans quadratic and worse."""
+    each start behind that, made such scans quadratic and worse.
+
+    `stack_lo` / `stack_hi` cache the thread's stack range from call to
+    call (0, 0 before the first), as in `RegexSet._confirm`: the walk of a
+    lookaround needs it where the pattern can recurse."""
     comptime nfa = _build_static_nfa(pattern)
     comptime last = _end_state(nfa)
     comptime if last < 0:
@@ -654,19 +661,32 @@ def confirm_end_holds[
         comptime if kind == NFAStateKind.anchor:
             comptime at = nfa.states[last].anchor_type
             return _sbt_check_anchor[anchor_type=at](input, len(input), end)
-        elif confirm_guarded[pattern]():
-            # The walk would need the thread's stack range here as well.
-            return True
         else:
+            comptime guarded = confirm_guarded[pattern]()
+            comptime if guarded:
+                if stack_hi == 0:
+                    var bounds = sbt_stack_bounds()
+                    stack_lo = bounds.low
+                    stack_hi = bounds.high
             comptime NS = 2 if nfa.group_count <= 0 else 2 * nfa.group_count
             var slots = Array[Int, NS](fill=-1)
-            var budget = SBT_BUDGET
+            # A body that recurses can be exponential, and the attempts
+            # behind an undecided end pay for it again.
+            var budget = SBT_BUDGET // 4 if guarded else SBT_BUDGET
             var r = _sbt_try_match[
                 pattern=pattern,
                 state_idx=last,
                 num_slots=NS,
                 anchored_end=True,
-            ](input, end, slots, budget, memo_addr=0, end_at=end)
+            ](
+                input,
+                end,
+                slots,
+                budget,
+                memo_addr=0,
+                stack_floor=sbt_stack_floor[guarded](stack_lo, stack_hi),
+                end_at=end,
+            )
             return r >= 0 or budget < 0
 
 
