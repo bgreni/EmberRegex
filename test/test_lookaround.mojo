@@ -2,7 +2,7 @@
 
 from emberregex import Regex
 from emberregex.engine import _build_static_nfa
-from emberregex.executor import PikeVM, _VMBuffers
+from emberregex.executor import LOOK_TABLE_BUILDS, PikeVM, _VMBuffers
 from std.testing import assert_true, assert_false, assert_equal, TestSuite
 
 
@@ -172,6 +172,8 @@ def test_backref_quotes() raises:
     assert_true(result.matched)
     assert_equal(result.start, 4)
     assert_equal(result.end, 11)
+    # No closing quote: the loop runs to the end of the input.
+    assert_false(re.search("say 'hello\"").matched)
 
 
 def test_backref_html_tag() raises:
@@ -365,25 +367,59 @@ def test_pike_lookahead_table_decides_every_position_once() raises:
     assert_equal(bufs.look.builds, 2)
     # The table against the nested simulation at every position, on a
     # body with a `\\b` and a `$` in it and an input that takes both
-    # ways out of each.
-    var nfa2 = _build_static_nfa("(?m)(?=(\\w+)*\\b!|(?:a|a)*$)\\w")
-    var sub = -1
-    for i in range(len(nfa2.states)):
-        if nfa2.states[i].sub_start >= 0:
-            sub = nfa2.states[i].sub_start
-    assert_true(sub >= 0)
-    var vm2 = PikeVM[2](nfa2^)
-    var text = "aa! ab aaa\nb!a a_a! aaaa"
-    var ok = List[UInt8]()
-    assert_true(vm2._look_build(text.as_bytes(), sub, ok))
-    assert_equal(len(ok), text.byte_length() + 1)
-    var yes = 0
-    for q in range(text.byte_length() + 1):
-        var slots = List[Int](length=3, fill=-1)
-        var end = vm2._look_pike(text.as_bytes(), sub, q, -1, slots)
-        assert_equal(Int(ok[q]), 1 if end >= 0 else 0, String("position ", q))
-        yes += Int(ok[q])
-    assert_true(yes > 4 and yes < text.byte_length())
+    # ways out of each; and on `.`, over a newline.
+    for c in [
+        ("(?m)(?=(\\w+)*\\b!|(?:a|a)*$)\\w", "aa! ab aaa\nb!a a_a! aaaa"),
+        ("(?=(?:.|a)*b|a(.)c)a", "axb\naac a\nc abc\na"),
+    ]:
+        var nfa2 = _build_static_nfa(c[0])
+        var sub = -1
+        for i in range(len(nfa2.states)):
+            if nfa2.states[i].sub_start >= 0:
+                sub = nfa2.states[i].sub_start
+        assert_true(sub >= 0)
+        var vm2 = PikeVM[2](nfa2^)
+        var text = String(c[1])
+        var ok = List[UInt8]()
+        assert_true(vm2._look_build(text.as_bytes(), sub, ok))
+        assert_equal(len(ok), text.byte_length() + 1)
+        var yes = 0
+        for q in range(text.byte_length() + 1):
+            var slots = List[Int](length=3, fill=-1)
+            var end = vm2._look_pike(text.as_bytes(), sub, q, -1, slots)
+            assert_equal(
+                Int(ok[q]), 1 if end >= 0 else 0, String(c[0], " at ", q)
+            )
+            yes += Int(ok[q])
+        assert_true(yes > 4 and yes < text.byte_length())
+
+
+def test_pike_lookahead_without_a_table() raises:
+    # A body with an assertion of its own has no table: the nested
+    # simulation answers at every position. (Here the inner body gives up,
+    # so the walk of the outer one does.)
+    var nfa = _build_static_nfa("(?=(?=(?:a|a)*b)a|aac)a")
+    var num_states = len(nfa.states)
+    var vm = PikeVM[0](nfa^)
+    var bufs = _VMBuffers(num_states, 0)
+    var text = String("a") * 40 + "c"
+    var m = vm._execute_with_bufs(text.as_bytes(), 0, bufs, unanchored=True)
+    assert_true(m.matched)
+    assert_equal(m.start, 38)
+    assert_equal(m.end, 39)
+    assert_true(bufs.look.builds > 0)
+    assert_false(bufs.look.supported)
+    # Two assertions asked in turn take the one table from each other; after
+    # a few builds it stays with the last, and the simulation answers for
+    # the other, with yes to the end.
+    var nfa2 = _build_static_nfa("(?:(?=(?:a|a)*b|a+c)a|(?=(?:a|a)*b)a)+c")
+    var num_states2 = len(nfa2.states)
+    var vm2 = PikeVM[0](nfa2^)
+    var bufs2 = _VMBuffers(num_states2, 0)
+    var m2 = vm2._execute_with_bufs(text.as_bytes(), 0, bufs2)
+    assert_true(m2.matched)
+    assert_equal(m2.end, 41)
+    assert_equal(bufs2.look.builds, LOOK_TABLE_BUILDS)
 
 
 def test_lookbehind_with_nested_lookahead() raises:

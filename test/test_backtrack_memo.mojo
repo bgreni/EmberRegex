@@ -564,6 +564,13 @@ def test_loop_memo_answers_once_per_run() raises:
         assert_true(_loop_memo_steps[LOOK](text, shared=True) < 20_000)
         assert_true(_loop_memo_steps[NEST](words, shared=True) < 20_000)
 
+    # A lazy loop likewise, whether the run has an exit that leads on or
+    # none: the text has a line of each kind.
+    comptime LAZY = "(?=.*?1x)a"
+    var lines = String("a1") * 200 + "\n" + String("a1") * 200 + "xa1"
+    assert_true(_loop_memo_steps[LAZY](lines, shared=False) > 50_000)
+    assert_true(_loop_memo_steps[LAZY](lines, shared=True) < 5_000)
+
     # Which loops get a row: not one whose way on reads a capture, or
     # cannot fail; not a bounded one; a lazy one whose exit is a byte and
     # MATCH only inside a lookaround.

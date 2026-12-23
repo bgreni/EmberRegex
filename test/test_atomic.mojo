@@ -31,6 +31,9 @@ def test_the_first_way_through_is_kept() raises:
     # choice of an arm.
     var greedy = Regex["(?>[ab]*)b"]()
     assert_false(greedy.search("aab").matched)
+    # Nor may what the body remembers of a long run, for the attempts that
+    # start further in.
+    assert_false(greedy.search(String("ab") * 100).matched)
     var empty_arm = Regex["(?>|a)b"]()
     assert_equal(empty_arm.search("ab").start, 1)
 

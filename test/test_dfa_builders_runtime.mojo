@@ -1,6 +1,7 @@
 """Runtime drives of the single-pattern reverse DFA builder
 (`static_rdfa.build_reverse_dfa`) and, through it, the finish pass it
-shares with the eager forward table (`static_dfa._minimize`).
+shares with the eager forward table (`static_dfa._minimize`); at the end
+of the file, of the one-pass builder (`onepass.build_onepass`).
 
 A `Regex[...]` builds its reverse table in the comptime interpreter, so the
 builder's anchor resolution, cap refusals, minimization and acceleration
@@ -17,7 +18,19 @@ the same per-byte flag checks and stop rules, minus the acceleration skip
 answer). Nothing here selects a lane, so no lane pin applies.
 """
 
+from emberregex.executor import PikeVM, _VMBuffers
 from emberregex.nfa import build_nfa, NFA
+from emberregex.onepass import (
+    ONEPASS_MAX_SLOTS,
+    ONEPASS_STATE_CAP,
+    OP_MATCH,
+    OP_NEED_EOL,
+    OP_NEED_EOL_ML,
+    OP_NEED_NONWORD,
+    OP_NEED_WORD,
+    OnePass,
+    build_onepass,
+)
 from emberregex.parser import parse
 from emberregex.constants import CHAR_NEWLINE, is_word_byte
 from emberregex.simd_kernels import (
@@ -486,6 +499,140 @@ def test_minimize_merges_duplicates_past_64_states() raises:
     assert_equal(Int(rows[65][98]), 64)
     assert_equal(Int(rows[65][0]), EDFA_DEAD)
     assert_equal(Int(rows[65][255]), EDFA_DEAD)
+
+
+# --- The one-pass builder ----------------------------------------------------
+
+
+def _op(pattern: String) raises -> OnePass:
+    return build_onepass(_nfa(pattern), True)
+
+
+def test_onepass_refusals() raises:
+    # Each refusal beside the nearest pattern that is accepted.
+    for c in [
+        ("(a)(?=b)", "(a)b"),
+        ("(a)(?<=a)b", "(a)b"),
+        ("(a)\\1", "(a)a"),
+        ("(?>a|ab)(c)", "(?:a|cb)(c)"),  # (the plain `a|ab` needs two threads)
+        ("(?:(a)|a)b", "(?:(a)|c)b"),
+        # The same state twice in a closure: under the same pending
+        # conditions the first path stands for both, under others neither
+        # does.
+        ("(a)(?:\\B|)c?", "(a)(?:|)c?"),
+        ("(a)(?:\\B|)c?", "(a)(?:\\b\\B|)c?"),  # (`\b\B` never holds)
+        ("(a)(?:$|(?m:$))", "(a)(?:$|$)"),
+    ]:
+        assert_false(_op(c[0]).valid, c[0])
+        assert_true(_op(c[1]).valid, c[1])
+    # The NFA, the states, the slots, the slot sets.
+    assert_false(build_onepass(NFA(), True).valid)
+    assert_false(_op(String("x{", EDFA_NFA_CAP, "}")).valid)
+    assert_false(_op(String("(x{", ONEPASS_STATE_CAP, "})")).valid)
+    var full = _op(String("(x{", ONEPASS_STATE_CAP - 1, "})"))
+    assert_true(full.valid)
+    assert_equal(full.num_states, ONEPASS_STATE_CAP)
+    assert_false(_op(String("()") * (ONEPASS_MAX_SLOTS // 2 + 1)).valid)
+    assert_true(_op(String("()") * (ONEPASS_MAX_SLOTS // 2)).valid)
+    # `(a)?(b)?...`: a slot set per pair of groups, whose ids are a byte.
+    var alphabet = String("abcdefghijklmnopqrstuvwxyz").as_bytes()
+    # Each `|v()` behind them adds one, on its path to MATCH.
+    for c in [(21, 0, 253), (22, 0, 0), (21, 3, 256), (21, 4, 0)]:
+        var p = String("")
+        for i in range(c[0]):
+            p += String("(", chr(Int(alphabet[i])), ")?")
+        for i in range(c[1]):
+            p += String("|", chr(Int(alphabet[c[0] + i])), "()")
+        var op = _op(p)
+        assert_equal(op.valid, c[2] > 0, p)
+        if op.valid:
+            assert_equal(len(op.eps_sets), c[2])
+
+
+def _op_walk(op: OnePass, t: Span[Byte, _], start: Int, end: Int) -> List[Int]:
+    """`onepass_match` over a runtime table: the slots, or nothing."""
+    var prev = UInt8(CHAR_NEWLINE) if start == 0 else t[start - 1]
+    var s = op.start_other
+    if start == 0:
+        s = op.start_at0
+    elif prev == CHAR_NEWLINE:
+        s = op.start_nl
+    elif is_word_byte(prev):
+        s = op.start_word
+    var slots = List[Int](length=8, fill=-1)
+
+    def put(mask: UInt64, pos: Int) {mut slots}:
+        for k in range(len(slots)):
+            if (mask >> UInt64(k)) & 1 != 0:
+                slots[k] = pos
+
+    for p in range(start, end):
+        var cell = s * op.nclasses + op.class_of[Int(t[p])]
+        if op.trans_next[cell] < 0:
+            return List[Int]()
+        put(op.eps_sets[op.trans_eps[cell]], p)
+        s = op.trans_next[cell]
+    var f = op.match_flags[s]
+    var eof = end == len(t)
+    var word = not eof and is_word_byte(t[end])
+    if (
+        f & Int(OP_MATCH) == 0
+        or (f & Int(OP_NEED_EOL) != 0 and not eof)
+        or (f & Int(OP_NEED_EOL_ML) != 0 and not eof and t[end] != CHAR_NEWLINE)
+        or (f & Int(OP_NEED_WORD) != 0 and not word)
+        or (f & Int(OP_NEED_NONWORD) != 0 and word)
+    ):
+        return List[Int]()
+    put(op.eps_sets[op.match_eps[s]], end)
+    return slots^
+
+
+def test_onepass_anchors_agree_with_the_pike_vm() raises:
+    # An anchor becomes a context of the state, a condition on the next
+    # byte, or a dead path. Every span of every text over a small alphabet
+    # against the Pike VM pinned to the span's ends: same answer, same
+    # slots.
+    var texts = List[String]()
+    texts.append("")
+    var from_ = 0
+    for _ in range(4):
+        var upto = len(texts)
+        for i in range(from_, upto):
+            for c in ["a", "b", "\n", "-"]:
+                texts.append(texts[i] + c)
+        from_ = upto
+    for p in [
+        "(?:^(a)|b)+",
+        "(?m)(?:^(a)|(b)|\\n)+",
+        "(?m)^(?:(a)$|(b)|\\n)+",
+        "(?:(a)$|b)+",
+        "(a)$b?",
+        "(?m)(a)$b?\\n?",
+        "(?:(a)\\b|(b)\\B|-)+",
+        "\\b(?:(a)|-\\b)+",
+        "(?:\\B(-)|\\b(a)|b)+",
+        "(a)(?:\\b\\B|)-?",
+        "(?m)(?:(a)\\b$|b\\B|-|\\n)+",
+        "(?m)(?:(a)\\B$|b|(-)\\B$)+\\n?",
+    ]:
+        var nfa = _nfa(p)
+        var op = build_onepass(nfa, True)
+        assert_true(op.valid, p)
+        var bufs = _VMBuffers(len(nfa.states), 8)
+        var vm = PikeVM[8](nfa^)
+        var hits = 0
+        for text in texts:
+            var t = text.as_bytes()
+            for s in range(len(t) + 1):
+                for e in range(s, len(t) + 1):
+                    var want = vm._execute_with_bufs(t, s, bufs, end_at=e)
+                    var got = _op_walk(op, t, s, e)
+                    assert_equal(len(got) > 0, want.matched, p)
+                    if want.matched:
+                        hits += 1
+                        for k in range(8):
+                            assert_equal(got[k], want.slots[k], p)
+        assert_true(hits > 0, p)
 
 
 def main() raises:

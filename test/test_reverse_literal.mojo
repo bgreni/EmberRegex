@@ -377,6 +377,17 @@ def test_probe_ties_take_the_widest_spread() raises:
     assert_equal(
         select_probe_offsets(aaab, List[Bool](fill=False, length=4))[1], 0
     )
+    # A caseless letter is as common as its two cases together: `z` is
+    # rarer than `x` alone, not with `Z`. The third offset is the rarest
+    # one that is left.
+    var zx: List[UInt8] = [0x7A, 0x78]
+    assert_equal(select_probe_offsets(zx, [False, False])[0], 0)
+    assert_equal(select_probe_offsets(zx, [True, False])[0], 1)
+    var exzq: List[UInt8] = [0x65, 0x78, 0x7A, 0x71]
+    var four = select_probe_offsets(exzq, List[Bool](fill=False, length=4))
+    assert_equal(four[0], 2)
+    assert_equal(four[1], 3)
+    assert_equal(four[2], 1)
 
 
 # "sherlock holmes!!" (17 bytes): letters caseless, the space and the two

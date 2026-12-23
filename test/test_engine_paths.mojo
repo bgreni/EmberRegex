@@ -22,8 +22,13 @@ from emberregex.engine import (
     _lf_end_deterministic_list,
     _lf_end_single_loop,
 )
-from emberregex.executor import PikeVM, _VMBuffers, heapbt_match
-from emberregex.nfa import split_cycle_flags
+from emberregex.executor import (
+    PikeVM,
+    _VMBuffers,
+    heapbt_match,
+    heapbt_match_limited,
+)
+from emberregex.nfa import NFA, NFAState, split_cycle_flags
 from emberregex.result import MatchResult
 from std.collections import Array
 from std.testing import assert_true, assert_false, assert_equal, TestSuite
@@ -63,6 +68,26 @@ def test_heapbt_consuming_kinds() raises:
     assert_equal(_hbt[2]("()(?:\\1|a)*b", "aac", s2), -1)
     assert_equal(_hbt[0]("(?:a*)*b", "aab", s0), 3)
     assert_equal(_hbt[0]("(?:a*)*b", "aac", s0), -1)
+    # The builder leaves no cycle that consumes nothing; one built by hand
+    # must not hang the walk (100 steps are plenty).
+    var empty_loop = NFA()
+    _ = empty_loop.add_state(NFAState.split_state(1, 2))
+    _ = empty_loop.add_state(NFAState.split_state(0, -1))
+    _ = empty_loop.add_state(NFAState.char_state(98))
+    _ = empty_loop.add_state(NFAState.match_state())
+    empty_loop.states[2].out1 = 3
+    empty_loop.start = 0
+    var steps = 100
+    var end = heapbt_match_limited[num_slots=0](
+        empty_loop, "b".as_bytes(), 0, 0, s0, steps
+    )
+    assert_equal(end, 1)
+    # An atomic body in a loop: the way on depends on whether it consumed.
+    # The empty last iteration is what group 1 reports.
+    assert_equal(_hbt[2]("(?:(?>(a*))c?)*b", "acaab", s2), 5)
+    assert_equal(s2[0], 4)
+    assert_equal(s2[1], 4)
+    assert_equal(_hbt[2]("(?:(?>(a*))c?)*b", "acaad", s2), -1)
 
 
 def test_heapbt_anchored_end_and_word_anchors() raises:
@@ -75,6 +100,28 @@ def test_heapbt_anchored_end_and_word_anchors() raises:
     assert_equal(_hbt[0]("a\\Bb", "ab", s0), 2)
     assert_equal(_hbt[0]("a\\B", "a b", s0), -1)
     assert_equal(_hbt[0]("a\\B", "ab", s0), 1)
+
+
+def test_ucp_word_anchors_on_the_fallback_engines() raises:
+    # `\\b` under UCP asks whole characters. `é` is two bytes, a word
+    # character here and two non-word bytes to the ASCII anchors.
+    # Python: re.search(r'\\bé+\\b', 'aéb éé-é').span() is (4, 6), bytes 5..9.
+    comptime UCP = "(*UCP)(*UTF8)"
+    var text = String("aéb éé-é")
+    var both = _pike_search[0](UCP + "\\bé+\\b", text)
+    assert_true(both.matched)
+    assert_equal(both.start, 5)
+    assert_equal(both.end, 9)
+    var inside = _pike_search[0](UCP + "\\Bé\\B", text)
+    assert_equal(inside.start, 1)
+    assert_equal(inside.end, 3)
+    var ascii = _pike_search[0]("(*UTF8)\\bé", text)
+    assert_equal(ascii.start, 1)
+    var s0 = Array[Int, 0](fill=-1)
+    assert_equal(_hbt[0](UCP + "\\bé+\\b", text, s0, start=1), -1)
+    assert_equal(_hbt[0](UCP + "\\bé+\\b", text, s0, start=5), 9)
+    assert_equal(_hbt[0](UCP + "\\Bé\\B", text, s0, start=1), 3)
+    assert_equal(_hbt[0](UCP + "\\Bé", text, s0, start=5), -1)
 
 
 def test_heapbt_lookaround() raises:
@@ -542,6 +589,16 @@ def test_loop_before_multiline_eol_with_pinned_end() raises:
     assert_equal(it[1].end, 36)
     assert_false(it[1].group_matched(1))
     assert_false(re.search("ab c").matched)
+    # The pin at the end of the input: no byte behind it to look at.
+    it = re.finditer(String("x") * 30 + " ab")
+    assert_equal(len(it), 1)
+    assert_equal(it[0].start, 31)
+    assert_equal(it[0].end, 33)
+    # match() pins the walk to the end of the input, where `$` holds too.
+    var whole = re.match("abb")
+    assert_true(whole.matched)
+    assert_equal(whole.group_str("abb", 1), "a")
+    assert_false(re.match("ab\n").matched)
 
 
 def test_lazy_any_loop_stops_at_newline_when_stepping() raises:

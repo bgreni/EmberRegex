@@ -18,6 +18,7 @@ from emberregex.ast import AST, ASTNode, AnchorKind
 from emberregex.backtrack import (
     SBT_ARM_VISITS,
     SBT_ARM_VISITS_REST,
+    SBT_LAST_BYTES_MAX_STATES,
     SBT_RUN_LITERAL,
     SBT_RUN_MIN,
     SBT_RUN_MIN_SETS,
@@ -29,6 +30,8 @@ from emberregex.backtrack import (
     _sbt_counted_shape,
     _sbt_is_simple_body,
     _sbt_loop_filter,
+    _sbt_required_run,
+    sbt_atomic_saves,
     sbt_depth_plan,
     sbt_info_at,
     sbt_last_bytes,
@@ -42,6 +45,7 @@ from emberregex.nfa import (
     NFAState,
     NFAStateKind,
     _nfa_has_backref,
+    _utf8_trie_fragment,
     build_nfa,
     sbt_fallback,
     split_cycle_flags,
@@ -50,12 +54,15 @@ from emberregex.nfa_light import nfa_pack, nfa_unpack_from
 from emberregex.onepass import build_onepass
 from emberregex.optimize import (
     LiteralAlt,
+    TEDDY_MAX_LITERALS,
     _state_bytes,
+    extract_first_byte_bitmap,
     extract_required_byte,
     extract_required_literals,
     extract_required_next,
     literal_alt_pack,
     literal_alt_unpack_from,
+    loop_body_bitmap,
 )
 from emberregex.parser import parse
 from emberregex.set_literal import LiteralSet, litset_pack, litset_unpack_from
@@ -65,6 +72,7 @@ from emberregex.simd_kernels import (
     accel_pack,
     accel_unpack_from,
 )
+from emberregex.utf8 import utf8_seq_table
 from std.testing import (
     assert_equal,
     assert_false,
@@ -442,6 +450,11 @@ def test_counted_repetition_lowering() raises:
     _assert_state(opt, 2, NFAStateKind.char, 4, -1)
     assert_equal(opt.states[4].kind, NFAStateKind.match)
 
+    # A copy's lookaround runs the copy's own sub-automaton: the same NFA
+    # as the body written out.
+    var look = String("(?:a(?=b)|b)")
+    assert_true(nfa_pack(_nfa(look + "{4}")) == nfa_pack(_nfa(look * 4)))
+
 
 def _has_epsilon_cycle(nfa: NFA) -> Bool:
     """A cycle through non-consuming states only, reachable or not."""
@@ -604,10 +617,17 @@ def test_atomic_groups_that_decide_nothing_are_dropped() raises:
         ("a*+$x?b", "a*$x?b"),
         # One width, so one end, whatever the arms share.
         ("(?>ab|ac|[ab]d)e", "(?:ab|ac|[ab]d)e"),
+        # A conditional inside the body is no choice, nor is an empty arm.
+        ("(?>(x)?(?(1)ab|a))c", "(?:(x)?(?(1)ab|a))c"),
+        ("(?>(?:)a*(?:))b", "(?:(?:)a*(?:))b"),
+        # Zero-width conditions in front of an arm's first byte.
+        ("(?>\\bab|\\Bc|^d)e", "(?:\\bab|\\Bc|^d)e"),
+        ("(?m)\\r*+$", "(?m)\\r*$"),
     ]
     for pair in same:
-        assert_equal(nfa_pack(_nfa(pair[0])), nfa_pack(_nfa(pair[1])), pair[0])
+        assert_true(nfa_pack(_nfa(pair[0])) == nfa_pack(_nfa(pair[1])), pair[0])
         assert_true(_nfa(pair[0]).can_use_dfa)
+        assert_true(sbt_fallback(_nfa(pair[0])) == SbtFallback.pike, pair[0])
 
     var kept: List[String] = [
         "a++ab",  # the exit can start with an `a` too
@@ -621,6 +641,8 @@ def test_atomic_groups_that_decide_nothing_are_dropped() raises:
         # Both arms are live at the end of input, and capture differently.
         "(?>(?:$|b)|(?:$()|c))\\1",
         "(?>(?:$|b)|(?:(?m:$)()|c))\\1",
+        "(?>\\bab|\\Ba)c",  # `a` starts both arms
+        "(?mR)\\r*+$",  # `$` holds in front of the next `\r` as well
     ]
     for p in kept:
         var nfa = _nfa(p)
@@ -674,6 +696,29 @@ def test_atomic_group_states() raises:
         assert_true(joins > 0, String(p))
 
 
+def test_atomic_body_that_writes_a_slot() raises:
+    # Its captures are written as the walk goes, not on the way out. What
+    # stands behind the CUT is not the body; what a lookaround inside it
+    # captures is.
+    for c in [
+        ("(?>(a)|ab)c", True),
+        ("(?>a|ab)(c)", False),
+        ("(x)(?>a|ab)", False),
+        ("(?>a|a(?=(b))b)c", True),
+    ]:
+        var nfa = _nfa(c[0])
+        var plan = sbt_state_plan(nfa, split_cycle_flags[fast=False](nfa), True)
+        var seen = 0
+        for s in range(len(nfa.states)):
+            if nfa.states[s].kind != NFAStateKind.atomic:
+                continue
+            seen += 1
+            assert_equal(sbt_atomic_saves(nfa, s), c[1], c[0])
+            var at = plan.unsafe_ptr().unsafe_offset(s * _SP_STRIDE)
+            assert_equal(sbt_info_at(at).body_saves, c[1], c[0])
+        assert_equal(seen, 1, c[0])
+
+
 # --- Conditionals ------------------------------------------------------------
 
 
@@ -701,6 +746,15 @@ def test_conditionals_are_compiled_away() raises:
     # A condition on a group nothing before it opens is "no": the plain
     # pattern, with the group behind it.
     assert_equal(len(_nfa("(?(1)b|c)(a)").states), 5)
+
+    # A hand-built AST can ask about a group the NFA does not have. Left
+    # alone, the condition would be a choice between the arms.
+    var ast = AST()
+    var a = ast.add_node(ASTNode.literal(97))
+    var b = ast.add_node(ASTNode.literal(98))
+    ast.root = ast.add_node(ASTNode.conditional(1, a, b))
+    with assert_raises(contains="a group this NFA does not have"):
+        _ = build_nfa(ast^)
 
     with assert_raises(contains="captured inside a lookaround"):
         _ = _nfa("(?=(a)?)(?(1)a|b)")
@@ -906,6 +960,22 @@ def test_unicode_trie_merges_equal_continuations() raises:
     assert_equal(t.states[3].kind, NFAStateKind.match)
 
 
+def test_unicode_trie_refuses_unsorted_sequences() raises:
+    # Sharing prefixes by comparing neighbours is right only for sorted,
+    # disjoint sequences: anything else would lose some, so it is an error.
+    var e8 = utf8_seq_table([0xE8, 0xE8])
+    var e9 = utf8_seq_table([0xE9, 0xE9])
+    var sorted_ = e8.words + e9.words.copy()
+    var nfa = NFA()
+    _ = _utf8_trie_fragment(nfa, sorted_, 2)
+    var swapped = e9.words + e8.words.copy()
+    with assert_raises(contains="not sorted and disjoint at position 1"):
+        _ = _utf8_trie_fragment(nfa, swapped, 2)
+    var twice = e9.words + e9.words.copy()
+    with assert_raises(contains="duplicate or nested"):
+        _ = _utf8_trie_fragment(nfa, twice, 2)
+
+
 def test_unicode_icase_class_folds_before_encoding() raises:
     # Folding closes [a-c] under Python's case orbits and hands the
     # builder [A-C][a-c], sorted: one charset, one state.
@@ -999,10 +1069,14 @@ def test_lookbehind_variable_width_interval() raises:
         ("(?<=(?:a+){0}b)c", 1, 1),
         # A reference is as wide as its group.
         ("(a|bcd)(?<=\\1)x", 1, 3),
+        # A conditional is as wide as its arms.
+        ("(a)?(?<=(?(1)bcd|e))x", 1, 3),
+        ("(a)?(?<=(?(1)b|cde))x", 1, 3),
         # Code points: `.`, a class by its ends, `k` with its case orbit
         # (the Kelvin sign), a scope inside a byte-mode body.
         ("(?u)(?<=.)b", 1, 4),
         ("(?u)(?<=[a\u00e9])b", 1, 2),
+        ("(?u)(?<=[^\\s\\S])b", 1, 1),  # an empty class
         ("(?iu)(?<=k)b", 1, 3),
         ("(?<=(?u:\u00e9)|.)b", 1, 2),
         ("(?<=a{0,1020})b", 0, 1020),
@@ -1027,6 +1101,8 @@ def test_lookbehind_rejects_unbounded_width() raises:
         "(?<=a{0,1021})b",  # past LOOKBEHIND_MAX_BYTES
         "(?u)(?<=.{0,256})b",
         "(?<=(?:a{0,2000}){2000})b",  # past the width counter
+        "(a)?(?<=(?(1)b+|c))x",  # either arm of a conditional
+        "(a)?(?<=(?(1)b|c+))x",
     ]
     for p in unbounded:
         with assert_raises(contains="Lookbehind requires a bounded-length"):
@@ -1042,6 +1118,19 @@ def test_lookbehind_backref_without_group_is_unbounded() raises:
     ast.root = ast.add_node(ASTNode.lookbehind(br, False))
     with assert_raises(contains="bounded-length"):
         _ = build_nfa(ast^)
+
+    # Nor can such a reference be proved to consume: the loop around it is
+    # the one for bodies that may match empty (the join is its mark).
+    var ast2 = AST()
+    var br2 = ast2.add_node(ASTNode.backreference(1))
+    ast2.root = ast2.add_node(ASTNode.quantifier(br2, 0, -1, True))
+    var loop = build_nfa(ast2^)
+    var joins = 0
+    for i in range(len(loop.states)):
+        ref st = loop.states[i]
+        if st.kind == NFAStateKind.split and st.negated:
+            joins += 1
+    assert_equal(joins, 1)
 
 
 # --- Backreferences ----------------------------------------------------------
@@ -1150,6 +1239,20 @@ def test_required_literals_from_the_required_byte() raises:
     assert_false(
         extract_required_literals(one, extract_required_byte(one)).valid
     )
+    # As many chains as Teddy has buckets, and no more; the same chain
+    # twice is one.
+    for c in [("abcdefgh", TEDDY_MAX_LITERALS), ("abcdefghi", 0)]:
+        var p = String("(?:Aa")
+        for b in c[0].as_bytes():
+            p += String("|A", chr(Int(b)))
+        var many = _nfa(p + ")\\d")
+        lits = extract_required_literals(many, extract_required_byte(many))
+        assert_equal(lits.valid, c[1] > 0, p)
+        assert_equal(len(lits.lits), c[1], p)
+    # No byte at all.
+    b = extract_required_byte(_nfa("a|b"))
+    assert_equal(b, -1)
+    assert_false(extract_required_literals(nfa, b).valid)
 
 
 def test_bytes_behind_the_required_byte() raises:
@@ -1166,6 +1269,7 @@ def test_bytes_behind_the_required_byte() raises:
         ("\\d-b?", ""),
         ("\\d-(?=\\w)[bc]", ""),
         ("\\d-.", ""),
+        ("\\d-(?:|\\b)c", "c"),  # two ways to one state
     ]:
         var nfa = _nfa(c[0])
         var got = extract_required_next(nfa, extract_required_byte(nfa))
@@ -1173,6 +1277,79 @@ def test_bytes_behind_the_required_byte() raises:
         assert_equal(got[0], len(want), c[0])
         for k in range(got[0]):
             assert_equal(got[1][k], want[k], c[0])
+
+
+def test_first_bytes_of_a_pattern() raises:
+    # What a search may skip: a byte missing from the set is never looked
+    # at. Zero-width states are looked through; a reference and an empty
+    # match leave nothing to skip by.
+    for c in [
+        ("(?=a)[ab]", "ab"),
+        ("(?<!x)a", "a"),
+        ("(?>b|bc)d", "b"),
+        ("(?>b?)[^\\x00-w]", "bxyz{|}~\x7f"),
+        (".a|b", "*"),
+        ("()\\1a", "*"),
+        ("a*", "*"),
+    ]:
+        var got = extract_first_byte_bitmap(_nfa(c[0]))
+        for b in range(128):
+            var listed = chr(b) in c[1] or c[1] == "*"
+            assert_equal((got[b >> 3] >> UInt8(b & 7)) & 1 == 1, listed, c[0])
+    # A state that consumes nothing is no loop body.
+    assert_equal(loop_body_bitmap(_nfa("\\b"), 0).reduce_or(), 0)
+
+
+def test_arm_filter() raises:
+    # (pattern, bytes of the start SPLIT's preferred arm, its only byte);
+    # no bytes: the arm is not filtered.
+    for c in [
+        ("ab|c", "a", ord("a")),
+        ("(?:a|(b))x|c", "ab", -1),
+        ("(?:ax|ay)|c", "a", ord("a")),
+        ("(?:|\\b)a|c", "a", ord("a")),  # two ways to one state
+        ("[^\\x00-yz]|c", "{|}~\x7f", -1),
+        ("a*|c", "", -1),
+        ("(?s:.)|c", "", -1),  # every byte
+        ("(?=a)a|c", "", -1),
+    ]:
+        var nfa = _nfa(c[0])
+        assert_equal(nfa.states[nfa.start].kind, NFAStateKind.split)
+        var arm = _sbt_arm_filter(
+            nfa, nfa.states[nfa.start].out1, SBT_ARM_VISITS
+        )
+        assert_equal(arm.prune, c[1] != "", c[0])
+        assert_equal(arm.single, c[2], c[0])
+        if arm.prune:
+            for b in range(128):
+                var has = (arm.bits[b >> 3] >> UInt8(b & 7)) & 1 == 1
+                assert_equal(has, chr(b) in c[1], c[0])
+    # `.`: all but the newline.
+    var dot = _nfa(".|c")
+    var arm = _sbt_arm_filter(dot, dot.states[dot.start].out1, SBT_ARM_VISITS)
+    assert_true(arm.prune)
+    assert_true((~arm.bits).ne(SIMD[DType.uint8, 32](0)).reduce_or())
+    assert_equal(arm.bits[1], 0xFB)
+    assert_equal(arm.single, -1)
+
+
+def test_last_bytes_of_a_pattern() raises:
+    # A pinned walk drops the arm that cannot end in the byte in front of
+    # the pin; `lb.ne` is that set, for a non-empty match.
+    for c in [
+        ("x[^ab]|yc", 98, False),
+        ("x[^ab]|yc", 99, True),
+        ("x[^ab]?", 120, True),
+        ("x[^ab]?", 97, False),
+        ("(?:[^a]|ba)+", 97, True),
+    ]:
+        var nfa = _nfa(c[0])
+        var lb = sbt_last_bytes(nfa)
+        var ne = lb.ne[nfa.start]
+        assert_equal((ne[c[1] >> 3] >> UInt8(c[1] & 7)) & 1 == 1, c[2], c[0])
+    # Past the state cap nothing is known.
+    var big = _nfa(String("a{", SBT_LAST_BYTES_MAX_STATES, "}"))
+    assert_false(sbt_last_bytes(big).prunable[big.start])
 
 
 # --- The light copy (nfa_light.mojo) ----------------------------------------
@@ -1234,6 +1411,7 @@ def test_light_copy_round_trips_every_field() raises:
     # a property class whose charsets carry hundreds of ranges.
     var patterns: List[String] = [
         "abc",
+        "^a$",
         "(?m)^[a-z]+\\d*?$",
         "(?mR)^[a-z]+\\d*?$",
         "\\bfoo\\B(?:x|yz){2,4}",
@@ -1568,6 +1746,21 @@ def test_state_plan_records_match_the_reference_helpers() raises:
         # compared as bytes: `[xy]`, then 20 `a`.
         ("x{16}a{2,5}b", 1, 1, 0, 0),
         ("[xy]a{20}(?:b|c)", 0, 5, 0, 0),
+        # 34 states, `.` and a byte in turn.
+        ("(?:a.){17}(?:b|c)", 0, 0, 0, 3),
+        # Not one loop: the greediness changes on the way; the two classes
+        # share a bitmap, one of them negated; an inner arm goes on to `d`,
+        # or a skip to `c`, where the other copies do not.
+        ("a?a?a??b", 1, 0, 0, 0),
+        ("x[^ab]?[ab]?[ab]?y", 1, 0, 0, 0),
+        ("(?:a(?:a|c))?d", 0, 0, 0, 0),
+        ("(?:aa?c)?d", 0, 0, 0, 0),
+        ("(?:aa?)?d", 1, 0, 0, 0),
+        # Exits a loop's giveback can use, or not: a negated class, a byte
+        # the body eats too, two ways to one state.
+        ("(x)a*[^b]", 0, 0, 0, 0),
+        ("(x)[a-c]*b", 0, 0, 0, 0),
+        ("(x)a*(?:|\\b)b", 0, 0, 0, 0),
     ]
     var total = 0
     for i in range(len(cases)):
@@ -1581,7 +1774,81 @@ def test_state_plan_records_match_the_reference_helpers() raises:
         assert_equal(got[3], cases[i][4], cases[i][0])
         total += _check_state_plan(nfa, False, cases[i][0])[0]
     # With the guard lifted the two guarded patterns show their chains too.
-    assert_equal(total, 9)
+    assert_equal(total, 12)
+
+
+def test_required_run_from_any_state() raises:
+    # The stretch of identical bodies behind a state, whichever state of
+    # it was asked first: the plan asks where the walk goes, and two arms
+    # can lead into one stretch.
+    for p in ["[xy]a{4}b", "(?:xa|a)a{3}b", "[ab]{3}[^ab]{2}a"]:
+        var nfa = _nfa(p)
+        var n = len(nfa.states)
+        for backwards in [False, True]:
+            var runs = List[Int](length=n, fill=0)
+            var ends = List[Int](length=n, fill=0)
+            for i in range(n):
+                var s = n - 1 - i if backwards else i
+                if not nfa.states[s].kind.is_consuming():
+                    continue
+                _sbt_required_run(nfa, s, runs, ends)
+                var want = 0
+                var at = s
+                while nfa.states[at].kind == nfa.states[s].kind and _same_set(
+                    _state_bytes(nfa, at), _state_bytes(nfa, s)
+                ):
+                    want += 1
+                    at = nfa.states[at].out1
+                assert_equal(runs[s], want, p)
+                assert_equal(ends[s], at, p)
+
+
+def test_which_loops_keep_a_memo_row() raises:
+    # (pattern, single-byte loops, those inside a general loop, rows, rows
+    # that one attempt can use again). A row says "the exit fails here" to
+    # whoever asks, so a loop has none when its way on reads a capture, in
+    # a lookaround on the way too; nor when the exit cannot fail, nor a
+    # greedy one inside a general loop.
+    for c in [
+        ("a*bc", 1, 0, 1, 0),
+        ("a*$", 1, 0, 0, 0),
+        ("(a)b*cd", 1, 0, 1, 0),
+        ("(a)b*cd\\1", 1, 0, 0, 0),
+        ("(a)b*cd(?=e\\1)f", 1, 0, 0, 0),
+        ("(a)\\1b*cd", 1, 0, 1, 0),
+        ("(a)b*(?:cd|e\\1)", 1, 0, 0, 0),
+        ("(a)(?=b*cd)\\1", 1, 0, 1, 0),
+        ("(?:a*b|c)*d", 1, 1, 0, 0),
+        ("(?:a*b|c)*?d", 1, 1, 0, 0),
+        ("(?:a*?b|c)*d", 1, 1, 1, 1),
+        ("a*b(?:cd|e)*f", 1, 0, 1, 0),
+        ("(?:cd|e)*a*b", 1, 0, 1, 1),
+        ("(?:(?=a*b)c|d)*e", 1, 0, 1, 1),
+    ]:
+        var nfa = _nfa(c[0])
+        var cyc = split_cycle_flags[fast=False](nfa)
+        var guarded = sbt_depth_plan[fast=False](nfa, cyc).needs_guard
+        var plan = sbt_state_plan(nfa, cyc, guarded)
+        var loops = 0
+        var round = 0
+        var rows = 0
+        var again = 0
+        for s in range(len(nfa.states)):
+            var info = sbt_info_at(
+                plan.unsafe_ptr().unsafe_offset(s * _SP_STRIDE)
+            )
+            loops += Int(info.simple_loop or info.simple_lazy)
+            round += Int(info.loop_round)
+            rows += Int(info.loop_row >= 0)
+            again += Int(info.loop_again)
+            assert_equal(info.loop_rows, c[3], c[0])
+            assert_equal(info.loops_again, c[4], c[0])
+        assert_equal(loops, c[1], c[0])
+        assert_equal(round, c[2], c[0])
+        assert_equal(rows, c[3], c[0])
+        # A set tries a pattern with a lookaround from many starts, so all
+        # its rows serve again there; `loops_again` does not count that.
+        assert_equal(again, c[3] if "(?=" in c[0] else c[4], c[0])
 
 
 def main() raises:

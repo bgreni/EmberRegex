@@ -37,6 +37,7 @@ from emberregex.onepass import (
     onepass_table_len,
 )
 from emberregex.engine import _build_static_nfa
+from emberregex.executor import PikeVM, _VMBuffers
 from emberregex.result import MatchResult
 from std.testing import assert_true, assert_false, assert_equal, TestSuite
 
@@ -205,8 +206,9 @@ def test_onepass_walker_acceleration() raises:
     comptime EPS = list_arr[UInt64, NE](op.eps_sets, 0)
     comptime NS = onepass_state_len(op)
     comptime ST = onepass_state_arr[NS](op)
-    # 40-byte middle run so the 16-byte-vector acceleration fires.
-    var s = String("a") + String("x") * 38 + ";b"
+    # A middle run longer than two of the widest vectors, so that the
+    # acceleration fires on every target.
+    var s = String("a") + String("x") * 138 + ";b"
     var slots = Array[Int, 8](fill=-1)
     var e = onepass_match[
         op=op, table=TBL, classes=CLS, eps=EPS, states=ST, num_slots=8
@@ -215,16 +217,56 @@ def test_onepass_walker_acceleration() raises:
     assert_equal(slots[0], 0)  # (a)
     assert_equal(slots[1], 1)
     assert_equal(slots[2], 1)  # ([^;]*)
-    assert_equal(slots[3], 39)
-    assert_equal(slots[4], 40)  # (b)
-    assert_equal(slots[5], 41)
+    assert_equal(slots[3], 139)
+    assert_equal(slots[4], 140)  # (b)
+    assert_equal(slots[5], 141)
     # A dead walk: no ';' → no match.
-    var miss = String("a") + String("x") * 40
+    var miss = String("a") + String("x") * 140
     var slots3 = Array[Int, 8](fill=-1)
     var e3 = onepass_match[
         op=op, table=TBL, classes=CLS, eps=EPS, states=ST, num_slots=8
     ](miss.as_bytes(), 0, miss.byte_length(), slots3)
     assert_equal(e3, -1)
+
+
+def test_onepass_walker_end_conditions() raises:
+    # Pinned in front of the end, `$`, `(?m)$`, `\\b` and `\\B` ask the byte
+    # behind the pin: against the Pike VM pinned the same way, for every
+    # start and end of the text.
+    comptime P = "(a)$|(?m:(b)$)|(c)\\b|(d)\\B"
+    comptime op = build_onepass(_build_static_nfa(P), True)
+    assert_true(op.valid)
+    comptime TN = onepass_table_len(op)
+    comptime TBL = static_bytes[onepass_table_str[TN](op)]()
+    comptime CLS = int_arr[DType.uint8, ONEPASS_CLASS_LEN](op.class_of, 0)
+    comptime NE = onepass_eps_len(op)
+    comptime EPS = list_arr[UInt64, NE](op.eps_sets, 0)
+    comptime NS = onepass_state_len(op)
+    comptime ST = onepass_state_arr[NS](op)
+    var nfa = _build_static_nfa(P)
+    var bufs = _VMBuffers(len(nfa.states), 8)
+    var vm = PikeVM[8](nfa^)
+    var hits = List[Int](length=4, fill=0)
+    for text in ["a-ab a", "b-bc b\nb", "c-cc c\nc", "d-dc d\nd"]:
+        var t = text.as_bytes()
+        for start in range(len(t) + 1):
+            for end in range(start, len(t) + 1):
+                var want = vm._execute_with_bufs(t, start, bufs, end_at=end)
+                var slots = Array[Int, 8](fill=-1)
+                var got = onepass_match[
+                    op=op,
+                    table=TBL,
+                    classes=CLS,
+                    eps=EPS,
+                    states=ST,
+                    num_slots=8,
+                ](t, start, end, slots)
+                assert_equal(got, end if want.matched else -1, text)
+                if want.matched:
+                    hits[Int(t[start]) - ord("a")] += 1
+                    for k in range(8):
+                        assert_equal(slots[k], want.slots[k], text)
+    assert_equal(hits, [1, 2, 6, 1])  # a, b, c, d
 
 
 def test_onepass_state_cap() raises:

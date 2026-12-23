@@ -649,6 +649,16 @@ def test_parse_quote_runs() raises:
     # (?x) skips nothing inside a run, and skips again after it.
     a = parse("(?x) a \\Q b#\\E c")
     assert_equal(_literals(a, a.root, 1), "a b#c")
+    # ...also where the skipped space starts a branch.
+    a = parse("(?x)a| \\Q +\\E")
+    assert_equal(_kind(a, a.root), ASTNodeKind.alternation)
+    assert_equal(_literals(a, _child(a, a.root, 1)), " +")
+    # A second \Q inside the run is the two characters (PCRE).
+    a = parse("\\Qa\\Qb\\E.")
+    assert_equal(_nchildren(a, a.root), 5)
+    assert_equal(_lit(a, _child(a, a.root, 1)), 92)
+    assert_equal(_lit(a, _child(a, a.root, 2)), 81)
+    assert_equal(_kind(a, _child(a, a.root, 4)), ASTNodeKind.dot)
     # UTF-8 mode: one LITERAL per codepoint.
     a = parse("(?u)\\Qé.\\E")
     assert_equal(_nchildren(a, a.root), 3)
@@ -1566,6 +1576,8 @@ def test_parse_class_items() raises:
     a = parse("[\\]\\-\\^\\[]")  # escaped punctuation stays literal
     assert_equal(_nranges(a, a.root), 4)
     _assert_class(a, a.root, [93, 45, 94, 91], [92, 97])
+    a = parse("[\\t\\r\\f\\a]")
+    _assert_class(a, a.root, [9, 13, 12, 7], [116, 114, 102, 97, 10])
     a = parse("[[a]")  # a lone '[' inside a class is literal
     _assert_class(a, a.root, [91, 97], [93])
     a = parse("[a-]")  # '-' before ']' is literal
@@ -1781,6 +1793,8 @@ def test_parse_v1_sets() raises:
     var at = "RegexError at position "
     assert_equal(_err("(?V1)[[a]"), at + "9: Unterminated character class")
     assert_equal(_err("(?V1)[a--]"), at + "10: Unterminated character class")
+    assert_equal(_err("(?V1)[a--"), at + "9: Unterminated character class")
+    assert_equal(_err("(?V1)[[a&&b"), at + "11: Unterminated character class")
     assert_equal(_err("(?V1)[z-a]"), at + "7: Invalid character range")
     var endpoint = ": Bad character range: a class cannot be a range endpoint"
     assert_equal(_err("(?V1)[a-[b]]"), at + "8" + endpoint)
@@ -1796,9 +1810,16 @@ def test_parse_v1_sets_fold_before_operating() raises:
     _assert_class(a, _after_flags(a), [98, 66, 122, 90], [97, 65, 117, 85])
     a = parse("(?iV1)[[^a]&&[a-c]]")
     _assert_class(a, _after_flags(a), [98, 66, 99, 67], [97, 65])
+    a = parse("(?iV1)[A-C--b]")
+    _assert_class(a, _after_flags(a), [65, 97, 67, 99], [66, 98, 68, 100])
     # UTF-8 mode folds with the Unicode orbits: Σ σ ς are one orbit.
     a = parse("(?iuV1)[\\x{3B1}-\\x{3C9}--[\\x{3C3}]]")
     _assert_class(a, _after_flags(a), [0x3B1, 0x391], [0x3C3, 0x3A3, 0x3C2])
+    # So does a property and, under (*UCP), a POSIX class. (`regex` module)
+    a = parse("(?iuV1)[\\p{Lu}&&[\\x{3C3}k]]")
+    _assert_class(a, _after_flags(a), [0x3C3, 0x3A3, 0x3C2, 75, 107], [97, 65])
+    a = parse("(*UCP)(*UTF8)(?iV1)[[:ascii:]--[a]]")
+    _assert_class(a, _after_flags(a), [66, 98, 0x212A], [65, 97, 0xE9])
 
 
 def main() raises:
