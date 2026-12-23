@@ -1,7 +1,7 @@
 # Profiling compile time
 
-Everything here was measured 2026-09-02 on Mojo 1.0.0; see
-`docs/superpowers/specs/2026-09-02-compile-time-design.md` for the numbers.
+Numbers without a version were measured on Mojo 1.0.0 on an Apple machine;
+the ones that say 1.3.0 are from Linux x86.
 
 ## Rules that keep a measurement honest
 
@@ -29,18 +29,16 @@ Everything here was measured 2026-09-02 on Mojo 1.0.0; see
 
 ## Where the time goes (single pattern, search verbs)
 
-Empty import 1.2 s. The first pattern in a file costs ~4.4 s more, each
-further one ~0.5 s. `search` costs ~3 s more than `match` because it forces
-the lazy search-family fields (leftmost-first DFA, reverse DFA, their
-tables and Sheng masks, pivot, inner literal, suffix). None of those is
-big on its own (0.2-0.5 s on a 7-state DFA); the cost is the comptime
-interpreter running 256-wide per-cell List loops, ~35-70 us per element
-op. The rules that follow from that are in CLAUDE.md ("Comptime cost
-rules").
+On Mojo 1.3.0 (cold, `-D ASSERT=all`, one core): empty import 4 s, the first
+pattern in a file ~5 s more, each further one ~0.25 s with `match` and ~0.9 s
+with `search`. `search` costs more because it forces the lazy search-family
+fields (leftmost-first DFA, reverse DFA, their tables and Sheng masks, pivot,
+inner literal, suffix). The rules that keep these small are in CLAUDE.md
+("Comptime cost rules").
 
 ## The quadratic constant (found with the profile below)
 
-A materialized comptime `InlineArray` of n cells costs O(n²) in the
+A materialized comptime `Array` of n cells costs O(n²) in the
 MLIR→LLVM translation (one folded `insertvalue` per cell): ~6 s at 32768
 cells, ~90 s at 117k. Tables therefore travel as string literals
 (`emberregex/static_bytes.mojo`); the CLAUDE.md rule explains the shape.
@@ -83,14 +81,12 @@ with one pattern per verb, one with ten.
 
 ## Symbolicated profiles of the compiler
 
-The installed 1.0.0 driver has no timing flags and is stripped. A dev build
-of the compiler (`~/Coding/mojo/bazel-bin/KGEN/tools/mojo/mojo`, unstripped,
-1.1.0-dev) compiles this repo when given a stdlib source tree from the
-commit it was built at, plus an `InlineArray` alias shim:
+The installed driver is stripped (its hidden timing flags are in CLAUDE.md).
+A dev build of the compiler (`~/Coding/mojo/bazel-bin/KGEN/tools/mojo/mojo`,
+unstripped) compiles this repo when given a stdlib source tree from the
+commit it was built at:
 
     git -C ~/Coding/mojo archive <commit> mojo/stdlib | tar -x -C SCRATCH
-    printf 'comptime InlineArray = Array\n' >> SCRATCH/mojo/stdlib/std/collections/__init__.mojo
-    printf 'comptime InlineArray = Array\n' >> SCRATCH/mojo/stdlib/std/prelude/__init__.mojo
     ~/Coding/mojo/bazel-bin/KGEN/tools/mojo/mojo build --emit llvm \
         --mlir-timing --mlir-timing-display list \
         -I SCRATCH/mojo/stdlib -D ASSERT=all -I . test/test_sheng.mojo -o /tmp/x.ll
@@ -106,7 +102,7 @@ and MLIR attribute uniquing, and struct/SIMD memory reads and writes.
 
 `comptime v = _touch[Regex[P]._field]()` with `def _touch[T: AnyType, //,
 x: T]()` does NOT evaluate the field — an unused comptime parameter is
-never computed, so every rung reads as the 1.5 s import floor. Pass the
+never computed, so every rung reads as the import floor. Pass the
 value as an argument to an interpreted call instead:
 
     def _keep[T: AnyType](x: T) -> Int:
@@ -119,13 +115,10 @@ field block rung by rung.
 
 ## Marginal cost, not solo cost
 
-A single-pattern probe includes per-binary first-use costs (the first
-search-family verb elaborates ~2.3 s of shared generic code; `debug_assert`,
-`MatchResult`, the SIMD scanners). Measure 1 vs 2 vs 4 patterns of the same
-shape: the marginal pattern costs ~0.07 s (search), ~0.1 s (match), ~0.2 s
-(all verbs). Wide NFAs are the exception (a 2000-state property pattern's
-field block is ~15 s; a 4000-state counted ladder's classic DFA attempt was
-~70 s before `EDFA_WORK_BUDGET`).
+A single-pattern probe includes per-binary first-use costs (the generic code
+behind the first verb, `debug_assert`, `MatchResult`, the SIMD scanners).
+Measure 1 vs 2 vs 4 patterns of the same shape, or 1 vs 11 different ones.
+Wide NFAs are the exception: `(?u)\p{L}+` adds ~9 s.
 
 ## Parametric inlining (measured, not adopted)
 
