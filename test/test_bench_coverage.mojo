@@ -6,7 +6,7 @@ Without this, a benchmark could silently time the no-match path and produce
 meaningless numbers. When you add a new bench, add a corresponding test here.
 """
 
-from emberregex import Regex
+from emberregex import Regex, RegexStream
 from emberregex.simd_kernels import HAS_FAST_BYTE_SHUFFLE, HAS_WIDE_BYTE_SHUFFLE
 from std.testing import assert_true, assert_false, assert_equal, TestSuite
 
@@ -972,6 +972,62 @@ def test_bench_newer_verb_rows() raises:
     # count_words_2KB
     var word = Regex["\\w+"]()
     assert_equal(word.count(_repeat("plain words", " ", 170)), 340)
+
+
+def test_bench_crlf_rows() raises:
+    # crlf_bol_findall_100_lines
+    var lines = List[String]()
+    for i in range(100):
+        lines.append("line " + String(i) + " some text here")
+    var start = Regex["(?mR)^\\w+"]()
+    assert_true(start._bt_by_line)
+    var got = start.findall(String("\r\n").join(lines))
+    assert_equal(len(got), 100)
+    assert_equal(got[99], "line")
+    # crlf_headers_finditer_2KB: no `\r` in a value
+    var header = Regex["(?mR)^([\\w-]+): (.*)$"]()
+    var text = _repeat(
+        "Content-Type: text/html\r\nX-Id: 17\r\nContent-Length: 5120",
+        "\r\n",
+        30,
+    )
+    var found = header.finditer(text)
+    assert_equal(len(found), 90)
+    assert_equal(found[0].group_str(text, 2), "text/html")
+    assert_equal(found[89].group_str(text, 2), "5120")
+
+
+def test_bench_ucp_word_boundary() raises:
+    # ucp_word_boundary_findall_2KB
+    var re = Regex["(*UCP)(*UTF8)\\b(?:caf\u00e9|na\u00efve)\\b"]()
+    var got = re.findall(
+        _repeat("two caf\u00e9s, one caf\u00e9 and a na\u00efve guest", " ", 50)
+    )
+    assert_equal(len(got), 100)
+    assert_equal(got[0], "caf\u00e9")
+    assert_equal(got[1], "na\u00efve")
+
+
+def test_bench_stream_and_step_limit() raises:
+    # stream_scan_64B_pieces_4KB
+    var input = _repeat("mail bob@example, or do not", " ", 146)
+    var st = RegexStream["[a-z]+@[a-z]+"]()
+    var spans = List[Tuple[Int, Int]]()
+    var bytes = input.as_bytes()
+    for at in range(0, len(bytes), 64):
+        spans.extend(st.scan(bytes[at : min(at + 64, len(bytes))]))
+    spans.extend(st.close())
+    assert_equal(len(spans), 146)
+    for i in range(len(spans)):
+        assert_equal(spans[i][0], 28 * i + 5)
+        assert_equal(spans[i][1], 28 * i + 16)
+    # try_search_backref_1KB
+    var twice = Regex["(\\w+) \\1\\b"]()
+    var text = _repeat("one two three four", " ", 50) + " the the end"
+    var m = twice.try_search(text, max_steps=100_000)
+    assert_true(m.matched)
+    assert_equal(m.start, text.byte_length() - 11)
+    assert_equal(m.end, text.byte_length() - 4)
 
 
 def main() raises:

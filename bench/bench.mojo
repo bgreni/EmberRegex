@@ -21,7 +21,7 @@ from std.benchmark import (
     ThroughputMeasure,
 )
 from std.benchmark.compiler import keep
-from emberregex import Regex
+from emberregex import Regex, RegexStream
 from std.sys import simd_width_of
 
 comptime ITERS_PER_CALL = 100
@@ -2412,6 +2412,103 @@ def bench_match_prefix_kv(mut b: Bench) raises:
     b.bench_function(go, BenchId("match_prefix_key_value"))
 
 
+def bench_crlf_line_starts(mut b: Bench) raises:
+    # The lines of `multiline_bol_findall_100_lines`, ending in CRLF.
+    var re = Regex["(?mR)^\\w+"]()
+    var input = make_lines(100).replace("\n", "\r\n")
+
+    @always_inline
+    def go(mut bench: Bencher) raises {mut re, imm input}:
+        @always_inline
+        def call() raises {mut re, imm input}:
+            for _ in range(ITERS_PER_CALL):
+                var r = re.findall(input)
+                keep(len(r))
+
+        bench.iter(call)
+
+    b.bench_function(go, BenchId("crlf_bol_findall_100_lines"))
+
+
+def bench_crlf_headers(mut b: Bench) raises:
+    var re = Regex["(?mR)^([\\w-]+): (.*)$"]()
+    var input = repeat_with_sep(
+        "Content-Type: text/html\r\nX-Id: 17\r\nContent-Length: 5120",
+        "\r\n",
+        30,
+    )
+
+    @always_inline
+    def go(mut bench: Bencher) raises {mut re, imm input}:
+        @always_inline
+        def call() raises {mut re, imm input}:
+            var r = re.finditer(input)
+            keep(len(r))
+
+        bench.iter(call)
+
+    b.bench_function(go, BenchId("crlf_headers_finditer_2KB"))
+
+
+def bench_ucp_word_boundary(mut b: Bench) raises:
+    # `\b` between Unicode word characters: `cafés` holds no match.
+    var re = Regex["(*UCP)(*UTF8)\\b(?:caf\u00e9|na\u00efve)\\b"]()
+    var input = repeat_with_sep(
+        "two caf\u00e9s, one caf\u00e9 and a na\u00efve guest", " ", 50
+    )
+
+    @always_inline
+    def go(mut bench: Bencher) raises {mut re, imm input}:
+        @always_inline
+        def call() raises {mut re, imm input}:
+            var r = re.findall(input)
+            keep(len(r))
+
+        bench.iter(call)
+
+    b.bench_function(go, BenchId("ucp_word_boundary_findall_2KB"))
+
+
+def bench_stream_pieces(mut b: Bench) raises:
+    # `spans()` over text that arrives 64 bytes at a time: most pieces end
+    # inside a word that could still become a match.
+    var st = RegexStream["[a-z]+@[a-z]+"]()
+    var input = repeat_with_sep("mail bob@example, or do not", " ", 146)
+
+    @always_inline
+    def go(mut bench: Bencher) raises {mut st, imm input}:
+        @always_inline
+        def call() raises {mut st, imm input}:
+            st.reset()
+            var bytes = input.as_bytes()
+            var n = 0
+            for at in range(0, len(bytes), 64):
+                n += len(st.scan(bytes[at : min(at + 64, len(bytes))]))
+            n += len(st.close())
+            keep(n)
+
+        bench.iter(call)
+
+    b.bench_function(go, BenchId("stream_scan_64B_pieces_4KB"))
+
+
+def bench_try_search_backref(mut b: Bench) raises:
+    # A backreference is what gives the step limit something to count.
+    var re = Regex["(\\w+) \\1\\b"]()
+    var input = repeat_with_sep("one two three four", " ", 50) + " the the end"
+
+    @always_inline
+    def go(mut bench: Bencher) raises {mut re, imm input}:
+        @always_inline
+        def call() raises {mut re, imm input}:
+            var r = re.try_search(input, max_steps=100_000)
+            keep(Bool(r.matched))
+
+        bench.iter(call)
+
+    b.bench_function(go, BenchId("try_search_backref_1KB"))
+
+
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
@@ -2584,5 +2681,12 @@ def main() raises:
     bench_iter_kv(b)
     bench_count_words(b)
     bench_match_prefix_kv(b)
+
+    # CRLF lines, Unicode word boundaries, streams, step limits
+    bench_crlf_line_starts(b)
+    bench_crlf_headers(b)
+    bench_ucp_word_boundary(b)
+    bench_stream_pieces(b)
+    bench_try_search_backref(b)
 
     b.dump_report()
