@@ -10,6 +10,7 @@ including bytes >= 0x80.
 """
 
 from emberregex import Regex
+from emberregex.backtrack import _sbt_eat_run, _sbt_exit_before
 from emberregex.simd_kernels import (
     AccelKind,
     AccelSet,
@@ -576,6 +577,43 @@ def test_add_lanes_builds_what_add_builds_from_the_byte_list() raises:
             if k == AccelKind.shufti:
                 n_shufti += 1
         assert_equal(n_shufti, 4)
+
+
+def test_backtracker_run_scans() raises:
+    """The two scans of the backtracker's long loops, against a scalar
+    walk: every start and bound, inputs shorter and longer than a vector,
+    with no stop byte in range and with stops on both sides of it (the
+    last vector overlaps bytes that do not count)."""
+    comptime m = build_class_masks(_digit_dot_stops())
+    for n in [7, 31, 63, 64, 65, 97, 140]:
+        for gap in [1000, 41, 9, 1]:
+            var buf = List[UInt8](length=n, fill=UInt8(ord("a")))
+            for i in range(n):
+                if i % gap == gap - 1:
+                    buf[i] = UInt8(ord("."))
+            var input = Span(buf)
+            for lo in range(0, n + 1, 3):
+                for hi in range(lo, n + 1):
+                    var first = lo
+                    while first < hi and buf[first] == UInt8(ord("a")):
+                        first += 1
+                    assert_equal(
+                        _sbt_eat_run[kind=m[0], t0=m[1], t1=m[2]](
+                            input, lo, hi
+                        ),
+                        first,
+                    )
+                    if hi == n:
+                        continue
+                    var last = hi
+                    while last >= lo and buf[last] == UInt8(ord("a")):
+                        last -= 1
+                    assert_equal(
+                        _sbt_exit_before[kind=m[0], t0=m[1], t1=m[2]](
+                            input, hi, lo
+                        ),
+                        last,
+                    )
 
 
 def main() raises:

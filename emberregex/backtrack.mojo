@@ -43,11 +43,11 @@ attempts of the same search (`SbtLoopMemo`).
 """
 
 from std.collections import Array
-from std.bit import pop_count
+from std.bit import count_leading_zeros, pop_count
 from std.ffi import external_call
 from std.sys import simd_width_of, size_of
 from std.sys.info import CompilationTarget
-from std.sys.intrinsics import llvm_intrinsic
+from std.sys.intrinsics import llvm_intrinsic, unlikely
 
 from .constants import (
     CHAR_NEWLINE,
@@ -74,7 +74,12 @@ from .optimize import (
     loop_body_bitmap,
 )
 from .nfa_light import _anchor_of_code, _kind_of_code, nfa_pack, nfa_unpack
-from .simd_scan import first_lane_index, lane_bits, last_lane_index
+from .simd_scan import (
+    LANE_BIT_SHIFT,
+    first_lane_index,
+    lane_bits,
+    last_lane_index,
+)
 from .static_bytes import filled_string, static_bytes
 from .simd_kernels import (
     AccelKind,
@@ -1766,6 +1771,9 @@ def _sbt_slots_alive[n: Int](a: Array[Int, n]):
 # Bytes a loop eats (and gives back) one at a time before a vector scan
 # takes over. Most runs end inside it and pay one compare for the split.
 comptime SBT_LOOP_NEAR = 16
+# A loop with at most this many bytes in front of it, or to give back, is
+# walked one byte at a time to the end.
+comptime SBT_LOOP_SCAN = 32
 
 # A class of at most this many bytes is a small one (see `LONG` in
 # `_sbt_greedy_loop`).
@@ -1849,14 +1857,15 @@ def _sbt_body_count(info: SbtInfo) -> Int:
     )
 
 
-@always_inline
+@no_inline
 def _sbt_eat_run[
     origin: Origin, //, kind: AccelKind, t0: _NibbleTable, t1: _NibbleTable
 ](input: Span[Byte, origin], start: Int, limit: Int) -> Int:
     """The end of a loop's run below `limit`, from `start` inside it: the
     class holds the bytes that end it. `find_in_class` cut down to one
-    loop, because it is inlined into the cold arm of every long loop: a
-    call there would cost the short runs the registers it clobbers."""
+    loop, and never inlined: it is called on an `unlikely` path, and inside
+    a walk its vector constants are loaded, and registers spilled for them,
+    where the walk begins, which every short run then pays for."""
     comptime W = simd_width_of[DType.uint8]()
     var ptr = input.unsafe_ptr()
     var p = start
@@ -1866,6 +1875,18 @@ def _sbt_eat_run[
         if bits != 0:
             return p + first_lane_index(bits)
         p += W
+    if p >= limit:
+        return limit
+    if len(input) >= W:
+        # The last bytes: one more vector, that ends at `limit` where the
+        # input has room for it, without the lanes in front of `p`. No lane
+        # set counts as 64 bits, which is past `limit` too.
+        var base = max(limit - W, 0)
+        var v = ptr.unsafe_offset(base).unsafe_load[width=W]()
+        var bits = lane_bits(_class_hit[kind=kind, t0=t0, t1=t1](v)) >> UInt64(
+            (p - base) << LANE_BIT_SHIFT
+        )
+        return min(p + first_lane_index(bits), limit)
     while p < limit and not _class_contains[kind=kind, t0=t0, t1=t1](
         input.unsafe_get(p)
     ):
@@ -1892,13 +1913,13 @@ def _sbt_lazy_known(row_addr: Int, pos: Int) -> Int:
     return row[unsafe_offset=2 * SBT_LOOP_ROWS]
 
 
-@always_inline
+@no_inline
 def _sbt_exit_before[
     origin: Origin, //, kind: AccelKind, t0: _NibbleTable, t1: _NibbleTable
 ](input: Span[Byte, origin], pos: Int, low: Int) -> Int:
     """The last position in `[low, pos]` whose byte is in the class (a
     byte that can start a loop's exit), or `low - 1`. `rfind_in_class` in
-    one loop, inlined for the reason `_sbt_eat_run` is."""
+    one loop, out of line for the reason `_sbt_eat_run` is."""
     comptime W = simd_width_of[DType.uint8]()
     var ptr = input.unsafe_ptr()
     var p = pos
@@ -1908,6 +1929,19 @@ def _sbt_exit_before[
         if bits != 0:
             return p - W + 1 + last_lane_index(bits)
         p -= W
+    if p < low:
+        return low - 1
+    if len(input) >= W:
+        # The last bytes: one more vector, that ends at `p` where the input
+        # has room for it, with the lane of `p` shifted to the top. No lane
+        # set counts as 64 bits, which is in front of `low` too.
+        var base = max(p + 1 - W, 0)
+        var v = ptr.unsafe_offset(base).unsafe_load[width=W]()
+        var bits = lane_bits(_class_hit[kind=kind, t0=t0, t1=t1](v)) << UInt64(
+            64 - ((p + 1 - base) << LANE_BIT_SHIFT)
+        )
+        var back = Int(count_leading_zeros(bits)) >> LANE_BIT_SHIFT
+        return max(p - back, low - 1)
     while p >= low and not _class_contains[kind=kind, t0=t0, t1=t1](
         input.unsafe_get(p)
     ):
@@ -3305,29 +3339,33 @@ def _sbt_greedy_loop[
     # Set when the outcome is to be written to the memo.
     var row_addr = 0
     comptime if LONG:
-        var near = min(pos + SBT_LOOP_NEAR, limit)
-        while True:
-            if max_pos >= near:
-                top = max_pos
-                if max_pos >= limit:
-                    break
-                var lim = limit
-                var known_end = -1
-                comptime if ROW >= 0:
-                    if memo_addr != 0:
-                        row_addr = memo_addr + ROW * size_of[Int]()
-                        var m = Pointer[Int, MutAnyOrigin](
-                            unsafe_from_address=row_addr
-                        )
-                        if max_pos <= m[unsafe_offset=0]:
-                            known_end = m[unsafe_offset=0]
-                            top = m[unsafe_offset=2 * SBT_LOOP_ROWS]
-                            if lo_pos >= m[unsafe_offset=SBT_LOOP_ROWS]:
-                                # Inside the recorded run.
-                                max_pos = known_end
-                                break
-                            # In front of it, or in an earlier run.
-                            lim = m[unsafe_offset=SBT_LOOP_ROWS]
+        # With no room for a vector: the plain loop, and no memo.
+        var near = limit
+        if unlikely(limit - pos > SBT_LOOP_SCAN):
+            near = pos + SBT_LOOP_NEAR
+        while max_pos < near and _sbt_body_byte[
+            body.kind, body.char_value, body.cs_bitmap, body.cs_negated
+        ](input.unsafe_get(max_pos)):
+            max_pos += 1
+        top = max_pos
+        if unlikely(max_pos == near and max_pos < limit):
+            var lim = limit
+            var known_end = -1
+            var scan = True
+            comptime if ROW >= 0:
+                if memo_addr != 0:
+                    row_addr = memo_addr + ROW * size_of[Int]()
+                    var m = Pointer[Int, MutAnyOrigin](
+                        unsafe_from_address=row_addr
+                    )
+                    if max_pos <= m[unsafe_offset=0]:
+                        known_end = m[unsafe_offset=0]
+                        top = m[unsafe_offset=2 * SBT_LOOP_ROWS]
+                        # Inside the recorded run, or in front of it, or in
+                        # an earlier run.
+                        scan = lo_pos < m[unsafe_offset=SBT_LOOP_ROWS]
+                        lim = m[unsafe_offset=SBT_LOOP_ROWS]
+            if scan:
                 comptime km = build_class_masks(
                     stops_from_bitmap(_sbt_body_stops(body))
                 )
@@ -3335,19 +3373,14 @@ def _sbt_greedy_loop[
                     input, max_pos, lim
                 )
                 if known_end >= 0 and max_pos >= lim:
-                    # It reaches the recorded run: only the exits in
-                    # front of that are open.
+                    # It reaches the recorded run: only the exits in front
+                    # of that are open.
                     max_pos = known_end
                     top = max(top, lim - 1)
                 else:
                     top = max_pos
-                break
-            if not _sbt_body_byte[
-                body.kind, body.char_value, body.cs_bitmap, body.cs_negated
-            ](input.unsafe_get(max_pos)):
-                top = max_pos
-                break
-            max_pos += 1
+            else:
+                max_pos = known_end
     else:
         while max_pos < limit and _sbt_body_byte[
             body.kind, body.char_value, body.cs_bitmap, body.cs_negated
@@ -3446,30 +3479,41 @@ def _sbt_greedy_loop[
                     # there is none left.
                     if p >= input_len:
                         p = input_len - 1
+                # Down to here positions are tested one at a time; what is
+                # left of a long run below it is scanned.
+                var floor = lo_pos
+                comptime if LONG and mode == SbtGiveback.filter:
+                    if unlikely(p - lo_pos > SBT_LOOP_SCAN):
+                        floor = p - SBT_LOOP_NEAR
                 while p >= lo_pos:
                     if budget < 0:
                         return -1
                     comptime if mode == SbtGiveback.filter:
-                        if not _sbt_first_byte_test[exit_bits, exit_byte](
-                            input.unsafe_get(p)
-                        ):
-                            var near = p - SBT_LOOP_NEAR
+                        # The byte a scan found is tested again on
+                        # purpose: the optimizer then sees one way out of
+                        # this loop, on which the exit's first state cannot
+                        # refuse.
+                        while p >= floor and not _sbt_first_byte_test[
+                            exit_bits, exit_byte
+                        ](input.unsafe_get(p)):
                             p -= 1
-                            while p >= lo_pos and not _sbt_first_byte_test[
-                                exit_bits, exit_byte
-                            ](input.unsafe_get(p)):
-                                p -= 1
-                                comptime if LONG:
-                                    if p <= near:
-                                        comptime xm = build_class_masks(
-                                            stops_from_bitmap(exit_bits)
-                                        )
-                                        p = _sbt_exit_before[
-                                            kind=xm[0], t0=xm[1], t1=xm[2]
-                                        ](input, p, lo_pos)
-                                        break
-                            if p < lo_pos:
-                                break
+                        if p < floor:
+                            comptime if LONG:
+                                if unlikely(p >= lo_pos):
+                                    if _sbt_first_byte_test[
+                                        exit_bits, exit_byte
+                                    ](input.unsafe_get(p)):
+                                        floor = max(lo_pos, p - SBT_LOOP_NEAR)
+                                        continue
+                                    comptime xm = build_class_masks(
+                                        stops_from_bitmap(exit_bits)
+                                    )
+                                    p = _sbt_exit_before[
+                                        kind=xm[0], t0=xm[1], t1=xm[2]
+                                    ](input, p, lo_pos)
+                                    floor = max(lo_pos, p - SBT_LOOP_NEAR)
+                                    continue
+                            break
                     var result = _sbt_walk[
                         pattern=pattern,
                         state_idx=exit_idx,
