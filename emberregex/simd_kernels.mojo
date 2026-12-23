@@ -622,8 +622,8 @@ def _find_in_class_narrow[
     var ptr = Pointer(input.unsafe_ptr())
     var input_len = len(input)
     var pos = start
-    if pos >= input_len:
-        return input_len
+    assert input_len >= NARROW_MIN, "too short for the narrowest vector"
+    assert pos < input_len, "nothing left to scan"
     comptime for s in range(NARROW_STEPS):
         comptime V = W >> (s + 1)
         if input_len >= V:
@@ -642,11 +642,7 @@ def _find_in_class_narrow[
                 & iota[DType.uint8, V]().ge(UInt8(pos - base))
             )
             return base + first_lane_index(bits) if bits != 0 else input_len
-    while pos < input_len:
-        if _class_contains[kind, t0, t1](input.unsafe_get(pos)):
-            return pos
-        pos += 1
-    return input_len
+    return input_len  # not reached (see `_find_byte_narrow`)
 
 
 @always_inline

@@ -438,9 +438,7 @@ struct LazyDFA(Copyable, Movable):
         `pos` is the input offset of `byte`; it only feeds the
         bytes-per-state accounting on the cache-full path.
         """
-        if current < 0:
-            return -1
-
+        assert current >= 0, "a step from the dead state"
         var byte_idx = Int(byte)
         var cached = self.states.unsafe_get(current).transitions[byte_idx]
         if cached != -1:

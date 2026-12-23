@@ -116,22 +116,16 @@ def _consumes(nfa: NFA, s: Int, b: UInt8) -> Bool:
 def _only_continuation_bytes(cs: CharSet) -> Bool:
     """The set takes at least one UTF-8 continuation byte (0x80-0xBF) and
     no other byte value."""
+    assert cs.bitmap_valid, "a consuming state's set has no bitmap"
     var cont = False
-    if cs.bitmap_valid:
-        # Bit `b` of the 256-bit bitmap is byte `b >> 3`, so the
-        # continuation range is bytes 16..23.
-        for i in range(BITMAP_WIDTH):
-            var v = cs.bitmap[i]
-            if cs.negated:
-                v = ~v
-            if v != 0:
-                if i < 16 or i >= 24:
-                    return False
-                cont = True
-        return cont
-    for b in range(256):
-        if cs.contains(UInt32(b)):
-            if (b & 0xC0) != 0x80:
+    # Bit `b` of the 256-bit bitmap is byte `b >> 3`, so the continuation
+    # range is bytes 16..23.
+    for i in range(BITMAP_WIDTH):
+        var v = cs.bitmap[i]
+        if cs.negated:
+            v = ~v
+        if v != 0:
+            if i < 16 or i >= 24:
                 return False
             cont = True
     return cont
@@ -355,9 +349,6 @@ struct LazyLF(Copyable, Movable):
             for s in range(n):
                 ref st = nfa.states.unsafe_get(s)
                 match st.kind:
-                    case .char:
-                        var c = Int(st.char_value)
-                        self.mid_char[s] = c < 256 and (c & 0xC0) == 0x80
                     case .charset:
                         var ci = st.charset_index
                         if cs_mid[ci] < 0:
@@ -366,7 +357,8 @@ struct LazyLF(Copyable, Movable):
                             ) else Int8(0)
                         self.mid_char[s] = cs_mid[ci] == 1
                     case _:
-                        # ANY takes ASCII; the rest consume nothing.
+                        # CHAR and ANY take ASCII (the bytes of a longer
+                        # character are sets); the rest consume nothing.
                         pass
         self._f_build_start(nfa)
         self._r_build_seed(nfa)
@@ -462,16 +454,13 @@ struct LazyLF(Copyable, Movable):
         mut self, nfa: NFA, cur: Int, b: UInt8, pos: Int
     ) raises EngineGaveUp -> Int:
         """The transition of state `cur` (a plain id) on `b`, computed and
-        cached on a miss, as the TAGGED premultiplied value the walker
-        reads from the table; -1 when the walk is dead. `pos` is `b`'s
-        input offset (for the cache-thrash accounting). A clear
-        re-interns `cur`, so the returned value is always valid in the
-        current cache."""
+        cached on a miss (the walker reads a hit from the table itself), as
+        the TAGGED premultiplied value the walker reads from the table; -1
+        when the walk is dead. `pos` is `b`'s input offset (for the
+        cache-thrash accounting). A clear re-interns `cur`, so the returned
+        value is always valid in the current cache."""
         var col = Int(self.cls.unsafe_get(Int(b)))
-        var cached = self.fwd.trans.unsafe_get(cur * self.ncls + col)
-        if cached >= 0:
-            return Int(cached)
-        if cached == LLF_DEAD:
+        if self.fwd.trans.unsafe_get(cur * self.ncls + col) == LLF_DEAD:
             return -1
         self.stamp += 1
         self.members.clear()
@@ -579,14 +568,9 @@ struct LazyLF(Copyable, Movable):
     def _r_step(
         mut self, nfa: NFA, cur: Int, b: UInt8, pos: Int
     ) raises EngineGaveUp -> Int:
-        """`f_step` for the reverse cache: `b` is the byte that ends at
-        `pos`."""
+        """`f_step` for the reverse cache, called for a transition that is
+        not there yet: `b` is the byte that ends at `pos`."""
         var col = Int(self.cls.unsafe_get(Int(b)))
-        var cached = self.rev.trans.unsafe_get(cur * self.ncls + col)
-        if cached >= 0:
-            return Int(cached)
-        if cached == LLF_DEAD:
-            return -1
         self.stamp += 1
         self.members.clear()
         var o = self.rev.off.unsafe_get(cur)

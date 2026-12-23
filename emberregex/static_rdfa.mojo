@@ -955,6 +955,7 @@ def rdfa_find_start_lim[
     reverse-inner prefilter floors each walk at the previous literal
     occurrence and falls back to the plain scan on -2, which is what
     keeps its total work linear."""
+    assert 0 < floor <= end, "the floor is behind an earlier occurrence"
     comptime dt = edfa_id_dtype(d.num_states)
     var tbl = table.ptr().unsafe_bitcast[Scalar[dt]]()
     var flg = materialize[flags]()
@@ -979,14 +980,7 @@ def rdfa_find_start_lim[
             pos = _rdfa_accel_skip[d=d](input, cur, pos, floor)
         if (f & RDFA_NORM) != 0:
             best = pos
-        if pos == 0:
-            comptime if d.any_bol0:
-                if (f & RDFA_BOL0) != 0:
-                    best = 0
-            comptime if d.any_wb:
-                if (f & RDFA_WB_LEFT_NONWORD) != 0:
-                    best = 0  # out of input is non-word
-            return best
+        # `pos` stops at the floor, so there is a byte before it.
         var b = input.unsafe_get(pos - 1)
         comptime if d.any_bolnl:
             if (f & RDFA_BOLNL) != 0 and b == CHAR_NEWLINE:

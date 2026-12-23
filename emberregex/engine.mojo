@@ -1512,8 +1512,6 @@ def _min_match_len(nfa: NFA, cap: Int) -> Int:
                     nxt.append(st.out1)
                 case _:
                     layer.append(st.out1)
-        if len(nxt) == 0:
-            return cap
         layer = nxt^
     return cap
 
@@ -3414,10 +3412,8 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                                     var e = self._lf_find_end(
                                         input, st, walk.accel
                                     )
-                                    if e >= 0:
-                                        return (st, e)
-                                    p = st
-                                    break
+                                    assert e >= 0, "the probe found a match"
+                                    return (st, e)
                                 else:
                                     p = st
                                     break
@@ -3744,9 +3740,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             var vm = PikeVM[Self._num_slots](nfa^)
             var bufs = _VMBuffers(num_states, Self._num_slots)
             var r = vm._execute_with_bufs(input, pos, bufs, unanchored=True)
-            if not r.matched:
-                return (-1, -1)
-            return (r.start, r.end)
+            return (r.start, r.end)  # no match is (-1, -1)
 
     @always_inline
     def _llf_candidate[

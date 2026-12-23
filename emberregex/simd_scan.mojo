@@ -234,6 +234,7 @@ def _find_byte_narrow[
     whole chunk and one overlapping the input's end."""
     comptime W = simd_width_of[DType.uint8]()
     var length = len(input)
+    assert length >= NARROW_MIN, "too short for the narrowest vector"
     var i = start
     var ptr = Pointer(input.unsafe_ptr())
     if i >= length:
@@ -257,11 +258,7 @@ def _find_byte_narrow[
                 & iota[DType.uint8, V]().ge(UInt8(i - base))
             )
             return base + first_lane_index(bits) if bits != 0 else -1
-    while i < length:
-        if UInt8(ptr[unsafe_offset=i]) == byte_val:
-            return i
-        i += 1
-    return -1
+    return -1  # not reached: the last step takes NARROW_MIN bytes
 
 
 def simd_find_then[
@@ -412,6 +409,7 @@ def _find_any_narrow[
     (see `_find_byte_narrow`)."""
     comptime W = simd_width_of[DType.uint8]()
     var length = len(input)
+    assert length >= NARROW_MIN, "too short for the narrowest vector"
     var i = start
     var ptr = Pointer(input.unsafe_ptr())
     if i >= length:
@@ -438,13 +436,7 @@ def _find_any_narrow[
                 & iota[DType.uint8, V]().ge(UInt8(i - base))
             )
             return base + first_lane_index(bits) if bits != 0 else -1
-    while i < length:
-        var c = UInt8(ptr[unsafe_offset=i])
-        comptime for k in range(n):
-            if c == targets[k]:
-                return i
-        i += 1
-    return -1
+    return -1  # not reached (see `_find_byte_narrow`)
 
 
 @always_inline
@@ -850,6 +842,7 @@ def _rare_scan_narrow[
     comptime cb = cl[off_b]
     comptime last_off = n - 1
     var input_len = len(input)
+    assert input_len >= NARROW_MIN + last_off, "too short for a vector"
     var ptr = Pointer(input.unsafe_ptr())
     var pos = start
     comptime for s in range(NARROW_STEPS):
@@ -883,7 +876,7 @@ def _rare_scan_narrow[
             return _lit_first_verified_lane[
                 lit=lit, cl=cl, off_a=off_a, off_b=off_b
             ](input, base, nm)
-    return _rare_scan_hop[lit=lit, cl=cl](input, pos)
+    return -1  # not reached (see `_find_byte_narrow`)
 
 
 def simd_find_literal[
