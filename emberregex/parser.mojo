@@ -1998,24 +1998,21 @@ struct Parser[origin: Origin](Movable):
     @staticmethod
     def _ucp_shorthand(letter: Byte) -> List[Int]:
         """The Unicode set of `\\d`, `\\w` or `\\s` (either case of
-        `letter`; the caller complements for the upper-case forms), as
-        Python defines them for `str` patterns:
+        `letter`; the caller complements for the upper-case forms). They
+        are those of Rust's `regex` and of UTS #18:
 
-            \\d  str.isdecimal()             = Nd
-            \\w  str.isalnum() or '_'        = L | N | '_'
-            \\s  str.isspace()               = White_Space | U+001C-001F
+            \\d  Nd
+            \\w  Alphabetic | M | Nd | Pc | Join_Control
+            \\s  White_Space
 
-        Python's `\\w` has no marks in it (PCRE2's has Mn, the `regex`
-        module's all of M), and its `\\s` has the four information
-        separators the other two leave out. `\\b` reads the same word set
+        Python's `\\w` is L | N | '_' instead (no marks, but U+00B2), and
+        its `\\s` has U+001C-001F as well. `\\b` reads the same word set
         (`ucp_word_ranges`)."""
         if letter == CHAR_D_LOWER or letter == CHAR_D_UPPER:
             return Self._property("gc=nd")
         if letter == CHAR_W_LOWER or letter == CHAR_W_UPPER:
             return ucp_word_ranges()
-        return ranges_combine(
-            Self._property("whitespace=y"), [0x1C, 0x1F], RANGES_UNION
-        )
+        return Self._property("whitespace=y")
 
     @staticmethod
     def _posix_class_ucp(name: String, mut known: Bool) -> List[Int]:

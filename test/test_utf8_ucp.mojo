@@ -3,8 +3,9 @@
 The sets themselves are pinned at no build cost in test_parser_runtime
 (`test_parse_ucp_classes`); these are the few `Regex[...]` instantiations
 that show them on the engines each pattern resolves to and on the Pike
-VM. A file of its own because `\\w` is L | N — as heavy an elaboration as
-`\\p{L}` (see test_utf8.mojo on why the property patterns are sharded).
+VM. A file of its own because `\\w` is Alphabetic and more — a heavier
+elaboration than `\\p{L}` (see test_utf8.mojo on why the property patterns
+are sharded).
 """
 
 from emberregex import Regex, RegexFlags, RegexSet
@@ -33,11 +34,11 @@ def test_ucp_digits_and_spaces() raises:
     assert_equal(digits._pike_search("n=\u0663\u066412 x").span(), (2, 8))
     assert_true(not digits.match("\u00b2").matched)  # SUPERSCRIPT TWO: No
     # The RegexFlags spelling, and the complement: \\S stops at NO-BREAK
-    # SPACE and at U+001F, which only Python's \\s holds.
+    # SPACE, not at U+001F, which is only Python's \\s.
     var word = Regex["(?u)\\S+", RegexFlags(RegexFlags.UCP)]()
     assert_equal(word.search("\u00e9t\u00e9\u00a0x").span(), (0, 5))
     assert_equal(word._pike_search("\u00e9t\u00e9\u00a0x").span(), (0, 5))
-    assert_equal(word.search("ab\x1fc").span(), (0, 2))
+    assert_equal(word.search("ab\x1fc").span(), (0, 4))
     # Without (*UCP) the same text is one run: ASCII \\S.
     var ascii = Regex["(?u)\\S+"]()
     assert_equal(ascii.search("\u00e9t\u00e9\u00a0x").span(), (0, 8))
@@ -53,15 +54,16 @@ def test_ucp_words() raises:
     assert_equal(all[1], "caf\u00e9")
     assert_equal(all[2], "\u65e5\u672c\u8a9e_1")
     assert_equal(words._pike_search("-\u00e9t\u00e9-").span(), (1, 6))
-    # Python's \\w has no marks: a combining acute ends the word.
-    assert_equal(words.search("e\u0301a").span(), (0, 1))
+    # Rust's \\w has the marks (Python's stops at the combining acute) and
+    # the undertie, not SUPERSCRIPT TWO.
+    assert_equal(words.search("e\u0301a\u203fb\u00b2").span(), (0, 8))
 
 
 def test_unicode_word_boundary_at_every_kind_of_edge() raises:
     # `is_unicode_word_boundary` itself: `|` marks where it must hold.
-    # Letters of two, three and four bytes, a digit and a number that
-    # `\d` does not take are word characters; a combining mark is not
-    # (Python's `\w`), nor is anything malformed.
+    # Letters of two, three and four bytes, digits and combining marks are
+    # word characters (Rust's `\w`); SUPERSCRIPT TWO is not, nor is
+    # anything malformed.
     def check(parts: List[List[Byte]], edges: List[Int]) raises:
         var b = List[Byte]()
         for p in parts:
@@ -77,8 +79,8 @@ def test_unicode_word_boundary_at_every_kind_of_edge() raises:
     check([utf("")], List[Int]())
     check([utf("a-b_1")], [0, 1, 2, 5])
     check([utf("n\u00e9e, \u65e5\u672c")], [0, 4, 6, 12])
-    check([utf("\U00010400\u00b2\u0663-")], [0, 8])
-    check([utf("e\u0301x")], [0, 1, 3, 4])
+    check([utf("\U00010400\u00b2\u0663-")], [0, 4, 6, 8])
+    check([utf("e\u0301x \u0301")], [0, 4, 5, 7])
     check([utf("\u20ac\U0001f600")], List[Int]())
     # A lone continuation byte, a cut-off sequence, an overlong `a`, a lone
     # E9 (not U+00E9), and an `\u00e9` followed by a stray byte.

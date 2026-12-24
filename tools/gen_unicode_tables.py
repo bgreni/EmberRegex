@@ -28,8 +28,9 @@ meaning). Two string literals:
   UNICODE_NAMES   one line per name, sorted: `<ns><loose name>=<off>,<n>`
                   with `ns` one of g (General_Category), s (Script),
                   x (Script_Extensions), b (Block), p (binary property or
-                  shorthand), and `off`/`n` in hex: the table is the `n`
-                  ranges encoded from byte `off` of UNICODE_DATA.
+                  shorthand), z (sets no `\\p{...}` names, see UCP_WORD),
+                  and `off`/`n` in hex: the table is the `n` ranges
+                  encoded from byte `off` of UNICODE_DATA.
   UNICODE_DATA    every distinct table, each range as two base-32
                   varints (gap from the previous range's end, then
                   length - 1), 5 bits per character, bit 5 = "more".
@@ -108,6 +109,11 @@ BINARY_SKIP = {"ALPHANUMERIC", "WORD"}
 BINARY_NAME_SKIP = {"ALPHA", "ALNUM", "ALPHANUMERIC", "WORD"}
 
 _BINARY_VALUES = set("YES Y NO N TRUE T FALSE F".split())
+
+# `\w` and `\b` under (*UCP), which are Rust's: the module's Word is UTS
+# #18's definition, and so is regex-syntax's perl_word table. Emitted under
+# a namespace of its own, because `\p{Word}` means something else here.
+UCP_WORD = ["Alphabetic", "M", "Nd", "Pc", "Join_Control"]
 
 # One codepoint first assigned in each release, newest last. Used only to
 # label the generated file — `regex` does not expose its UCD version.
@@ -227,6 +233,11 @@ def collect():
     tables[("p", "alpha")] = g("l")
     tables[("p", "alnum")] = union(g("l"), g("n"))
     tables[("p", "word")] = union(g("l"), g("n"), g("mn"), [(0x5F, 0x5F)])
+
+    word = union(*[ranges_for(r"\p{%s}" % name) for name in UCP_WORD])
+    if word != normalize(ranges_for(r"\p{Word}")):
+        sys.exit("the module's Word is not the union of %s" % UCP_WORD)
+    tables[("z", "word")] = word
     return tables
 
 

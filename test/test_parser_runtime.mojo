@@ -1505,22 +1505,28 @@ def test_parse_ucp_classes() raises:
         "RegexError at position 4: (*UCP) must come first in the pattern",
     )
 
-    # Under (*UCP) the shorthands are Python's `str`-pattern sets:
-    # \\d = Nd, \\w = L | N | '_' (no marks), \\s = White_Space plus the
-    # four information separators U+001C-001F.
+    # Under (*UCP) the shorthands are the sets of Rust's regex crate:
+    # \\d = Nd, \\w = Alphabetic | M | Nd | Pc | Join_Control (marks and
+    # ZWJ, but no superscripts), \\s = White_Space (without Python's
+    # U+001C-001F).
     def cls(pattern: String, inside: List[Int], outside: List[Int]) raises:
         var a = parse("(*UCP)(*UTF8)" + pattern)
         _assert_class(a, a.root, inside, outside)
 
     cls("\\d", [48, 0x663, 0x1D7CE], [97, 0xB2, 0x2160])
     cls("\\D", [97, 0xB2, 0x10FFFF], [48, 0x663])
-    cls("\\w", [97, 95, 48, 0xE9, 0x4E00, 0x663, 0xB2, 0x2160], [45, 0x301])
-    cls("\\W", [45, 0x301, 0x20AC], [97, 0xE9, 0x4E00])
-    cls("\\s", [32, 9, 13, 0x1C, 0x1F, 0x85, 0xA0, 0x3000], [0x1B, 0x200B])
-    cls("\\S", [97, 0x200B], [32, 0x1C, 0x2028])
+    cls(
+        "\\w",
+        [97, 95, 48, 0xE9, 0x4E00, 0x663, 0x2160, 0x24B6],
+        [45, 0xB2, 0xBD, 0x2460, 0x200B, 0x200E],
+    )
+    cls("\\w", [0x301, 0x903, 0x20DD, 0x203F, 0x200C, 0x200D], [32])
+    cls("\\W", [45, 0xB2, 0x20AC], [97, 0xE9, 0x4E00, 0x301])
+    cls("\\s", [32, 9, 13, 0x85, 0xA0, 0x3000], [0x1B, 0x1C, 0x1F, 0x200B])
+    cls("\\S", [97, 0x200B, 0x1C, 0x1F], [32, 0x2028])
     # In a class, mixed with other members; the class is one sorted list.
     cls("[\\d_a-f]", [0x663, 95, 97, 102], [103, 0xE9])
-    cls("[^\\w\\s]", [45, 0x301, 0x20AC], [0xE9, 0x3000, 95])
+    cls("[^\\w\\s]", [45, 0xB2, 0x1C, 0x20AC], [0xE9, 0x301, 0x3000, 95])
     cls("[\\W\\d]", [45, 48, 0x663], [97, 0xE9])
     var a = parse("(*UCP)(*UTF8)[\\s\\d-]")
     ref rs = a.charsets[0].ranges
@@ -1535,10 +1541,10 @@ def test_parse_ucp_classes() raises:
     cls("[[:alnum:]]", [97, 0xE9, 0x663, 0x345], [95, 0xB2])
     cls("[[:upper:]]", [65, 0xC9, 0x2160], [97, 0xE9])
     cls("[[:lower:]]", [97, 0xE9, 0xAA], [65, 0xC9])
-    cls("[[:space:]]", [32, 0x1C, 0x3000], [0x200B])
+    cls("[[:space:]]", [32, 0x3000], [0x1C, 0x200B])
     cls("[[:blank:]]", [32, 9, 0xA0, 0x3000], [10, 0x2028])
     cls("[[:punct:]]", [33, 36, 43, 0xA1, 0x2014, 0x20AC], [97, 48, 32])
-    cls("[[:word:]]", [95, 0xE9, 0x663], [45, 0x301])
+    cls("[[:word:]]", [95, 0xE9, 0x663, 0x301], [45, 0xB2])
     cls("[[:cntrl:]]", [0, 31, 127, 0x85], [32, 0xA0])
     cls("[[:graph:]]", [33, 0xE9, 0x4E00], [32, 0xA0, 0x378])
     cls("[[:print:]]", [32, 0xA0, 0xE9], [9, 0x85, 0x378])

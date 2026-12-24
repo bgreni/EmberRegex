@@ -26,7 +26,8 @@ Profiles: every one of regex_oracle.py's (byte mode; the crates run with
 `unicode(false)`; `flags`, flag groups between the parts of a pattern, has
 (?U) and (?R) here as well); `utf8` ((?u) patterns over multi-byte text);
 `sets` (bracket classes of properties, POSIX classes and letters, under
-`(?i)` and with the operators of `(?V1)`); `cond`
+`(?i)` and with the operators of `(?V1)`; some under `(*UCP)`, with `\w`, `\s`
+and `\b`); `cond`
 (conditionals and backreferences on open, closed and later groups, under
 atomic groups and lookaround); `syntax` (random strings of syntax tokens:
 which side accepts what, and with which meaning).
@@ -684,13 +685,18 @@ SET_ITEMS = (
     + ["[:%s:]" % x for x in "alpha ^alpha upper ^upper ^lower ^alnum digit ^punct space ^ascii word".split()]
 )
 SET_TEXT = "aabkszAKSZ019_ -].éÉσςΣßẞµμǆǅǄſΩωйЙ日\u0345ιª²"
+UCP_ITEMS = "\\w \\W \\s \\S \\d \\D".split() + [x for x in SET_ITEMS if x[:2] != "[:"]  # Rust's POSIX classes are ASCII
+UCP_TEXT = SET_TEXT + "\u0301\u0903\u203f\u200d\u200b\u24d0\u0663\u0967\x1f\x85\u00a0\u2028\u2160"
 
 
 def set_pattern(rng):
     """(ours, Rust's) for one to three classes, with a set operator under
     `(?V1)`; each operand has its brackets, for the operators bind
-    differently in the two."""
-    body = lambda: "".join(rng.choice(SET_ITEMS) for _ in range(rng.choice([1, 1, 2, 3])))
+    differently in the two. Some are under `(*UCP)`, with `\\w`, `\\s`, `\\d`
+    and word boundaries."""
+    ucp = rng.random() < 0.4
+    items = UCP_ITEMS if ucp else SET_ITEMS
+    body = lambda: "".join(rng.choice(items) for _ in range(rng.choice([1, 1, 2, 3])))
     plain = lambda: "[%s%s]" % (rng.choice(["", "", "^"]), body())
     flags = rng.choice(["", "i", "i"])
     v1 = rng.random() < 0.4
@@ -700,11 +706,13 @@ def set_pattern(rng):
         if v1:
             c = "[%s%s%s%s]" % (rng.choice(["", "^"]), c, rng.choice(["&&", "--", "~~", ""]), plain())
         elif rng.random() < 0.3:
-            c = rng.choice([x for x in SET_ITEMS if x[:2] in ("\\p", "\\P")])
+            c = rng.choice([x for x in items if x[:2] in ("\\p", "\\P", "\\w", "\\W", "\\s", "\\S")])
         out.append(c + rng.choice(["", "", "+", "+?", "?", "{2}"]))
+        if ucp and rng.random() < 0.3:
+            out.insert(rng.randrange(len(out) + 1), rng.choice(["\\b", "\\b", "\\B"]))
     pat = "".join(out)
     rust = "(?%s)%s" % (flags, pat) if flags else pat
-    return "(?%su%s)%s" % ("V1" if v1 else "", flags, pat), rust
+    return "%s(?%su%s)%s" % ("(*UCP)" if ucp else "", "V1" if v1 else "", flags, pat), rust
 
 
 def make_cases(profile, seed, npat, ninputs):
@@ -730,7 +738,8 @@ def make_cases(profile, seed, npat, ninputs):
         elif profile == "sets":
             uni = True
             pat, rust = set_pattern(rng)
-            texts = ["".join(rng.choice(SET_TEXT) for _ in range(rng.randint(0, 14))) for _ in range(ninputs)]
+            letters = UCP_TEXT if pat.startswith("(*UCP)") else SET_TEXT
+            texts = ["".join(rng.choice(letters) for _ in range(rng.randint(0, 14))) for _ in range(ninputs)]
         elif profile == "syntax":
             pat = "".join(rng.choice(TOKENS) for _ in range(rng.choice([1, 2, 2, 3, 3, 4, 5, 6])))
             if rng.random() < 0.5 and "[" in pat and "]" not in pat:

@@ -782,7 +782,7 @@ participate. For groups by name see Named Groups above.
 | --- | --- |
 | `.` | Any character except newline (unless DOTALL); in CRLF mode except `\r` and `\n` |
 | `\d`, `\D` | Digit `[0-9]` / non-digit (Unicode `Nd` under `(*UCP)`) |
-| `\w`, `\W` | Word character `[a-zA-Z0-9_]` / non-word (Unicode letters, numbers and `_` under `(*UCP)`) |
+| `\w`, `\W` | Word character `[a-zA-Z0-9_]` / non-word (Unicode letters, marks, digits and connectors under `(*UCP)`) |
 | `\s`, `\S` | Whitespace `[ \t\n\r\f\v]` / non-whitespace (Unicode whitespace under `(*UCP)`) |
 | `\t`, `\n`, `\r` | Tab, newline, carriage return |
 | `\f`, `\v`, `\a`, `\e` | Form feed (`\x0c`), vertical tab (`\x0b`), bell (`\x07`), escape (`\x1b`) |
@@ -939,8 +939,8 @@ words.findall("naïve café, 日本語_1!")   # ["naïve", "café", "日本語_1
 | Escape | Under `(*UCP)` | That is |
 | --- | --- | --- |
 | `\d` | `Nd` | Python's `str.isdecimal()` |
-| `\w` | `L`, `N` or `_` | Python's `str.isalnum()` or `_` — no combining marks, unlike PCRE2's `\w` (which adds `Mn`) and the `regex` module's (all of `M`) |
-| `\s` | `White_Space` or U+001C-001F | Python's `str.isspace()` |
+| `\w` | `Alphabetic`, `M`, `Nd`, `Pc`, U+200C or U+200D | the `\w` of Rust's `regex`, of UTS #18 and of the `regex` module: with the combining marks and `‿`, without `²` and `½` |
+| `\s` | `White_Space` | Rust's; Python's `str.isspace()` has U+001C-001F as well |
 | `[[:digit:]]` `[[:word:]]` `[[:space:]]` | as `\d` `\w` `\s` | |
 | `[[:alpha:]]` `[[:upper:]]` `[[:lower:]]` | `Alphabetic`, `Uppercase`, `Lowercase` | the `regex` module's classes |
 | `[[:alnum:]]` | `Alphabetic` or `Nd` | |
@@ -948,13 +948,13 @@ words.findall("naïve café, 日本語_1!")   # ["naïve", "café", "日本語_1
 | `[[:punct:]]` | `P`, and `S` outside `Alphabetic` | every ASCII `[[:punct:]]` character is still one |
 | `[[:xdigit:]]` `[[:ascii:]]`, `\h` `\V` | unchanged | |
 
-The sets are computed from the Unicode 17.0 tables by Python's
-definitions; CPython 3.13 itself carries Unicode 15.1, so the two differ
-exactly on codepoints assigned since. `(*UCP)` needs UTF-8 mode (a
+The sets of `\d`, `\w` and `\s` are those of Rust's `regex`, computed from
+the Unicode 17.0 tables; the crate itself carries Unicode 16.0, so the two
+differ exactly on codepoints assigned since. `(*UCP)` needs UTF-8 mode (a
 compile error without `(*UTF8)` or `(?u)`), and a `\w` under it costs
-what `\p{L}` costs to compile. Under `(?i)` `\d`, `\w` and
-`\s` are not case-folded (they are sets, not listed characters), as in
-Python; `\p{...}` and the POSIX classes are.
+about what `\p{L}` costs to compile. Under `(?i)` `\d`, `\w` and
+`\s` are not case-folded: they hold the case variants of all their members
+already. `\p{...}` and the POSIX classes are folded.
 
 `\b`, `\B` and the word edges (`\<`, `\b{start-half}`, …) follow: under
 `(*UCP)` they test the same word characters as `\w`, so `\bcaf\b` does not
@@ -1096,6 +1096,7 @@ places where it deliberately does not:
 | After an empty match at `p`, reported or not, iteration (`finditer`, `findall`, `spans`, `count`, `replace`, `split`) resumes at `p + 1`: `a*?` over `"a"` gives `(0, 0)`, `(1, 1)` | retries at `p` for a non-empty match first: `(0, 0)`, `(0, 1)`, `(1, 1)` |
 | `findall()` on a pattern with several groups returns group 1's text only; `findall_groups()` returns them all | a tuple of all the groups per match |
 | `split()` returns only the pieces between matches, unless `keep_groups=True` | always inserts every capture group's text |
+| Under `(*UCP)`, `\w` (and with it `\b`) and `\s` are the sets of Rust's `regex`: `\w` has the combining marks, `‿`, U+200C and U+200D and lacks `²`; `\s` is `White_Space` | a `str` pattern's `\w` is `str.isalnum()` or `_`; its `\s` has U+001C-001F as well |
 | A lookbehind may have a variable, bounded length (see Anchors and Assertions) | every lookbehind needs one fixed length |
 | A group that did not participate reads `""` from `group_str()` and `groupdict()`; `group_matched()` tells it from an empty capture | `None` |
 | A mistake in a `replace()` template — a reference to a group the pattern does not have included — is copied as written; `replace[template]` and `check_template()` reject it. `\n` stays a backslash and an `n`, and there are no octal escapes | an exception; `\n` is a newline, `\0` and `\101` are characters |
@@ -1120,9 +1121,9 @@ named.
 | Here | Rust |
 | --- | --- |
 | Matching is over bytes unless the pattern says `(?u)`, and under it `\d`, `\w`, `\s` and `\b` stay ASCII unless it also says `(*UCP)` | Unicode is the default for all of it |
-| Under `(*UCP)`, `\w` is `L`, `N` or `_` and `\s` has U+001C-001F, as in Python | `\w` is `Alphabetic`, `M`, `Nd`, `Pc` (`‿`), U+200C or U+200D, so it has the marks and lacks `²`; `\s` is `White_Space` |
 | `(?iu)i` also matches `İ` and `ı`, as in Python; a `(?iu)` backreference compares lower case, so `(s)\1` does not match `sſ` | simple case folding in both: `i` and `ı` are unrelated, `sſ` matches |
 | Unicode 17.0 | Unicode 16.0 |
+| Under `(*UCP)` the POSIX classes have their Unicode sets: `[[:alpha:]]` matches `é` | always the ASCII ones |
 | `$` and `\Z` match only at the very end | the same for `$`; `\Z` (`fancy-regex`) also before trailing line feeds |
 | `(a\|)*` on `aa` ends with an empty iteration: group 1 is `(2, 2)`, as in Python | group 1 is `(1, 2)` |
 | A template says `\1`, `\g<name>`; a reference to a group that does not exist is copied | `$1`, `${name}`; it expands to nothing |

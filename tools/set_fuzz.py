@@ -37,7 +37,8 @@ What a set is made of:
 The reference is CPython's `re` (bytes, or str for the UTF-8 kinds), the
 `regex` module for `v1` (left out when it is not installed), and for
 `edit` a simulation of the layered-edit definition over a pattern this
-script generates as a tree. `$` outside (?m) is rewritten to end of input,
+script generates as a tree. Under `(*UCP)` CPython gets Rust's word and
+space sets written out (tools/rust_sets.py). `$` outside (?m) is rewritten to end of input,
 the library's reading, and CRLF mode, which CPython lacks, into
 assertions. Not covered: a reference inside its own group (CPython rejects
 it), invalid UTF-8, combinations, SetStream.
@@ -52,6 +53,9 @@ import subprocess
 import sys
 import tempfile
 import warnings
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import rust_sets
 
 try:
     import regex
@@ -376,11 +380,11 @@ def member(rng, kind):
                                 ["", "a", "c?", "(?=b)"])
         return Member(kind, p, matcher(regex, p, False))
     if kind == "ucp":
-        p = pick(["\\w+é", "(\\w)\\1", "\\w\\d", "[^\\W\\d]a", "(?i:é)\\s"])
-        return Member(kind, "(*UTF8)(*UCP)" + p, matcher(re, p, True))
+        p = pick(["\\w+é", "(\\w)\\1", "\\w\\d", "[^\\W\\d]a", "(?i:é)\\s", "\\W\\w"])
+        return Member(kind, "(*UTF8)(*UCP)" + p, matcher(re, rust_sets.ucp(p), True))
     if kind == "ucpb":
         p = grammar_pattern(rng, kind)
-        return Member(kind, "(*UTF8)(*UCP)" + p, matcher(re, spelled(p), True))
+        return Member(kind, "(*UTF8)(*UCP)" + p, matcher(re, rust_sets.ucp(spelled(p)), True))
     if kind == "utf":
         p = pick(["", "(?i)"]) + pick([
             ".é", "(.)\\1", "[à-ÿ]+", "[^a]b", "(é|a)b\\1", "é(?=a)", "a.?b"])
@@ -458,6 +462,10 @@ class Case:
         letters = list("aabbc\n")
         if {m.kind for m in self.members} & {"utf", "ucp", "ucpb"}:
             letters += ["é", "é"]
+        if {m.kind for m in self.members} & {"ucp", "ucpb"}:
+            # A mark is a word character, a superscript is not; U+001F is
+            # no space.
+            letters += rng.sample(["\u0301", "\u00b2", "\u203f", "\x1f", "\u0967"], 2)
         if "pike" in lane:
             letters.append(" ")
         if "crlf" in {m.kind for m in self.members}:

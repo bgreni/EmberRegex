@@ -342,8 +342,9 @@ def _unicode_hex(p: Pointer[Byte, _], mut at: Int) -> Int:
 def _unicode_table(ns: String, name: String, mut ok: Bool) -> List[Int]:
     """Ranges of the table named `ns + name` in `UNICODE_NAMES`: `ns` is
     the namespace letter (g General_Category, s Script, x
-    Script_Extensions, b Block, p binary property or shorthand), `name` a
-    loose name. `ok` says whether there is one.
+    Script_Extensions, b Block, p binary property or shorthand, z a set
+    that no property name reaches), `name` a loose name. `ok` says whether
+    there is one.
 
     A binary search over the sorted `<key>=<offset>,<ranges>` lines by
     byte position (a probe backs up to its line start), then one pass
@@ -435,7 +436,7 @@ def unicode_property_names() -> List[String]:
             out.append("scx=" + name)
         elif ns == 0x62:
             out.append("blk=" + name)
-        else:
+        elif ns == 0x70:
             out.append(name + "=y")
     return out^
 
@@ -911,19 +912,13 @@ def backref_icase_unicode(
 
 
 def ucp_word_ranges() -> List[Int]:
-    """The word characters of UCP, L | N | `_`, as flat (lo, hi) pairs in
-    order: what `\\w` matches there and what `\\b` tests, so that the two
-    cannot disagree."""
+    """The word characters of UCP as flat (lo, hi) pairs in order: what
+    `\\w` matches there and what `\\b` tests, so that the two cannot
+    disagree. Rust's set, which is UTS #18's: Alphabetic | M | Nd | Pc |
+    Join_Control. A table of its own, which `\\p{Word}` (another set) does
+    not reach."""
     var ok = True
-    return ranges_combine(
-        ranges_combine(
-            unicode_property("gc=l", ok),
-            unicode_property("gc=n", ok),
-            RANGES_UNION,
-        ),
-        [0x5F, 0x5F],
-        RANGES_UNION,
-    )
+    return _unicode_table("z", "word", ok)
 
 
 comptime _UCP_WORD_CELLS = len(ucp_word_ranges())
