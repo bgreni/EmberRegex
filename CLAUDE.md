@@ -452,9 +452,16 @@ Owner decision, 2026-12-24: where regex engines give different answers and
 the README does not already document which one we follow, match Rust — the
 `regex` crate, and `fancy-regex` for what `regex` does not have
 (backreferences, lookaround, atomic groups, conditionals). Settle it by
-running the crate, not from memory. Differences from Rust that the README
-documents (Python's empty match right behind a match, `findall` returning
-group 1) stay until the owner decides on each.
+running the crate, not from memory.
+
+Of the documented differences, the owner switched these to Rust
+(2026-12-24): no empty match right behind a match; flags in the middle of a
+pattern (`a(?i)b`); `\b{start}`, `\b{end}`, their `-half` forms, `\<` and
+`\>`; Rust's sets for `\w` and `\s` under `(*UCP)`, for `\p{Alpha}` and for
+`(?iu)` case folding; `\v` is `\x0b`. These stay as they are: `(?(n)...)`
+asks for the group named `n`, `findall` returns group 1, class set syntax
+needs `(?V1)`, and Unicode is opt-in. Any other difference the README
+documents stays until the owner decides on it.
 
 ## Investigating code behaviour
 
