@@ -27,7 +27,9 @@ What a set is made of:
   `ucpb` (`\b`, `\B` and the word edges under `(*UCP)`), `name` (named groups), `edit`
   (edit or Hamming distance 1-2), `v1` (`(?V1)` set operations), `utf`
   (`(?u)`), `char` (characters of several bytes, with quantifiers, in
-  byte mode), `ucp` (classes under `(*UTF8)(*UCP)`), `plain`;
+  byte mode), `ucp` (classes under `(*UTF8)(*UCP)`), `parts` (`(?u)` with parts
+  in byte mode, over text with truncated and stray sequences; not drawn in a
+  set whose other members are matched on text), `plain`;
 - flag groups between the parts of all of these (`a(?i)b|c`);
 - fillers that steer it to a LANE: the lanes are a comptime function of
   the patterns, so the summary prints which ones the batch reached and
@@ -43,7 +45,7 @@ space sets written out, under `(?iu)` a pattern and a text already folded
 (tools/rust_sets.py). `$` outside (?m) is rewritten to end of input, the
 library's reading, and CRLF mode, which CPython lacks, into assertions.
 Not covered: a reference inside its own group (CPython rejects
-it), invalid UTF-8, combinations, SetStream.
+it), invalid UTF-8 outside of `parts`, combinations, SetStream.
 """
 
 import argparse
@@ -65,14 +67,16 @@ except ImportError:
     regex = None
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import byte_parts
 from regex_oracle import WORD_EDGE, edge_py, midway, whole_chars
 
 warnings.simplefilter("ignore")
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-KINDS = ["ref", "ref", "look", "look", "anch", "crlf", "ucpb", "name", "edit", "utf", "char", "plain"]
+KINDS = ["parts", "ref", "ref", "look", "look", "anch", "crlf", "ucpb", "name", "edit", "utf", "char", "plain"]
 LANES = ["rose", "rose+mdfa", "rose+bit", "rose+pike", "mdfa", "bit", "pike",
          "literal", "ac", "free", "free", "free"]
 NO_EXT = [-1] * 5
+TEXT_KINDS = ("utf", "ucp", "ucpb")  # their reference reads str
 
 
 # --- Members -----------------------------------------------------------------
@@ -331,6 +335,11 @@ def approximate_pairs(states, start, k, hamming, data):
     return pairs
 
 
+def raw(s):
+    """The bytes of an input; one that is not UTF-8 holds escapes."""
+    return s.encode("utf-8", "surrogateescape")
+
+
 class Member:
     def __init__(self, kind, pattern, pairs, ext=None):
         self.kind, self.pattern, self.pairs = kind, pattern, pairs
@@ -347,7 +356,7 @@ def matcher(module, pattern, text, folding=False):
     body = pattern[len(lead):]
 
     def pairs(s):
-        data, offsets = s.encode(), None
+        data, offsets = raw(s), None
         if text:
             data, offsets = s, [len(s[:i].encode()) for i in range(len(s) + 1)]
             data = rust_sets.fold(s) if folding else s
@@ -367,18 +376,28 @@ def matcher(module, pattern, text, folding=False):
     return pairs
 
 
+def parts_member(rng):
+    made = byte_parts.Pattern(rng, extra=rng.random() < 0.4)
+    pairs = matcher(re, made.py, False)
+    # An empty match inside a character is none.
+    return Member("parts", made.lib, lambda s: [
+        (a, b) for a, b in pairs(s) if a < b or not byte_parts.inside(raw(s), a)])
+
+
 def plain(pattern, kind="filler"):
     return Member(kind, pattern, matcher(re, spelled(pattern), False))
 
 
 def member(rng, kind):
     pick = rng.choice
+    if kind == "parts":
+        return parts_member(rng)
     if kind == "edit":
         pattern, states, start = approximate(rng)
         k, hamming = pick([1, 1, 1, 2]), rng.random() < 0.4
         ext = [-1, -1, -1, -1, k] if hamming else [-1, -1, -1, k, -1]
         return Member(kind, pattern, lambda s: approximate_pairs(
-            states, start, k, hamming, s.encode()), ext)
+            states, start, k, hamming, raw(s)), ext)
     if kind == "v1":
         p = "(?V1)" + pick(["[[a-c]--[b]]+", "[\\w--a]b", "([[ab]&&[bc]])\\1",
                             "[[a-c]~~[bd]]c", "a[^[ab]--[b]]"]) + pick(
@@ -447,6 +466,8 @@ class Case:
             members = members[rng.choice([0, 1]):]
         for p in FILLERS.get(lane, []):
             members.append(plain(p))
+        if "parts" in {m.kind for m in members}:
+            members = [parts_member(rng) if m.kind in TEXT_KINDS else m for m in members]
         rng.shuffle(members)
         self.members, self.flags = members, []
         if lane != "ac":
@@ -461,7 +482,7 @@ class Case:
         self.inputs = [""] + [self.text(rng, lane) for _ in range(16)]
         self.windows = []
         for s in self.inputs:
-            n = len(s.encode())
+            n = len(raw(s))
             self.windows.append((rng.randint(0, n),
                                  rng.choice([n, n, rng.randint(0, n), 10**9])))
 
@@ -481,6 +502,8 @@ class Case:
             letters.append(" ")
         if "crlf" in {m.kind for m in self.members}:
             letters += ["\r", "\r", "\r\n"]
+        if "parts" in {m.kind for m in self.members}:
+            letters += [x.decode("utf-8", "surrogateescape") for x in byte_parts.PIECES]
         if rng.random() < 0.3:
             letters += ["A", "B"]
         words = []
@@ -547,6 +570,18 @@ def show(r: List[Int]) -> String:
     for id in r:
         s += String(id, ";")
     return s
+
+def unhex(s: StaticString) -> String:
+    var b = s.as_bytes()
+    var out = List[UInt8]()
+    for i in range(len(b) // 2):
+        var v = 0
+        for k in range(2):
+            var c = Int(b[2 * i + k])
+            v = v * 16 + (c - 48 if c < 58 else c - 87)
+        out.append(UInt8(v))
+    # `String(unsafe_from_utf8=...)` would check, and not every input is.
+    return String(StringSpan(unsafe_from_utf8=Span(out)))
 
 def tried[F: def(Int) raises MatchLimitExceeded -> String](
     f: F, want: String, mut raised: Int
@@ -651,7 +686,7 @@ def program(cases, tries):
         out.append("    comptime F%d: List[Int] = %s\n" % (n, mojo_ints(c.flags)))
         out.append("    comptime E%d: List[Int] = %s\n" % (n, mojo_ints(ext)))
         out.append("    run[P%d, F%d, E%d](%d, [%s], %s)\n" % (
-            n, n, n, n, ", ".join(map(mojo_str, c.inputs)),
+            n, n, n, n, ", ".join('unhex("%s")' % raw(x).hex() for x in c.inputs),
             mojo_ints([x for w in c.windows for x in w])))
     return "".join(out)
 
@@ -696,15 +731,15 @@ def main():
         for i, s in enumerate(c.inputs):
             want = c.answers(s, 0)
             matched += want["is"] == "True"
-            data = s.encode()
+            data = raw(s)
             pos, end = c.windows[i]
             end = min(end, len(data))
             inside = [p for p in (pos, end)
                       if p < len(data) and data[p] & 0xC0 == 0x80]
-            if inside:
+            if inside and {m.kind for m in c.members} & set(TEXT_KINDS):
                 skipped += 1  # a window edge inside a codepoint
             else:
-                part = Case.answers(c, data[:end].decode(), pos if pos <= end
+                part = Case.answers(c, data[:end].decode("utf-8", "surrogateescape"), pos if pos <= end
                                     else len(data) + 1)
                 want.update({"w-" + k: v for k, v in part.items()})
             if args.tries:

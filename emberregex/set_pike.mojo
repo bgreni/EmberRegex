@@ -22,6 +22,7 @@ from std.sys.intrinsics import unlikely
 
 from .constants import CHAR_NEWLINE
 from .executor import _bt_check_anchor
+from .utf8 import inside_char
 from .nfa import NFA, NFAStateKind
 
 
@@ -233,56 +234,18 @@ def _set_add_state[
 
 
 @always_inline
-def utf8_mid_codepoint[
-    origin: Origin, //
-](input: Span[Byte, origin], end: Int) -> Bool:
-    """True when byte offset `end` falls strictly INSIDE a well-formed
-    multi-byte UTF-8 sequence: `input[end]` is a continuation byte AND a
-    lead byte within the previous three bytes spans it.
-
-    The one rule shared by the set engine's post-filter (`_scan_raw`)
-    and the tagged Pike oracle, so the two can only agree. It is a
-    boundary test, not a "next byte is a continuation byte" test: on
-    invalid input a STRAY continuation byte after a complete sequence
-    ("A" then 0x80) does not make offset 1 mid-codepoint — a (?u)
-    pattern's non-empty match "A" ends there and is real (Rust
-    regex::bytes and the single-pattern lane both report it). Offset 0
-    and the end of input are always boundaries."""
-    if end <= 0 or end >= len(input):
-        return False
-    if (Int(input.unsafe_get(end)) & 0xC0) != 0x80:
-        return False
-    var k = 1
-    while k <= 3 and end - k >= 0:
-        var b = Int(input.unsafe_get(end - k))
-        if (b & 0xC0) != 0x80:
-            # The nearest non-continuation byte: a lead byte covers the
-            # `need - 1` bytes after it, so it spans `end` iff k < need.
-            # ASCII and invalid leads (0x80..0xBF handled above, 0xF8+)
-            # cover nothing.
-            var need = 1
-            if (b & 0xE0) == 0xC0:
-                need = 2
-            elif (b & 0xF0) == 0xE0:
-                need = 3
-            elif (b & 0xF8) == 0xF0:
-                need = 4
-            return k < need
-        k += 1
-    return False
-
-
-@always_inline
 def _mid_codepoint[
     origin: Origin, //
 ](nfa: NFA, input: Span[Byte, origin], end: Int) -> Bool:
     """True when a UTF-8-mode gate applies at `end`: the set carries
-    unicode patterns and `end` is mid-codepoint (`utf8_mid_codepoint`).
-    No engine (PCRE2/utf, Hyperscan, Python, Rust) ever reports a
-    mid-codepoint offset; byte-mode ids in a mixed set stay untouched."""
+    unicode patterns and `end` is inside a character (`inside_char`, the
+    one rule of all engines). No engine (PCRE2/utf, Hyperscan, Python,
+    Rust) reports such an offset for an empty match, and only an empty
+    match of a UTF-8-mode pattern can end there; ids in byte mode, or with
+    a byte part, stay untouched."""
     if len(nfa.pattern_unicode) == 0:
         return False
-    return utf8_mid_codepoint(input, end)
+    return inside_char(input, end)
 
 
 @always_inline

@@ -80,7 +80,6 @@ from .set_literal import (
     litset_unpack,
 )
 from .set_nfa import build_union_nfa, build_union_subset_nfa, _union_any_unicode
-from .set_pike import utf8_mid_codepoint
 from .set_pike import (
     KeepScanning,
     PikeReverse,
@@ -144,6 +143,7 @@ from .set_semantics import (
     sem_table_len,
 )
 from .simd_kernels import HAS_FAST_BYTE_SHUFFLE
+from .utf8 import inside_char
 
 
 def _build_union_set_nfa(
@@ -496,9 +496,9 @@ struct _WantedIds[
         if self.seen.unsafe_get(id):
             return False
         comptime if Self.any_unicode:
-            if global_constant[Self.unicode]().unsafe_get(
-                id
-            ) and utf8_mid_codepoint(self.input, end):
+            if global_constant[Self.unicode]().unsafe_get(id) and inside_char(
+                self.input, end
+            ):
                 return False
         comptime if Self.has_sem:
             ref t = global_constant[Self.sem]()
@@ -2221,11 +2221,11 @@ struct RegexSet[
 
         A UTF-8-mode pattern must never report an end offset that is
         mid-codepoint — strictly inside a well-formed multi-byte
-        sequence (`utf8_mid_codepoint`, the rule the Pike oracle shares).
-        On valid input only a zero-width match can land there (a
-        non-empty (?u) match consumes whole codepoints); on invalid input
-        a match ending before a STRAY continuation byte is real and is
-        kept. Byte-mode ids in a mixed set pass through untouched.
+        sequence (`inside_char`, the rule the Pike oracle shares).
+        Only a zero-width match can land there (a non-empty (?u) match
+        consumes whole codepoints); a match ending before a STRAY
+        continuation byte is real and is kept. Byte-mode ids in a mixed
+        set, and those with a byte part, pass through untouched.
         Compiles away entirely for byte-only sets.
 
         The unicode flags are read from the NFA materialized once in
@@ -2237,11 +2237,7 @@ struct RegexSet[
             var w = 0
             for i in range(len(reports)):
                 var m = reports[i]
-                if (
-                    m.id < len(uni)
-                    and uni[m.id]
-                    and utf8_mid_codepoint(input, m.end)
-                ):
+                if m.id < len(uni) and uni[m.id] and inside_char(input, m.end):
                     continue
                 if w != i:
                     reports[w] = m

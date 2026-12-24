@@ -10,7 +10,11 @@
 //! ```
 //!
 //! engine: `r` regex, `f` fancy-regex, `a` regex, else fancy-regex.
-//! mode: `b` bytes (`unicode(false)`), `u` text.
+//! mode: `b` bytes (`unicode(false)`), `u` text, `m` bytes with
+//! `unicode(true)`, for a pattern with `(?-u:...)` parts that match single
+//! bytes. The crate's bytes API reports the empty matches inside a
+//! character, its text API (`utf8_empty`) does not: with `m` they are refused
+//! as there, and the search goes on one byte later (tools/byte_parts.py).
 //!
 //! Answers: `B <id>` when a pattern is begun (a crash belongs to the last
 //! one), `P <id> r|f|E [error]` once it compiled and
@@ -65,15 +69,44 @@ fn template(n: usize) -> String {
 
 enum Rx {
     Bytes(regex::bytes::Regex),
+    Mixed(regex::bytes::Regex),
     Text(regex::Regex),
     Fancy(fancy_regex::Regex, bool),
 }
 
+/// Is `p` strictly inside a well-formed sequence?
+fn inside(s: &[u8], p: usize) -> bool {
+    (p.saturating_sub(3)..p).any(|q| {
+        (p - q + 1..=4).any(|n| {
+            let c = s.get(q..q + n).and_then(|c| std::str::from_utf8(c).ok());
+            c.is_some_and(|c| c.chars().count() == 1)
+        })
+    })
+}
+
+/// The first match at or after `pos` under the rule of mode `m`; `given`:
+/// `pos` is the caller's own, where an empty match always counts.
+fn mixed(r: &regex::bytes::Regex, s: &[u8], pos: usize, given: bool) -> Option<Groups> {
+    let mut p = pos;
+    while p <= s.len() {
+        let c = r.captures_at(s, p)?;
+        let m = c.get(0).unwrap();
+        if m.start() < m.end() || (given && m.start() == pos) || !inside(s, m.start()) {
+            return Some((0..c.len()).map(|i| c.get(i).map(|m| (m.start(), m.end()))).collect());
+        }
+        p = m.start() + 1;
+    }
+    None
+}
+
 impl Rx {
-    fn new(engine: &str, text: bool, pat: &str, plain: bool) -> Result<Rx, String> {
+    fn new(engine: &str, mode: &str, pat: &str, plain: bool) -> Result<Rx, String> {
+        let text = mode == "u";
         if engine != "f" {
             let r = if text {
                 regex::Regex::new(pat).map(Rx::Text)
+            } else if mode == "m" {
+                regex::bytes::Regex::new(pat).map(Rx::Mixed)
             } else {
                 regex::bytes::RegexBuilder::new(pat).unicode(false).build().map(Rx::Bytes)
             };
@@ -103,6 +136,7 @@ impl Rx {
         }
         Ok(match self {
             Rx::Bytes(r) => g!(r.captures_at(s, pos)),
+            Rx::Mixed(r) => mixed(r, s, pos, true),
             Rx::Text(r) => g!(r.captures_at(std::str::from_utf8(s).unwrap(), pos)),
             Rx::Fancy(r, true) => {
                 g!(r.captures_from_pos(std::str::from_utf8(s).unwrap(), pos).map_err(|e| e.to_string())?)
@@ -120,6 +154,19 @@ impl Rx {
         let mut out = Vec::new();
         match self {
             Rx::Bytes(r) => out.extend(r.captures_iter(s).map(|c| g!(c))),
+            Rx::Mixed(r) => {
+                // `captures_iter`, with its rule for an empty match right
+                // behind the last one.
+                let (mut pos, mut behind) = (0, None);
+                while let Some(g) = if pos <= s.len() { mixed(r, s, pos, pos == 0) } else { None } {
+                    let (a, b) = g[0].unwrap();
+                    pos = if a == b { b + 1 } else { b };
+                    if a < b || behind != Some(b) {
+                        out.push(g);
+                    }
+                    behind = Some(b);
+                }
+            }
             Rx::Text(r) => out.extend(r.captures_iter(std::str::from_utf8(s).unwrap()).map(|c| g!(c))),
             Rx::Fancy(r, true) => {
                 for c in r.captures_iter(std::str::from_utf8(s).unwrap()) {
@@ -145,6 +192,24 @@ impl Rx {
                 parts = r.split(s).map(fnv).collect::<Vec<_>>();
                 let t = template(r.captures_len());
                 (r.replace_all(s, &b"<#>"[..]).to_vec(), r.replace_all(s, t.as_bytes()).to_vec())
+            }
+            Rx::Mixed(r) => {
+                let t = template(r.captures_len());
+                let (mut a, mut b, mut cuts, mut at) = (Vec::new(), Vec::new(), Vec::new(), 0);
+                for g in self.all(s).unwrap() {
+                    let (lo, hi) = g[0].unwrap();
+                    cuts.push(fnv(&s[at..lo]));
+                    a.extend_from_slice(&s[at..lo]);
+                    b.extend_from_slice(&s[at..lo]);
+                    a.extend_from_slice(b"<#>");
+                    r.captures_at(s, lo).unwrap().expand(t.as_bytes(), &mut b);
+                    at = hi;
+                }
+                cuts.push(fnv(&s[at..]));
+                a.extend_from_slice(&s[at..]);
+                b.extend_from_slice(&s[at..]);
+                parts = cuts;
+                (a, b)
             }
             Rx::Text(r) => {
                 let s = std::str::from_utf8(s).unwrap();
@@ -221,14 +286,14 @@ fn main() {
             out.flush().unwrap();
             let (pat, full) = (unhex(f[4]), unhex(f[5]));
             let (pat, full) = (String::from_utf8(pat).unwrap(), String::from_utf8(full).unwrap());
-            let is_text = f[3] == "u";
-            let built = Rx::new(f[2], is_text, &pat, false).and_then(|rx| {
+            let (mode, is_text) = (f[3], f[3] == "u");
+            let built = Rx::new(f[2], mode, &pat, false).and_then(|rx| {
                 let engine = if matches!(rx, Rx::Fancy(..)) { "f" } else { "r" };
                 let plain = match engine {
-                    "f" => Some((Rx::new("f", is_text, &pat, true)?, Rx::new("f", is_text, &full, true)?)),
+                    "f" => Some((Rx::new("f", mode, &pat, true)?, Rx::new("f", mode, &full, true)?)),
                     _ => None,
                 };
-                let full = Rx::new(engine, is_text, &full, false)?;
+                let full = Rx::new(engine, mode, &full, false)?;
                 Ok(Pat { rx, full, plain, text: is_text })
             });
             match built {

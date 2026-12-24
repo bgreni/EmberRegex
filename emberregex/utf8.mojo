@@ -868,6 +868,101 @@ def _utf8_decode_at(
     return n
 
 
+# --- Positions inside a character -------------------------------------------
+#
+# In UTF-8 mode an empty match is reported between characters only. A
+# character is a WELL-FORMED sequence (`_utf8_decode_at`), and a position is
+# inside one when it lies strictly between its first and its last byte. A
+# byte that belongs to no well-formed sequence - a stray continuation byte,
+# a lead byte without its followers, each byte of a truncated or overlong
+# sequence or of an encoded surrogate - stands for itself: C3 A9 A9 is é and
+# one stray byte, and position 2 between them is a boundary. A sequence that
+# the end of the input (or `endpos`) cuts off is truncated.
+
+
+@always_inline
+def _sequence_end(input: Span[Byte, _], pos: Int) -> Int:
+    """The end of the well-formed sequence that begins at `pos`, or
+    `pos + 1`. `input[pos + 1]` is a continuation byte."""
+    var p = pos + 1
+    var lead = Int(input.unsafe_get(pos))
+    if lead < 0xE0:
+        return p + 1 if lead >= 0xC2 else p
+    if pos + 2 >= len(input) or (input.unsafe_get(pos + 2) & 0xC0) != 0x80:
+        return p
+    # The first two bytes rule out what is overlong, a surrogate, or past
+    # U+10FFFF.
+    var two = lead << 8 | Int(input.unsafe_get(p))
+    if lead < 0xF0:
+        return pos + 3 if two >= 0xE0A0 and (two & 0xFFE0) != 0xEDA0 else p
+    if (
+        two < 0xF090
+        or two > 0xF48F
+        or pos + 3 >= len(input)
+        or (input.unsafe_get(pos + 3) & 0xC0) != 0x80
+    ):
+        return p
+    return pos + 4
+
+
+@always_inline
+def next_boundary(input: Span[Byte, _], pos: Int) -> Int:
+    """The first position after `pos` that is not inside a character. Costs
+    a look at one byte in ASCII text."""
+    var p = pos + 1
+    if p >= len(input) or (input.unsafe_get(p) & 0xC0) != 0x80:
+        return p
+    # Count the continuation bytes, then see whether the lead byte asks for
+    # as many. What does not fit at once is left to the exact answer.
+    var lead = input.unsafe_get(pos)
+    p += 1
+    if p >= len(input) or (input.unsafe_get(p) & 0xC0) != 0x80:
+        if lead - 0xC2 < 0xE0 - 0xC2:
+            return p
+        return _char_end_from(input, pos + 1)
+    p += 1
+    if p >= len(input) or (input.unsafe_get(p) & 0xC0) != 0x80:
+        # E0 needs A0 or more behind it, ED less than that.
+        if lead - 0xE1 < 0xF0 - 0xE1 and lead != 0xED:
+            return p
+        if (input.unsafe_get(pos + 1) < 0xA0) == (lead == 0xED) and (
+            lead - 0xE0 < 0x10
+        ):
+            return p
+        return _char_end_from(input, pos + 1)
+    p += 1
+    if p >= len(input) or (input.unsafe_get(p) & 0xC0) != 0x80:
+        var two = Int(lead) << 8 | Int(input.unsafe_get(pos + 1))
+        if two >= 0xF090 and two <= 0xF48F:
+            return p
+    return _char_end_from(input, pos + 1)
+
+
+@always_inline
+def char_end(input: Span[Byte, _], pos: Int) -> Int:
+    """The end of the character that `pos` is inside of, or `pos` when it is
+    inside none. Costs a look at one byte unless that one is a continuation
+    byte."""
+    if pos <= 0 or pos >= len(input) or (input.unsafe_get(pos) & 0xC0) != 0x80:
+        return pos
+    return _char_end_from(input, pos)
+
+
+@no_inline
+def _char_end_from(input: Span[Byte, _], pos: Int) -> Int:
+    """`char_end` for a continuation byte with a byte before it."""
+    var q = pos - 1
+    while q > 0 and pos - q < 3 and (input.unsafe_get(q) & 0xC0) == 0x80:
+        q -= 1
+    return max(pos, _sequence_end(input, q))
+
+
+@always_inline
+def inside_char(input: Span[Byte, _], pos: Int) -> Bool:
+    """Is `pos` between two bytes of one character?"""
+    return char_end(input, pos) != pos
+
+
 def backref_icase_unicode(
     input: Span[Byte, _], gs: Int, ge: Int, pos: Int
 ) -> Int:

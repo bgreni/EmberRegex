@@ -41,7 +41,9 @@ with `--allbytes`), `nl` / `nlc` / `nlmix` (nullable loop bodies), `cata` / `cat
 / `lookcata` (budget and stack exhaustion, Pike fallback), `real` /
 `idiom` / `idiomcap` (real-world shapes), `lanes2` / `sandwich` /
 `shortlit` / `longlit` / `wbm` / `capbt` / `bigalt` / `look` (one lane or
-one hazard each), and the hand-written tables `misc` / `edge` / `bytes`
+one hazard each), `parts` ((?u) patterns with parts in byte mode, over
+whole, truncated and stray sequences; Python gets the pattern spelled out
+in bytes, and its matches go through the rule of tools/byte_parts.py), and the hand-written tables `misc` / `edge` / `bytes`
 (a place to park a reproducer's neighbours).
 
 What the oracle deliberately mirrors instead of flagging (README,
@@ -60,7 +62,7 @@ SIMD-boundary offsets; the string-returning verbs run on the ASCII ones
 A failed call must also hand back the pristine no-match value (every
 slot -1), which the probe flags as `-dirtyslots`.
 
-Not covered: (?u) / UTF-8 mode, RegexSet (see tools/set_fuzz.py), the
+Not covered: (?u) / UTF-8 mode outside of `parts`, RegexSet (see tools/set_fuzz.py), the
 RegexFlags parameter form.
 """
 import argparse
@@ -71,6 +73,9 @@ import signal
 import subprocess
 import sys
 import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import byte_parts
 
 LIT_COMMON = "abc"
 LIT_MORE = "abcabcxyz01 _-.@AB"
@@ -1664,6 +1669,7 @@ TEMPLATES = {
 }
 
 PROFILES = {
+    "parts": dict(tw=dict(parts=1)),
     "misc": dict(tw=dict(misc=1), p_i=0.0, p_s=0.0, p_m=0.0, raw=True),
     "edge": dict(tw=dict(edge=1), p_i=0.0, p_s=0.0, p_m=0.0, raw=True),
     "bytes": dict(tw=dict(bytes=1), p_i=0.0, p_s=0.0, p_m=0.0, raw=True),
@@ -1958,7 +1964,10 @@ def matches(search, n, pos=0):
     return out
 
 
-def expected_line(rx, ngroups, data, ascii_ok):
+def expected_line(rx, ngroups, data, ascii_ok, parts=False):
+    """What the driver should print. `parts`: a pattern of byte_parts.py."""
+    search = (lambda pos: byte_parts.search(rx, data, min(pos, len(data)))) if parts else lambda pos: rx.search(data, pos)
+
     def grp(m):
         s = "%d,%d" % (m.start(), m.end())
         for g in range(1, ngroups + 1):
@@ -1970,15 +1979,15 @@ def expected_line(rx, ngroups, data, ascii_ok):
     m = rx.fullmatch(data)
     line += grp(m) if m else "-"
     line += " S"
-    m = rx.search(data)
+    m = search(0)
     line += grp(m) if m else "-"
     n = len(data)
     line += " Q"
     for pos in (1, n // 2, n):
-        m = rx.search(data, pos)
+        m = search(pos)
         line += "[" + (grp(m) if m else "-") + "]"
     line += " I"
-    its = matches(lambda pos: rx.search(data, pos), n)
+    its = byte_parts.matches(rx, data) if parts else matches(search, n)
     line += fold(["[" + grp(m) + "]" for m in its])
     line += " N" + fold(["[%d,%d]" % (m.start(), m.end()) for m in its])
     if ascii_ok:
@@ -2206,6 +2215,7 @@ def generate(seed, npat, outdir, profname, pike, pikelook, huge, m_inputs, allby
     rng = random.Random(seed)
     prof = dict(PROFILES[profname])
     SHORT_MODE[0] = bool(prof.get("short"))
+    parts = profname == "parts"
     signal.signal(signal.SIGALRM, _alarm)
 
     seen = set()
@@ -2215,9 +2225,14 @@ def generate(seed, npat, outdir, profname, pike, pikelook, huge, m_inputs, allby
     tries = 0
     while len(pats) < npat and tries < npat * 40:
         tries += 1
-        t, flags, node, ctx = gen_pattern(rng, prof)
-        body_lib = render(node, False)
-        body_py = render_py(node, flags)
+        if parts:
+            made = byte_parts.Pattern(rng, extra=rng.random() < 0.4)
+            t, flags, ctx, body_lib, body_py = "parts", "", Ctx(rng, prof), made.lib, made.py
+            ctx.has_look = re.search(r"\(\?<?[=!]", body_lib) is not None
+        else:
+            t, flags, node, ctx = gen_pattern(rng, prof)
+            body_lib = render(node, False)
+            body_py = render_py(node, flags)
         if len(body_lib) > prof.get("maxlen", 90) and not prof.get("raw"):
             continue
         libpat = ("(?%s)" % flags if flags else "") + body_lib
@@ -2234,7 +2249,7 @@ def generate(seed, npat, outdir, profname, pike, pikelook, huge, m_inputs, allby
             rx = re.compile(body_py.encode(), pyflags)
         except (re.error, RecursionError, OverflowError):
             continue
-        if prof.get("raw") or prof.get("raw_gen"):
+        if parts or prof.get("raw") or prof.get("raw_gen"):
             ctx.ngroups = rx.groups
             ctx.has_backref = "\\1" in body_lib or "\\2" in body_lib
         if rx.groups != ctx.ngroups:
@@ -2242,17 +2257,22 @@ def generate(seed, npat, outdir, profname, pike, pikelook, huge, m_inputs, allby
             continue
         seen.add(libpat)
         pid = len(pats)
-        inputs = gen_inputs(node, flags + ("i" if prof.get("midway") else ""), body_lib, rng, m_inputs)
+        if parts:
+            inputs = [byte_parts.text(rng) for _ in range(m_inputs)]
+            inputs += [byte_parts.text(rng) * rng.choice([20, 300]) for _ in range(3)] + [b""]
+            inputs = [x.decode("utf-8", "surrogateescape") for x in inputs]
+        else:
+            inputs = gen_inputs(node, flags + ("i" if prof.get("midway") else ""), body_lib, rng, m_inputs)
         for j, s in enumerate(inputs):
-            if s == "" and "\\B" in body_lib:
+            if s == "" and "\\B" in body_lib and not parts:
                 # python < 3.14 quirk: \B never matches the empty string
                 continue
             data = s.encode("utf-8", "surrogateescape")
-            ascii_ok = allbytes or all(c < 128 for c in data)
+            ascii_ok = allbytes or parts or all(c < 128 for c in data)
             try:
                 signal.setitimer(signal.ITIMER_REAL, 1.0)
                 try:
-                    line = expected_line(rx, ctx.ngroups, data, ascii_ok)
+                    line = expected_line(rx, ctx.ngroups, data, ascii_ok, parts)
                 finally:
                     # The alarm can still fire here; the outer handler
                     # takes it (a fired one-shot timer is already off).

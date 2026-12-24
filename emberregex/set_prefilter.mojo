@@ -73,6 +73,7 @@ from .executor import (
     PikeVM,
     _VMBuffers,
 )
+from .engine import _min_match_len
 from .fallback import SbtFallback
 from .flags import RegexFlags
 from .nfa import (
@@ -84,7 +85,7 @@ from .nfa import (
     sbt_fallback,
     split_cycle_flags,
 )
-from .utf8 import negate_ranges
+from .utf8 import inside_char, negate_ranges
 
 
 comptime PREFILTER_COPY_MAX = 1024
@@ -745,6 +746,20 @@ def confirm_end_holds[
             return r >= 0 or budget < 0
 
 
+@always_inline
+def confirm_last_start[
+    origin: Origin, //, pattern: String
+](input: Span[Byte, origin], end: Int) -> Int:
+    """The last start to try for a match ending at `end`: `end` itself, but
+    not for an empty match inside a character, which is none in UTF-8 mode
+    (`Regex._refused`)."""
+    comptime nfa = _build_static_nfa(pattern)
+    comptime if nfa.is_unicode and _min_match_len(nfa, 1) == 0:
+        return end - 1 if inside_char(input, end) else end
+    else:
+        return end
+
+
 def confirm_guarded[pattern: String]() -> Bool:
     """Comptime: does the exact walk of `pattern` carry a stack guard,
     i.e. does `confirm_span` need the thread's stack bounds? The same
@@ -852,7 +867,8 @@ def confirm_span[
     else:
         loops = None
     var spent = 0
-    for s in range(lo, end + 1):
+    var last = confirm_last_start[pattern=pattern](input, end)
+    for s in range(lo, last + 1):
         var slots = Array[Int, NS](fill=-1)
         var budget: Int
         comptime if fallback == SbtFallback.heap_memo:
@@ -1012,7 +1028,8 @@ def confirm_span_limited[
         loops = None
     var lo = max(leftmost, 0)
     var spent = 0
-    for s in range(lo, end + 1):
+    var last = confirm_last_start[pattern=pattern](input, end)
+    for s in range(lo, last + 1):
         var slots = Array[Int, NS](fill=-1)
         var cap = Int.max
         comptime if memoized:
@@ -1164,4 +1181,8 @@ def _confirm_pike_continue[
     var r = vm._execute_with_bufs(
         input, start, bufs, unanchored=True, end_at=end
     )
+    # (The VM refuses an empty match inside a character, but takes its own
+    # first position as given.)
+    if r.start > confirm_last_start[pattern=pattern](input, end):
+        return -1
     return r.start if r.matched else -1

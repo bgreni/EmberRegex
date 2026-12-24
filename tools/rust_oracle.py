@@ -25,6 +25,9 @@ fetches the crates).
 Profiles: every one of regex_oracle.py's (byte mode; the crates run with
 `unicode(false)`; `flags`, flag groups between the parts of a pattern, has
 (?U) and (?R) here as well); `utf8` ((?u) patterns over multi-byte text);
+`parts` ((?u) patterns with `(?-u:...)` parts, over whole, truncated and stray
+sequences; the crate's bytes API, with the empty matches inside a character
+refused as its text API does, see tools/byte_parts.py);
 `sets` (bracket classes of properties, POSIX classes and letters, under
 `(?i)` and with the operators of `(?V1)`; some under `(*UCP)`, with `\w`, `\s`
 and `\b`); `cond`
@@ -58,6 +61,7 @@ import sys
 import warnings
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import byte_parts
 import regex_oracle as ro
 
 try:
@@ -216,8 +220,8 @@ def ends_in_comment(pat):
 
 
 def to_rust(pat, uni):
-    """`pat` as the README defines it, spelled for the crates:
-    (pattern, needs fancy-regex, names of the rewriting rules used)."""
+    """`pat` as the README defines it, spelled for the crates; `uni` is
+    `Case.uni`: (pattern, needs fancy-regex, names of the rewriting rules used)."""
     rules = set()
     out = []
     i = 0
@@ -353,13 +357,15 @@ def to_rust(pat, uni):
             i += 1
             atom = atom or not (verbose and c.isspace())
     text = "".join(out)
-    fancy = possessive or re.search(r"\(\?(?:[=!>(]|<[=!]|P=)|\\[1-9]|\\B\0|\\N|\\k", text) is not None
+    # `(?-u:\B)` can split a character: regex takes it over bytes only.
+    fancy = possessive or re.search(r"\(\?(?:[=!>(]|<[=!]|P=)|\\[1-9]|\\N|\\k", text) is not None
+    fancy = fancy or uni != "m" and "\\B\0" in text
     if fancy:
         w = "[%s]" % WORD
         text = text.replace("\\b\0", "(?:(?<!%s)(?=%s)|(?<=%s)(?!%s))" % (w, w, w, w))
         text = text.replace("\\B\0", "(?:(?<!%s)(?!%s)|(?<=%s)(?=%s))" % (w, w, w, w))
         text = re.sub(ro.WORD_EDGE.pattern + "\0", lambda m: ro.edge_py(m[0][:-1]).replace("\\w", w), text)
-    return re.sub(r"(\\b(?:\{[a-z-]+\})?)\0", r"(?-u:\1)", text), fancy, rules
+    return re.sub(r"(\\[bB](?:\{[a-z-]+\})?)\0", r"(?-u:\1)", text), fancy, rules
 
 
 def _forward(pat):
@@ -676,7 +682,8 @@ def nullable_loop(py):
 
 
 class Case:
-    """One pattern: as written, for Python, and its inputs (bytes)."""
+    """One pattern: as written, for Python, and its inputs (bytes). `uni`:
+    False, True for text, or the mode `m` of tools/rustref."""
 
     def __init__(self, pat, uni, inputs, model=None, py=None, rust=None):
         self.pat, self.uni, self.inputs = pat, uni, inputs
@@ -786,6 +793,9 @@ def make_cases(profile, seed, npat, ninputs):
             pat, rust = set_pattern(rng)
             letters = UCP_TEXT if pat.startswith("(*UCP)") else SET_TEXT
             texts = ["".join(rng.choice(letters) for _ in range(rng.randint(0, 14))) for _ in range(ninputs)]
+        elif profile == "parts":
+            pat, uni = byte_parts.Pattern(rng).lib, "m"
+            texts = [byte_parts.text(rng).decode("utf-8", "surrogateescape") for _ in range(ninputs)]
         elif profile == "syntax":
             pat = "".join(rng.choice(TOKENS) for _ in range(rng.choice([1, 2, 2, 3, 3, 4, 5, 6])))
             if rng.random() < 0.5 and "[" in pat and "]" not in pat:
@@ -847,6 +857,7 @@ from emberregex.fallback import SbtFallback
 from emberregex.nfa import NFA, build_nfa, sbt_fallback
 from emberregex.parser import parse
 from emberregex.result import MatchResult
+from emberregex.utf8 import inside_char
 from std.collections import Array
 from std.sys import argv
 
@@ -890,8 +901,6 @@ struct Walk:
         if self.pike:
             return self.vm._execute_with_bufs(b, pos, self.bufs, full=full, unanchored=not full)
         for p in range(pos, pos + 1 if full else len(b) + 1):
-            if self.vm.nfa.is_unicode and p > pos and p < len(b) and (b[p] & 0xC0) == 0x80:
-                continue
             var slots = Array[Int, Self.slots](fill=-1)
             var steps = 2_000_000
             var e = heapbt_match_limited[num_slots=Self.slots](
@@ -900,6 +909,9 @@ struct Walk:
             if e == HBT_GAVE_UP:
                 self.gave_up = True
                 break
+            if e == p and p > pos and self.vm.nfa.is_unicode and inside_char(b, p):
+                # `Regex._refused`
+                continue
             if e >= 0:
                 var m = MatchResult[Self.slots].no_match()
                 m.matched = True
@@ -924,14 +936,15 @@ struct Walk:
             var m = self.at(s, pos, False)
             if not m.matched:
                 break
+            if m.start == m.end and m.end > 0 and self.vm.nfa.is_unicode and inside_char(b, m.end):
+                pos = m.end + 1
+                continue
             if m.start < m.end or m.end != behind:
                 items += "[" + _show(m, self.groups) + "]"
             behind = m.end
             pos = m.end
             if m.end == m.start:
                 pos += 1
-                while self.vm.nfa.is_unicode and pos < n and (b[pos] & 0xC0) == 0x80:
-                    pos += 1
         return "Xsteps" if self.gave_up else out + " I" + items
 
 
@@ -1038,7 +1051,8 @@ def _limit():
 def _ask(binary, requests, path, core, timeout):
     lines = []
     for pid, engine, uni, pat, inputs in requests:
-        lines.append("P %d %s %s %s %s" % (pid, engine, "u" if uni else "b", pat.encode().hex(), full_of(pat).encode().hex()))
+        mode = uni if isinstance(uni, str) else "u" if uni else "b"
+        lines.append("P %d %s %s %s %s" % (pid, engine, mode, pat.encode().hex(), full_of(pat).encode().hex()))
         lines += ["I %d %d %s" % (pid, k, s.hex()) for k, s in enumerate(inputs)]
     open(path + ".in", "w").write("\n".join(lines) + "\n")
     with open(path + ".out", "w") as f:
@@ -1225,7 +1239,7 @@ def check_verbs(cases, count, outdir, pkg, release, core, rep):
     with open(os.path.join(outdir, "batch.in"), "w") as f:
         for i in ids:
             for k, s in enumerate(cases[i].inputs):
-                f.write("%d %d %d %s\n" % (i, k, cases[i].uni or s.isascii(), s.hex()))
+                f.write("%d %d %d %s\n" % (i, k, bool(cases[i].uni) or s.isascii(), s.hex()))
     with open(os.path.join(outdir, "patterns.txt"), "w") as f:
         f.writelines("%d\t%s\n" % (i, cases[i].pat) for i in ids)
     open(os.path.join(outdir, "expected.txt"), "w").close()

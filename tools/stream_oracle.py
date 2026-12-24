@@ -11,7 +11,8 @@ or many short ones, empty ones among them). One of the random ones goes on
 with a copy of the stream halfway. Pieces are bytes, so they end inside
 UTF-8 characters too.
 
-Profiles are regex_oracle.py's and three of this file's: `loops`, short
+Profiles are regex_oracle.py's (`parts`, (?u) patterns with parts in byte
+mode over broken text, without captures) and three of this file's: `loops`, short
 patterns full of loops over three letters, where which byte a match begins
 at depends on the most history, and `utf8`, (?u) patterns made of
 multi-byte atoms, with Python's str matches as the reference. `chars` is
@@ -34,6 +35,7 @@ import subprocess
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import byte_parts
 import regex_oracle as ro
 
 ADMIT = r'''
@@ -183,6 +185,8 @@ def atom_inputs(rng, chars):
 
 def spans(rx, data, uni):
     """`finditer` spans in bytes."""
+    if uni == "parts":
+        return [m.span() for m in byte_parts.matches(rx, data)]
     if not uni:
         return [m.span() for m in rx.finditer(data)]
     text = data.decode()
@@ -204,6 +208,12 @@ def candidates(rng, prof_name):
                 continue
             seen.add(lib)
             yield lib, re.compile(py, re.A) if uni else re.compile(py.encode()), atom_inputs(rng, prof_name != "loops")
+    while prof_name == "parts":
+        made = byte_parts.Pattern(rng, caps=False)
+        if made.lib not in seen and not made.empty:
+            seen.add(made.lib)
+            texts = [byte_parts.text(rng, rng.choice([8, 12, 60])).decode("utf-8", "surrogateescape") for _ in range(20)]
+            yield made.lib, byte_parts.compiled(made), texts
     prof = dict(ro.PROFILES[prof_name])
     ro.SHORT_MODE[0] = bool(prof.get("short"))
     ro.HUGE_P[0] = 0.1
@@ -283,7 +293,7 @@ def main():
             try:
                 signal.setitimer(signal.ITIMER_REAL, 1.0)
                 try:
-                    sp = spans(rx, data, a.profile == "utf8")
+                    sp = spans(rx, data, a.profile if a.profile == "parts" else a.profile == "utf8")
                 finally:
                     signal.setitimer(signal.ITIMER_REAL, 0)
             except (ro.Timeout, RecursionError):

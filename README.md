@@ -419,7 +419,8 @@ text outside the window as it is; `split` returns the pieces of
 matches nothing. All reported offsets count from the start of the input.
 
 In UTF-8 mode the two should fall between characters; inside one, `.` and
-the classes do not match the partial character.
+the classes do not match the partial character (a part in `(?-u:...)` does),
+and an empty match at `pos` itself counts.
 
 ### Limiting the work on untrusted input
 
@@ -860,12 +861,22 @@ classes match one **codepoint** rather than one byte. Offsets stay byte
 offsets, which is the library's contract everywhere, but a match starts
 and ends on a character boundary: no verb reports an empty match between
 the bytes of a character (`(?u)\B` finds nothing inside `é`) unless the
-start position passed to `search` is itself inside one.
+start position passed to `search` is itself inside one. A character is a
+well-formed sequence. Each byte of anything else — a stray continuation byte,
+a sequence cut short, also by `endpos` — stands for itself, and the positions
+around it are boundaries.
 
 ```mojo
 var re = Regex["(?u)\\p{Greek}+"]()
 var m = re.search("hi αβγ there")   # matches "αβγ"
 ```
+
+A part in `(?-u:...)` is read as bytes: `(?u)é|(?-u:\xa9)` takes the
+character or the single byte `A9`. Such a part can begin or end inside a
+character, and then so can the match: `(?u)(?-u:\xa9)x` finds the second byte
+of `é` and the `x` in `éx`. Only an empty match is none there, and it hides
+what the pattern would take only instead of it: inside `é`,
+`(?u)(?:(?-u:\xa9)|)` matches the byte, `(?u)(?:|(?-u:\xa9))` nothing.
 
 Without `(?u)`, `[α]` keeps its byte-mode reading ("either UTF-8 byte of
 α"), which is deliberate and pinned by a test. Outside a class `α` is its
@@ -1160,6 +1171,7 @@ named.
 | `[[:foo:]]`, `[b--]` and `a{2,1}` are errors | a nested class, a difference with nothing, and (`fancy-regex`) a repetition |
 | Under `(?u)`, `\B` holds around a byte that is not UTF-8, and so do the half edges without `(*UCP)` | they do not |
 | Under `(*UCP)`, a stray continuation byte behind a character is malformed text to `\b` and the word edges: on `a` and the byte `A9`, `\>` holds at 1 only | the character before the stray byte still counts as the left neighbour: `\>` holds at 1 and 2 |
+| Under `(?u)` an empty match inside a character is none for `String` and `Span[Byte]` input alike: `(?u)x*` on `é` gives `(0, 0)`, `(2, 2)` | the same for `Regex`; `regex::bytes::Regex` reports `(1, 1)` too |
 | `[\<]` is the class of `<` | an error in `regex`; `fancy-regex` is as here |
 | `\é`, an escaped character that is not ASCII, is that character | an error in `regex`; `fancy-regex` is as here |
 | `\N` stops where `.` does, at `\r` too in CRLF mode | in `fancy-regex` only at `\n` |
@@ -1309,6 +1321,8 @@ within that many single-byte edits (or substitutions) of one of its matches.
 A pattern takes one of the two, not both, and at most 4096 states with its edits.
 Neither can be combined with `\b`, `\B`, lookaround, a backreference, an atomic
 group or a line anchor in CRLF mode in the same pattern: that is a compile error.
+A UTF-8 pattern with a part in `(?-u:...)` that can match empty with its edits
+reports no end inside a character.
 
 ### Backreferences and lookaround
 

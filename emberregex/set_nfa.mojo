@@ -26,6 +26,7 @@ pattern with one goes into the union widened, and its reports are confirmed
 """
 
 from .ast import AST, ASTNodeKind, AnchorKind
+from .engine import _min_match_len
 from .set_approx import approx_nfa, splice_nfa
 from .set_prefilter import prefilter_ast, widened_constructs
 from .set_semantics import EXT_EDIT_DISTANCE, EXT_HAMMING_DISTANCE, ext_of
@@ -174,6 +175,22 @@ def _parse_pattern(patterns: List[String], i: Int) raises -> AST:
         raise Error(String("pattern ", i, " ('", patterns[i], "'): ", e))
 
 
+def _open_byte_part(
+    mut nfa: NFA, id: Int, start: Int, widened: Bool, mut confirm: List[Int]
+):
+    """Lifts the gate at character boundaries (`pattern_unicode`) from
+    pattern `id`, just built at `start`, if it is in UTF-8 mode with a part
+    in byte mode (`nfa.byte_part`): its matches may end inside a character.
+    Only the empty ones may not, and an end does not say which those are, so
+    a pattern that can match empty has its reports confirmed, as a widened
+    one has (`confirm_last_start`, set_prefilter.mojo)."""
+    if not (nfa.byte_part and nfa.pattern_unicode[id]):
+        return
+    nfa.pattern_unicode[id] = False
+    if not widened and _min_match_len(nfa, 1, start) == 0:
+        confirm.append(id)
+
+
 def build_union_subset_nfa(
     patterns: List[String],
     sel: List[Int],
@@ -213,6 +230,7 @@ def build_union_subset_nfa(
         _demote_captures(ast)
         var flags = ast.flags
         nfa.pattern_unicode[i] = flags.unicode()
+        nfa.byte_part = False
 
         # Approximate matching replaces the pattern's automaton wholesale
         # (set_approx.mojo), so it is built standalone and spliced rather
@@ -238,6 +256,7 @@ def build_union_subset_nfa(
                     + widened_constructs(_parse_pattern(patterns, i))
                 )
             var base = build_nfa(ast^, flags)
+            var byte_part = base.byte_part
             var k = edit if edit > 0 else hamming
             var approx = approx_nfa(base, k, hamming > 0)
             if len(approx.states) == 0:
@@ -262,6 +281,10 @@ def build_union_subset_nfa(
                         + " matches the empty buffer at this edit distance"
                         " (set allow_empty to permit)"
                     )
+            # One that can match empty keeps the gate: there is no exact
+            # engine to ask which of its reports inside a character are.
+            if byte_part and _min_match_len(nfa, 1, spliced) > 0:
+                nfa.pattern_unicode[i] = False
             starts.append(spliced)
             continue
 
@@ -269,6 +292,7 @@ def build_union_subset_nfa(
         # pattern is built standalone and spliced too.
         if len(ast.cond_groups) > 0:
             var lowered = build_nfa(ast^, flags)
+            nfa.byte_part = lowered.byte_part
             var mark = len(nfa.states)
             var spliced = splice_nfa(nfa, lowered)
             for si in range(mark, len(nfa.states)):
@@ -278,6 +302,7 @@ def build_union_subset_nfa(
                 _grow_seen(seen, len(nfa.states))
                 if _matches_empty(nfa, spliced, seen, seen_mark):
                     raise _empty_buffer_error(patterns, i, widened)
+            _open_byte_part(nfa, i, spliced, widened, confirm)
             starts.append(spliced)
             continue
 
@@ -308,7 +333,9 @@ def build_union_subset_nfa(
             _grow_seen(seen, len(nfa.states))
             if _matches_empty(nfa, frag_start, seen, seen_mark):
                 raise _empty_buffer_error(patterns, i, widened)
+        _open_byte_part(nfa, i, frag_start, widened, confirm)
         starts.append(frag_start)
+    nfa.byte_part = False
 
     # Per-pattern fragment entries, indexed by report id (sparse ids from a
     # subset build leave -1 holes). Start-of-match reads these.

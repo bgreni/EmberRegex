@@ -320,6 +320,13 @@ struct NFA(Copyable):
     """Pattern compiled in UTF-8 mode ((?u)/(*UTF8)). The iteration verbs
     read it so the zero-width scan bump advances a whole codepoint —
     an empty match must never be reported mid-codepoint."""
+    var byte_part: Bool
+    """A pattern in UTF-8 mode with a part in byte mode (`(?-u:\\xa9)`) that
+    can take a byte from 0x80 up. Its matches may begin and end inside a
+    character, so the searches try every byte, and refuse an EMPTY match
+    there (`inside_char`, utf8.mojo). Without one, nothing but an empty
+    match can start on a continuation byte. False in a union NFA, where
+    `pattern_unicode` answers."""
     var start_anchor: AnchorKind  # Anchor at pattern start, or `.none`
     var start_after_leading_anchor: Int
     """State index reached after the leading ANCHOR (when start_anchor is
@@ -347,9 +354,11 @@ struct NFA(Copyable):
     `heapbt_match` widen the caller's slots)."""
     var pattern_unicode: List[Bool]
     """Union NFAs only: True for report ids compiled in UTF-8 mode
-    ((?u)/(*UTF8)), indexed by report id. The set Pike drops those ids'
+    ((?u)/(*UTF8)), indexed by report id. The set engines drop those ids'
     zero-width reports at mid-codepoint offsets — no engine reports an
-    offset inside a multi-byte character. Empty for single-pattern NFAs
+    offset inside a multi-byte character. False for a pattern with a byte
+    part (`byte_part`), whose other matches may end there (set_nfa.mojo,
+    `_open_byte_part`). Empty for single-pattern NFAs
     (their verbs use the codepoint-aware scan bump instead)."""
 
     def __init__(out self):
@@ -361,6 +370,7 @@ struct NFA(Copyable):
         self.can_use_dfa = True
         self.has_word_boundary = False
         self.is_unicode = False
+        self.byte_part = False
         self.start_anchor = AnchorKind.none
         self.start_after_leading_anchor = -1
         self.pattern_starts = List[Int]()
@@ -423,6 +433,10 @@ def build_nfa(
     var match_idx = nfa.add_state(NFAState.match_state())
     nfa.patch(frag, match_idx)
     nfa.start = frag.start
+
+    # `(?u:...)` in a byte pattern may have such a part too; that one's
+    # searches go byte by byte anyway.
+    nfa.byte_part = nfa.byte_part and nfa.is_unicode
 
     if ast.has_atomic:
         _lower_atomics(nfa)
@@ -1533,7 +1547,33 @@ def _build_fragment(
             var add_val = node.flags_val
             var remove_val = node.charset_index  # repurposed field
             var scoped_flags = RegexFlags((flags.value | add_val) & ~remove_val)
-            return _build_fragment(nfa, ast, node.children[0], scoped_flags)
+            var first = len(nfa.states)
+            var frag = _build_fragment(nfa, ast, node.children[0], scoped_flags)
+            if flags.unicode() and not scoped_flags.unicode():
+                nfa.byte_part = nfa.byte_part or _takes_high_byte(nfa, first)
+            return frag^
+
+
+def _takes_high_byte(nfa: NFA, first: Int) -> Bool:
+    """Can some state from `first` on consume a byte from 0x80 up?"""
+    var sp = nfa.states.unsafe_ptr()
+    var cp = nfa.charsets.unsafe_ptr()
+    for i in range(first, len(nfa.states)):
+        ref st = sp[unsafe_offset=i]
+        match st.kind:
+            case .any:
+                return True
+            case .char:
+                if st.char_value >= 0x80:
+                    return True
+            case .charset:
+                ref cs = cp[unsafe_offset=st.charset_index]
+                for b in range(0x80, 0x100):
+                    if cs.contains(UInt32(b)):
+                        return True
+            case _:
+                pass
+    return False
 
 
 def _lower_atomics(mut nfa: NFA):

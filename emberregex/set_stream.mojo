@@ -77,10 +77,13 @@ def _check_streamable(
             if k > 0:
                 ids += "; "
             ids += "pattern " + String(id) + " uses "
+            var names = String()
             try:
-                ids += widened_constructs(parse(patterns[id]))
+                names = widened_constructs(parse(patterns[id]))
             except:
                 pass
+            # Otherwise `_open_byte_part` (set_nfa.mojo) put it on the list.
+            ids += names if names else "(?-u:...) and can match empty"
         abort(
             String(
                 "SetStream: ",

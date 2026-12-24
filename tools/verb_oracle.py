@@ -12,12 +12,14 @@ verbs return and `cmp` checks every field against the same verb built on
     python3 tools/verb_oracle.py fuzz SEED N OUTDIR [--profile P] [--pike]
             [--bytes] [--release] [--pkg DIR] [--core N]
 
-Profiles are regex_oracle.py's, plus two hand-written tables:
+Profiles are regex_oracle.py's, plus two hand-written tables and one:
 `lanes` (one or more patterns per search lane, the lane pinned in the
 comment beside it) and `utf8` (patterns under (?u), (*UCP) and (?iu), the
 latter two put into Python by rust_sets.py, over multi-byte text, where
 the windows also fall INSIDE a character: Python has no such offset, so
-those are compared with the library's Pike VM only and counted apart).
+those are compared with the library's Pike VM only and counted apart), and
+`parts` (random (?u) patterns with parts in byte mode over broken text, all
+windows compared, see tools/byte_parts.py).
 `--pike` compares the lanes with the Pike VM on every window as well;
 `--bytes` calls the `Span[Byte]` overloads instead of the `String` ones.
 
@@ -34,6 +36,7 @@ import signal
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import byte_parts
 import regex_oracle as ro
 import rust_sets
 
@@ -142,7 +145,12 @@ class Bytes:
 class Rx:
     """`Pattern` over bytes data, whatever the pattern's type is."""
 
-    def __init__(self, lib, py):
+    def __init__(self, lib, py, parts=False):
+        self.parts = parts
+        if parts:
+            self.uni, self.folding, self.rx = False, False, re.compile(py.encode())
+            self.groups = self.rx.groups
+            return
         self.uni = lib.startswith(("(?u)", "(?iu)", "(*UTF8)"))
         self.folding = lib.startswith("(?iu)")
         self.rx = re.compile(py, 0 if "UCP" in lib else re.A) if self.uni else re.compile(py.encode())
@@ -181,7 +189,11 @@ def expected(rx, data, i, j):
     # fullmatch and most of match, but `(?:a|)` "matches" (2, 2) there.
     out["B"] = grp(wrap(rx.rx.match(text, pi, pj))) if min(max(pi, 0), len(text)) <= max(pj, 0) else "-"
     lo = min(max(pi, 0), len(text))
-    its = [wrap(m) for m in ro.matches(lambda pos: rx.rx.search(text, pos, pj), len(text), lo)]
+    if rx.parts:
+        cut = data[: max(pj, 0)]
+        found = byte_parts.matches(rx.rx, cut, lo)
+        out["S"] = grp(wrap(byte_parts.search(rx.rx, cut, lo)))
+    its = [wrap(m) for m in found] if rx.parts else [wrap(m) for m in ro.matches(lambda pos: rx.rx.search(text, pos, pj), len(text), lo)]
     out["I"] = ro.fold(["[" + grp(m) + "]" for m in its])
     out["N"] = ro.fold(["[%d,%d]" % m.spans[0] for m in its])
     out["C"] = str(len(its))
@@ -224,6 +236,9 @@ def expected(rx, data, i, j):
 # probe
 
 RUN = r'''
+from emberregex.utf8 import inside_char
+
+
 def _pieces[o: ImmOrigin, //](parts: List[StringSpan[o]]) -> String:
     var items = List[String]()
     for i in range(len(parts)):
@@ -318,6 +333,7 @@ PIKE = r'''            var cut = String(StringSpan(unsafe_from_utf8=s.as_bytes()
             line += " S" + _grp(re._pike_search(cut, at))
             var all = List[MatchResult[Regex[p]._num_slots]]()
             var behind = -1
+            var first = at
             while at <= cut.byte_length():
                 var m = re._pike_search(cut, at)
                 if not m.matched:
@@ -325,10 +341,7 @@ PIKE = r'''            var cut = String(StringSpan(unsafe_from_utf8=s.as_bytes()
                 at = m.end
                 if m.end == m.start:
                     at += 1
-                    comptime if Regex[p]._is_unicode:
-                        while at < cut.byte_length() and (cut.as_bytes()[at] & 0xC0) == 0x80:
-                            at += 1
-                    if m.end == behind:
+                    if m.end == behind or Regex[p]._is_unicode and m.end != first and inside_char(cut.as_bytes(), m.end):
                         continue
                 behind = m.end
                 all.append(m^)
@@ -347,6 +360,11 @@ def generate(seed, npat, outdir, prof_name, pike, as_bytes):
         start = seed % len(table)
         for lib, py in (table[start:] + table[:start])[:npat]:
             pats.append((lib, py or lib, "\\1" in lib, inputs))
+    elif prof_name == "parts":
+        for _ in range(npat):
+            made = byte_parts.Pattern(rng, extra=rng.random() < 0.4)
+            texts = [byte_parts.text(rng, 8).decode("utf-8", "surrogateescape") for _ in range(12)]
+            pats.append((made.lib, made.py, "\\1" in made.lib, texts))
     else:
         prof = dict(ro.PROFILES[prof_name])
         ro.SHORT_MODE[0] = bool(prof.get("short"))
@@ -370,17 +388,17 @@ def generate(seed, npat, outdir, prof_name, pike, as_bytes):
             pats.append((lib, py, ctx.has_backref or ctx.has_look, ins[:12]))
     ins, exp, dropped, inside = [], [], 0, 0
     for pid, (lib, py, _, inputs) in enumerate(pats):
-        rx = Rx(lib, py)
+        rx = Rx(lib, py, prof_name == "parts")
         for k, s in enumerate(inputs):
             data = s.encode("utf-8", "surrogateescape")
-            if "\\B" in lib and not data:
+            if "\\B" in lib and not data and not rx.parts:
                 continue  # Python < 3.14: \B never matches the empty string
             lines = []
             try:
                 signal.setitimer(signal.ITIMER_REAL, 1.0)
                 try:
                     for i, j in windows(len(data)):
-                        if "\\B" in lib and max(min(j, len(data)), 0) == 0:
+                        if "\\B" in lib and not rx.parts and max(min(j, len(data)), 0) == 0:
                             continue  # ... nor an input cut to nothing
                         f = expected(rx, data, i, j)
                         if f is None:

@@ -1577,6 +1577,7 @@ def _assert_same_nfa(a: NFA, b: NFA, what: String) raises:
     assert_equal(a.can_use_dfa, b.can_use_dfa, what)
     assert_equal(a.has_word_boundary, b.has_word_boundary, what)
     assert_equal(a.is_unicode, b.is_unicode, what)
+    assert_equal(a.byte_part, b.byte_part, what)
     assert_equal(a.start_anchor, b.start_anchor, what)
     assert_equal(a.start_after_leading_anchor, b.start_after_leading_anchor)
     assert_equal(a.confirm_ids, b.confirm_ids, what)
@@ -1637,6 +1638,7 @@ def test_light_copy_round_trips_every_field() raises:
         "[^a-c\\n]+",
         "(?u)(\\p{Lu})(\\p{Ll}+)",
         "(?s).*x",
+        "(?u)a(?-u:\\xa9)",
     ]
     for p in patterns:
         var nfa = _nfa(p)

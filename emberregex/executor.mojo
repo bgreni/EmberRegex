@@ -17,7 +17,7 @@ from .constants import (
     is_crlf_line_start,
     is_word_byte,
 )
-from .utf8 import backref_icase_unicode, word_sides_in
+from .utf8 import backref_icase_unicode, inside_char, word_sides_in
 from .nfa import NFA, NFAState, NFAStateKind
 from .ast import AnchorKind
 from .result import MatchResult
@@ -270,6 +270,23 @@ struct PikeVM[num_slots: Int](Copyable):
                         ).kind
                         == NFAStateKind.match
                     ):
+                        if (
+                            self.nfa.byte_part
+                            and unanchored
+                            and pos > start_pos
+                            and bufs.current_slot_data.unsafe_get(
+                                i * Self._stride + Self.num_slots
+                            )
+                            == pos
+                            and inside_char(input, pos)
+                        ):
+                            # Empty, and inside a character: not a match, and
+                            # nothing of lower priority starts here either
+                            # (the threads after this one all start here).
+                            # See `Regex._refused`.
+                            bufs.current_states.resize(i, 0)
+                            bufs.current_slot_data.resize(i * Self._stride, 0)
+                            break
                         matched = True
                         best_match_end = pos
                         for s in range(Self._stride):
@@ -340,15 +357,16 @@ struct PikeVM[num_slots: Int](Copyable):
             # in the verbs' own scans (`_scan_bump`): without this an
             # assertion that holds inside a character gave the fallback
             # an empty match there — `(?u)\B` on "aé" at 2, between the
-            # two bytes of é, where every lane (and Python) says 3.
+            # two bytes of é, where every lane (and Python) says 3. With a
+            # byte part something non-empty can start there: the match
+            # test above refuses the empty ones.
             if (
                 unanchored
                 and not matched
-                and not (
-                    self.nfa.is_unicode
-                    and pos + 1 < input_len
-                    and (ptr.unsafe_offset(pos + 1).unsafe_load() & 0xC0)
-                    == 0x80
+                and (
+                    not self.nfa.is_unicode
+                    or self.nfa.byte_part
+                    or not inside_char(input, pos + 1)
                 )
             ):
                 bufs.init_slots.unsafe_set(Self.num_slots, pos + 1)

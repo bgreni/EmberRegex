@@ -41,6 +41,7 @@ from .nfa import (
 )
 from .ast import AnchorKind
 from .result import MatchResult, string_of, text_of
+from .utf8 import char_end, inside_char, next_boundary
 from .template import (
     Template,
     append_group,
@@ -806,21 +807,42 @@ def _is_bitmap_useful(bitmap: SIMD[DType.uint8, BITMAP_WIDTH]) -> Bool:
     return bitmap.ne(UInt8(0xFF)).reduce_or()
 
 
+enum ScanStep:
+    """How a scan gets from one start to the next one worth trying."""
+
+    case byte
+    """The next byte: byte mode, and a UTF-8 pattern with a byte part
+    (`NFA.byte_part`), whose matches may start on any byte. Where such a
+    pattern can match empty, the scan refuses the empty matches inside a
+    character (`Regex._refused`)."""
+    case lead_byte
+    """The next byte that is no continuation byte: a UTF-8 pattern whose
+    matches all begin with a character."""
+    case character
+    """The next character boundary (`next_boundary`, utf8.mojo): a UTF-8 pattern
+    that can match empty, also beside a byte that belongs to no
+    character."""
+
+
 @always_inline
 def _scan_bump[
-    origin: Origin, //, unicode: Bool
+    origin: Origin, //, step: ScanStep
 ](bytes: Span[Byte, origin], pos: Int) -> Int:
-    """Advance the iteration-scan cursor one position past `pos`: one
-    byte, or one whole codepoint in UTF-8 mode (skip continuation
-    bytes). Every engine (Python, PCRE2, Perl, Ruby, JS, Rust regex)
+    """Advance the iteration-scan cursor one position past `pos`, see
+    `ScanStep`. Every engine (Python, PCRE2, Perl, Ruby, JS, Rust regex)
     reports zero-width matches at character boundaries only, so the
-    verbs' empty-match/failed-attempt bumps must never leave the cursor
-    mid-codepoint. In byte mode this compiles to `pos + 1`."""
-    var p = pos + 1
-    comptime if unicode:
-        while p < len(bytes) and (bytes.unsafe_get(p) & 0xC0) == 0x80:
-            p += 1
-    return p
+    verbs' empty-match/failed-attempt bumps must not leave the cursor
+    mid-codepoint, unless something non-empty can start there."""
+    comptime match step:
+        case .byte:
+            return pos + 1
+        case .lead_byte:
+            var p = pos + 1
+            while p < len(bytes) and (bytes.unsafe_get(p) & 0xC0) == 0x80:
+                p += 1
+            return p
+        case .character:
+            return next_boundary(bytes, pos)
 
 
 # `Regex._lf_next_line`: lines it crosses one at a time before it scans for
@@ -1487,17 +1509,18 @@ comptime TypeForPrefixLength[width: Int] = SIMD[Byte.dtype, width]
 comptime WB_DFA_MIN_LEN = 8
 
 
-def _min_match_len(nfa: NFA, cap: Int) -> Int:
+def _min_match_len(nfa: NFA, cap: Int, start: Int = -1) -> Int:
     """Comptime: the fewest bytes a match consumes, or `cap` when that is
     at least `cap`. Breadth-first by bytes consumed; zero-width states
-    (anchors, lookaround, backreferences, SAVEs) cost nothing."""
+    (anchors, lookaround, backreferences, SAVEs) cost nothing. `start`: the
+    entry of one pattern in a union NFA."""
     var n = len(nfa.states)
     var sp = nfa.states.unsafe_ptr()
     var seen_l = List[Bool](unsafe_uninit_length=n + 1)
     var seen = seen_l.unsafe_ptr()
     for i in range(n):
         seen[unsafe_offset=i] = False
-    var layer: List[Int] = [nfa.start]
+    var layer: List[Int] = [start if start >= 0 else nfa.start]
     for d in range(cap):
         var nxt = List[Int]()
         while len(layer) > 0:
@@ -2017,6 +2040,9 @@ struct MatchIter[
     # Where the last match ended, -1 before the first (`_each_match`'s
     # `behind`); kept up only for a pattern that can match empty.
     var _behind: Int
+    # The caller's start, where an empty match is one even inside a
+    # character (`Regex._refused`).
+    var _first: Int
 
     def __init__(
         out self,
@@ -2037,6 +2063,7 @@ struct MatchIter[
         self._vm = List[PikeVM[Self._R._num_slots]]()
         self._bufs = List[_VMBuffers]()
         self._behind = -1
+        self._first = pos
 
     def __iter__(var self) -> Self:
         return self^
@@ -2065,13 +2092,16 @@ struct MatchIter[
                 comptime if Self._R._can_be_empty:
                     self._behind = m.end
             else:
-                self._pos = _scan_bump[Self._R._is_unicode](
-                    self._input, m.start
-                )
+                self._pos = _scan_bump[Self._R._scan_step](self._input, m.start)
                 comptime if Self._R._can_be_empty:
                     # Right behind the last match: not one, see
                     # `_each_match`.
-                    if m.start == self._behind:
+                    var skip = m.start == self._behind
+                    comptime if Self._R._refuses:
+                        skip = skip or Self._R._refused(
+                            self._input, m.start, self._first
+                        )
+                    if skip:
                         if self._pos <= len(self._input):
                             continue
                         return Self.Element.no_match()
@@ -2219,6 +2249,12 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     # one ended (`_each_match`). True as well where it cannot be told: when
     # a match can consist of backreferences alone.
     comptime _can_be_empty = _min_match_len(Self.nfa, 1) == 0
+    # The searches try every byte, and a match may be empty: the ones inside
+    # a character have to be refused (`_refused`).
+    comptime _refuses = Self.nfa.byte_part and Self._can_be_empty
+    comptime _scan_step = ScanStep.byte if (
+        not Self._is_unicode or Self.nfa.byte_part
+    ) else (ScanStep.character if Self._can_be_empty else ScanStep.lead_byte)
     comptime _start = Self.nfa.start
     comptime _prefix = extract_literal_prefix(Self.nfa)
     comptime _fpre = extract_filter_prefix(Self.nfa)
@@ -2321,6 +2357,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         and not Self._strategy.use_teddy
         and Self._lfdfa.valid
         and Self._rdfa.valid
+        and not (Self._refuses and Self.nfa.has_word_boundary)
         and not (
             Self.nfa.has_word_boundary
             and Self._use_scan_filter
@@ -2338,6 +2375,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         Self._use_dfa_span_candidate
         and Self._lfdfa.valid
         and Self._rdfa.valid
+        and not (Self._refuses and Self.nfa.has_word_boundary)
         and not (
             Self.nfa.has_word_boundary
             and Self._use_scan_filter
@@ -3490,7 +3528,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 # The next CHARACTER in UTF-8 mode: a scan that began
                 # inside one would take an empty `\B` match there as its
                 # own first position (see `_lf_scan_match`).
-                s0 = _scan_bump[Self._is_unicode](input, s0)
+                s0 = _scan_bump[Self._scan_step](input, s0)
                 comptime if (
                     Self._strategy.start_anchor != AnchorKind.bol_multiline
                 ):
@@ -3563,7 +3601,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                             nxt = self._lf_candidate(
                                 input,
                                 input_len,
-                                _scan_bump[Self._is_unicode](input, s0),
+                                _scan_bump[Self._scan_step](input, s0),
                             )
                         if nxt < 0:
                             return (-1, -1)
@@ -3909,7 +3947,11 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             flags=Self._RDFA_FLAGS,
         ](input, end, floor)
         assert start >= 0, "reverse DFA lost the match start"
-        comptime if Self._is_unicode and Self.nfa.has_word_boundary:
+        comptime if (
+            Self._is_unicode
+            and Self.nfa.has_word_boundary
+            and Self._can_be_empty
+        ):
             # UTF-8 mode: the scan restarts at every BYTE, and `\B` holds
             # between the bytes of a multi-byte character (none of them
             # is an ASCII word byte), so an empty match can be reported
@@ -3919,8 +3961,10 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             # (`_scan_bump`), so such a start is refused here and the
             # scan resumes at the next character: nothing starts before
             # it (the scan is leftmost) and nothing but an empty match
-            # can start on a continuation byte. The scan's own first
-            # position is the caller's and is taken as given.
+            # can start inside a character. (With a byte part something
+            # can: `_refuses` keeps such a pattern off this lane.)
+            # The scan's own first position is the caller's and is taken
+            # as given.
             #
             # Each refusal walks the input again from the next character,
             # and a higher-priority thread that stays alive (`[^b]*z|\B`)
@@ -3929,13 +3973,8 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             # character boundaries only, finishes the call in one pass.
             var from_ = s0
             var refused = 0
-            while (
-                start == end
-                and start > from_
-                and start < len(input)
-                and (input.unsafe_get(start) & 0xC0) == 0x80
-            ):
-                from_ = _scan_bump[True](input, start)
+            while start == end and start > from_ and inside_char(input, start):
+                from_ = char_end(input, start)
                 refused += 1
                 if refused > LF_MID_CHAR_REFUSALS:
                     var nfa = materialize[Self.nfa]()
@@ -4669,6 +4708,10 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 return MatchResult[Self._num_slots].no_match()
             var slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
             var end = self._bt(input, pos, slots, sbt_memo, sbt_loops)
+            comptime if Self._refuses:
+                if end == pos and Self._refused(input, pos, start_pos):
+                    pos += 1
+                    continue
             if end >= 0:
                 return MatchResult[Self._num_slots](
                     matched=True, start=pos, end=end, slots=slots^
@@ -4846,7 +4889,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                             pos,
                             self._lf_end_at[want_end](input, pos, match_end),
                         )
-                    pos = _scan_bump[Self._is_unicode](input, pos)
+                    pos = _scan_bump[Self._scan_step](input, pos)
                 return (-1, -1)
             else:
                 var rng = self._dfa_search_forward[earliest=not want_end](
@@ -4891,6 +4934,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         text between the matches. An empty match AT `behind` is not one of
         the list: the search goes on one position later, and finds nothing
         else that starts there, not even a match of lower priority (`|x`).
+        The same goes for an empty match inside a character (`_refused`).
         Both are Rust's rules. An engine that gives up half-way hands
         `pos` and `behind` to the Pike VM, with everything `f` has seen so
         far still standing.
@@ -4924,21 +4968,25 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 )
                 if rng[0] < 0:
                     return
-                if Self._skip_empty(input, rng[1], pos, behind):
+                if Self._skip_empty(
+                    input, rng[0] == rng[1], rng[1], pos, behind, start
+                ):
                     continue
                 if not f(rng[0], rng[1], slots^):
                     return
                 if rng[1] > rng[0]:
                     pos = rng[1]
                 else:
-                    pos = _scan_bump[Self._is_unicode](input, rng[0])
+                    pos = _scan_bump[Self._scan_step](input, rng[0])
         elif Self._strategy.use_teddy or Self._use_lazy_dfa:
             try:
                 while pos <= input_len:
                     var rng = self._dfa_next(input, pos)
                     if rng[0] < 0:
                         return
-                    if Self._skip_empty(input, rng[1], pos, behind):
+                    if Self._skip_empty(
+                        input, rng[0] == rng[1], rng[1], pos, behind, start
+                    ):
                         continue
                     if not f(
                         rng[0], rng[1], Array[Int, Self._num_slots](fill=-1)
@@ -4947,11 +4995,11 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                     if rng[1] > rng[0]:
                         pos = rng[1]
                     else:
-                        pos = _scan_bump[Self._is_unicode](input, rng[0])
+                        pos = _scan_bump[Self._scan_step](input, rng[0])
             except EngineGaveUp:
                 # See match(): only the lazy DFA can raise here.
                 comptime if Self._use_lazy_dfa:
-                    self._pike_each(input, pos, f, behind == pos)
+                    self._pike_each(input, pos, f, start, behind == pos)
                 else:
                     assert False, "eager DFA walker raised"
         else:
@@ -4990,14 +5038,16 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                         if end < 0:
                             pos = self._bt_fail_next(input, pos)
                             continue
-                    if Self._skip_empty(input, end, pos, behind):
+                    if Self._skip_empty(
+                        input, end == pos, end, pos, behind, start
+                    ):
                         continue
                     if not f(pos, end, slots^):
                         return
                     if end > pos:
                         pos = end
                     else:
-                        pos = _scan_bump[Self._is_unicode](input, pos)
+                        pos = _scan_bump[Self._scan_step](input, pos)
             except EngineGaveUp:
                 # See match(): dead for a backreference pattern, gated so
                 # the Pike VM is not elaborated into its binary.
@@ -5007,7 +5057,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 elif Self._has_backref:
                     assert False, "backref lane raised"
                 else:
-                    self._pike_each(input, pos, f, behind == pos)
+                    self._pike_each(input, pos, f, start, behind == pos)
 
     @staticmethod
     @always_inline
@@ -5015,21 +5065,44 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         origin: Origin, //
     ](
         input: Span[Byte, origin],
+        empty: Bool,
         end: Int,
         mut pos: Int,
         mut behind: Int,
+        first: Int,
     ) -> Bool:
         """Is the match found, ending at `end`, an empty one right behind
-        the last match? Then `pos` moves on past it; otherwise it is the
-        last match from now on. No code at all for a pattern that cannot
-        match empty. See `_each_match`."""
+        the last match, or `_refused`? Then `pos` moves on past it;
+        otherwise it is the last match from now on. No code at all for a
+        pattern that cannot match empty. See `_each_match`."""
+        comptime if Self._refuses:
+            if empty and Self._refused(input, end, first):
+                pos = end + 1
+                return True
         comptime if Self._can_be_empty:
             if end == behind:
                 # No match starts before `behind`, so this one is empty.
-                pos = _scan_bump[Self._is_unicode](input, end)
+                pos = _scan_bump[Self._scan_step](input, end)
                 return True
             behind = end
         return False
+
+    @staticmethod
+    @always_inline
+    def _refused[
+        origin: Origin, //
+    ](input: Span[Byte, origin], at: Int, first: Int) -> Bool:
+        """Is an empty match at `at` no match, because it is inside a
+        character (`inside_char`, utf8.mojo)? One at `first`, the start the
+        caller passed, always counts.
+
+        Only patterns with a byte part ask (`_refuses`): the others never
+        try a start there. The rule is Rust's (`utf8_empty`, and its `&str`
+        API): a start whose PREFERRED match is empty is skipped altogether,
+        so `(?u)(?:|(?-u:\\xa9))` finds nothing inside `é`, while
+        `(?u)(?:(?-u:\\xa9)|)` finds its second byte. Every engine follows
+        it: the verbs' loops, `_search_general` and the Pike VM."""
+        return at != first and inside_char(input, at)
 
     def is_match(mut self, input: String, pos: Int = 0) -> Bool:
         """Is there a match anywhere in the window? `search(...).matched`,
@@ -5118,7 +5191,12 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         as decide whether there is one. A `(?m)^` pattern keeps search()'s
         loop: its match ends with the line, as a rule."""
         comptime WIN = Self._im_plan[1]
-        comptime if WIN < 0 or Self._strategy.start_anchor.is_bol_kind():
+        # `_refuses`: whether a match is empty shows on the whole input only.
+        comptime if (
+            WIN < 0
+            or Self._refuses
+            or Self._strategy.start_anchor.is_bol_kind()
+        ):
             comptime if WIN >= 0 and (
                 Self._strategy.start_anchor == AnchorKind.bol
             ):
@@ -5246,7 +5324,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                         p = self._lf_candidate(
                             input,
                             len(input),
-                            _scan_bump[Self._is_unicode](input, p),
+                            _scan_bump[Self._scan_step](input, p),
                         )
                         if p < 0:
                             return False
@@ -5268,7 +5346,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                         p = self._lf_candidate(
                             input,
                             len(input),
-                            _scan_bump[Self._is_unicode](input, p),
+                            _scan_bump[Self._scan_step](input, p),
                         )
                         if p < 0:
                             return False
@@ -6736,7 +6814,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 if pos >= len(input) or not self._first_byte_hit(
                     input.unsafe_get(pos)
                 ):
-                    return _scan_bump[Self._is_unicode](input, pos)
+                    return _scan_bump[Self._scan_step](input, pos)
             comptime km = build_class_masks(stops_from_bitmap(~lead[1]))
             # A byte at a time first: the walk of a short run is a chain
             # of predicted branches, and the next attempt starts on it,
@@ -6750,12 +6828,12 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             ](input.unsafe_get(p)):
                 p += 1
             if p == pos:
-                return _scan_bump[Self._is_unicode](input, pos)
+                return _scan_bump[Self._scan_step](input, pos)
             if p < near or p >= n:
                 return p
             return find_in_class[kind=km[0], t0=km[1], t1=km[2]](input, p)
         else:
-            return _scan_bump[Self._is_unicode](input, pos)
+            return _scan_bump[Self._scan_step](input, pos)
 
     def _next_candidate_pos[
         origin: Origin, //
@@ -7376,16 +7454,22 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         input: Span[Byte, origin],
         start: Int,
         f: F,
-        after_match: Bool = False,
+        first: Int,
+        after_match: Bool,
     ):
         """`_each_match` on the Pike VM, from `start`: what an engine that
-        gave up continues on. `after_match`: the last match ended there."""
+        gave up continues on. `after_match`: the last match ended there;
+        `first` is where the verb started."""
         # As the sign of `start`, not as one more argument of the call: a
         # pattern that cannot match empty has no use for it, and its loops
         # keep the registers they had.
         var at = start
         comptime if Self._can_be_empty:
             if after_match:
+                at = ~start
+        # Nor does an empty match count there if `_refused` says so.
+        comptime if Self._refuses:
+            if Self._refused(input, start, first):
                 at = ~start
         self._pike_each_from(input, at, f)
 
@@ -7395,8 +7479,8 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         //,
         F: def(Int, Int, var Array[Int, Self._num_slots]) -> Bool,
     ](self, input: Span[Byte, origin], start: Int, f: F):
-        """`_pike_each`; `~p` for a `start` at `p` where the last match
-        ended."""
+        """`_pike_each`; `~p` for a `start` at `p` where an empty match does
+        not count."""
         var nfa = materialize[Self.nfa]()
         var num_states = len(nfa.states)
         var vm = PikeVM[Self._num_slots](nfa^)
@@ -7418,11 +7502,13 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 return
             var s = result.start
             var e = result.end
-            if Self._skip_empty(input, e, pos, behind):
+            # `start` as `first`: an empty match there counts, unless it is
+            # the negative form, which is no position.
+            if Self._skip_empty(input, s == e, e, pos, behind, start):
                 continue
             if not f(s, e, result.slots.copy()):
                 return
-            pos = e if e > s else _scan_bump[Self._is_unicode](input, e)
+            pos = e if e > s else _scan_bump[Self._scan_step](input, e)
 
     # The list verbs on the Pike VM alone: the reference the tests compare
     # the lanes with. No verb calls them.
@@ -7443,7 +7529,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             )
             return True
 
-        self._pike_each(input.as_bytes(), 0, add)
+        self._pike_each(input.as_bytes(), 0, add, 0, False)
         return results^
 
     def _pike_findall[
