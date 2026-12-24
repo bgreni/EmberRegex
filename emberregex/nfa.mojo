@@ -1822,8 +1822,12 @@ def _lower_conditionals(mut nfa: NFA, groups: List[Int]) raises:
                             " lookaround or atomic group before it is not"
                             " supported"
                         )
-                    stack.append(nfa.states[s].out1)
-                    stack.append(nfa.states[s].out2)
+                    ref inner = nfa.states[s]
+                    stack.append(inner.out1)
+                    stack.append(inner.out2)
+                    if inner.kind != NFAStateKind.atomic and not inner.negated:
+                        # A lookaround inside it keeps its captures too.
+                        stack.append(inner.sub_start)
             case _:
                 pass
 

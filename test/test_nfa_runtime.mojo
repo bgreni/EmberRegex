@@ -765,6 +765,9 @@ def test_conditionals_are_compiled_away() raises:
 
     with assert_raises(contains="captured inside a lookaround"):
         _ = _nfa("(?=(a)?)(?(1)a|b)")
+    with assert_raises(contains="captured inside a lookaround"):
+        _ = _nfa("(?=(?=(b)))b(?(1)a|)")  # one lookaround further in
+    _ = _nfa("(?=(?!(b)a))b(?(1)a|)")
     # A negative assertion never keeps a capture.
     _ = _nfa("(?!(a)b)a(?(1)x|y)")
     with assert_raises(contains="more than 8 different groups"):
