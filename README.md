@@ -962,18 +962,20 @@ already. `\p{...}` and the POSIX classes are folded.
 
 `\b`, `\B` and the word edges (`\<`, `\b{start-half}`, …) follow: under
 `(*UCP)` they test the same word characters as `\w`, so `\bcaf\b` does not
-match in `café`. Malformed UTF-8 counts as no word character, but a half edge
-does not hold beside it, as in Rust. No DFA table models that boundary — it takes the whole
-character on either side — so such a pattern runs on the backtracker,
-where the ASCII `\b` keeps its pattern on the DFA lanes. `(?a:\b)` is the
-ASCII boundary inside a `(*UCP)` pattern, and without `(*UCP)` `\b` is
-always that one.
+match in `café`. Malformed UTF-8 counts as no word character, but a half
+edge does not hold beside it. That is Rust's rule, except behind a stray
+continuation byte (see [the table](#differences-from-rusts-regex-and-fancy-regex)). No DFA table
+models that boundary — it takes the whole character on either side — so such
+a pattern runs on the backtracker, where the ASCII `\b` keeps its pattern on
+the DFA lanes. `(?a:\b)` is the ASCII boundary inside a `(*UCP)` pattern,
+and without `(*UCP)` `\b` is always that one.
 
 Two caveats worth knowing:
 
 - **Without `(*UCP)`, `\d`, `\w`, `\s` and `\b` stay ASCII**, even
-  under `(?u)`. Write `\p{Nd}`, `[\p{L}\p{N}_]` or `\p{Space}` for one
-  Unicode class, or switch them all with `(*UCP)` (above).
+  under `(?u)`. Write `\p{Nd}`,
+  `[\p{Alphabetic}\p{M}\p{Nd}\p{Pc}]` or `\p{Space}` for one Unicode
+  class, or switch them all with `(*UCP)` (above).
 - **Big classes cost compile time.** `\p{L}` is 836 UTF-8 byte-sequences.
   They compile to their minimal byte automaton (968 NFA states), but all
   of that construction happens at compile time: a `\p{L}` pattern adds
@@ -1147,6 +1149,7 @@ named.
 | `a**` and `a{2}{3}` are errors | in `regex` they repeat the repetition |
 | `[[:foo:]]`, `[b--]` and `a{2,1}` are errors | a nested class, a difference with nothing, and (`fancy-regex`) a repetition |
 | Under `(?u)`, `\B` holds around a byte that is not UTF-8, and so do the half edges without `(*UCP)` | they do not |
+| Under `(*UCP)`, a stray continuation byte behind a character is malformed text to `\b` and the word edges: on `a` and the byte `A9`, `\>` holds at 1 only | the character before the stray byte still counts as the left neighbour: `\>` holds at 1 and 2 |
 | `[\<]` is the class of `<` | an error in `regex`; `fancy-regex` is as here |
 | `\N` stops where `.` does, at `\r` too in CRLF mode | in `fancy-regex` only at `\n` |
 | `a{ 1, 2 }` is text | a quantifier in `regex`; `fancy-regex` is as here |
