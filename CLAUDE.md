@@ -441,6 +441,16 @@ pattern in a file ~5 s more, each further one ~0.25 s (`match`) to ~0.9 s
   run time, no `DynRegex`. Every pattern is a comptime parameter. Do not
   propose or build it.
 
+## When engines disagree: follow Rust
+
+Owner decision, 2026-12-24: where regex engines give different answers and
+the README does not already document which one we follow, match Rust — the
+`regex` crate, and `fancy-regex` for what `regex` does not have
+(backreferences, lookaround, atomic groups, conditionals). Settle it by
+running the crate, not from memory. Differences from Rust that the README
+documents (Python's empty match right behind a match, `findall` returning
+group 1) stay until the owner decides on each.
+
 ## Investigating code behaviour
 
 Instead of writing a million temp files that I need to accept access to each time. Just use playground.mojo as code scratch pad when you want to investigate the behavior of something.
