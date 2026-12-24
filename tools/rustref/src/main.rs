@@ -12,12 +12,13 @@
 //! engine: `r` regex, `f` fancy-regex, `a` regex, else fancy-regex.
 //! mode: `b` bytes (`unicode(false)`), `u` text.
 //!
-//! Answers: `P <id> r|f|E [error]` per pattern and
+//! Answers: `B <id>` when a pattern is begun (a crash belongs to the last
+//! one), `P <id> r|f|E [error]` once it compiled and
 //! `I <id> <n> M<full match> Q<search from 0, 1, n/2, n> I<all matches>
 //! [R<replace> T<template> P<split>]` per input; `X<error>` stands for the
 //! fields of an input fancy-regex gave up on. With fancy-regex the second
-//! opinion of its unoptimised form follows as `U<all matches>` where it
-//! differs. The groups of a match are `start,end;start,end;...` with -1,-1
+//! opinion of its unoptimised form follows as `U<all matches>` and
+//! `V<full match>` where it differs. The groups of a match are `start,end;start,end;...` with -1,-1
 //! for a group that did not take part.
 use std::io::Write;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -215,6 +216,9 @@ fn main() {
     for line in text.lines() {
         let f: Vec<&str> = line.split(' ').collect();
         if f[0] == "P" {
+            // Tells the caller which pattern a crash belongs to.
+            writeln!(out, "B {}", f[1]).unwrap();
+            out.flush().unwrap();
             let (pat, full) = (unhex(f[4]), unhex(f[5]));
             let (pat, full) = (String::from_utf8(pat).unwrap(), String::from_utf8(full).unwrap());
             let is_text = f[3] == "u";

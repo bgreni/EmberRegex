@@ -23,7 +23,9 @@ The reference is tools/rustref (cargo, versions pinned; the first build
 fetches the crates).
 
 Profiles: every one of regex_oracle.py's (byte mode; the crates run with
-`unicode(false)`); `utf8` ((?u) patterns over multi-byte text); `cond`
+`unicode(false)`); `utf8` ((?u) patterns over multi-byte text);
+`sets` (bracket classes of properties, POSIX classes and letters, under
+`(?i)` and with the operators of `(?V1)`); `cond`
 (conditionals and backreferences on open, closed and later groups, under
 atomic groups and lookaround); `syntax` (random strings of syntax tokens:
 which side accepts what, and with which meaning).
@@ -49,6 +51,7 @@ import hashlib
 import os
 import random
 import re
+import resource
 import subprocess
 import sys
 import warnings
@@ -125,6 +128,9 @@ def _escape(pat, i, incls, uni, rules, seen=()):
     if c == "R":
         rules.add("\\R")
         return i + 2, "(?:\\r\\n|[\\n\\x0b\\x0c\\r%s])" % ("\\u{85}\\u{2028}\\u{2029}" if uni else ""), False
+    if c == "N":
+        rules.add("\\N in CRLF mode")
+        return i + 2, "(?-s:.)", True
     if c == "Z":
         rules.add("\\Z")
         return i + 2, "\\z", False
@@ -158,7 +164,7 @@ def to_rust(pat, uni):
     out = []
     i = 0
     m = re.match(r"(?:\(\?[a-zA-Z]+\))*", pat)
-    verbose = "x" in m[0]
+    lead, verbose = m[0], "x" in m[0]
     if "V" in m[0] or pat.startswith("(*"):
         raise Skip("(?V1) or a verb")
     atom = False  # something a quantifier can repeat
@@ -220,7 +226,7 @@ def to_rust(pat, uni):
                 else:
                     out.append("\\" + c if c in "[&~-^]" else c)
                 j, open_ = j + 1, True
-            out.append("]")
+            out.append(pat[j : j + 1])  # nothing when the class is not closed
             i, atom = j + 1, True
         elif c == "(":
             m = re.match(r"\(\?'(\w+)'", pat[i:])
@@ -257,6 +263,8 @@ def to_rust(pat, uni):
                 s = "{0,%s}" % m[5]
             i = m.end()
             if pat[i : i + 1] == "+":
+                if "U" in lead:
+                    raise Skip("(?U) with a possessive quantifier")
                 possessive = True
                 rules.add("possessive quantifier")
             if pat[i : i + 1] in ("+", "?") and pat[i : i + 1]:
@@ -277,28 +285,42 @@ def to_rust(pat, uni):
     return text.replace("\\b\0", "(?-u:\\b)"), fancy, rules
 
 
-# What one side refuses: (message, why). A message that is not here is an
-# unknown difference.
+def _forward(pat):
+    """Does `pat` refer to a group that opens later?"""
+    for m in re.finditer(r"\\(?:g[<{]?)?([1-9]\d*)", pat):
+        if int(m[1]) > len(re.findall(r"(?<!\\)\((?!\?(?!P?<\w|'))", pat[: m.start()])):
+            return True
+    return False
+
+
+# What one side refuses: (message, what the pattern must contain, why). The
+# message alone is not enough: a parser that broke on `\d` would say
+# "Invalid escape sequence" too. A pair that is not here is an unknown
+# difference.
+_QUANT = r"(?:[*+?]|\{\d*(?:,\d*)?\})"
 WE_REFUSE = [
-    ("global flags not at the start", "flags in the middle of a pattern"),
-    ("Lookbehind requires a bounded", "unbounded lookbehind"),
-    ("captured inside a lookaround or atomic group", "condition on a group of a lookaround"),
-    ("conditionals on more than 8", "more than 8 conditions"),
-    ("inside a lookbehind cannot test", "condition inside a lookbehind"),
-    ("Quantifier without preceding element", "quantifier on a quantifier"),
-    ("Redefinition of group name", "a name used twice"),
-    ("Invalid group name", "a name with other characters"),
-    ("group does not exist", "forward reference"),
-    ("min \\(", "{m,n} with m > n"),
-    ("Unknown POSIX class", "[[:foo:]] as a nested class"),
-    ("not supported", "\\K \\G \\X, recursion, verbs"),
-    ("Unknown group modifier", "(?~...)"),
-    ("Invalid escape sequence", "\\O, and letters fancy-regex takes in a class"),
-    ("DEFINE", "(?(DEFINE)...)"),
+    ("global flags not at the start", r".\(\?[a-zA-Z-]+\)", "flags in the middle of a pattern"),
+    ("Lookbehind requires a bounded", r"\(\?<[=!]", "unbounded lookbehind"),
+    ("captured inside a lookaround or atomic group", r"\(\?\(", "condition on a group of a lookaround"),
+    ("conditionals on more than 8", r"\(\?\(", "more than 8 conditions"),
+    ("inside a lookbehind cannot test", r"\(\?<[=!].*\(\?\(", "condition inside a lookbehind"),
+    ("a conditional has more than two branches", r"\(\?\(", "a second `|` in a conditional"),
+    ("Quantifier without preceding element", _QUANT + r"\s*" + _QUANT, "quantifier on a quantifier"),
+    ("Redefinition of group name", r"[<'](\w+)[>'].*[<']\1[>']", "a name used twice"),
+    ("Invalid group name", r"\(\?(?:P?<|'|\()|\\[gk]", "a name with other characters"),
+    ("group does not exist", _forward, "forward reference"),
+    (r"min \(", r"\{\d+,\d+\}", "{m,n} with m > n"),
+    ("Unknown POSIX class", r"\[:(?!\^?(?:%s):)" % "alpha|digit|alnum|upper|lower|space|blank|punct|xdigit|word|cntrl|print|graph|ascii", "[[:foo:]] as a nested class"),
+    ("not supported", r"\\[KGXgOC]|\\N\{|\(\?[R0-9&P+|(-]|\(\*", "\\K \\G \\X, recursion, verbs"),
+    ("Unknown group modifier", r"\(\?~", "(?~...)"),
+    (r"Invalid escape sequence '\\O'", r"\\O", "\\O, and letters fancy-regex takes in a class"),
+    ("Invalid escape sequence .*in character class", r"\[.*\\[ABGKORXYZzgkyNQE]", "\\O, and letters fancy-regex takes in a class"),
+    ("DEFINE", r"DEFINE", "(?(DEFINE)...)"),
 ]
 RUST_REFUSES = [
     ("[Tt]arget of repeat operator|repetition operator missing", "quantifier on a lookaround or an empty group"),
     ("size limit|exceeds|too big|too deep", "Rust's size limit"),
+    ("ran out of memory", "fancy-regex runs out of memory"),
     ("invalid range boundary", "a class at the end of a range ([\\d-z])"),
     ("Invalid back reference|Could not parse|backref", "reference form"),
     ("contains the UTF-8 encoding|not allowed here|surrogate|not a Unicode scalar", "not a Unicode scalar"),
@@ -311,6 +333,13 @@ def named(rules):
 
 def why(table, msg):
     return next((name for pat, name in table if re.search(pat, msg)), None)
+
+
+def why_we_refuse(msg, pat):
+    for text, has, name in WE_REFUSE:
+        if re.search(text, msg) and (has(pat) if callable(has) else re.search(has, pat, re.S)):
+            return name
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -485,6 +514,18 @@ def cond_rep(n, s, p, caps, count, last, fuel):
         yield p, caps
 
 
+def nullable(n):
+    """Can `n` match empty? (A reference can.)"""
+    k = n[0]
+    if k in ("s", "cat", "alt"):
+        return k != "s" and (all if k == "cat" else any)(map(nullable, n[1]))
+    if k == "cond":
+        return nullable(n[2]) or nullable(n[3] or ("e",))
+    if k == "rep":
+        return n[2] == 0 or nullable(n[1])
+    return k not in ("grp", "atom") or nullable(n[-1])
+
+
 class CondModel:
     """`cond_match` behind the two calls of a compiled Python pattern."""
 
@@ -554,10 +595,19 @@ def nullable_loop(py):
 class Case:
     """One pattern: as written, for Python, and its inputs (bytes)."""
 
-    def __init__(self, pat, uni, inputs, model=None, py=None):
+    def __init__(self, pat, uni, inputs, model=None, py=None, rust=None):
         self.pat, self.uni, self.inputs = pat, uni, inputs
         self.model, self.py = model, py
-        self.rust = None
+        self.rust, self.rules = rust, set()
+        self.rust_bin = None  # (binary, scratch path, core), for `stuck`
+
+    def stuck(self, s, ours):
+        """Does fancy-regex give our answer once it may delegate nothing?"""
+        flag = self.pat[:4] if self.pat.startswith("(?u)") else ""
+        pat = show(undelegated(self.model.node))
+        _, got, _ = ask(self.rust_bin[0], [(0, "f", bool(flag), pat, [s])], *self.rust_bin[1:])
+        ref = got.get((0, 0), {})
+        return "I" in ref and same(ours, ref)[0]
 
 
 def to_utf8(s, pattern=False):
@@ -567,6 +617,7 @@ def to_utf8(s, pattern=False):
     return re.sub(keep + "[czx]", lambda m: other.get(m[0], m[0]), s)
 
 
+OWN_PROFILES = ["utf8", "sets", "cond", "syntax"]
 TOKENS = (
     list("aabbcAB01 _-]{}^$.|&~<>,:#")
     + ["(", ")", "(?:", ")", "[", "]", "[^", "*", "+", "?", "(", ")", "[", "]"]
@@ -580,12 +631,42 @@ TOKENS = (
 )
 
 
+SET_ITEMS = (
+    "a b k s A K S 0 _ a-f A-F g-z 0-5 é É σ ß µ ǆ ſ Ω а-я \\- \\]".split()
+    + ["\\p{L}", "\\P{L}", "\\p{Lu}", "\\P{Lu}", "\\P{Ll}", "\\p{Lt}", "\\P{Lt}", "\\p{Greek}", "\\P{Greek}", "\\pN", "\\PN"]
+    + ["\\p{Uppercase}", "\\P{Uppercase}", "\\P{M}", "\\P{ASCII}", "\\p{White_Space}"]
+    + ["[:%s:]" % x for x in "alpha ^alpha upper ^upper ^lower ^alnum digit ^punct space ^ascii word".split()]
+)
+SET_TEXT = "aabkszAKSZ019_ -].éÉσςΣßẞµμǆǅǄſΩωйЙ日\u0345ιª²"
+
+
+def set_pattern(rng):
+    """(ours, Rust's) for one to three classes, with a set operator under
+    `(?V1)`; each operand has its brackets, for the operators bind
+    differently in the two."""
+    body = lambda: "".join(rng.choice(SET_ITEMS) for _ in range(rng.choice([1, 1, 2, 3])))
+    plain = lambda: "[%s%s]" % (rng.choice(["", "", "^"]), body())
+    flags = rng.choice(["", "i", "i"])
+    v1 = rng.random() < 0.4
+    out = []
+    for _ in range(rng.choice([1, 1, 2, 3])):
+        c = plain()
+        if v1:
+            c = "[%s%s%s%s]" % (rng.choice(["", "^"]), c, rng.choice(["&&", "--", "~~", ""]), plain())
+        elif rng.random() < 0.3:
+            c = rng.choice([x for x in SET_ITEMS if x[:2] in ("\\p", "\\P")])
+        out.append(c + rng.choice(["", "", "+", "+?", "?", "{2}"]))
+    pat = "".join(out)
+    rust = "(?%s)%s" % (flags, pat) if flags else pat
+    return "(?%su%s)%s" % ("V1" if v1 else "", flags, pat), rust
+
+
 def make_cases(profile, seed, npat, ninputs):
     rng = random.Random(seed)
     cases, seen, tries, skipped = [], set(), 0, collections.Counter()
     while len(cases) < npat and tries < npat * 40:
         tries += 1
-        model = py = None
+        model = py = rust = None
         uni = profile == "utf8"
         if profile == "cond":
             g = CondGen(rng)
@@ -600,6 +681,10 @@ def make_cases(profile, seed, npat, ninputs):
             uni = rng.random() < 0.5  # fancy-regex replaces and splits text only
             pat = "(?u)" + pat if uni else pat
             texts = ["".join(rng.choice("aabbc") for _ in range(rng.randint(0, 9))) for _ in range(ninputs)]
+        elif profile == "sets":
+            uni = True
+            pat, rust = set_pattern(rng)
+            texts = ["".join(rng.choice(SET_TEXT) for _ in range(rng.randint(0, 14))) for _ in range(ninputs)]
         elif profile == "syntax":
             pat = "".join(rng.choice(TOKENS) for _ in range(rng.choice([1, 2, 2, 3, 3, 4, 5, 6])))
             if rng.random() < 0.5 and "[" in pat and "]" not in pat:
@@ -634,7 +719,7 @@ def make_cases(profile, seed, npat, ninputs):
             continue
         seen.add(pat)
         inputs = [t.encode("utf-8", "surrogateescape") for t in texts if len(t) <= 300]
-        cases.append(Case(pat, uni, inputs, model, py))
+        cases.append(Case(pat, uni, inputs, model, py, rust))
     return cases, skipped
 
 
@@ -812,26 +897,52 @@ def full_of(pat):
 def ask(binary, requests, path, core, timeout=600):
     """Run one side on [(id, engine, mode, pattern, inputs)]:
     ({id: "ok" / "r" / "f" / "E message"}, {(id, n): fields}, {..Pike..})."""
+    status, got, pike, left = {}, {}, {}, list(requests)
+    while left:
+        for all_, some in zip((status, got, pike), _ask(binary, left, path, core, timeout)):
+            all_.update(some)
+        at = next((k for k, x in enumerate(left) if x[0] not in status), None)
+        if at is None:
+            break
+        # The engine died there: fancy-regex can take all the memory.
+        status[left[at][0]] = "E the engine ran out of memory"
+        for key in [k for k in got if k[0] == left[at][0]]:
+            del got[key]
+        left = left[at + 1 :]
+    return status, got, pike
+
+
+def _limit():
+    resource.setrlimit(resource.RLIMIT_AS, (3 << 30, 3 << 30))
+
+
+def _ask(binary, requests, path, core, timeout):
     lines = []
     for pid, engine, uni, pat, inputs in requests:
         lines.append("P %d %s %s %s %s" % (pid, engine, "u" if uni else "b", pat.encode().hex(), full_of(pat).encode().hex()))
         lines += ["I %d %d %s" % (pid, k, s.hex()) for k, s in enumerate(inputs)]
     open(path + ".in", "w").write("\n".join(lines) + "\n")
     with open(path + ".out", "w") as f:
-        rc = subprocess.call(pinned(core) + [binary, path + ".in"], stdout=f, timeout=timeout)
-    if rc != 0:
-        raise SystemExit("%s: exit code %d after %s" % (binary, rc, open(path + ".out", errors="replace").read()[-200:]))
-    return read(path + ".out")
+        rc = subprocess.call(
+            pinned(core) + [binary, path + ".in"], stdout=f, stderr=subprocess.DEVNULL, timeout=timeout, preexec_fn=_limit
+        )
+    return read(path + ".out", binary, rc)
 
 
-def read(path):
-    status, got, pike = {}, {}, {}
+def read(path, binary, rc):
+    status, got, pike, begun = {}, {}, {}, None
     for ln in open(path, errors="replace"):
         f = ln.rstrip("\n").split(" ")
-        if f[0] == "P":
+        if f[0] == "B":
+            begun = int(f[1])
+        elif f[0] == "P":
             status[int(f[1])] = " ".join(f[2:])
-        else:
+        elif ln.endswith("\n"):
             (got if f[0] == "I" else pike)[(int(f[1]), int(f[2]))] = {x[0]: x[1:] for x in f[3:] if x}
+    if rc != 0:
+        if begun is None:
+            raise SystemExit("%s: exit code %d" % (binary, rc))
+        status.pop(begun, None)
     return status, got, pike
 
 
@@ -852,6 +963,17 @@ def pad(ref, ours):
     return ref, True
 
 
+def undelegated(node):
+    """`node` with an empty lookahead behind each set: no part of it is
+    plain enough for fancy-regex to hand to the regex crate."""
+    if node[0] == "s":
+        return ("s", node[1] + "(?=)")
+    return tuple(
+        (tuple(map(undelegated, x)) if isinstance(x[0], tuple) else undelegated(x)) if isinstance(x, tuple) and x else x
+        for x in node
+    )
+
+
 def drop_empty(items):
     """The match list without the empty matches right behind a match."""
     out, last = [], None
@@ -868,6 +990,7 @@ class Report:
         self.count = collections.Counter()
         self.known = {}  # rule -> [patterns, example]
         self.unknown = []
+        self.answers = None  # (ours, got, rust, ref), for `check_verbs`
 
     def add_known(self, rule, example):
         self.known.setdefault(rule, [0, example])[0] += 1
@@ -902,16 +1025,22 @@ def judge(cases, probe, rust, outdir, core):
     jobs, native = [], []
     for i, c in enumerate(cases):
         try:
-            text, fancy, c.rules = to_rust(c.pat, c.uni)
+            text, fancy, given = c.rust, False, c.rust is not None
+            if not given:
+                text, fancy, c.rules = to_rust(c.pat, c.uni)
         except Skip as e:
             rep.count["skipped (%s)" % e] += 1
             continue
-        c.rust = text
+        c.rust, c.rust_bin = text, (rust, os.path.join(outdir, "one"), core)
         jobs.append((2 * i, "f" if fancy else "a", c.uni, text, c.inputs))
-        if text != c.pat or "possessive quantifier" in c.rules:
+        if not given and text != c.pat or "possessive quantifier" in c.rules:
             native.append((2 * i + 1, "a", c.uni, c.pat, c.inputs))
     ours, got, pike = ask(probe, [(2 * i, "-", c.uni, c.pat, c.inputs) for i, c in enumerate(cases)], os.path.join(outdir, "ours"), core)
     rst, ref, _ = ask(rust, jobs + native, os.path.join(outdir, "rust"), core)
+    rep.answers = ours, got, rst, ref
+    crashes = sum("ran out of memory" in x for x in [*ours.values(), *rst.values()])
+    if crashes:
+        rep.count["patterns an engine ran out of memory on"] = crashes
     for i, c in enumerate(cases):
         a, b = ours.get(2 * i, "E ?"), rst.get(2 * i)
         if b is None:
@@ -919,14 +1048,14 @@ def judge(cases, probe, rust, outdir, core):
         nat = rst.get(2 * i + 1)
         if a[0] == "E":
             r = nat if nat is not None else b
-            if r[0] == "E":
+            if r[0] == "E" and b[0] == "E":
                 rep.count["rejected by both"] += 1
                 continue
             if "the probe runs" in a:
                 rep.count["skipped (too many groups for the probe)"] += 1
                 continue
             rep.count["rejected by us"] += 1
-            rule = why(WE_REFUSE, a)
+            rule = why_we_refuse(a, c.pat)
             if "Invalid character range" in a and re.search(r"\[.*--", c.pat):
                 rule = "[b--] as a set difference"
             if rule:
@@ -959,7 +1088,10 @@ def judge(cases, probe, rust, outdir, core):
                 rep.unknown.append((c.pat, "%r: Pike VM %s, backtracker %s" % (s, pike[(2 * i, k)], x)))
                 break
             y, padded = pad(y, x)
-            if padded and "{0}" in c.pat:
+            if padded and SPAN.search(y["Q"] + y["I"]):
+                if not re.search(r"\{0(,0?)?\}|\{,0\}", c.pat):
+                    rep.unknown.append((c.pat, "%r: we count more groups: %s, Rust %s" % (s, x, y)))
+                    break
                 found.add("a trailing group under {0} is not a group in regex")
             ok, dropped = same(x, y)
             if dropped:
@@ -982,8 +1114,7 @@ def check_verbs(cases, count, outdir, pkg, release, core, rep):
     """Compile the first `count` patterns both sides take, and check the
     verbs of `Regex`: the matches against the probe's, the string verbs
     against Rust's where the match lists are the same."""
-    ours, got, _ = read(os.path.join(outdir, "ours.out"))
-    rst, ref, _ = read(os.path.join(outdir, "rust.out"))
+    ours, got, rst, ref = rep.answers
     ids = [i for i, c in enumerate(cases) if ours.get(2 * i) == "ok" and rst.get(2 * i, "E")[0] != "E"][:count]
     lits = {i: ro.mojo_lit(cases[i].pat) for i in ids}
     runs = "".join("    run[%s](%d, inputs, lo)\n" % (lits[i], i) for i in ids)
@@ -1030,7 +1161,7 @@ def explain(case, s, ours, ref):
     text = s.decode("utf-8", "surrogateescape")
     if model is None:
         if case.uni:
-            return explain_text(case, s, ours)
+            return explain_text(case, s, ours) if case.py else None
         py = case.py or ro.raw_to_py(case.pat, "(?m" not in case.pat)
         try:
             with warnings.catch_warnings():
@@ -1041,8 +1172,8 @@ def explain(case, s, ours, ref):
         except (re.error, RecursionError, OverflowError):
             return None
         model, text = PyModel(rx), s
-    elif not any(x[0] == "rep" for x in walk(model.node)):
-        return None
+    elif not any(x[0] == "rep" and nullable(x[1]) for x in walk(model.node)):
+        return "fancy-regex does not go back into what it gives to regex" if case.stuck(s, ours) else None
     try:
         line = model_line(model, text)
     except Fuel:
@@ -1094,7 +1225,7 @@ def main():
     p.add_argument("seed", type=int)
     p.add_argument("npatterns", type=int)
     p.add_argument("outdir")
-    p.add_argument("--profile", default="default", choices=sorted(ro.PROFILES) + ["utf8", "cond", "syntax"])
+    p.add_argument("--profile", default="default", choices=sorted(ro.PROFILES) + OWN_PROFILES)
     p.add_argument("--inputs", type=int, default=25, help="inputs per pattern")
     p.add_argument("--verbs", type=int, default=0, help="patterns to compile as `Regex[p]` as well")
     p.add_argument("--release", action="store_true", help="build those without -D ASSERT=all")
@@ -1102,7 +1233,7 @@ def main():
     sub.add_parser("profiles")
     a = ap.parse_args()
     if a.cmd == "profiles":
-        print(" ".join(sorted(ro.PROFILES) + ["utf8", "cond", "syntax"]))
+        print(" ".join(sorted(ro.PROFILES) + OWN_PROFILES))
         return 0
     os.makedirs(a.outdir, exist_ok=True)
     rust, probe = build_rust(a.core), build_probe(a.pkg, a.core)

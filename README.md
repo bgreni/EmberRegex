@@ -1072,6 +1072,48 @@ places where it deliberately does not:
 `RegexSet.scan_spans` differs further (leftmost-longest per pattern); see
 Multi-Pattern Scanning.
 
+### Differences from Rust's `regex` and `fancy-regex`
+
+`tools/rust_oracle.py` fuzzes the library against both crates (`regex`
+1.13, and `fancy-regex` 0.22 for what `regex` rejects); a difference that
+is not in this table is a bug. "Rust" below is both of them unless one is
+named.
+
+| Here | Rust |
+| --- | --- |
+| Matching is over bytes unless the pattern says `(?u)`, and under it `\d`, `\w`, `\s` and `\b` stay ASCII unless it also says `(*UCP)` | Unicode is the default for all of it |
+| Under `(*UCP)`, `\w` is `L`, `N` or `_` and `\s` has U+001C-001F, as in Python | `\w` is `Alphabetic`, `M`, `Nd`, `Pc` (`‿`), U+200C or U+200D, so it has the marks and lacks `²`; `\s` is `White_Space` |
+| `(?iu)i` also matches `İ` and `ı`, as in Python; a `(?iu)` backreference compares lower case, so `(s)\1` does not match `sſ` | simple case folding in both: `i` and `ı` are unrelated, `sſ` matches |
+| Unicode 17.0 | Unicode 16.0 |
+| `$` and `\Z` match only at the very end | the same for `$`; `\Z` (`fancy-regex`) also before trailing line feeds |
+| An empty match right behind a match is reported: `a*` on `baac` gives `(0, 0)`, `(1, 3)`, `(3, 3)`, `(4, 4)`, and `replace` and `split` act on it | skipped: `(0, 0)`, `(1, 3)`, `(4, 4)` |
+| `(a\|)*` on `aa` ends with an empty iteration: group 1 is `(2, 2)`, as in Python | group 1 is `(1, 2)` |
+| A template says `\1`, `\g<name>`; a reference to a group that does not exist is copied | `$1`, `${name}`; it expands to nothing |
+| `split(s, maxsplit=1)` cuts once, and `maxsplit=0` means no limit | `splitn(s, 2)` counts the pieces, and `splitn(s, 0)` gives none |
+| `findall()` returns group 1's text when the pattern has a group | `find_iter` gives whole matches |
+| `(?(n)x\|y)`, as `(?(<n>)x\|y)`, asks for the group named `n`, as in Python | in `fancy-regex` the bare `n` is a pattern to match; `(?(<n>)x\|y)` is as here |
+| `(?:(a)\|a)(?(1)x\|b)` matches `ab`, as in Perl and PCRE | `fancy-regex` does not go back into a part that it hands to `regex`, so it finds nothing |
+| Under `(?U)`, `a*+`, `a++` and `a?+` stay greedy, as in PCRE | in `fancy-regex` they take the lazy choice: `(?U)a*+` on `aa` gives `(0, 0)` |
+| A flag in the middle of a pattern (`a(?i)b`) is an error, as in Python; write `a(?i:b)` | it applies to the rest of the group |
+| In a class `[`, `&&`, `--` and `~~` are characters; `(?V1)` makes them set syntax, where `~~`, `&&` and `--` bind in this order, `--` tightest | always set syntax, the operators binding alike from left to right; no `\|\|` |
+| `\p{Alpha}` is `L`; blocks by `In...` and `blk=` | `\p{Alpha}` is `Alphabetic`; `Age`, `gcb`, `wb` and `sb` keys, `\p{sc!=Greek}` and `\N{2}`, no blocks |
+| Whitespace in a class counts under `(?x)` | `regex` ignores it; `fancy-regex` is as here |
+| `(?x)` skips ASCII whitespace; `a{1 ,2}` is text, `a + ?` and `\x{ 61 }` are errors | also U+0085, U+00A0 and U+2028, and blanks inside all three |
+| `a*+`, `a++`, `a?+` and `a{2}+` are possessive | in `regex` they repeat the repetition: `(?:a*)+`; `fancy-regex` is as here |
+| `a**` and `a{2}{3}` are errors | in `regex` they repeat the repetition |
+| `[[:foo:]]`, `[b--]` and `a{2,1}` are errors | a nested class, a difference with nothing, and (`fancy-regex`) a repetition |
+| Under `(?u)`, `\B` holds around a byte that is not UTF-8 | it does not |
+| `\N` stops where `.` does, at `\r` too in CRLF mode | in `fancy-regex` only at `\n` |
+| `a{ 1, 2 }` is text | a quantifier in `regex`; `fancy-regex` is as here |
+| `\<` and `\>` are the characters, and `\b{start}` is `\b` before the text `{start}` | word boundaries: start and end of a word, `\b{start}`, `\b{end}` and their `-half` forms |
+| `\h` is a blank, `\v` any of `\n \x0b \f \r` | `\h` (`fancy-regex`) is a hex digit, `\v` is `\x0b` alone |
+| `\R` is not atomic: `\R\n` matches `\r\n` | it is in `fancy-regex` |
+| `\g<1>` and `\g1` refer back to what group 1 captured | a subroutine call in `fancy-regex` |
+| A reference to a group that opens later, and a name used twice, are errors | `fancy-regex` takes both; a group that has not been captured fails to match |
+| A trailing group under `{0}` still counts: `(a){0}` has one group | `regex` drops it |
+| `\cA`, `\101`, `\0`, `\o{101}`, `\Q...\E`, `\V`, `\k{name}`, `\g{-1}` and a repeated lookaround (`(?=a)*`) compile | errors |
+| `(?~...)`, `\K`, `\G`, `\O`, `(*FAIL)`, recursion, `(?(DEFINE)...)`, a condition on an assertion (`(?((?=a))a\|b)`), on a relative group (`(?(-1)...)`) or on a group captured in a lookaround, a conditional with three branches, `(?<=a+)`, names with `.`, `[`, `]` or letters outside ASCII | `fancy-regex` has them (names: both) |
+
 ## Multi-Pattern Scanning
 
 `RegexSet[patterns]` scans once and reports **every** pattern that matches:
