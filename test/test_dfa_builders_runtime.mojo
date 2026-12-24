@@ -18,8 +18,10 @@ the same per-byte flag checks and stop rules, minus the acceleration skip
 answer). Nothing here selects a lane, so no lane pin applies.
 """
 
+from emberregex.ast import AnchorKind
+from emberregex.dfa import _epsilon_closure
 from emberregex.executor import PikeVM, _VMBuffers
-from emberregex.nfa import build_nfa, NFA
+from emberregex.nfa import build_nfa, NFA, NFAStateKind
 from emberregex.onepass import (
     ONEPASS_MAX_SLOTS,
     ONEPASS_STATE_CAP,
@@ -33,6 +35,7 @@ from emberregex.onepass import (
 )
 from emberregex.parser import parse
 from emberregex.constants import CHAR_NEWLINE, is_word_byte
+from emberregex.set_bitnfa import _bit_walk
 from emberregex.set_engine import _left_context
 from emberregex.simd_kernels import (
     AccelKind,
@@ -42,10 +45,12 @@ from emberregex.simd_kernels import (
 from emberregex.static_dfa import (
     _eol_continuation_crosses_anchor,
     _eol_ml_continuation_consumes,
+    _flat_closure,
     _minimize,
     _wb_cont_reaches_bol,
     EDFA_DEAD,
     EDFA_NFA_CAP,
+    WbMode,
 )
 from emberregex.static_rdfa import (
     build_reverse_dfa,
@@ -359,6 +364,75 @@ def test_what_an_anchor_leads_to() raises:
     assert_equal(hits("a(?:|b)$$"), no)
 
 
+def test_word_anchors_in_the_closures() raises:
+    # What the closures make of each word anchor in front of an `a`.
+    # The eager one keeps it (`pending`), walks past it where it holds
+    # (`resolve`) or drops it; under UCP no byte class decides it, so it
+    # leads nowhere in any mode. The runtime lazy DFA and the bit NFA model
+    # none: selection keeps them off, and here nothing gets past one.
+    var names: List[String] = ["\\b", "\\B", "\\<", "\\>"]
+    names.append("\\b{start-half}")
+    names.append("\\b{end-half}")
+    for ucp in [False, True]:
+        for i in range(len(names)):
+            var p = String("(*UTF8)(*UCP)" if ucp else "", names[i], "a")
+            var nfa = _nfa(p)
+            var kinds = List[NFAStateKind]()
+            var out1s = List[Int]()
+            var out2s = List[Int]()
+            var anchors = List[AnchorKind]()
+            var at = -1
+            for s in range(len(nfa.states)):
+                kinds.append(nfa.states[s].kind)
+                out1s.append(nfa.states[s].out1)
+                out2s.append(nfa.states[s].out2)
+                anchors.append(nfa.states[s].anchor_type)
+                if nfa.states[s].kind == NFAStateKind.anchor:
+                    at = s
+            var after = nfa.states[at].out1
+
+            def closed(
+                mode: WbMode, prev: Bool, next: Bool
+            ) {imm} -> Tuple[Bool, Bool]:
+                """Is the anchor in its closure, and is the `a`?"""
+                var c = _flat_closure(
+                    kinds,
+                    out1s,
+                    out2s,
+                    anchors,
+                    at,
+                    False,
+                    False,
+                    mode,
+                    prev,
+                    next,
+                )
+                return (
+                    (c[0] >> UInt64(at)) & 1 != 0,
+                    (c[0] >> UInt64(after)) & 1 != 0,
+                )
+
+            assert_equal(closed(.pending, False, True), (not ucp, False), p)
+            assert_equal(closed(.drop, False, True), (False, False), p)
+            for l in [False, True]:
+                for r in [False, True]:
+                    var holds: List[Bool] = [
+                        l != r,
+                        l == r,
+                        not l and r,
+                        l and not r,
+                        not l,
+                        not r,
+                    ]
+                    assert_equal(
+                        closed(.resolve, l, r), (False, holds[i] and not ucp), p
+                    )
+            var states = List[Int]()
+            assert_false(_epsilon_closure(nfa, [at], states, True, True), p)
+            assert_equal(len(states), 0, p)
+            assert_false(_bit_walk(nfa, at, True, True, List[Int]()).ok, p)
+
+
 def test_reverse_dfa_eol_seed_and_newline_closure() raises:
     # `a\nb$`: EOL resolves only in the end-of-input seed (the library's
     # `$` has no trailing-newline rule), so that seed differs from the
@@ -556,6 +630,9 @@ def test_onepass_refusals() raises:
         ("(a)(?:\\B|)c?", "(a)(?:|)c?"),
         ("(a)(?:\\B|)c?", "(a)(?:\\b\\B|)c?"),  # (`\b\B` never holds)
         ("(a)(?:$|(?m:$))", "(a)(?:$|$)"),
+        # Whole characters decide a word anchor under UCP, not a byte.
+        ("(*UTF8)(*UCP)\\<(a)", "(?u)\\<(a)"),
+        ("(*UTF8)(*UCP)(a)\\b{end-half}", "(?u)(a)\\b{end-half}"),
     ]:
         assert_false(_op(c[0]).valid, c[0])
         assert_true(_op(c[1]).valid, c[1])
@@ -648,6 +725,8 @@ def test_onepass_anchors_agree_with_the_pike_vm() raises:
         "(a)(?:\\b\\B|)-?",
         "(?m)(?:(a)\\b$|b\\B|-|\\n)+",
         "(?m)(?:(a)\\B$|b|(-)\\B$)+\\n?",
+        "(?:\\<(a)|(b)\\>|-)+",
+        "(?:\\b{start-half}(-)|(a)\\b{end-half}|b)+",
     ]:
         var nfa = _nfa(p)
         var op = build_onepass(nfa, True)

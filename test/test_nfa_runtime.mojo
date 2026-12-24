@@ -729,12 +729,19 @@ def test_atomic_groups_that_decide_nothing_are_dropped() raises:
         ("(?>(?:)a*(?:))b", "(?:(?:)a*(?:))b"),
         # Zero-width conditions in front of an arm's first byte.
         ("(?>\\bab|\\Bc|^d)e", "(?:\\bab|\\Bc|^d)e"),
+        ("(?>\\<ab|\\b{end-half}-|c)e", "(?:\\<ab|\\b{end-half}-|c)e"),
         ("(?m)\\r*+$", "(?m)\\r*$"),
     ]
     for pair in same:
         assert_true(nfa_pack(_nfa(pair[0])) == nfa_pack(_nfa(pair[1])), pair[0])
         assert_true(_nfa(pair[0]).can_use_dfa)
         assert_true(sbt_fallback(_nfa(pair[0])) == SbtFallback.pike, pair[0])
+    # The same under UCP, whose word anchors keep it off the tables.
+    var ucp = String("(*UTF8)(*UCP)")
+    assert_true(
+        nfa_pack(_nfa(ucp + "(?>\\<ab|\\b{end-half}-|c)e"))
+        == nfa_pack(_nfa(ucp + "(?:\\<ab|\\b{end-half}-|c)e"))
+    )
 
     var kept: List[String] = [
         "a++ab",  # the exit can start with an `a` too

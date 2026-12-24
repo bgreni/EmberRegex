@@ -57,6 +57,7 @@ import resource
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -340,14 +341,16 @@ SKIP = {
 
 # Files compiled above the default -O0.
 OPT_LEVEL = {
-    # `mojo build -O0 --emit llvm` needs 7-10 GB for them, -O1 1.3-1.7 GB:
-    # two of them at once are killed on a 16 GB machine.
-    "test/test_engine_paths.mojo": 1,
+    # `mojo build -O0 --emit llvm` needs 8-10 GB for them, -O1 1.7 GB.
     "test/test_leftmost_first_dfa.mojo": 1,
     "test/test_onepass.mojo": 1,
-    "test/test_verbs.mojo": 1,
     "test/test_word_boundary_dfa.mojo": 1,
 }
+
+# These need 7 GB each at -O0: one at a time, or a 16 GB machine kills them.
+# (-O1 would do too, but it loses lines of the library that they cover.)
+HEAVY = {"test/test_engine_paths.mojo", "test/test_verbs.mojo"}
+HEAVY_LOCK = threading.Lock()
 
 # An -O0 frame is 10-100x a release one (138 KB for `_build_fragment`), so
 # the binaries run on the largest stack macOS grants. Tests whose input is
@@ -462,7 +465,14 @@ class Outcome:
         return sum(self.stages.values())
 
 
-def cover_one(path, flags, tools, lib_dir, opt_level, keep):
+def cover_one(path, *args):
+    if path.replace(os.sep, "/") in HEAVY:
+        with HEAVY_LOCK:
+            return _cover_one(path, *args)
+    return _cover_one(path, *args)
+
+
+def _cover_one(path, flags, tools, lib_dir, opt_level, keep):
     name = os.path.splitext(os.path.basename(path))[0]
     d = os.path.join(COV_DIR, name)
     shutil.rmtree(d, ignore_errors=True)
