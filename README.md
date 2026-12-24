@@ -882,8 +882,8 @@ without `(?u)` does not compile.
 | Script | `\p{Latin}` `\p{Greek}` `\p{Han}` `\p{Devanagari}` …: every script of Unicode 17.0, by name or ISO 15924 code (`\p{Grek}`), plus `Common`, `Inherited` and `Unknown` |
 | Script extensions | `\p{scx=Hiragana}` `\p{Script_Extensions=Han}`: also the shared characters a script is written with (`、` is `Common` by script and Han, Hiragana, … by extension) |
 | Block | `\p{InGreek}` `\p{InBasic_Latin}` `\p{Block=Cyrillic}` `\p{blk=Arrows}`: a contiguous range, unassigned codepoints included |
-| Binary property | `\p{Alphabetic}` `\p{White_Space}` `\p{Uppercase}` `\p{Lowercase}` `\p{Emoji}` `\p{Emoji_Presentation}` `\p{Extended_Pictographic}` `\p{XID_Start}` `\p{XID_Continue}` `\p{ID_Start}` `\p{ID_Continue}` `\p{Hex_Digit}` `\p{Dash}` `\p{Math}` `\p{Cased}` `\p{Ideographic}` … (the UCD binary properties the `regex` module carries, with their aliases: `\p{Upper}`, `\p{XIDS}`, `\p{ExtPict}`); `\p{Alphabetic=No}` is the complement |
-| Shorthand | `\p{Any}` `\p{Assigned}` `\p{ASCII}` `\p{Digit}` (`Nd`) `\p{Punct}` (`P`) `\p{Space}` (`White_Space`) `\p{XDigit}` `\p{Blank}` `\p{Graph}` `\p{Print}`, and this library's own `\p{Alpha}` (`L`), `\p{Alnum}` (`L` or `N`), `\p{Word}` (`L`, `N`, `Mn` or `_`) |
+| Binary property | `\p{Alphabetic}` `\p{White_Space}` `\p{Uppercase}` `\p{Lowercase}` `\p{Emoji}` `\p{Emoji_Presentation}` `\p{Extended_Pictographic}` `\p{XID_Start}` `\p{XID_Continue}` `\p{ID_Start}` `\p{ID_Continue}` `\p{Hex_Digit}` `\p{Dash}` `\p{Math}` `\p{Cased}` `\p{Ideographic}` … (the UCD binary properties the `regex` module carries, with their aliases: `\p{Alpha}`, `\p{Upper}`, `\p{XIDS}`, `\p{ExtPict}`); `\p{Alphabetic=No}` is the complement |
+| Shorthand | `\p{Any}` `\p{Assigned}` `\p{ASCII}` `\p{Digit}` (`Nd`) `\p{Punct}` (`P`) `\p{Space}` (`White_Space`) `\p{XDigit}` `\p{Blank}` `\p{Graph}` `\p{Print}`, and this library's own `\p{Alnum}` (`L` or `N`), `\p{Word}` (`L`, `N`, `Mn` or `_`) |
 | Keyed | `\p{gc=Lu}` `\p{General_Category=Letter}` `\p{sc=Greek}` `\p{Script=Greek}` `\p{scx=Greek}` `\p{blk=Greek}` (`:` works as `=`); the key restricts the lookup |
 | `Is` / `In` prefix | `\p{IsGreek}` `\p{IsL}` `\p{IsLu}` `\p{IsAlphabetic}`; `\p{InGreek}` is the block |
 | Negation | `\P{L}`, `\p{^L}` (and `\P{^L}` is `\p{L}` again) |
@@ -893,11 +893,12 @@ Names match loosely, as UTS #18 asks: case, spaces, hyphens and
 underscores are ignored, so `\p{greek}`, `\p{ Lowercase Letter }` and
 `\p{lowercase-letter}` all work. An unknown name is a compile error.
 A name without a key is looked up as a general category, then a script,
-then a block, then a binary property (the `regex` module's order), so
-`\p{Greek}` is the script and `\p{InGreek}` or `\p{blk=Greek}` the
-block. `\p{Alpha}`, `\p{Alnum}` and `\p{Word}` keep the meaning they
-had before the binary properties existed here; the Unicode properties of
-similar name are `\p{Alphabetic}` and (for digits) `\p{Nd}`.
+then a binary property, then a block, so `\p{Greek}` is the script and
+`\p{InGreek}` or `\p{blk=Greek}` the block. Every name that Rust's `regex`
+takes means here what it means there. `\p{Alnum}` and `\p{Word}`, which it
+does not have, keep the meaning they had before the binary properties
+existed here; `[\p{Alphabetic}\p{Nd}]` is the POSIX-like set, and what `\w`
+means under `(*UCP)` is described below.
 
 `\p` and `\P` are also members of a bracket class, mixed freely with
 ranges and the other shorthands: `[\p{L}\d_]`, `[^\p{Greek}\s]`,
@@ -1135,7 +1136,7 @@ named.
 | Half way through a pattern a bare `(?R)` is an error (PCRE's recursion), and so is `(?-u)` in a pattern that started in UTF-8 mode; `(?R:...)`, `(?mR)` and `(?-u:...)` are not | both are flags (`(?-u)`: `regex` only) |
 | `(?ii)`, `(?i-i)` and `(?i-)` are accepted; the letters behind the `-` win | in `fancy-regex` too; errors in `regex` |
 | In a class `[`, `&&`, `--` and `~~` are characters; `(?V1)` makes them set syntax, where `~~`, `&&` and `--` bind in this order, `--` tightest | always set syntax, the operators binding alike from left to right; no `\|\|` |
-| `\p{Alpha}` is `L`; blocks by `In...` and `blk=` | `\p{Alpha}` is `Alphabetic`; `Age`, `gcb`, `wb` and `sb` keys, `\p{sc!=Greek}` and `\N{2}`, no blocks |
+| `\p{...}` also has blocks (`In...`, `blk=`, or the bare name) and `\p{Alnum}`, `\p{Word}`, `\p{Blank}`, `\p{Graph}`, `\p{Print}`, `\p{XDigit}` and `\p{L&}` | none of those, but `Age`, `gcb`, `wb` and `sb` keys, `\p{sc!=Greek}` and `\N{2}` |
 | Whitespace in a class counts under `(?x)` | `regex` ignores it; `fancy-regex` is as here |
 | `(?x)` skips ASCII whitespace; `a{1 ,2}` is text, `a + ?` and `\x{ 61 }` are errors | also U+0085, U+00A0 and U+2028, and blanks inside all three |
 | `a*+`, `a++`, `a?+` and `a{2}+` are possessive | in `regex` they repeat the repetition: `(?:a*)+`; `fancy-regex` is as here |

@@ -73,8 +73,8 @@ def test_every_table_well_formed() raises:
     well-formed range list."""
     var names = unicode_property_names()
     # 82 General_Category names, 346 each for Script and
-    # Script_Extensions, 495 block names, 136 property names.
-    assert_equal(len(names), 1405)
+    # Script_Extensions, 495 block names, 137 property names.
+    assert_equal(len(names), 1406)
     var empty = 0
     for n in names:
         _check_well_formed(n)
@@ -335,7 +335,7 @@ def test_scripts_blocks_and_extensions() raises:
     assert_true(_has("Tifinagh", 0x2D30))
     assert_true(_has("Egyptian_Hieroglyphs", 0x13000))
     assert_true(_has("sc=Runr", 0x16A0))
-    # Unqualified, a name is a category first, then a script, then a
+    # Unqualified, a name is a category first, a script before it is a
     # block: `Greek` is the script, `InGreek` the block.
     _same("Greek", "sc=Greek")
     _same("Grek", "sc=Greek")
@@ -355,7 +355,6 @@ def test_binary_properties() raises:
     # U+0345 COMBINING GREEK YPOGEGRAMMENI is a mark (Mn) and Alphabetic.
     assert_true(_has("Alphabetic", 0x0345))
     assert_false(_has("L", 0x0345))
-    assert_false(_has("Alpha", 0x0345))  # the shorthand stays L
     # U+2160 ROMAN NUMERAL ONE is a number (Nl) and Uppercase.
     assert_true(_has("Uppercase", 0x2160))
     assert_false(_has("Lu", 0x2160))
@@ -378,6 +377,14 @@ def test_binary_properties() raises:
     assert_true(_has("Assigned", 0x41))
     assert_false(_has("Assigned", 0x0378))
     # Aliases, the Is prefix, and the value forms of a binary property.
+    # Rust's regex takes every name of this group, with these sets.
+    _same("Alpha", "Alphabetic")
+    _same("IsAlpha", "Alphabetic")
+    _same("Alpha=No", "^Alphabetic")
+    _same("VS", "Variation_Selector")
+    _same("IDC", "ID_Continue")
+    _same("IsASCII", "ASCII")
+    _same("IsSpace", "White_Space")
     _same("Upper", "Uppercase")
     _same("Lower", "Lowercase")
     _same("Space", "White_Space")
@@ -389,6 +396,10 @@ def test_binary_properties() raises:
     _same("Alphabetic:T", "Alphabetic")
     _same("Alphabetic=No", "^Alphabetic")
     _same("Punct", "P")
+    # Names Rust does not have keep their sets: Alnum is L | N.
+    assert_true(_has("Alnum", 0x00B2) and _has("Word", 0x00B2))
+    assert_false(_has("Alnum", 0x0345) or _has("Word", 0x203F))
+    _same("InVS", "blk=Variation_Selectors")
     _unknown("Alphabetic=Maybe")
     _unknown("Greek=Yes")
     _unknown("Alphanumeric")

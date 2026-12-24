@@ -681,7 +681,7 @@ TOKENS = (
 SET_ITEMS = (
     "a b k s A K S 0 _ a-f A-F g-z 0-5 é É σ ß µ ǆ ſ Ω а-я \\- \\]".split()
     + ["\\p{L}", "\\P{L}", "\\p{Lu}", "\\P{Lu}", "\\P{Ll}", "\\p{Lt}", "\\P{Lt}", "\\p{Greek}", "\\P{Greek}", "\\pN", "\\PN"]
-    + ["\\p{Uppercase}", "\\P{Uppercase}", "\\P{M}", "\\P{ASCII}", "\\p{White_Space}"]
+    + ["\\p{Uppercase}", "\\P{Uppercase}", "\\P{M}", "\\P{ASCII}", "\\p{White_Space}", "\\p{Alpha}", "\\P{Alpha}"]
     + ["[:%s:]" % x for x in "alpha ^alpha upper ^upper ^lower ^alnum digit ^punct space ^ascii word".split()]
 )
 SET_TEXT = "aabkszAKSZ019_ -].éÉσςΣßẞµμǆǅǄſΩωйЙ日\u0345ιª²"

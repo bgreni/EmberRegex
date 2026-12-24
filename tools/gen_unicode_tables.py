@@ -21,9 +21,9 @@ WHAT IS EMITTED
 ---------------
 Every value of General_Category, Script, Script_Extensions and Block and
 every binary property the `regex` module knows, under every name and
-alias it knows them by, plus this library's own POSIX-ish shorthands
-(`Alpha` `Alnum` `Word`, which predate the wider data and keep their
-meaning). Two string literals:
+alias it knows them by, plus this library's own shorthands (`Alnum`
+`Word`, which predate the wider data and keep their meaning) and `ASCII`.
+Two string literals:
 
   UNICODE_NAMES   one line per name, sorted: `<ns><loose name>=<off>,<n>`
                   with `ns` one of g (General_Category), s (Script),
@@ -102,11 +102,11 @@ GC_SKIP = {"L&", "C&", "M&", "N&", "P&", "S&", "Z&"}
 GC_EXTRA = {"LC": ["L&"]}
 
 # Binary properties of the module that are NOT taken, because this
-# library already gives the name another meaning (see SHORTHANDS): the
-# module's Alpha is an alias of Alphabetic, its Alnum / Alphanumeric is
-# Alphabetic | Nd and its Word is Alphabetic | M | Nd | Pc | Join_Control.
+# library already gives the name another meaning: the module's Alnum /
+# Alphanumeric is Alphabetic | Nd and its Word is Alphabetic | M | Nd | Pc |
+# Join_Control. (Rust's regex has neither name.)
 BINARY_SKIP = {"ALPHANUMERIC", "WORD"}
-BINARY_NAME_SKIP = {"ALPHA", "ALNUM", "ALPHANUMERIC", "WORD"}
+BINARY_NAME_SKIP = {"ALNUM", "ALPHANUMERIC", "WORD"}
 
 _BINARY_VALUES = set("YES Y NO N TRUE T FALSE F".split())
 
@@ -228,9 +228,10 @@ def collect():
                 tables[("p", loose(name))] = ranges
 
     # This library's shorthands (they predate the binary properties and
-    # keep their meaning): Alpha is L, not Alphabetic.
+    # keep their meaning), and ASCII, which is no property of the UCD but a
+    # name of Rust's: with it here, `\p{IsASCII}` finds it.
     g = lambda code: tables[("g", code)]
-    tables[("p", "alpha")] = g("l")
+    tables[("p", "ascii")] = [(0, 0x7F)]
     tables[("p", "alnum")] = union(g("l"), g("n"))
     tables[("p", "word")] = union(g("l"), g("n"), g("mn"), [(0x5F, 0x5F)])
 

@@ -444,16 +444,17 @@ def unicode_property_names() -> List[String]:
 def _property_unqualified(
     value: String, blocks: Bool, mut ok: Bool
 ) -> List[Int]:
-    """A name with no key: a general category, else a script, else (when
-    `blocks`) a block, else a binary property or shorthand — the `regex`
-    module's order, so `Greek` is the script and `InGreek` the block."""
+    """A name with no key: a general category, else a script, else a binary
+    property or shorthand, else (when `blocks`) a block — so `Greek` is the
+    script and `InGreek` the block, and `VS` and `IDC`, which name a
+    property and a block both, are the properties, as in Rust."""
     var out = _unicode_table("g", value, ok)
     if not ok:
         out = _unicode_table("s", value, ok)
-    if not ok and blocks:
-        out = _unicode_table("b", value, ok)
     if not ok:
         out = _unicode_table("p", value, ok)
+    if not ok and blocks:
+        out = _unicode_table("b", value, ok)
     return out^
 
 
@@ -487,10 +488,10 @@ def unicode_property(name: String, mut ok: Bool) -> List[Int]:
     Names match loosely (`_loose_name`). Without a key, `value` is tried
     as a General_Category value (short code, long name or alias: `L`,
     `Letter`, `Lowercase_Letter`, `LC` / `L&`, `Assigned`), then a script
-    (`Greek`, `Grek`, `Common`), then a block (`Basic_Latin`, `ASCII`),
-    then a binary property (`Alphabetic`, `Emoji`, `XID_Start`, ...) or
-    one of this library's shorthands (`Alpha Alnum Word`, with `Digit`,
-    `Space` and `Any`). A name unknown that way is retried without a
+    (`Greek`, `Grek`, `Common`), then a binary property (`Alphabetic`
+    or `Alpha`, `Emoji`, `XID_Start`, ...) or one of this library's
+    shorthands (`Alnum Word`), then a block (`Basic_Latin`). A name
+    unknown that way is retried without a
     leading `Is` (category, script, binary property) and then without a
     leading `In` (block). With a key the lookup is that property's alone:
     `gc` / `General_Category`, `sc` / `Script`, `scx` /
