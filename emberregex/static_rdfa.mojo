@@ -208,6 +208,50 @@ def _rev_bol_reaches_start(
     return False
 
 
+def _bol_ml_behind(
+    kinds: List[NFAStateKind],
+    anchors: List[AnchorKind],
+    pred_data: List[Int],
+    pred_off: List[Int],
+    pred_len: List[Int],
+    members: _StateBits,
+) -> _StateBits:
+    """Comptime: the BOL_MULTILINE anchors in `members` plus every state
+    that reaches one without consuming, once the byte before them is known
+    to be a '\\n': back through SPLIT / SAVE and further BOL_MULTILINE
+    anchors. The consuming predecessors of all of these are where the
+    leftward step on '\\n' goes on; those of the anchor alone lost every
+    path with a SPLIT in between, so `(?m)\\s(?:b|^)a` had no start on
+    "\\na". The set lane's `_bol_ml_back`, over bitsets.
+
+    No EOL kind or word anchor can stand behind the anchor here:
+    `_dfa_candidate` keeps such patterns off the DFA lanes."""
+    var out = _StateBits(0)
+    var stack = List[Int]()
+    for l in range(64):
+        var w = members[l]
+        while w != 0:
+            stack.append(64 * l + Int(count_trailing_zeros(w)))
+            w &= w - 1
+    while len(stack) > 0:
+        var s = stack.pop()
+        if (out[s >> 6] >> UInt64(s & 63)) & 1 != 0:
+            continue
+        _bs_set(out, s)
+        var off = pred_off.unsafe_get(s)
+        for k in range(pred_len.unsafe_get(s)):
+            var p = pred_data.unsafe_get(off + k)
+            match kinds.unsafe_get(p):
+                case .split | .save:
+                    stack.append(p)
+                case .anchor:
+                    if anchors.unsafe_get(p) == AnchorKind.bol_multiline:
+                        stack.append(p)
+                case _:
+                    pass
+    return out
+
+
 def _rev_wb_resolve(
     kinds: List[NFAStateKind],
     anchors: List[AnchorKind],
@@ -485,7 +529,14 @@ def build_reverse_dfa(nfa: NFA, enabled: Bool, out result: RDFA):
                 pu0 = pu0 | pbits_p[unsafe_offset=t]
         var pu_nl = pu0
         if has_bol_ml and _bs_any(cur_bits & bol_ml_bits):
-            var bm = cur_bits & bol_ml_bits
+            var bm = _bol_ml_behind(
+                kinds,
+                anchors,
+                pred_data,
+                pred_off,
+                pred_len,
+                cur_bits & bol_ml_bits,
+            )
             for l in range(nw):
                 var w = bm[l]
                 while w != 0:
@@ -532,7 +583,14 @@ def build_reverse_dfa(nfa: NFA, enabled: Bool, out result: RDFA):
                     pu_n = pu0 | pe
                     # A BOL_MULTILINE the continuation reached is walked
                     # past on the '\n' transition like a pending one.
-                    var extra_ml = (r & ~cur_bits) & bol_ml_bits
+                    var extra_ml = _bol_ml_behind(
+                        kinds,
+                        anchors,
+                        pred_data,
+                        pred_off,
+                        pred_len,
+                        (r & ~cur_bits) & bol_ml_bits,
+                    )
                     var pe_ml = _StateBits(0)
                     for l in range(nw):
                         var w = extra_ml[l]

@@ -203,6 +203,11 @@ def test_reverse_dfa_multiline_bol_flag_and_newline_walk_through() raises:
     assert_false(thru.any_bolnl)
     assert_equal(_find_start(thru, "a\nb", 3), 0)
     assert_equal(_find_start(thru, "ab", 2), -1)
+    # What stands before the anchor may be reached through SPLITs, also
+    # when a word anchor has to resolve first.
+    assert_equal(_find_start(_rdfa("(?m)\\s(?:b|^)a"), "z\na", 3), 1)
+    assert_equal(_find_start(_rdfa("(?m)a\n+^^b"), "a\n\nb", 4), 0)
+    assert_equal(_find_start(_rdfa("(?m)\\s(?:a|^)\\bb"), "a\nb", 3), 1)
     # ...and only on '\n': `(?:x^y|y)` on "xy" starts at 1 with or
     # without (?m) — the `x^y` branch can never resolve.
     assert_equal(_find_start(_rdfa("(?:x^y|y)"), "xy", 2), 1)
