@@ -38,9 +38,10 @@ The reference is CPython's `re` (bytes, or str for the UTF-8 kinds), the
 `regex` module for `v1` (left out when it is not installed), and for
 `edit` a simulation of the layered-edit definition over a pattern this
 script generates as a tree. Under `(*UCP)` CPython gets Rust's word and
-space sets written out (tools/rust_sets.py). `$` outside (?m) is rewritten to end of input,
-the library's reading, and CRLF mode, which CPython lacks, into
-assertions. Not covered: a reference inside its own group (CPython rejects
+space sets written out, under `(?iu)` a pattern and a text already folded
+(tools/rust_sets.py). `$` outside (?m) is rewritten to end of input, the
+library's reading, and CRLF mode, which CPython lacks, into assertions.
+Not covered: a reference inside its own group (CPython rejects
 it), invalid UTF-8, combinations, SetStream.
 """
 
@@ -336,7 +337,7 @@ class Member:
 _compiled = {}
 
 
-def matcher(module, pattern, text):
+def matcher(module, pattern, text, folding=False):
     """All pairs of `pattern` by one anchored attempt per (start, end)."""
     lead = re.match(r"\(\?(?:V1|[ims])\)", pattern)
     lead = lead.group(0) if lead else ""
@@ -346,6 +347,7 @@ def matcher(module, pattern, text):
         data, offsets = s.encode(), None
         if text:
             data, offsets = s, [len(s[:i].encode()) for i in range(len(s) + 1)]
+            data = rust_sets.fold(s) if folding else s
         out = []
         for end in range(len(data) + 1):
             left = len(data) - end
@@ -386,9 +388,11 @@ def member(rng, kind):
         p = grammar_pattern(rng, kind)
         return Member(kind, "(*UTF8)(*UCP)" + p, matcher(re, rust_sets.ucp(spelled(p)), True))
     if kind == "utf":
-        p = pick(["", "(?i)"]) + pick([
-            ".é", "(.)\\1", "[à-ÿ]+", "[^a]b", "(é|a)b\\1", "é(?=a)", "a.?b"])
-        return Member(kind, "(?u)" + p, matcher(re, p, True))
+        p = pick([".é", "(.)\\1", "[à-ÿ]+", "[^a]b", "(é|a)b\\1", "é(?=a)", "a.?b", "(.)b\\1", "[r-t]b", "s?a"])
+        if rng.random() < 0.5:
+            return Member(kind, "(?u)" + p, matcher(re, p, True))
+        # Simple case folding: no flag for Python, and folded text.
+        return Member(kind, "(?iu)" + p, matcher(re, rust_sets.folded(p), True, True))
     return plain(grammar_pattern(rng, kind), kind)
 
 
@@ -462,6 +466,8 @@ class Case:
         letters = list("aabbc\n")
         if {m.kind for m in self.members} & {"utf", "ucp", "ucpb"}:
             letters += ["é", "é"]
+        if "utf" in {m.kind for m in self.members}:
+            letters += ["É", "s", "ſ", "S"]
         if {m.kind for m in self.members} & {"ucp", "ucpb"}:
             # A mark is a word character, a superscript is not; U+001F is
             # no space.

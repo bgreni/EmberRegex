@@ -172,9 +172,12 @@ def test_heapbt_backreferences() raises:
     var s2 = Array[Int, 2](fill=-1)
     assert_equal(_hbt[2]("(?i)(a)\\1", "aA", s2), 2)
     assert_equal(_hbt[2]("(?i)(a)\\1", "Ab", s2), -1)
-    # (?iu): codepoint-wise simple lowercase; the Kelvin sign is 3 bytes.
+    # (?iu): codepoint-wise simple case folding; the Kelvin sign is 3
+    # bytes and U+017F is 2, on either side.
     assert_equal(_hbt[2]("(?iu)(k)\\1", "k\u212a", s2), 4)
-    assert_equal(_hbt[2]("(?iu)(s)\\1", "s\u017f", s2), -1)
+    assert_equal(_hbt[2]("(?iu)(s)\\1", "s\u017f", s2), 3)
+    assert_equal(_hbt[2]("(?iu)(s)\\1", "\u017fs", s2), 3)
+    assert_equal(_hbt[2]("(?iu)(i)\\1", "i\u0131", s2), -1)
     assert_equal(_hbt[2]("(?:(a)|x)\\1", "x", s2), -1)
     assert_equal(_hbt[2]("(?:(a)|x)\\1", "aa", s2), 2)
     var s0 = Array[Int, 0](fill=-1)

@@ -63,16 +63,32 @@ def test_icase_unicode_is_simple_case_folding() raises:
     assert_equal(case_orbit(0x10FFFF), [0x10FFFF])
 
 
-def test_icase_unicode_backref_compares_lowercase() raises:
-    # A backreference folds by simple lowercase only (Python's
-    # GROUPREF_UNI_IGNORE), not by orbit: `ſ` lowers to itself, so it
-    # does not repeat an `s`, though the literal `s` matches it. The
-    # sides may differ in byte length (`K`/`k`).
-    var re = Regex["(?iu)(ш|s|k)\\1"]()
-    assert_true(re.match("шШ").matched)
-    assert_true(re.match("sS").matched)
-    assert_true(re.match("kK").matched)
-    assert_false(re.match("sſ").matched)
+def test_icase_unicode_backref_folds_as_the_literal_does() raises:
+    # A backreference compares by simple case folding, like the literal
+    # (fancy-regex 0.22 gives these spans). The sides may differ in byte
+    # length, either way round, so what the reference consumed is not the
+    # group's length. Each entry repeats a letter at offset 1, which its
+    # number says the group ends at.
+    var re = Regex["(?iu)(ш|s|k|σ|µ|i)\\1$"]()
+    var cases: List[Tuple[String, Int]] = [
+        ("шШ", 3),
+        ("sS", 2),
+        ("sſ", 2),
+        ("ſs", 3),
+        ("k\u212a", 2),
+        ("\u212aK", 4),
+        ("σς", 3),
+        ("ςΣ", 3),
+        ("\u00b5\u03bc", 3),
+        ("\u039c\u00b5", 3),
+    ]
+    for c in cases:
+        var m = re.search("-" + c[0])
+        assert_equal(m.start, 1, c[0])
+        assert_equal(m.end, 1 + c[0].byte_length(), c[0])
+        assert_equal(m.slots[1], c[1], c[0])
+    for s in ["i\u0131", "i\u0130", "sσ", "s\u017fx", "k\u212b"]:
+        assert_false(re.search(s).matched, s)
     # `k` and an overlong `k`: malformed bytes are no character at all.
     var overlong: List[Byte] = [0x6B, 0xC1, 0xAB]
     assert_false(re.search(Span(overlong)).matched)

@@ -30,8 +30,6 @@ import re
 import sys
 import urllib.request
 
-import _sre
-
 TABLES = os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "..", "emberregex", "unicode_tables.mojo"
 )
@@ -130,14 +128,12 @@ def main():
     emit("CASE_ORBIT_START", starts,
          "Orbit `k` is `CASE_ORBIT_MEMBERS[START[k]:START[k + 1]]`.")
     emit("CASE_ORBIT_MEMBERS", members, "Each orbit's members, ascending.")
-    lower = [(cp, _sre.unicode_tolower(cp)) for cp in range(0x110000)
-             if _sre.unicode_tolower(cp) != cp]
     print()
-    print(f"comptime CASE_NLOWER = {len(lower)}")
-    emit("CASE_LOWER_KEYS", [a for a, _ in lower],
-         "`(?iu)` backreferences compare `_sre.unicode_tolower` of each "
+    print(f"comptime CASE_NFOLD = {len(fold)}")
+    emit("CASE_FOLD_KEYS", sorted(fold),
+         "`(?iu)` backreferences compare the simple case folding of each "
          "codepoint:\n# every codepoint it changes, ascending ...")
-    emit("CASE_LOWER_VALS", [b for _, b in lower], "... and what it maps to.")
+    emit("CASE_FOLD_VALS", [fold[cp] for cp in sorted(fold)], "... and what it maps to.")
 
 
 if __name__ == "__main__":

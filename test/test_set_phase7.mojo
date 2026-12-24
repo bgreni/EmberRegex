@@ -305,7 +305,7 @@ def test_backref_widening_covers_what_the_group_captured() raises:
         ("(a)(?i:\\1)", "aA"),
         ("([^a])(?i:\\1)", "Aa"),
         ("((?-i:[^a])b)(?i:\\1)", "AbaB"),
-        # Unicode lowercase: the Kelvin sign equals "k", three bytes
+        # Simple case folding: the Kelvin sign equals "k", three bytes
         # against one, and is in no ASCII shorthand.
         ("(?iu)(\\w)\\1", "k\u212a"),
         ("(k)(?iu:\\1)", "k\u212a"),

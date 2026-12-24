@@ -14,7 +14,8 @@ verbs return and `cmp` checks every field against the same verb built on
 
 Profiles are regex_oracle.py's, plus two hand-written tables:
 `lanes` (one or more patterns per search lane, the lane pinned in the
-comment beside it) and `utf8` ((?u) patterns over multi-byte text, where
+comment beside it) and `utf8` (patterns under (?u), (*UCP) and (?iu), the
+latter two put into Python by rust_sets.py, over multi-byte text, where
 the windows also fall INSIDE a character: Python has no such offset, so
 those are compared with the library's Pike VM only and counted apart).
 `--pike` compares the lanes with the Pike VM on every window as well;
@@ -34,6 +35,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import regex_oracle as ro
+import rust_sets
 
 # (library pattern, Python pattern or None when it is the same text)
 LANES = [
@@ -102,7 +104,13 @@ UTF8 = [
     ("(?u)(?m)^.", "(?m)^."), ("(?u)a.*é", "a.*é"), ("(?u)(?:é|)", "(?:é|)"),
     ("(?u)[é-ü]{1,3}?", "[é-ü]{1,3}?"),
 ]
-UTF8_INPUTS = ["", "é", "aéa", "éé", "日本語", "aé\nñb", "BéB", "αβγ xα", "a😀b", "xxéx a éa", "ñ日本é"]
+# Rust's sets under (*UCP), written out for Python. Under (?iu) Python gets
+# a folded pattern, and folded text (`Rx`).
+UTF8 += [("(*UTF8)(*UCP)" + p, rust_sets.ucp(p)) for p in ("\\b\\w+", "(\\w)\\W?", "\\B.", "\\s|\\d")]
+UTF8 += [("(?iu)" + p, rust_sets.folded(p)) for p in (
+    "(.)\\1", "(s|σ|k)x?\\1", "[r-t]+", "i|é", "(σ+)(?=.\\1)?", "[^k]")]
+UTF8_INPUTS = ["", "é", "aéa", "éé", "日本語", "aé\nñb", "BéB", "αβγ xα", "a😀b", "xxéx a éa", "ñ日本é",
+               "sſSx\u212akK", "σςΣ iİıI É", "e\u0301 ²_\u203f\x1f\u0967"]
 
 
 def windows(n):
@@ -133,8 +141,9 @@ class Rx:
     """`Pattern` over bytes data, whatever the pattern's type is."""
 
     def __init__(self, lib, py):
-        self.uni = lib.startswith("(?u)")
-        self.rx = re.compile(py, re.A) if self.uni else re.compile(py.encode())
+        self.uni = lib.startswith(("(?u)", "(?iu)", "(*UTF8)"))
+        self.folding = lib.startswith("(?iu)")
+        self.rx = re.compile(py, 0 if "UCP" in lib else re.A) if self.uni else re.compile(py.encode())
         self.groups = self.rx.groups
 
     def bind(self, data):
@@ -147,6 +156,7 @@ class Rx:
         back = {b: i for i, b in enumerate(off)}
         n = len(data)
         # An offset out of range is one for str too.
+        text = rust_sets.fold(text) if self.folding else text
         return text, off.__getitem__, (lambda x: back.get(x) if 0 <= x <= n else x if x < 0 else len(text) + x - n)
 
 

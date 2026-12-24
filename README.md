@@ -917,9 +917,9 @@ Cyrillic, Greek or Latin-extended letter its other cases. The dotted `İ`
 and the dotless `ı` are no case of `i`, and a character never matches two:
 `ß` matches `ẞ`, not `ss`. The orbits come from the Unicode Character
 Database's CaseFolding.txt, of the same release as the property tables
-(`tools/gen_case_tables.py` → `case_tables.mojo`). Backreferences compare
-by simple lowercase instead, as Python does, so `(?iu)(s)\1` matches `sS`
-but not `sſ`. Folding applies to the characters and ranges a pattern
+(`tools/gen_case_tables.py` → `case_tables.mojo`). A backreference compares
+by the same folding, so `(?iu)(s)\1` matches `sſ` as well as `sS`, and what
+it consumes can be longer or shorter than the capture. Folding applies to the characters and ranges a pattern
 lists, not to the shorthand escapes, which stay the ASCII sets they are
 (next paragraph): `(?iu)[a-z]` matches `ſ`, `(?iu)\w` does not, and
 `(?iu)[\W]` does not match `s`. A negated property or POSIX class is the
@@ -1102,6 +1102,7 @@ places where it deliberately does not:
 | `split()` returns only the pieces between matches, unless `keep_groups=True` | always inserts every capture group's text |
 | Under `(*UCP)`, `\w` (and with it `\b`) and `\s` are the sets of Rust's `regex`: `\w` has the combining marks, `‿`, U+200C and U+200D and lacks `²`; `\s` is `White_Space` | a `str` pattern's `\w` is `str.isalnum()` or `_`; its `\s` has U+001C-001F as well |
 | `(?iu)i` matches neither `İ` nor `ı`: simple case folding, as in Rust's `regex` | a `str` pattern under `(?i)` takes both |
+| A `(?iu)` backreference folds as the literal does: `(s)\1` matches `sſ`, `(σ)\1` `σς` | it compares lower case: neither matches |
 | A lookbehind may have a variable, bounded length (see Anchors and Assertions) | every lookbehind needs one fixed length |
 | A group that did not participate reads `""` from `group_str()` and `groupdict()`; `group_matched()` tells it from an empty capture | `None` |
 | A mistake in a `replace()` template — a reference to a group the pattern does not have included — is copied as written; `replace[template]` and `check_template()` reject it. `\n` stays a backslash and an `n`, and there are no octal escapes | an exception; `\n` is a newline, `\0` and `\101` are characters |
@@ -1126,7 +1127,6 @@ named.
 | Here | Rust |
 | --- | --- |
 | Matching is over bytes unless the pattern says `(?u)`, and under it `\d`, `\w`, `\s` and `\b` stay ASCII unless it also says `(*UCP)` | Unicode is the default for all of it |
-| A `(?iu)` backreference compares lower case, so `(s)\1` does not match `sſ` | simple case folding, as for a literal: `sſ` matches |
 | Unicode 17.0 | Unicode 16.0 |
 | Under `(*UCP)` the POSIX classes have their Unicode sets: `[[:alpha:]]` matches `é` | always the ASCII ones |
 | `$` and `\Z` match only at the very end | the same for `$`; `\Z` (`fancy-regex`) also before trailing line feeds |

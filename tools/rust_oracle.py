@@ -694,7 +694,7 @@ def set_pattern(rng):
     """(ours, Rust's) for one to three classes, with a set operator under
     `(?V1)`; each operand has its brackets, for the operators bind
     differently in the two. Some are under `(*UCP)`, with `\\w`, `\\s`, `\\d`
-    and word boundaries."""
+    and word boundaries, and some repeat a class by a backreference."""
     ucp = rng.random() < 0.4
     items = UCP_ITEMS if ucp else SET_ITEMS
     body = lambda: "".join(rng.choice(items) for _ in range(rng.choice([1, 1, 2, 3])))
@@ -713,6 +713,12 @@ def set_pattern(rng):
         out.append(c + rng.choice(["", "", "+", "+?", "?", "{2}"]))
         if ucp and rng.random() < 0.3:
             out.insert(rng.randrange(len(out) + 1), rng.choice(["\\b", "\\b", "\\B"]))
+    if rng.random() < 0.25:
+        # A backreference folds as its literal does; the two sides can
+        # differ in length (`ſ` against `s`).
+        k = rng.randrange(len(out))
+        out[k] = "(%s)" % out[k]
+        out.insert(rng.randrange(k + 1, len(out) + 1), "\\1" + rng.choice(["", "", "+", "?"]))
     pat = "".join(out)
     rust = "(?%s)%s" % (flags, pat) if flags else pat
     return "%s(?%su%s)%s" % ("(*UCP)" if ucp else "", "V1" if v1 else "", flags, pat), rust
@@ -779,6 +785,8 @@ def make_cases(profile, seed, npat, ninputs):
                     pat, py = to_utf8(pat, True), to_utf8(py, True)
                 pat = "(?u)" + pat
                 texts = [to_utf8(t) for t in texts if not any(0xD800 <= ord(c) < 0xE000 for c in t)]
+                if "i" in flags:  # σ comes from an x
+                    texts = [re.sub("\u03c3", lambda m: rng.choice("\u03c3\u03c3\u03c2\u03a3"), t) for t in texts]
                 if "i" in flags and re.search(r"\[[^\]]*\\[wdsWDS]", pat):
                     skipped["(?iu) with a shorthand in a class"] += 1
                     continue

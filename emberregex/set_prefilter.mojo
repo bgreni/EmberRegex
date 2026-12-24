@@ -95,7 +95,7 @@ past this the coarser `_leaf_run` stands in for the text."""
 
 def _fold_level(flags: RegexFlags) -> Int:
     """How a backreference under `flags` compares: 0 exactly, 1 with ASCII
-    case folded, 2 codepoint by codepoint under Unicode lowercase."""
+    case folded, 2 codepoint by codepoint under simple case folding."""
     if not flags.ignorecase():
         return 0
     return 2 if flags.unicode() else 1

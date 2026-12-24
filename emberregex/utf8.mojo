@@ -22,10 +22,10 @@ patterns are codepoint-correct while the engines stay byte-level.
 from .case_tables import (
     CASE_CHAR0,
     CASE_CPS,
-    CASE_LOWER_KEYS,
-    CASE_LOWER_VALS,
+    CASE_FOLD_KEYS,
+    CASE_FOLD_VALS,
     CASE_NCPS,
-    CASE_NLOWER,
+    CASE_NFOLD,
     CASE_NORBITS,
     CASE_ORBIT_MEMBERS,
     CASE_ORBIT_OF,
@@ -810,28 +810,29 @@ def case_fold_ranges(ranges: List[Int]) -> List[Int]:
 
 # --- runtime: `(?iu)` backreferences ----------------------------------------
 
-comptime _LOWER_KEYS_S = _case_bytes(CASE_LOWER_KEYS, CASE_NLOWER)
-comptime _LOWER_VALS_S = _case_bytes(CASE_LOWER_VALS, CASE_NLOWER)
+comptime _FOLD_KEYS_S = _case_bytes(CASE_FOLD_KEYS, CASE_NFOLD)
+comptime _FOLD_VALS_S = _case_bytes(CASE_FOLD_VALS, CASE_NFOLD)
 
 
-def _simple_lower(cp: Int) -> Int:
-    """`_sre.unicode_tolower`: CPython's simple lowercase mapping."""
+def _simple_fold(cp: Int) -> Int:
+    """The simple case folding of `cp`: one and the same codepoint for all
+    of `case_orbit(cp)`."""
     if cp < 0x80:
         return cp + 32 if cp >= 0x41 and cp <= 0x5A else cp
-    var keys = static_bytes[_LOWER_KEYS_S]().ptr().unsafe_bitcast[Int32]()
-    var lo = 0
-    var hi = CASE_NLOWER
-    while lo < hi:
-        var mid = (lo + hi) // 2
-        if Int(keys[unsafe_offset=mid]) < cp:
-            lo = mid + 1
-        else:
-            hi = mid
-    if lo < CASE_NLOWER and Int(keys[unsafe_offset=lo]) == cp:
+    var keys = static_bytes[_FOLD_KEYS_S]().ptr().unsafe_bitcast[Int32]()
+    # The last key not above `cp`, without a branch on what is found: the
+    # way through the table differs from letter to letter.
+    var at = 0
+    var n = CASE_NFOLD
+    while n > 1:
+        var half = n // 2
+        at += half if Int(keys[unsafe_offset=at + half]) <= cp else 0
+        n -= half
+    if Int(keys[unsafe_offset=at]) == cp:
         return Int(
-            static_bytes[_LOWER_VALS_S]()
+            static_bytes[_FOLD_VALS_S]()
             .ptr()
-            .unsafe_bitcast[Int32]()[unsafe_offset=lo]
+            .unsafe_bitcast[Int32]()[unsafe_offset=at]
         )
     return cp
 
@@ -871,11 +872,12 @@ def backref_icase_unicode(
     input: Span[Byte, _], gs: Int, ge: Int, pos: Int
 ) -> Int:
     """End of a `(?iu)` backreference to `input[gs:ge]` matched at `pos`, or
-    -1. Python str semantics (`GROUPREF_UNI_IGNORE`): codepoint by codepoint,
-    equal under simple lowercase — which is NOT the literal orbit (`s` and
-    `ſ` fold together in a literal, not here). The two sides may differ in
-    byte length (`K` is 3 bytes, `k` one). A byte of the group that
-    is not part of a well-formed sequence equals that same byte only."""
+    -1. Codepoint by codepoint, equal under simple case folding: what a
+    literal of the group's text would match, as in Rust's fancy-regex. The
+    two sides may differ in byte length (`ſ` is 2 bytes and the Kelvin sign
+    3, `s` and `k` one), so the END is the answer, never the group's
+    length. A byte of the group that is not part of a well-formed sequence
+    equals that same byte only."""
     var p = gs
     var q = pos
     var n = len(input)
@@ -885,7 +887,7 @@ def backref_icase_unicode(
         var a = Int(input.unsafe_get(p))
         var b = Int(input.unsafe_get(q))
         if a < 0x80 and b < 0x80:
-            if a != b and _simple_lower(a) != _simple_lower(b):
+            if a != b and _simple_fold(a) != _simple_fold(b):
                 return -1
             p += 1
             q += 1
@@ -904,7 +906,7 @@ def backref_icase_unicode(
             return -1
         p += la
         q += lb
-        if ca != cb and _simple_lower(ca) != _simple_lower(cb):
+        if ca != cb and _simple_fold(ca) != _simple_fold(cb):
             return -1
     return q
 

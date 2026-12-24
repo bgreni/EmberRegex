@@ -138,7 +138,7 @@ struct NFAState(Copyable, Movable):
     in `out1` and `no` in `out2`; `_lower_conditionals` removes them all,
     so no engine ever sees one."""
     var icase: Bool  # For BACKREF: case-insensitive comparison (baked in at construction)
-    var icase_unicode: Bool  # For BACKREF under (?iu): codepoint-wise lowercase compare
+    var icase_unicode: Bool  # For BACKREF under (?iu): codepoint-wise folded compare
     var report_id: Int  # For MATCH in union NFAs: pattern id (-1 = single-pattern)
 
     def __init__(out self, kind: NFAStateKind):
