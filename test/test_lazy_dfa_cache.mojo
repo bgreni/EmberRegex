@@ -469,8 +469,12 @@ def test_empty_alternative_bumps_past_empty_matches_on_the_lazy_lane() raises:
     assert_equal(parts[1], "c")
     assert_equal(parts[2], "c")
     assert_equal(parts[3], "")
+    # ... and drops one right behind a match, as Rust does.
+    var long = "ab" * 6 + "a" + "b" * 12
+    assert_equal(re.spans(long), [(0, 25)])
+    assert_equal(re.spans(long + "c"), [(0, 25), (26, 26)])
     # The long alternative still wins where it can (leftmost-first end).
-    var hit = re.search("ab" * 6 + "a" + "b" * 12)
+    var hit = re.search(long)
     assert_true(hit.matched)
     assert_equal(hit.start, 0)
     assert_equal(hit.end, 25)
@@ -480,7 +484,7 @@ def test_an_anchored_overflow_searches_on_the_lazy_dfa() raises:
     # The leftmost-first caches model no anchor: with one, the search verbs
     # keep the LazyDFA, start by start, and its longest end is asked again.
     # Python's spans.
-    comptime S = Regex["(?m)(?:a|b)*a(?:a|b){12}$|x|xy|^$"]
+    comptime S = Regex["(?m)(?:a|b)*a(?:a|b){12}$|x\\n?|xy|^$"]
     assert_true(S._use_lazy_dfa)
     assert_false(S._use_lf_lane)
     var re = S()
@@ -491,6 +495,8 @@ def test_an_anchored_overflow_searches_on_the_lazy_dfa() raises:
     assert_equal(len(all), 5)
     for i in range(5):
         assert_equal(all[i].span(), spans[i])
+    # An empty match right behind a match is dropped on this lane too.
+    assert_equal(re.spans("x\n\n\nb"), [(0, 2), (3, 3)])
     assert_equal(re.replace(text, "-", 2), "c-y\n-\n" + String(text[byte=5:]))
     assert_equal(re.search(text, 6).span(), (6, 19))
     assert_equal(re.search(text, 7).span(), (33, 33))

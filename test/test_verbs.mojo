@@ -2,7 +2,8 @@
 
 One pattern per search lane, each pinned below, so that a verb feature is
 checked on every engine that has to honour it. Expected values are
-CPython's (`re` 3.13) unless a line says otherwise.
+CPython's (`re` 3.13) unless a line says otherwise; for empty matches they
+are those of Rust's crates.
 """
 
 from std.testing import (
@@ -31,6 +32,9 @@ comptime BACKREF = "(\\w)\\1"
 # match() lanes and pre-checks of their own.
 comptime ONEPASS = "(?:(x)|y)+"
 comptime EMPTY = "x*"
+comptime OPT = "x?"
+comptime EDGE = "\\b|x"
+comptime PAIRS = "(\\w)\\1|"
 comptime SANDWICH = "^(?s:.*)x"
 comptime PRECHECK = "([a-z]+[0-9]+)+x"
 
@@ -48,6 +52,9 @@ def test_lane_pins() raises:
     assert_false(Regex[BT]._use_lf_lane or Regex[BT]._strategy.use_dfa)
     assert_false(Regex[ALT]._use_lf_lane)
     assert_true(Regex[BACKREF]._has_backref)
+    assert_false(Regex[EMPTY]._use_lf_lane or Regex[EMPTY]._strategy.use_dfa)
+    assert_true(Regex[OPT]._use_lf_dfa)
+    assert_true(Regex[PAIRS]._has_backref)
     assert_true(Regex[ONEPASS]._use_onepass)
     assert_true(Regex[SANDWICH]._strategy.use_sandwich_match)
     assert_true(Regex[PRECHECK]._match_dfa_precheck)
@@ -332,7 +339,8 @@ def test_match_prefix() raises:
 
 
 def test_replace_count_and_subn() raises:
-    # CPython's sub / subn. An empty match counts against the limit too.
+    # CPython's sub / subn. An empty match counts against the limit too,
+    # and one that is dropped (right behind a match) does not.
     var lit = Regex[LIT]()
     assert_equal(lit.replace("ababab", "-", 2), "--ab")
     assert_equal(lit.replace("ababab", "-", 0), "---")
@@ -354,7 +362,9 @@ def test_replace_count_and_subn() raises:
     var two = empty.subn("abc".as_bytes(), "-", 2)
     assert_equal(two[0], "-a-bc")
     assert_equal(two[1], 2)
-    assert_equal(empty.subn("bxxc", "-")[0], "-b--c-")
+    assert_equal(empty.subn("bxxc", "-"), ("-b-c-", 3))
+    assert_equal(empty.subn("bxxc", "-", 3), ("-b-c-", 3))
+    assert_equal(empty.split("bxxc", 2), ["", "b", "c"])
     var bt = Regex[BT]()
     assert_equal(bt.replace("ab ab ab", "-", 2), "a- a- ab")
 
@@ -478,7 +488,8 @@ def test_replace_with_a_function() raises:
     assert_equal(calls, 2)
     # Empty matches, on another lane.
     var empty = Regex[EMPTY]()
-    assert_equal(empty.replace("axb", lambda m: String(m.start)), "0a12b3")
+    assert_equal(empty.replace("axb", lambda m: String(m.start)), "0a1b3")
+    assert_equal(empty.replace["-"]("axb"), "-a-b-")
 
 
 def test_is_match_window() raises:
@@ -548,9 +559,27 @@ def test_window_clamping() raises:
     assert_equal(len(re.spans("abc", 2, 1)), 0)
     assert_equal(re.split("abc", pos=2, endpos=1), [""])
     assert_equal(re.replace("abc", "-", pos=2, endpos=1), "abc")
-    # The resume rule after an empty match, inside a window.
-    assert_equal(re.spans("axb", 1), [(1, 2), (2, 2), (3, 3)])
-    assert_equal(re.replace("axb", "-", pos=1, endpos=2), "a--b")
+    # Empty matches inside a window: none right behind a match, but one
+    # where the window begins.
+    assert_equal(re.spans("axb", 1), [(1, 2), (3, 3)])
+    assert_equal(re.spans("axb", 2), [(2, 2), (3, 3)])
+    assert_equal(re.replace("axb", "-", pos=1, endpos=2), "a-b")
+
+
+def test_empty_matches() raises:
+    # Two rules, both of the crates' iterators: an empty match where the
+    # last match ended is not one, and the search goes on one position
+    # later after every empty match, so that the match of lower priority
+    # at its place is never found (`x` at 0 below).
+    _window[EMPTY]("axxb", 0, 4, "- (0, 0)(1, 3)(4, 4)")
+    _window[OPT]("axxb", 0, 4, "- (0, 0)(1, 2)(2, 3)(4, 4)")
+    _window[EDGE]("xx x", 0, 4, "- (0, 0)(1, 2)(3, 3)(4, 4)")
+    _window[PAIRS]("aabccdd", 0, 7, "- (0, 2)(3, 5)(5, 7)")
+    # Under a step limit.
+    var pairs = Regex[PAIRS]()
+    var all = pairs.try_finditer("aab", max_steps=1000)
+    assert_equal(len(all), 2)
+    assert_equal(all[1].span(), (3, 3))
 
 
 def main() raises:

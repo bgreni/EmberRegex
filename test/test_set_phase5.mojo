@@ -181,8 +181,7 @@ def test_som_entry_is_a_pending_bol_anchor() raises:
     assert_true(use_rdfa)
     var db = RegexSet[["(?m:^[b\\n]+)"]]()
     assert_spans(db.scan_som("xb\nb"), [SetSpan(0, 3, 4)], "line start only")
-    # The same slice answers scan_spans' "is there an empty match right
-    # after this span": `^b*` has one at 0 only.
+    # The same with an empty match: `^b*` has one at 0 only.
     var star = RegexSet[["^b*"], True]()
     assert_spans(star.scan_spans("bb"), [SetSpan(0, 0, 2)], "no empty at 2")
     assert_spans(star.scan_spans("ab"), [SetSpan(0, 0, 0)], "empty at 0")
@@ -472,15 +471,22 @@ def test_scan_spans_resumes_inside_an_overlapping_match() raises:
         [SetSpan(0, 0, 2), SetSpan(0, 2, 3), SetSpan(0, 4, 5)],
         "ab, b, b",
     )
-    # An empty match directly after a span shares that span's end, so the
-    # stream (one start per end) cannot carry it: re.finditer("a*", "aab")
-    # is (0,2), (2,2), (3,3), and the (2,2) used to be missing while the
-    # (3,3) was reported.
+    # An empty match right behind a span is not reported, as in
+    # Regex.finditer (Rust's rule); the one at the end is.
     var star = RegexSet[["a*"], True]()
     assert_spans(
         star.scan_spans("aab"),
-        [SetSpan(0, 0, 2), SetSpan(0, 2, 2), SetSpan(0, 3, 3)],
-        "aa, then empty at 2 and 3",
+        [SetSpan(0, 0, 2), SetSpan(0, 3, 3)],
+        "aa, then empty at 3",
+    )
+    # ... also where the end was asked for all its starts: at 4 those are 1
+    # ("bcd", inside "ab"), 2 and 4 itself, once "cd" is taken right behind
+    # it.
+    var again = RegexSet[["ab|bcd|cd|"], True]()
+    assert_spans(
+        again.scan_spans("abcdx"),
+        [SetSpan(0, 0, 2), SetSpan(0, 2, 4), SetSpan(0, 5, 5)],
+        "ab, cd, then empty at 5",
     )
 
 

@@ -476,11 +476,12 @@ class Case:
                 pairs = []
             for end in {b for _, b in pairs}:
                 found.append((end, id, min(a for a, b in pairs if b == end)))
-            floor = 0
+            floor, behind = 0, None
             for a, b in sorted(pairs, key=lambda t: (t[0], -t[1])):
-                if a >= floor:
+                # An empty match right behind a span is not one, as in Rust.
+                if a >= floor and not a == b == behind:
                     spans.append((a, id, b))
-                    floor = b if b > a else a + 1
+                    floor, behind = b if b > a else a + 1, b
         found.sort()
         ids = sorted({id for _, id, _ in found})
         return {

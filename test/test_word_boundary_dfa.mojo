@@ -557,8 +557,9 @@ def test_utf8_non_boundary_never_matches_inside_a_character() raises:
     assert_equal(re.replace("a\u65e5\u65e5", "-"), "a\u65e5-\u65e5-")
     # "aéaé...": every end the scan offers is inside a character. After
     # LF_MID_CHAR_REFUSALS of them the Pike VM has the rest of the call.
+    # The empty match at 120 is right behind the last é: not one.
     var refused = String("a\u00e9") * 40
-    assert_equal(re.spans(refused), [(118, 120), (120, 120)])
+    assert_equal(re.spans(refused), [(118, 120)])
     assert_equal(re.search(refused + "B").start, -1)
     # A start position the caller puts inside a character is still tried
     # as given, like every other lane does.

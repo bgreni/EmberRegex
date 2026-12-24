@@ -22,8 +22,8 @@ those are compared with the library's Pike VM only and counted apart).
 
 A case Python does not answer within a second is dropped and counted.
 The deliberate differences from Python are regex_oracle.py's (its
-docstring); the ones that concern the verbs are the resume rule after an
-empty match and "" for a group that did not participate.
+docstring); the ones that concern the verbs are the rules for empty
+matches (`ro.matches`) and "" for a group that did not participate.
 """
 import argparse
 import os
@@ -168,14 +168,8 @@ def expected(rx, data, i, j):
     # A start beyond the cut matches nothing. CPython agrees for search,
     # fullmatch and most of match, but `(?:a|)` "matches" (2, 2) there.
     out["B"] = grp(wrap(rx.rx.match(text, pi, pj))) if min(max(pi, 0), len(text)) <= max(pj, 0) else "-"
-    its = []
-    pos = min(max(pi, 0), len(text))
-    while pos <= len(text):
-        m = rx.rx.search(text, pos, pj)
-        if not m:
-            break
-        its.append(wrap(m))
-        pos = m.end() if m.end() > m.start() else m.start() + 1
+    lo = min(max(pi, 0), len(text))
+    its = [wrap(m) for m in ro.matches(lambda pos: rx.rx.search(text, pos, pj), len(text), lo)]
     out["I"] = ro.fold(["[" + grp(m) + "]" for m in its])
     out["N"] = ro.fold(["[%d,%d]" % m.spans[0] for m in its])
     out["C"] = str(len(its))
@@ -311,6 +305,7 @@ PIKE = r'''            var cut = String(StringSpan(unsafe_from_utf8=s.as_bytes()
             line += " M" + _grp(re._pike_match(cut, at))
             line += " S" + _grp(re._pike_search(cut, at))
             var all = List[MatchResult[Regex[p]._num_slots]]()
+            var behind = -1
             while at <= cut.byte_length():
                 var m = re._pike_search(cut, at)
                 if not m.matched:
@@ -321,6 +316,9 @@ PIKE = r'''            var cut = String(StringSpan(unsafe_from_utf8=s.as_bytes()
                     comptime if Regex[p]._is_unicode:
                         while at < cut.byte_length() and (cut.as_bytes()[at] & 0xC0) == 0x80:
                             at += 1
+                    if m.end == behind:
+                        continue
+                behind = m.end
                 all.append(m^)
             print(line + " I" + _all(all))
 '''

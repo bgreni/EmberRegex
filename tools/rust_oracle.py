@@ -34,10 +34,8 @@ How a difference is judged. The pattern goes to Rust twice: as it is, and
 as `to_rust` spells what the README says it means (`\h` is `[\x20\t]`, a
 nested `[` in a class is a bracket, ...). We must agree with the second;
 where the first says something else, the rewriting rules that fired name
-the difference. Three rules are not a matter of spelling:
+the difference. Two rules are not a matter of spelling:
 
-* an empty match right behind a match: Rust drops it, we report it. Our
-  list without those must be Rust's, exactly;
 * a loop whose body can match empty reports the empty iteration it ends
   with, as Python does; Rust's last capture is an earlier one. Known only
   when the pattern has such a loop and Python (for `cond` a small model of
@@ -556,13 +554,16 @@ def model_line(model, s):
     n = len(s)
     out = {"M": txt(model.at(s, 0, 1, True))}
     out["Q"] = "".join("[" + txt(model.at(s, p, n + 1)) + "]" for p in (0, 1, n // 2, n) if p <= n)
-    items, p = [], 0
+    items, p, behind = [], 0, None
     while p <= n:
         m = model.at(s, p, n + 1)
         if not m:
             break
-        items.append("[" + txt(m) + "]")
-        p = m[0][1] if m[0][1] > m[0][0] else m[0][1] + 1
+        a, b = m[0]
+        p = b if b > a else b + 1
+        if not a == b == behind:
+            items.append("[" + txt(m) + "]")
+        behind = b
     out["I"] = "".join(items)
     return out
 
@@ -607,7 +608,7 @@ class Case:
         pat = show(undelegated(self.model.node))
         _, got, _ = ask(self.rust_bin[0], [(0, "f", bool(flag), pat, [s])], *self.rust_bin[1:])
         ref = got.get((0, 0), {})
-        return "I" in ref and same(ours, ref)[0]
+        return "I" in ref and same(ours, ref)
 
 
 def to_utf8(s, pattern=False):
@@ -803,11 +804,14 @@ struct Walk:
                 out += "[" + _show(self.at(s, i, False), self.groups) + "]"
         var items = String()
         var pos = 0
+        var behind = -1
         while pos <= n and not self.gave_up:
             var m = self.at(s, pos, False)
             if not m.matched:
                 break
-            items += "[" + _show(m, self.groups) + "]"
+            if m.start < m.end or m.end != behind:
+                items += "[" + _show(m, self.groups) + "]"
+            behind = m.end
             pos = m.end
             if m.end == m.start:
                 pos += 1
@@ -974,17 +978,6 @@ def undelegated(node):
     )
 
 
-def drop_empty(items):
-    """The match list without the empty matches right behind a match."""
-    out, last = [], None
-    for m in SPAN.finditer(items):
-        if m[1] == m[2] == last:
-            continue
-        last = m[2]
-        out.append(m[0])
-    return "".join(out)
-
-
 class Report:
     def __init__(self):
         self.count = collections.Counter()
@@ -1007,11 +1000,8 @@ class Report:
 
 
 def same(ours, ref):
-    """Do the fields agree, up to empty matches behind a match? Returns
-    (agree, was such a match dropped)."""
-    ok = all(ours[v] == ref[v] or (v == "Q" and "[?]" in ref[v] and _same_q(ours[v], ref[v])) for v in "MQ")
-    short = drop_empty(ours["I"])
-    return ok and short == ref["I"], short != ours["I"]
+    """Do the fields agree?"""
+    return all(ours[v] == ref[v] or (v == "Q" and "[?]" in ref[v] and _same_q(ours[v], ref[v])) for v in "MQI")
 
 
 def _same_q(a, b):
@@ -1093,11 +1083,8 @@ def judge(cases, probe, rust, outdir, core):
                     rep.unknown.append((c.pat, "%r: we count more groups: %s, Rust %s" % (s, x, y)))
                     break
                 found.add("a trailing group under {0} is not a group in regex")
-            ok, dropped = same(x, y)
-            if dropped:
-                found.add("an empty match right behind a match")
-            if ok:
-                if z and "X" not in z and not same(x, pad(z, x)[0])[0]:
+            if same(x, y):
+                if z and "X" not in z and not same(x, pad(z, x)[0]):
                     found.add("other meaning: " + named(c.rules))
                 continue
             rule = explain(c, s, x, y)
@@ -1155,7 +1142,7 @@ def check_verbs(cases, count, outdir, pkg, release, core, rep):
 def explain(case, s, ours, ref):
     """Why a difference on input `s` is known, or None."""
     plain = {"I": ref.get("U", ref["I"]), "M": ref.get("V", ref["M"])}
-    if len(ref.keys() & {"U", "V"}) and plain == {"I": drop_empty(ours["I"]), "M": ours["M"]}:
+    if len(ref.keys() & {"U", "V"}) and plain == {v: ours[v] for v in "IM"}:
         return "fancy-regex disagrees with its unoptimised self"
     model = case.model
     text = s.decode("utf-8", "surrogateescape")
@@ -1197,13 +1184,7 @@ def explain_text(case, s, ours):
         at.append(at[-1] + len(ch.encode()))
     spans = lambda m: ";".join("%d,%d" % tuple(at[x] if x >= 0 else -1 for x in m.span(g)) for g in range(rx.groups + 1))
     m = rx.fullmatch(text)
-    items, p = [], 0
-    while p <= len(text):
-        m2 = rx.search(text, p)
-        if not m2:
-            break
-        items.append("[" + spans(m2) + "]")
-        p = m2.end() if m2.end() > m2.start() else m2.end() + 1
+    items = ["[" + spans(x) + "]" for x in ro.matches(lambda p: rx.search(text, p), len(text))]
     if ours["M"] == (spans(m) if m else "-") and ours["I"] == "".join(items):
         return "a loop whose body can match empty"
     return None

@@ -324,50 +324,35 @@ def test_split_regex_delimiter() raises:
 
 
 # Empty-match replace/split regressions: an empty match must not swallow
-# the following byte. Expected values are CPython outputs.
+# the following byte. Expected values are the `regex` crate's (Python also
+# reports an empty match right behind a match).
 
 
 def test_replace_empty_match_optional() raises:
     var re = Regex["a?"]()
-    # Python: re.sub('a?', '-', 'xyz') == '-x-y-z-'
+    # Rust: replace_all("xyz", "-")
     assert_equal(re.replace("xyz", "-"), "-x-y-z-")
 
 
 def test_replace_empty_match_star() raises:
     var re = Regex["\\d*"]()
-    # Python: re.sub(r'\d*', '<>', 'ab1cd') == '<>a<>b<><>c<>d<>'
-    assert_equal(re.replace("ab1cd", "<>"), "<>a<>b<><>c<>d<>")
+    assert_equal(re.replace("ab1cd", "<>"), "<>a<>b<>c<>d<>")
 
 
 def test_replace_empty_adjacent_nonempty() raises:
     var re = Regex["x*"]()
-    # Python: re.sub('x*', '-', 'xaxbx') == '--a--b--'
-    assert_equal(re.replace("xaxbx", "-"), "--a--b--")
+    assert_equal(re.replace("xaxbx", "-"), "-a-b-")
 
 
 def test_split_empty_match_star() raises:
     var re = Regex["x*"]()
-    # Python: re.split('x*', 'axb') == ['', 'a', '', 'b', '']
-    var parts = re.split("axb")
-    assert_equal(len(parts), 5)
-    assert_equal(parts[0], "")
-    assert_equal(parts[1], "a")
-    assert_equal(parts[2], "")
-    assert_equal(parts[3], "b")
-    assert_equal(parts[4], "")
+    assert_equal(re.split("axb"), ["", "a", "b", ""])
 
 
 def test_split_empty_match_dfa_lane() raises:
     # `x?` takes the DFA lane (non-cyclic SPLIT counts as alternation).
     var re = Regex["x?"]()
-    # Python: re.split('x?', 'axb') == ['', 'a', '', 'b', '']
-    var parts = re.split("axb")
-    assert_equal(len(parts), 5)
-    assert_equal(parts[0], "")
-    assert_equal(parts[1], "a")
-    assert_equal(parts[2], "")
-    assert_equal(parts[3], "b")
-    assert_equal(parts[4], "")
+    assert_equal(re.split("axb"), ["", "a", "b", ""])
 
 
 def test_replace_dfa_lane_teddy() raises:
@@ -404,7 +389,7 @@ def test_finditer_spans() raises:
 def test_spans_is_finditer_without_slots() raises:
     # `spans` reports what finditer would, minus the capture slots: the
     # plain lane, the capture lane (slots never computed there) and
-    # empty matches. Python: [m.span() for m in re.finditer(...)].
+    # empty matches.
     var re = Regex["\\d+"]()
     var sp = re.spans("a1b22c333")
     assert_equal(len(sp), 3)
@@ -419,10 +404,7 @@ def test_spans_is_finditer_without_slots() raises:
     assert_equal(sp2[1][1], 21)
     var empty = Regex["x*"]()
     var sp3 = empty.spans("axb")
-    assert_equal(len(sp3), 4)
-    assert_equal(sp3[1][0], 1)
-    assert_equal(sp3[1][1], 2)
-    assert_equal(sp3[3][0], 3)
+    assert_equal(sp3, [(0, 0), (1, 2), (3, 3)])
 
 
 def test_search_from_pos() raises:
@@ -459,38 +441,22 @@ def test_finditer_groups() raises:
 
 
 def test_finditer_empty_matches() raises:
-    # Python: [m.span() for m in re.finditer(r'x*', 'axb')]
-    #         == [(0, 0), (1, 2), (2, 2), (3, 3)]
+    # Rust: find_iter("axb"), and Python's list without its (2, 2).
     var re = Regex["x*"]()
     var matches = re.finditer("axb")
-    assert_equal(len(matches), 4)
-    assert_equal(matches[0].start, 0)
-    assert_equal(matches[0].end, 0)
-    assert_equal(matches[1].start, 1)
-    assert_equal(matches[1].end, 2)
-    assert_equal(matches[2].start, 2)
-    assert_equal(matches[2].end, 2)
-    assert_equal(matches[3].start, 3)
-    assert_equal(matches[3].end, 3)
+    assert_equal(len(matches), 3)
+    assert_equal(matches[0].span(), (0, 0))
+    assert_equal(matches[1].span(), (1, 2))
+    assert_equal(matches[2].span(), (3, 3))
 
 
 def test_split_empty_and_nonempty_matches() raises:
     var re = Regex["x*"]()
-    # Python: re.split('x*', 'xaxbx') == ['', '', 'a', '', 'b', '', '']
-    var parts = re.split("xaxbx")
-    assert_equal(len(parts), 7)
-    assert_equal(parts[0], "")
-    assert_equal(parts[1], "")
-    assert_equal(parts[2], "a")
-    assert_equal(parts[3], "")
-    assert_equal(parts[4], "b")
-    assert_equal(parts[5], "")
-    assert_equal(parts[6], "")
+    assert_equal(re.split("xaxbx"), ["", "a", "b", ""])
 
 
 def test_unicode_zero_width_advance() raises:
-    # CPython (byte offsets): [m.span() for m in re.finditer(r'A*', 'AABģBAA')]
-    # -> [(0,2),(2,2),(3,3),(5,5),(6,8),(8,8)]. NO engine (Python, PCRE2,
+    # Rust: find_iter("AABģBAA") -> [(0,2),(3,3),(5,5),(6,8)]. NO engine (Python, PCRE2,
     # Perl, Ruby, JS, Rust regex) ever reports an empty match inside the
     # two-byte ģ — the zero-width bump must advance a whole codepoint.
     comptime S = Regex["(?u)A*"]
@@ -499,62 +465,43 @@ def test_unicode_zero_width_advance() raises:
     assert_false(S._use_lazy_dfa)
     var re = Regex["(?u)A*"]()
     var input = "AABģBAA"
-    var ms = re.finditer(input)
-    assert_equal(len(ms), 6)
-    assert_equal(ms[0].start, 0)
-    assert_equal(ms[0].end, 2)
-    assert_equal(ms[1].start, 2)
-    assert_equal(ms[1].end, 2)
-    assert_equal(ms[2].start, 3)
-    assert_equal(ms[2].end, 3)
-    assert_equal(ms[3].start, 5)
-    assert_equal(ms[3].end, 5)
-    assert_equal(ms[4].start, 6)
-    assert_equal(ms[4].end, 8)
-    assert_equal(ms[5].start, 8)
-    assert_equal(ms[5].end, 8)
+    assert_equal(re.spans(input), [(0, 2), (3, 3), (5, 5), (6, 8)])
     # Same rule through replace and split.
-    # Python: re.sub(r'A*','-','AABģBAA') == '--B-ģ-B--'
-    assert_equal(re.replace(input, "-"), "--B-ģ-B--")
-    # Python: re.split(r'A*','AABģBAA') == ['', '', 'B', 'ģ', 'B', '', '']
-    var parts = re.split(input)
-    assert_equal(len(parts), 7)
-    assert_equal(parts[2], "B")
-    assert_equal(parts[3], "ģ")
-    assert_equal(parts[4], "B")
+    assert_equal(re.replace(input, "-"), "-B-ģ-B-")
+    assert_equal(re.split(input), ["", "B", "ģ", "B", ""])
+    # A dropped empty match moves on by a whole character too.
+    assert_equal(re.spans("A\u0123"), [(0, 1), (3, 3)])
+    var at = List[Int]()
+    for m in re.iter("A\u0123"):
+        at.append(m.start)
+    assert_equal(at, [0, 3])
 
 
 def test_unicode_zero_width_advance_backtracker() raises:
     # The lookahead forces the backtracker lane (lookaround clears
     # can_use_dfa); byte spans must be identical to the plain A* run
-    # above (CPython agrees).
+    # above (`fancy-regex` agrees).
     comptime S = Regex["(?u)A*(?=B?)"]
     assert_false(S._use_lf_lane)
     var re = Regex["(?u)A*(?=B?)"]()
-    var ms = re.finditer("AABģBAA")
-    assert_equal(len(ms), 6)
-    assert_equal(ms[2].start, 3)
-    assert_equal(ms[2].end, 3)
-    assert_equal(ms[3].start, 5)
-    assert_equal(ms[3].end, 5)
+    assert_equal(re.spans("AABģBAA"), [(0, 2), (3, 3), (5, 5), (6, 8)])
+    # A dropped empty match moves on by a whole character too.
+    assert_equal(re.spans("A\u0123"), [(0, 1), (3, 3)])
 
 
 def test_unicode_zero_width_advance_lf_lane() raises:
     # A? rides the leftmost-first DFA lane — its finditer loop has its own
-    # empty-match bump. CPython byte spans for A? on 'AABģBAA':
-    # [(0,1),(1,2),(2,2),(3,3),(5,5),(6,7),(7,8),(8,8)] — nothing at byte 4.
+    # empty-match bump: nothing at byte 4, nor at 2 and 8, right behind an A.
     comptime S = Regex["(?u)A?"]
     assert_true(S._use_lf_lane)
     var re = Regex["(?u)A?"]()
     var input = "AABģBAA"
-    var ms = re.finditer(input)
-    assert_equal(len(ms), 8)
-    assert_equal(ms[3].start, 3)
-    assert_equal(ms[3].end, 3)
-    assert_equal(ms[4].start, 5)
-    assert_equal(ms[4].end, 5)
-    # Python: re.sub(r'A?','-','AABģBAA') == '---B-ģ-B---'
-    assert_equal(re.replace(input, "-"), "---B-ģ-B---")
+    assert_equal(
+        re.spans(input), [(0, 1), (1, 2), (3, 3), (5, 5), (6, 7), (7, 8)]
+    )
+    assert_equal(re.replace(input, "-"), "--B-ģ-B--")
+    # A dropped empty match moves on by a whole character too.
+    assert_equal(re.spans("A\u0123"), [(0, 1), (3, 3)])
 
 
 def main() raises:

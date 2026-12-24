@@ -1984,7 +1984,7 @@ struct MatchIter[
     It borrows the `Regex` and the input. Both have to stay where they are
     while it lives, which the compiler checks; other verbs of the same
     `Regex` may run between two steps, because all a step leaves behind is
-    the next start position.
+    the next start position and the end of the match before it.
     """
 
     comptime _R = Regex[Self.pattern, Self.flags]
@@ -2006,6 +2006,9 @@ struct MatchIter[
     # given up (see `_each_match`); empty until then.
     var _vm: List[PikeVM[Self._R._num_slots]]
     var _bufs: List[_VMBuffers]
+    # Where the last match ended, -1 before the first (`_each_match`'s
+    # `behind`); kept up only for a pattern that can match empty.
+    var _behind: Int
 
     def __init__(
         out self,
@@ -2025,6 +2028,7 @@ struct MatchIter[
         self._loops = SbtLoopMemo()
         self._vm = List[PikeVM[Self._R._num_slots]]()
         self._bufs = List[_VMBuffers]()
+        self._behind = -1
 
     def __iter__(var self) -> Self:
         return self^
@@ -2040,18 +2044,30 @@ struct MatchIter[
         call and every later one."""
         if self._pos > len(self._input):
             return Self.Element.no_match()
-        var m: Self.Element
-        if len(self._vm) > 0:
-            m = self._pike_step()
-        else:
-            m = self._step()
-        if not m.matched:
-            self._pos = len(self._input) + 1
-        elif m.end > m.start:
-            self._pos = m.end
-        else:
-            self._pos = _scan_bump[Self._R._is_unicode](self._input, m.start)
-        return m^
+        while True:
+            var m: Self.Element
+            if len(self._vm) > 0:
+                m = self._pike_step()
+            else:
+                m = self._step()
+            if not m.matched:
+                self._pos = len(self._input) + 1
+            elif m.end > m.start:
+                self._pos = m.end
+                comptime if Self._R._can_be_empty:
+                    self._behind = m.end
+            else:
+                self._pos = _scan_bump[Self._R._is_unicode](
+                    self._input, m.start
+                )
+                comptime if Self._R._can_be_empty:
+                    # Right behind the last match: not one, see
+                    # `_each_match`.
+                    if m.start == self._behind:
+                        if self._pos <= len(self._input):
+                            continue
+                        return Self.Element.no_match()
+            return m^
 
     @always_inline
     def _step(mut self) -> Self.Element:
@@ -2191,6 +2207,10 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     comptime _has_backref = sbt_fallback(Self.nfa) != SbtFallback.pike
     comptime _group_count = Self.nfa.group_count
     comptime _num_slots = 2 * Self.nfa.group_count
+    # Can a match be empty? The list verbs then have to know where the last
+    # one ended (`_each_match`). True as well where it cannot be told: when
+    # a match can consist of backreferences alone.
+    comptime _can_be_empty = _min_match_len(Self.nfa, 1) == 0
     comptime _start = Self.nfa.start
     comptime _prefix = extract_literal_prefix(Self.nfa)
     comptime _fpre = extract_filter_prefix(Self.nfa)
@@ -4856,18 +4876,23 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         participate — and everywhere when `fill` is False, which spares
         the leftmost-first lane its span confirm.
 
-        `pos` is the whole state between two matches: where the next one
-        may start. After an empty match it is one position on (one
+        `pos` and `behind` are the whole state between two matches: where
+        the next one may start, and where the last one ended (-1 before
+        the first). After an empty match `pos` is one position on (one
         character in UTF-8 mode), and the byte in between belongs to the
-        text between the matches. So an engine that gives up half-way
-        hands over to the Pike VM at `pos`, with everything `f` has seen
-        so far still standing.
+        text between the matches. An empty match AT `behind` is not one of
+        the list: the search goes on one position later, and finds nothing
+        else that starts there, not even a match of lower priority (`|x`).
+        Both are Rust's rules. An engine that gives up half-way hands
+        `pos` and `behind` to the Pike VM, with everything `f` has seen so
+        far still standing.
 
         `limited` and `steps_addr`: see `_try_steps`."""
         var input_len = len(input)
         if start > input_len or self._required_byte_absent(input, start):
             return
         var pos = start
+        var behind = -1
         comptime if Self._strategy.use_simd_literal:
             var lit = self._simd_lit
             while True:
@@ -4891,6 +4916,8 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 )
                 if rng[0] < 0:
                     return
+                if Self._skip_empty(input, rng[1], pos, behind):
+                    continue
                 if not f(rng[0], rng[1], slots^):
                     return
                 if rng[1] > rng[0]:
@@ -4903,6 +4930,8 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                     var rng = self._dfa_next(input, pos)
                     if rng[0] < 0:
                         return
+                    if Self._skip_empty(input, rng[1], pos, behind):
+                        continue
                     if not f(
                         rng[0], rng[1], Array[Int, Self._num_slots](fill=-1)
                     ):
@@ -4914,7 +4943,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             except EngineGaveUp:
                 # See match(): only the lazy DFA can raise here.
                 comptime if Self._use_lazy_dfa:
-                    self._pike_each(input, pos, f)
+                    self._pike_each(input, pos, f, behind == pos)
                 else:
                     assert False, "eager DFA walker raised"
         else:
@@ -4953,6 +4982,8 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                         if end < 0:
                             pos = self._bt_fail_next(input, pos)
                             continue
+                    if Self._skip_empty(input, end, pos, behind):
+                        continue
                     if not f(pos, end, slots^):
                         return
                     if end > pos:
@@ -4968,7 +4999,29 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 elif Self._has_backref:
                     assert False, "backref lane raised"
                 else:
-                    self._pike_each(input, pos, f)
+                    self._pike_each(input, pos, f, behind == pos)
+
+    @staticmethod
+    @always_inline
+    def _skip_empty[
+        origin: Origin, //
+    ](
+        input: Span[Byte, origin],
+        end: Int,
+        mut pos: Int,
+        mut behind: Int,
+    ) -> Bool:
+        """Is the match found, ending at `end`, an empty one right behind
+        the last match? Then `pos` moves on past it; otherwise it is the
+        last match from now on. No code at all for a pattern that cannot
+        match empty. See `_each_match`."""
+        comptime if Self._can_be_empty:
+            if end == behind:
+                # No match starts before `behind`, so this one is empty.
+                pos = _scan_bump[Self._is_unicode](input, end)
+                return True
+            behind = end
+        return False
 
     def is_match(mut self, input: String, pos: Int = 0) -> Bool:
         """Is there a match anywhere in the window? `search(...).matched`,
@@ -5356,6 +5409,12 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     def finditer(mut self, input: String) -> List[MatchResult[Self._num_slots]]:
         """All non-overlapping matches as MatchResults (spans plus capture
         slots), eagerly collected.
+
+        An empty match that starts where the last match ended is not one
+        of them, as in Rust and unlike in Python: `a*` on "baac" gives
+        (0, 0), (1, 3) and (4, 4). After an empty match at `p` the next
+        one starts at `p + 1` or later. So for every verb that walks the
+        matches: spans, findall, count, iter, replace, split.
 
         No per-match String allocation: slice lazily via span() /
         group_str()."""
@@ -7299,14 +7358,37 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             input, start_pos, bufs, unanchored=True, earliest=earliest
         )
 
-    @no_inline
+    @always_inline
     def _pike_each[
         origin: Origin,
         //,
         F: def(Int, Int, var Array[Int, Self._num_slots]) -> Bool,
-    ](self, input: Span[Byte, origin], start: Int, f: F):
+    ](
+        self,
+        input: Span[Byte, origin],
+        start: Int,
+        f: F,
+        after_match: Bool = False,
+    ):
         """`_each_match` on the Pike VM, from `start`: what an engine that
-        gave up continues on."""
+        gave up continues on. `after_match`: the last match ended there."""
+        # As the sign of `start`, not as one more argument of the call: a
+        # pattern that cannot match empty has no use for it, and its loops
+        # keep the registers they had.
+        var at = start
+        comptime if Self._can_be_empty:
+            if after_match:
+                at = ~start
+        self._pike_each_from(input, at, f)
+
+    @no_inline
+    def _pike_each_from[
+        origin: Origin,
+        //,
+        F: def(Int, Int, var Array[Int, Self._num_slots]) -> Bool,
+    ](self, input: Span[Byte, origin], start: Int, f: F):
+        """`_pike_each`; `~p` for a `start` at `p` where the last match
+        ended."""
         var nfa = materialize[Self.nfa]()
         var num_states = len(nfa.states)
         var vm = PikeVM[Self._num_slots](nfa^)
@@ -7314,6 +7396,11 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         # One input for the whole loop: lookahead tables last it.
         bufs.look.keep = True
         var pos = start
+        var behind = -1
+        comptime if Self._can_be_empty:
+            if start < 0:
+                pos = ~start
+                behind = pos
         while pos <= len(input):
             var result = vm._execute_with_bufs(
                 input, pos, bufs, unanchored=True
@@ -7323,6 +7410,8 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 return
             var s = result.start
             var e = result.end
+            if Self._skip_empty(input, e, pos, behind):
+                continue
             if not f(s, e, result.slots.copy()):
                 return
             pos = e if e > s else _scan_bump[Self._is_unicode](input, e)

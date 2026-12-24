@@ -473,6 +473,22 @@ def test_lookaround_pattern_exhausts_to_pike_on_every_verb() raises:
     for i in re.iter("aab xyz"):
         starts.append(i.start)
     assert_equal(starts, [0])
+    # Handed over right behind a match, where the VM's first answer is the
+    # empty match that Rust does not count.
+    comptime E = Regex["(a+)+(?<=a)(?!a)b|"]
+    assert_true(comptime (sbt_fallback(E.nfa) == SbtFallback.pike))
+    assert_equal(comptime (sbt_memo_rows_of(E.nfa)), 0)
+    var opt = E()
+    var behind = "aab" + run
+    var ends = opt.spans(behind)
+    assert_equal(len(ends), 31)
+    assert_equal(ends[0], (0, 3))
+    assert_equal(ends[1], (4, 4))
+    var i = 0
+    for m in opt.iter(behind):
+        assert_equal(m.span(), ends[i])
+        i += 1
+    assert_equal(i, 31)
     var parts = re.split(two)
     assert_equal(len(parts), 3)
     assert_equal(parts[0], run + " ")
@@ -521,25 +537,18 @@ def test_multiline_backref_search_skips_to_next_bol() raises:
 
 def test_multiline_backref_empty_matches_bump() raises:
     # Empty matches at a BOL advance by one byte and then re-anchor.
-    # Python: [m.span() for m in re.finditer(r'(?m)^(a?)\1\n?', '\nb\n')]
-    #   -> [(0, 1), (1, 1), (3, 3)]
+    # Rust (fancy-regex): find_iter("\nb\n") -> [(0, 1), (3, 3)], the empty
+    # match at 1 being right behind the first.
     comptime R = Regex["(?m)^(a?)\\1\\n?"]
     assert_true(R._has_backref)
     assert_false(R._use_scan_filter)
     assert_equal(R._strategy.start_anchor, AnchorKind.bol_multiline)
     var re = R()
     var it = re.finditer("\nb\n")
-    assert_equal(len(it), 3)
-    assert_equal(it[0].start, 0)
-    assert_equal(it[0].end, 1)
-    assert_equal(it[1].start, 1)
-    assert_equal(it[1].end, 1)
-    assert_equal(it[2].start, 3)
-    assert_equal(it[2].end, 3)
-    var all = re.findall("\nb\n")
-    assert_equal(len(all), 3)
-    assert_equal(all[0], "")
-    assert_equal(all[2], "")
+    assert_equal(len(it), 2)
+    assert_equal(it[0].span(), (0, 1))
+    assert_equal(it[1].span(), (3, 3))
+    assert_equal(re.findall("\nb\n"), ["", ""])
 
 
 # --- Capture lane: `^`-anchored patterns and the pinned-end loop exit -------

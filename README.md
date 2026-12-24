@@ -272,6 +272,14 @@ for i in range(len(matches)):
 # 5 13 bob host
 ```
 
+A pattern that can match empty also matches between the characters, except
+right behind the match before it:
+
+```mojo
+Regex["a*"]().spans("baac")            # [(0, 0), (1, 3), (4, 4)]
+Regex["a*"]().replace("baac", "-")     # "-b-c-"
+```
+
 `iter()` yields the same matches one at a time, as they are found, so
 leaving the loop early leaves the rest of the input unread and nothing is
 collected:
@@ -1057,7 +1065,8 @@ places where it deliberately does not:
 | --- | --- |
 | `match()` must consume the whole input; `match_prefix()` anchors only the start | `re.fullmatch`; `re.match` |
 | `$` (without `(?m)`) matches only at the very end of the input: `^a$` does not match `"a\n"` | `$` also matches before a final newline |
-| After an empty match at `p`, iteration (`finditer`, `findall`, `spans`, `replace`, `split`) resumes at `p + 1`: `a*?` over `"a"` gives `(0, 0)`, `(1, 1)` | retries at `p` for a non-empty match first: `(0, 0)`, `(0, 1)`, `(1, 1)` |
+| An empty match that starts where the last match ended is not one, as in Rust: `a*` on `baac` gives `(0, 0)`, `(1, 3)`, `(4, 4)`, and `replace("baac", "-")` gives `-b-c-` | reported: `(0, 0)`, `(1, 3)`, `(3, 3)`, `(4, 4)`, and `-b--c-` |
+| After an empty match at `p`, reported or not, iteration (`finditer`, `findall`, `spans`, `count`, `replace`, `split`) resumes at `p + 1`: `a*?` over `"a"` gives `(0, 0)`, `(1, 1)` | retries at `p` for a non-empty match first: `(0, 0)`, `(0, 1)`, `(1, 1)` |
 | `findall()` on a pattern with several groups returns group 1's text only; `findall_groups()` returns them all | a tuple of all the groups per match |
 | `split()` returns only the pieces between matches, unless `keep_groups=True` | always inserts every capture group's text |
 | A lookbehind may have a variable, bounded length (see Anchors and Assertions) | every lookbehind needs one fixed length |
@@ -1086,7 +1095,6 @@ named.
 | `(?iu)i` also matches `İ` and `ı`, as in Python; a `(?iu)` backreference compares lower case, so `(s)\1` does not match `sſ` | simple case folding in both: `i` and `ı` are unrelated, `sſ` matches |
 | Unicode 17.0 | Unicode 16.0 |
 | `$` and `\Z` match only at the very end | the same for `$`; `\Z` (`fancy-regex`) also before trailing line feeds |
-| An empty match right behind a match is reported: `a*` on `baac` gives `(0, 0)`, `(1, 3)`, `(3, 3)`, `(4, 4)`, and `replace` and `split` act on it | skipped: `(0, 0)`, `(1, 3)`, `(4, 4)` |
 | `(a\|)*` on `aa` ends with an empty iteration: group 1 is `(2, 2)`, as in Python | group 1 is `(1, 2)` |
 | A template says `\1`, `\g<name>`; a reference to a group that does not exist is copied | `$1`, `${name}`; it expands to nothing |
 | `split(s, maxsplit=1)` cuts once, and `maxsplit=0` means no limit | `splitn(s, 2)` counts the pieces, and `splitn(s, 0)` gives none |
@@ -1172,8 +1180,9 @@ db.scan_som(input)     # (id, start, end), start = leftmost for that end
 db.scan_spans(input)   # per-id leftmost NON-OVERLAPPING spans
 ```
 
-`scan_spans` is leftmost-longest (POSIX), which agrees with `re.finditer` for
-greedy unambiguous patterns.
+`scan_spans` is leftmost-longest (POSIX), which agrees with `Regex.finditer`
+for greedy unambiguous patterns. An empty match right behind a span is left out
+there too.
 
 ### Scanning part of an input
 

@@ -44,7 +44,8 @@ one hazard each), and the hand-written tables `misc` / `edge` / `bytes`
 
 What the oracle deliberately mirrors instead of flagging (README,
 "Differences from Python re"): `$` without (?m) is end of input (Python's
-`\Z`); after an empty match the iteration verbs resume one position on
+`\Z`); the iteration verbs have Rust's rules for empty matches (`matches`):
+none right behind a match, and after one the search resumes one position on
 (Python retries a non-empty match at the same position); `findall`
 returns group 1 alone when there are several; `\B` on the empty string.
 
@@ -1765,6 +1766,24 @@ def fold(items):
     return txt
 
 
+def matches(search, n, pos=0):
+    """The match list of the iteration verbs from `pos` to `n`, in terms of
+    Python's `search(pos)`. After an empty match at p the next search
+    starts at p + 1, and an empty match where the last match ended is not
+    reported; nothing else that starts there is looked for either."""
+    out, behind = [], None
+    while pos <= n:
+        m = search(pos)
+        if not m:
+            break
+        pos = m.end() if m.end() > m.start() else m.end() + 1
+        if m.start() == m.end() == behind:
+            continue
+        behind = m.end()
+        out.append(m)
+    return out
+
+
 def expected_line(rx, ngroups, data, ascii_ok):
     def grp(m):
         s = "%d,%d" % (m.start(), m.end())
@@ -1785,16 +1804,7 @@ def expected_line(rx, ngroups, data, ascii_ok):
         m = rx.search(data, pos)
         line += "[" + (grp(m) if m else "-") + "]"
     line += " I"
-    # Library iteration policy: after an empty match at p the next search
-    # starts at p + 1 (python instead retries a non-empty match at p).
-    its = []
-    pos = 0
-    while pos <= n:
-        m = rx.search(data, pos)
-        if not m:
-            break
-        its.append(m)
-        pos = m.end() if m.end() > m.start() else m.start() + 1
+    its = matches(lambda pos: rx.search(data, pos), n)
     line += fold(["[" + grp(m) + "]" for m in its])
     line += " N" + fold(["[%d,%d]" % (m.start(), m.end()) for m in its])
     if ascii_ok:

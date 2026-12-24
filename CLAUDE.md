@@ -131,9 +131,11 @@ A long fixed run is a loop of its own kind (the run branch of `_sbt_walk`, `SbtI
 Every list verb, `replace` and `split` is one loop, `Regex._each_match`, with a
 small sink per verb; a new verb is a new sink, not a new loop. The loop owns the
 `_LFWalk` (its `speculate` latch must survive from match to match, in
-`Regex.iter()` too), the empty-match rule and the hand-over when an engine gives
-up. Verbs take a `String` or a `Span[Byte]`, and `pos` / `endpos` where the bytes
-before `pos` stay visible to `^`, `\b` and lookbehind.
+`Regex.iter()` too), the empty-match rules (Rust's: an empty match where the
+last one ended is dropped, and after one at `p` the search goes on at `p + 1`;
+`_skip_empty`, nothing for a pattern that cannot match empty) and the hand-over
+when an engine gives up. Verbs take a `String` or a `Span[Byte]`, and `pos` /
+`endpos` where the bytes before `pos` stay visible to `^`, `\b` and lookbehind.
 
 ## Tests must earn their keep
 

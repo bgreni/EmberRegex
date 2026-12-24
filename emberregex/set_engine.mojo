@@ -1230,7 +1230,8 @@ struct RegexSet[
 
         Per id independently: take the leftmost start, and at that start
         the LONGEST end (POSIX leftmost-longest), then resume from that
-        end.
+        end. An empty match right behind a span is not reported, as in
+        `Regex.finditer`.
 
         **This is leftmost-longest, NOT CPython's leftmost-first.** They
         coincide for greedy patterns with no ambiguity at a start, which is
@@ -1248,10 +1249,9 @@ struct RegexSet[
         start lies inside the taken span may still close a match that
         starts at or after `floor`: `x\\d|\\d+` on "x12" is "x1" then "2",
         but the leftmost match ending at 3 is "12", which starts inside
-        "x1". Such a candidate is not dropped — that lost the "2", and
-        every empty match directly after a non-empty one — but asked for
-        ALL its starts from the floor on (`_starts_into`: one reverse
-        walk), which go into a map from start to longest end
+        "x1". Such a candidate is not dropped — that lost the "2" — but
+        asked for ALL its starts from the floor on (`_starts_into`: one
+        reverse walk), which go into a map from start to longest end
         (`_StartMap`); from then on the map answers for that end. An end is
         walked once however many spans it overlaps. (Walking again per
         floor was quadratic: `ab|b[^z]*z` over "ab ab ... abz" re-walked
@@ -1355,6 +1355,7 @@ struct RegexSet[
             var next = lo
             lo = top
             var floor = 0
+            var behind = -1  # where the last span ended
             while True:
                 comptime if limited:
                     if _out_of_steps(steps_addr):
@@ -1400,42 +1401,15 @@ struct RegexSet[
                         next += 1
                     while len(moved) > 0 and moved[0].start == start:
                         end = max(end, _cand_pop(moved).end)
+                    comptime if Self.allow_empty:
+                        if end == start and start == behind:
+                            # Empty, and right behind the last span.
+                            floor = start + 1
+                            continue
+                        behind = end
                     out.append(SetSpan(id, start, end))
                     if end > start:
                         floor = end
-                        comptime if Self.allow_empty:
-                            # An empty match directly after this span
-                            # shares its end, and the stream carries one
-                            # start per end — this span's.
-                            var probe = _SpanCand(-1, floor, len(bits), floor)
-                            bits.append(0)
-                            self._starts_into[limited=limited](
-                                input,
-                                id,
-                                floor,
-                                floor,
-                                bits,
-                                probe.bits,
-                                rev,
-                                steps_addr,
-                            )
-                            var at = _first_start(bits, probe, floor)
-                            _ = bits.pop()
-                            if at >= 0 and (
-                                self._gate_start[limited=limited](
-                                    input,
-                                    id,
-                                    at,
-                                    floor,
-                                    stack_lo,
-                                    stack_hi,
-                                    steps_addr,
-                                )
-                                >= 0
-                            ):
-                                _cand_push(
-                                    moved, _SpanCand(floor, floor, -1, 0)
-                                )
                     else:
                         # An empty match must still advance, or iteration
                         # stalls.
@@ -1448,10 +1422,9 @@ struct RegexSet[
                 else:
                     c = _SpanCand(start, grouped[next].end, -1, 0)
                     next += 1
-                # A match ending at `c.end` can start at or after `floor`
-                # only if the end is past it — or AT it, for an empty
-                # match.
-                if c.end < floor or (c.end == floor and not Self.allow_empty):
+                # Only an empty match could still start at or after `floor`
+                # and end there, and that one is right behind the span.
+                if c.end <= floor:
                     continue
                 comptime if Self._needs_confirm:
                     if widened:
