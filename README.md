@@ -612,11 +612,11 @@ later alternatives included, as in Rust, PCRE and Perl:
 | `a(?x) b # c` | `ab`: blanks and comments from there on |
 
 A scoped group `a(?i:b)` says the same with its end in sight; `(?U:...)`
-and `(?-U:...)` scope ungreedy mode the same way. Three flags are refused
-half way: `(?V1)` is one decision for a whole pattern; `(?-u)` cannot end the
-UTF-8 mode a pattern started in (`(?u)` can begin half way, and end again);
-and a bare `(?R)` would be recursion in PCRE (`(?R:...)` and `(?mR)` are
-flags anywhere). A flag group is nothing a quantifier can repeat: `a(?i)*` is
+and `(?-U:...)` scope ungreedy mode the same way. UTF-8 mode can begin half
+way (`(?u)`) and end there (`(?-u)`, see [Unicode](#unicode-utf-8-mode)). Two
+flags are refused half way: `(?V1)` is one decision for a whole pattern, and a
+bare `(?R)` would be recursion in PCRE (`(?R:...)` and `(?mR)` are flags
+anywhere). A flag group is nothing a quantifier can repeat: `a(?i)*` is
 an error.
 
 #### CRLF mode: `(?R)`
@@ -877,6 +877,10 @@ character, and then so can the match: `(?u)(?-u:\xa9)x` finds the second byte
 of `é` and the `x` in `éx`. Only an empty match is none there, and it hides
 what the pattern would take only instead of it: inside `é`,
 `(?u)(?:(?-u:\xa9)|)` matches the byte, `(?u)(?:|(?-u:\xa9))` nothing.
+`(?-u)` behind pattern content does the same up to the end of its group:
+`(?u)é|(?-u)\xa9`. Under `(*UCP)`, `\w`, `\b` and the rest are ASCII there,
+and `\p{...}` is an error, as in byte mode. (At the very start of a pattern
+`(?-u)` decides for all of it: byte mode.)
 
 Without `(?u)`, `[α]` keeps its byte-mode reading ("either UTF-8 byte of
 α"), which is deliberate and pinned by a test. Outside a class `α` is its
@@ -1160,7 +1164,7 @@ named.
 | `(?(n)x\|y)`, as `(?(<n>)x\|y)`, asks for the group named `n`, as in Python | in `fancy-regex` the bare `n` is a pattern to match; `(?(<n>)x\|y)` is as here |
 | `(?:(a)\|a)(?(1)x\|b)` matches `ab`, as in Perl and PCRE | `fancy-regex` does not go back into a part that it hands to `regex`, so it finds nothing |
 | Under `(?U)`, `a*+`, `a++` and `a?+` stay greedy, as in PCRE | in `fancy-regex` they take the lazy choice: `(?U)a*+` on `aa` gives `(0, 0)` |
-| Half way through a pattern a bare `(?R)` is an error (PCRE's recursion), and so is `(?-u)` in a pattern that started in UTF-8 mode; `(?R:...)`, `(?mR)` and `(?-u:...)` are not | both are flags (`(?-u)`: `regex` only) |
+| Half way through a pattern a bare `(?R)` is an error (PCRE's recursion); `(?R:...)` and `(?mR)` are not | a flag |
 | `(?ii)`, `(?i-i)` and `(?i-)` are accepted; the letters behind the `-` win | in `fancy-regex` too; errors in `regex` |
 | In a class `[`, `&&`, `--` and `~~` are characters; `(?V1)` makes them set syntax, where `~~`, `&&` and `--` bind in this order, `--` tightest | always set syntax, the operators binding alike from left to right; no `\|\|` |
 | `\p{...}` also has blocks (`In...`, `blk=`, or the bare name) and `\p{Alnum}`, `\p{Word}`, `\p{Blank}`, `\p{Graph}`, `\p{Print}`, `\p{XDigit}` and `\p{L&}` | none of those, but `Age`, `gcb`, `wb` and `sb` keys, `\p{sc!=Greek}` and `\N{2}` |

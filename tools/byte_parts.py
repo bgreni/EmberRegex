@@ -14,6 +14,7 @@ A character is a well-formed sequence. Each byte of any other sequence, cut
 short, overlong or stray, stands for itself, and the positions around it are
 boundaries.
 
+Some of the parts are written `(?-u)a`, up to the end of their group.
 `Pattern(rng)` is a random pattern: `.lib` as the library reads it, `.py` the
 same over single bytes for `re.compile`. `text(rng)` is input for it, with
 whole, truncated and stray sequences.
@@ -55,23 +56,29 @@ class Pattern:
         while True:
             self.rng, self.extra, self.caps = rng, extra, caps
             self.groups, self.closed, self.byte_part = 0, False, False
+            self.begun = False  # is anything written yet? Before that, (?-u) is a flag of the pattern.
             lib, self.py, self.empty = self.alt(2, False)
             if self.byte_part and len(lib) < 60:
                 break
         self.lib = "(?u)" + lib
 
     def alt(self, depth, raw):
-        arms = [self.cat(depth, raw) for _ in range(self.rng.choice([1, 1, 1, 2, 3]))]
+        n = self.rng.choice([1, 1, 1, 2, 3])
+        arms = [self.cat(depth, raw, i == n - 1) for i in range(n)]
         if self.rng.random() < 0.12:
             arms.insert(self.rng.randrange(len(arms) + 1), ("", "", True))
         return "|".join(a[0] for a in arms), "|".join(a[1] for a in arms), any(a[2] for a in arms)
 
-    def cat(self, depth, raw):
-        items = [self.item(depth, raw) for _ in range(self.rng.choice([1, 1, 2, 2, 3] if depth else [1, 1, 2]))]
+    def cat(self, depth, raw, last):
+        items, n = [], self.rng.choice([1, 1, 2, 2, 3] if depth else [1, 1, 2])
+        for i in range(n):
+            items.append(self.item(depth, raw, last and i == n - 1))
+            self.begun = True
         return "".join(i[0] for i in items), "".join(i[1] for i in items), all(i[2] for i in items)
 
-    def item(self, depth, raw):
-        """(the library's, Python's, can it match empty)"""
+    def item(self, depth, raw, last):
+        """(the library's, Python's, can it match empty). `last`: the group,
+        or the pattern, ends behind it."""
         rng, r = self.rng, self.rng.random()
         if r < 0.1:
             return rng.choice(EDGES) + (True,)
@@ -82,13 +89,16 @@ class Pattern:
                 return r"(?:\1)", r"(?:\1)", True
             return rng.choice(LOOKS) + (True,)
         if depth and r < 0.5 and not raw:
+            midway = last and self.begun and rng.random() < 0.5
             lib, py, empty = self.alt(depth - 1, True)
             self.byte_part = True
+            if midway:
+                return "(?-u)(?:%s)" % lib if "|" in lib else "(?-u)" + lib, "(?:%s)" % py, empty
             out = "(?-u:%s)" % lib, "(?:%s)" % py, empty
         elif depth and r < 0.62:
             group = self.caps and rng.random() < 0.6
             self.groups += group
-            mine = self.groups
+            mine, self.begun = self.groups, True
             lib, py, empty = self.alt(depth - 1, raw)
             self.closed = self.closed or group and mine == 1
             out = ("(" if group else "(?:") + lib + ")", ("(" if group else "(?:") + py + ")", empty

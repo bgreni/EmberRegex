@@ -137,8 +137,27 @@ def test_pike_starts_at_any_byte() raises:
     assert_equal(_pike("(?u)y|\\B", _bytes("78 C3 A9 A9 78")), "3-3")
 
 
+def test_byte_mode_from_half_way() raises:
+    # `(?-u)` behind content: bytes from there to the end of the group.
+    # The offsets are regex's.
+    var stray = _bytes("C3 A9 A9")
+    var ax = _bytes("78 C3 A9 78")
+    assert_equal(_pike("(?u)a|(?-u)\\xa9", stray), "1-2")
+    assert_equal(_pike("(?u)é(?-u)\\xa9", stray), "0-3")
+    assert_equal(_pike("(?u)x(?-u)[^a]", ax), "0-2")
+    assert_equal(_pike("(?u)(x(?-u).).", ax), "-1--1")
+    assert_equal(_pike("(?u)(x(?-u).)(?-u).", ax), "0-3")
+    assert_equal(_pike("(?u)(x(?-u).(?u)y|.).", ax), "0-3")
+    # Under (*UCP) the classes and `\\b` are ASCII there.
+    var ee = _bytes("C3 A9 C3 A9")
+    assert_equal(_pike("(*UCP)(*UTF8)é\\w", ee), "0-4")
+    assert_equal(_pike("(*UCP)(*UTF8)é(?-u)\\w", ee), "-1--1")
+    assert_equal(_pike("(*UCP)(*UTF8)é\\B", ee), "0-2")
+    assert_equal(_pike("(*UCP)(*UTF8)x|(?-u)\\b", ee), "-1--1")
+
+
 def test_dfa_lane() raises:
-    comptime R = Regex["(?u)a|(?-u:\\xa9+)x?"]
+    comptime R = Regex["(?u)a|(?-u)\\xa9+x?"]
     assert_true(R._use_lf_dfa)
     var re = R()
     var b = _bytes("78 C3 A9 78 A9 A9 61 E6 97 A9")

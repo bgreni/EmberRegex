@@ -1186,7 +1186,7 @@ struct Parser[origin: Origin](Movable):
                     # the pattern, behind it one of the rest of the group.
                     self.bare_group = True
                     if was_content_seen:
-                        self._check_midway(at, add_flags, remove_flags)
+                        self._check_midway(at)
                         self.pos += 1  # consume ')'
                         self._switch_flags(add_flags, remove_flags)
                         return -1  # no node: `_parse_concat` drops it
@@ -1238,9 +1238,7 @@ struct Parser[origin: Origin](Movable):
 
         return self.ast.add_node(ASTNode.group(inner, group_index))
 
-    def _check_midway(
-        self, at: Int, add: RegexFlags, remove: RegexFlags
-    ) raises:
+    def _check_midway(self, at: Int) raises:
         """Refuse a flag group behind content, its letters from `at` to the
         cursor, that cannot mean what it says there."""
         for i in range(at, self.pos):
@@ -1252,17 +1250,6 @@ struct Parser[origin: Origin](Movable):
                     ),
                     self.pos,
                 )
-        if remove.unicode() and self.head_flags.unicode():
-            # A search in UTF-8 mode does not look for a match inside a
-            # character, so one of bytes could be missed.
-            raise _regex_error(
-                (
-                    "(?-u) cannot end UTF-8 mode half way: the pattern is"
-                    " in it from the start; (?-u:...) reads one part as"
-                    " bytes"
-                ),
-                self.pos,
-            )
 
     def _parse_lookbehind(mut self, negated: Bool) raises -> Int:
         """A lookbehind, after its `(?<=` or `(?<!`."""

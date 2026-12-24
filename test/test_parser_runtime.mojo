@@ -1388,19 +1388,18 @@ def test_parse_flags_behind_content_that_cannot_hold() raises:
     assert_equal(
         _err("a(?iz)b"), at + "4: Expected ')' or ':' after inline flags"
     )
-    # One class syntax and one mode for a whole pattern. UTF-8 mode can
-    # begin half way, and end again if that is where it began.
+    # One class syntax for a whole pattern. UTF-8 mode can begin and end
+    # half way.
     var v1 = ": V1 is a global flag: write (?V1) once, at the start of"
     assert_equal(_err("a(?V1)[b]"), at + "5" + v1 + " the pattern")
     assert_equal(_err("(?V1)a(?iV0)[b]"), at + "11" + v1 + " the pattern")
-    assert_equal(
-        _err("(?u)a(?-u)b"),
-        at
-        + "9: (?-u) cannot end UTF-8 mode half way: the pattern is in it from"
-        " the start; (?-u:...) reads one part as bytes",
-    )
     assert_equal(_err("a(?u)b(?-u)c"), "")
-    assert_equal(_err("(*UCP)a(?u)b"), _err("(*UCP)ab"))
+    assert_equal(
+        _err("(?u)a(?-u)\\p{L}"),
+        at
+        + "10: \\p{...} needs UTF-8 mode — prefix the pattern with (?u) or"
+        " (*UTF8)",
+    )
 
 
 def test_parse_scoped_flags() raises:

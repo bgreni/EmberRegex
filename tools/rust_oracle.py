@@ -383,7 +383,6 @@ def _forward(pat):
 _QUANT = r"(?:[*+?]|\{\d*(?:,\d*)?\})"
 WE_REFUSE = [
     ("recursion", r".\(\?R\)", "(?R) half way"),
-    ("cannot end UTF-8 mode", r"^\(\?\w*u.*\(\?\w*-\w*u\w*\)", "(?-u) half way"),
     ("Lookbehind requires a bounded", r"\(\?<[=!]", "unbounded lookbehind"),
     ("captured inside a lookaround or atomic group", r"\(\?\(", "condition on a group of a lookaround"),
     ("conditionals on more than 8", r"\(\?\(", "more than 8 conditions"),
