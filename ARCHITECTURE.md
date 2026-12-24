@@ -737,7 +737,8 @@ superset you confirm yourself) or the separate Chimera library
    backtracker (`heapbt_match`) with the same pin — the single-pattern
    lane's policy, since the Pike VM cannot execute a backreference. A
    lookaround-only confirm that exhausts its work budget is finished by the
-   Pike VM.
+   Pike VM. The `try_` verbs count steps (`confirm_span_limited`): there the
+   heap-stack backtracker, with its failure memo, takes the Pike VM's place.
 
 What a pattern tests last is asked first: a report whose end the pattern's last
 zero-width state rules out is dropped before a start is looked for
@@ -745,7 +746,8 @@ zero-width state rules out is dropped before a start is looked for
 
 The pin matters: the engine sees the **whole input** with an `end_at`
 target rather than a truncated slice, because truncating would hide the
-right-hand context a lookahead asserts about.
+right-hand context a lookahead asserts about. (`confirm_span_limited` does cut
+the input, behind the last byte that can matter: `_right_reach`.)
 
 ---
 

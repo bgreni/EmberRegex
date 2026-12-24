@@ -409,9 +409,8 @@ except e:                       # e is MatchLimitExceeded: no answer
   stack the thread has left.
 - A pattern without a backreference or an atomic group ignores the limit and
   never raises, so generic code can use these verbs for every pattern.
-- **`RegexSet` has no limit.** The confirm of a pattern with a backreference
-  runs without one, in every scan verb. Do not scan untrusted input with a
-  set that has such a pattern.
+- `RegexSet` has these verbs too: see
+  [Limiting the work of a set](#limiting-the-work-of-a-set).
 
 ### Searching a stream
 
@@ -1052,6 +1051,7 @@ Note this is **not** `re.finditer` — `ab|a` on `"ab"` reports end 1 *and* end 
 | `scan_combined(input, pos, endpos)` | `List[SetMatch]`: `id` is an index into `combos` |
 | `is_match(input, pos, endpos)` | `Bool` |
 | `matched_ids(input, pos, endpos)` | `List[Int]` |
+| `try_scan`, `try_scan_som`, `try_scan_spans`, `try_scan_combined`, `try_is_match`, `try_matched_ids` | the same, or raise: see [Limiting the work of a set](#limiting-the-work-of-a-set) |
 | `num_patterns` | `Int` (comptime) |
 | `info[id]()` | `ExprInfo`: `min_width` and `max_width` in bytes (-1: no bound), `matches_at_eod` |
 
@@ -1168,9 +1168,8 @@ exactly, by widening the pattern into a superset for the fast lanes and
 confirming each candidate on the exact backtracking engine (a backreference
 confirm is unbudgeted and continues on the heap-stack backtracker if it
 exhausts the stack bound; a lookaround-only confirm that exhausts its work
-budget is finished on the Pike VM — neither ever reports a superset). There
-is no step limit for a set, so keep patterns with backreferences away from
-[untrusted input](#limiting-the-work-on-untrusted-input):
+budget is finished on the Pike VM — neither ever reports a superset). For
+untrusted input there are [verbs with a limit](#limiting-the-work-of-a-set):
 
 ```mojo
 var db = RegexSet[["(\\w)\\1", "foo(?=bar)"]]()
@@ -1189,6 +1188,52 @@ every end the widened pattern reports is confirmed by a walk from its start:
 `(?mR)^[a-z ]+` takes quadratic time on one long line (about 0.1 s for 8 KB,
 where the linear `(?m)^[a-z ]+` takes about 50 µs), and `(a+)\1` cubic time on a
 run of `a` (about 3 s for 4 KB).
+
+### Limiting the work of a set
+
+Every verb has a twin that raises `MatchLimitExceeded` instead of running on,
+like [`Regex.try_search`](#limiting-the-work-on-untrusted-input):
+
+```mojo
+from emberregex import MatchLimitExceeded, RegexSet
+
+var db = RegexSet[["(a+)\\1", "foo(?=bar)", "ERROR"]]()
+try:
+    for m in db.try_scan(text, max_steps=10_000_000):
+        print(m.id, m.end)
+except e:                       # e is MatchLimitExceeded: no answer
+    reject(text)
+```
+
+`try_scan`, `try_scan_som`, `try_scan_spans`, `try_scan_combined`,
+`try_is_match` and `try_matched_ids` take `(input, pos=0, endpos=Int.max, *,
+max_steps)`. What they return is what the plain verb returns; a call that ran
+out raises, and never returns a part of the answer.
+
+- `max_steps` covers the whole call, all candidates of all patterns together.
+  A step is one state of a pattern visited while confirming, as in
+  `try_search`, or one byte read back from a reported end to the start of its
+  matches. `0` or less raises.
+- That is all that is not linear in the input when a set has patterns to
+  confirm (backreferences, lookaround, atomic groups, `(?mR)^` and `(?mR)$`,
+  `\b` under `(*UCP)`). `(a+)\1` over 64 KB of `a` raises after about 3 ms
+  with 1,000,000 steps, and after 25 ms with 10,000,000. Ordinary text
+  needs about 15 steps per byte in a set with `(\w)\1` and `(\w+) \1\b`, and
+  `try_is_match` only those up to the first match.
+- As there, the limit counts steps, not time: a step that scans a run or
+  compares a backreference costs up to the length of the candidate, and in a
+  pattern with an atomic group, or with a repeated part in a lookahead
+  (`foo(?=.*x)`), up to the length of the input. Within
+  1,000,000 steps that pattern takes about 35 ms over 80 KB of `foo` but 0.8 s
+  over 320 KB, so bound the input's length too.
+- A call can do up to about twice `max_steps` where a walk runs out of stack or
+  steps, and hold up to about a hundred bytes per step. A confirm that gives
+  up its first attempt for the slower walk behind it is charged 200,000 steps
+  for that attempt.
+- **Not counted:** the scan that finds the candidates, and everything in a set
+  without a pattern to confirm. Such a set ignores the limit and never raises.
+  Its `scan_som` and `scan_spans` read back from every end, which for `a+` over
+  a run of `a` is quadratic.
 
 ## Performance
 

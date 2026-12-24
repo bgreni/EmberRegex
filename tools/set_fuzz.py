@@ -8,11 +8,16 @@ compared with the answer derived from all pairs (tools/set_oracle.py has
 the argument why nothing less will do).
 
     python3 tools/set_fuzz.py SEED [NSETS] [--pkg DIR] [--release] [--core N]
-                              [--kinds crlf,look]
+                              [--kinds crlf,look] [--try]
 
 `--pkg` is a directory holding `emberregex.mojoc` (default: the source
 tree). 24 sets take 3-4 minutes, nearly all of it compilation. The exit
 status is 1 when anything differs, fails to build, or goes missing.
+
+`--try` runs the verbs with a step limit as well, on the whole input and on
+the window, for every limit 1, 3, 9, ... up to 3^20: each has to raise or
+to give the plain verb's answer, to raise at no limit past one that
+sufficed, and not to raise at the last.
 
 What a set is made of:
 
@@ -490,7 +495,7 @@ class Case:
 # --- The probe ---------------------------------------------------------------
 
 PRELUDE = '''
-from emberregex import RegexSet, SetMatch, SetSpan
+from emberregex import MatchLimitExceeded, RegexSet, SetMatch, SetSpan
 
 def show(r: List[SetMatch]) -> String:
     var s = String()
@@ -509,6 +514,24 @@ def show(r: List[Int]) -> String:
     for id in r:
         s += String(id, ";")
     return s
+
+def tried[F: def(Int) raises MatchLimitExceeded -> String](
+    f: F, want: String, mut raised: Int
+) -> String:
+    var limit = 1
+    var answered = False
+    for k in range(21):
+        try:
+            var got = f(limit)
+            if got != want:
+                return String("at ", limit, " ", got, " for ", want)
+            answered = True
+        except e:
+            if answered or k == 20:
+                return String("raised at ", limit)
+            raised += 1
+        limit *= 3
+    return "ok"
 
 def run[ps: List[String], fl: List[Int], ex: List[Int]](
     n: Int, inputs: List[String], w: List[Int]
@@ -540,6 +563,35 @@ def run[ps: List[String], fl: List[Int], ex: List[Int]](
         print(n, i, "w-spans", show(db.scan_spans(s, p, e)))
         print(n, i, "w-ids", show(db.matched_ids(s, p, e)))
         print(n, i, "w-is", db.is_match(s, p, e))
+        comptime if TRY:
+            var raised = 0
+            var bad = String()
+            for w in range(2):
+                var lo = p if w else 0
+                var hi = e if w else Int.max
+                for verb in range(5):
+                    def call(limit: Int) raises MatchLimitExceeded {imm} -> String:
+                        if verb == 0:
+                            return show(db.try_scan(s, lo, hi, max_steps=limit))
+                        if verb == 1:
+                            return show(db.try_scan_som(s, lo, hi, max_steps=limit))
+                        if verb == 2:
+                            return show(db.try_scan_spans(s, lo, hi, max_steps=limit))
+                        if verb == 3:
+                            return show(db.try_matched_ids(s, lo, hi, max_steps=limit))
+                        return String(db.try_is_match(s, lo, hi, max_steps=limit))
+                    var want = [
+                        show(db.scan(s, lo, hi)),
+                        show(db.scan_som(s, lo, hi)),
+                        show(db.scan_spans(s, lo, hi)),
+                        show(db.matched_ids(s, lo, hi)),
+                        String(db.is_match(s, lo, hi)),
+                    ][verb]
+                    var r = tried(call, want, raised)
+                    if r != "ok":
+                        bad += String(verb, " ", w, " ", r, "; ")
+            print(n, i, "try", "ok" if not bad else bad)
+            print(n, i, "raised", raised)
 
 def main() raises:
 '''
@@ -555,8 +607,8 @@ def mojo_ints(xs):
     return "[%s]" % ", ".join(map(str, xs)) if xs else "List[Int]()"
 
 
-def program(cases):
-    out = [PRELUDE]
+def program(cases, tries):
+    out = ["comptime TRY = %s\n" % tries, PRELUDE]
     for n, c in enumerate(cases):
         ext = [x for m in c.members for x in m.ext]
         if all(x < 0 for x in ext):
@@ -579,6 +631,8 @@ def main():
     ap.add_argument("--release", action="store_true")
     ap.add_argument("--core")
     ap.add_argument("--kinds", help="draw the members from these kinds only")
+    ap.add_argument("--try", dest="tries", action="store_true",
+                    help="the verbs with a step limit too")
     args = ap.parse_args()
     if args.kinds:
         KINDS[:] = args.kinds.split(",")
@@ -590,7 +644,7 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         path = os.path.join(tmp, "probe.mojo")
         with open(path, "w") as f:
-            f.write(program(cases))
+            f.write(program(cases, args.tries))
         ran = subprocess.run(
             pin + mojo + ([] if args.release else ["-D", "ASSERT=all"])
             + ["-I", os.path.abspath(args.pkg), path],
@@ -603,7 +657,7 @@ def main():
         elif len(f) >= 3:
             got[int(f[0]), int(f[1]), f[2]] = f[3] if len(f) > 3 else ""
 
-    checks = missing = matched = skipped = 0
+    checks = missing = matched = skipped = raised = 0
     bad = collections.Counter()
     for n, c in enumerate(cases):
         for i, s in enumerate(c.inputs):
@@ -620,6 +674,9 @@ def main():
                 part = Case.answers(c, data[:end].decode(), pos if pos <= end
                                     else len(data) + 1)
                 want.update({"w-" + k: v for k, v in part.items()})
+            if args.tries:
+                want["try"] = "ok"
+                raised += int(got.get((n, i, "raised"), 0))
             for verb, w in want.items():
                 checks += 1
                 g = got.get((n, i, verb))
@@ -640,6 +697,8 @@ def main():
           " skipped, %d answers missing, %d wrong %s" % (
               args.seed, args.nsets, checks, matched, skipped, missing,
               sum(bad.values()), dict(bad) or ""))
+    if args.tries:
+        print("%d calls of the try_ verbs raised" % raised)
     print("lanes:", dict(collections.Counter(lanes.values())))
     rode = collections.defaultdict(collections.Counter)
     for n, c in enumerate(cases):

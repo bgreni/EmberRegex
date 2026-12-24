@@ -49,7 +49,7 @@ superset match rather than to the input.
 """
 
 from std.collections import Array
-from std.math import max
+from std.math import max, min
 
 from .ast import AST, ASTNode, ASTNodeKind, AnchorKind, AstAnchor
 from .charset import CharSet
@@ -66,7 +66,13 @@ from .backtrack import (
     sbt_stack_bounds,
     sbt_stack_floor,
 )
-from .executor import hbt_memo_words, heapbt_match, PikeVM, _VMBuffers
+from .executor import (
+    hbt_memo_words,
+    heapbt_match,
+    heapbt_match_limited,
+    PikeVM,
+    _VMBuffers,
+)
 from .fallback import SbtFallback
 from .flags import RegexFlags
 from .nfa import (
@@ -564,6 +570,36 @@ def prefilter_ast(mut ast: AST, mut needs_confirm: Bool) raises:
 # --- Confirmation -----------------------------------------------------------
 
 
+@always_inline
+def take_steps(steps_addr: Int, n: Int) -> Bool:
+    """Charge `n` steps to the counter of a `try_` verb (`RegexSet`).
+    False once it is overdrawn; it then stays at -1, and whatever the call
+    goes on to compute is not used."""
+    var steps = Pointer[Int, MutAnyOrigin](unsafe_from_address=steps_addr)
+    var left = steps[] - n
+    steps[] = max(left, -1)
+    return left >= 0
+
+
+@always_inline
+def _allowance[cap: Int](steps_addr: Int) -> Int:
+    """The budget of a walk that gets `cap` steps in a plain verb."""
+    return min(
+        cap, Pointer[Int, ImmAnyOrigin](unsafe_from_address=steps_addr)[]
+    )
+
+
+@always_inline
+def _charge_walk[cap: Int](steps_addr: Int, budget: Int) -> Bool:
+    """Charge what a walk used of its `_allowance`, `budget` being what it
+    left. One that gave up costs all of `cap`, whatever the counter had
+    left: what a call costs then does not depend on its limit, so a limit
+    either covers it or the call ends here."""
+    if budget < 0:
+        return take_steps(steps_addr, cap)
+    return take_steps(steps_addr, _allowance[cap](steps_addr) - budget)
+
+
 def _end_state(nfa: NFA) -> Int:
     """Comptime: the zero-width state every match of `nfa` passes last, at
     its end, or -1. All edges into MATCH, SAVEs aside, have to come from one
@@ -626,13 +662,14 @@ def _end_state(nfa: NFA) -> Int:
 
 @always_inline
 def confirm_end_holds[
-    origin: Origin, //, pattern: String
+    origin: Origin, //, pattern: String, limited: Bool = False
 ](
     input: Span[Byte, origin],
     end: Int,
     mut stack_lo: Int,
     mut stack_hi: Int,
     mut asking: Int,
+    steps_addr: Int = 0,
 ) -> Bool:
     """False when what the EXACT pattern tests behind everything else, an
     anchor or a lookaround (`_end_state`), rules out every match ending at
@@ -648,7 +685,10 @@ def confirm_end_holds[
     lookaround needs it where the pattern can recurse. `asking` is the
     steps such walks may still end undecided with, per scan: one that runs
     out of budget rules nothing out, and where the attempts behind it fail
-    at once (`(?<=!)(?:ab)+(?=(?:a|b|ab)*c)`) it is all of the cost."""
+    at once (`(?<=!)(?:ab)+(?=(?:a|b|ab)*c)`) it is all of the cost.
+
+    `limited`: the walk is charged to the counter at `steps_addr`, as
+    `confirm_span_limited` charges its own."""
     comptime nfa = _build_static_nfa(pattern)
     comptime last = _end_state(nfa)
     comptime if last < 0:
@@ -671,7 +711,10 @@ def confirm_end_holds[
             var slots = Array[Int, NS](fill=-1)
             # A body that recurses can be exponential, and the attempts
             # behind an undecided end pay for it again.
-            var budget = SBT_BUDGET // 4 if guarded else SBT_BUDGET
+            comptime cap = SBT_BUDGET // 4 if guarded else SBT_BUDGET
+            var budget = cap
+            comptime if limited:
+                budget = _allowance[cap](steps_addr)
             var r = _sbt_try_match[
                 pattern=pattern,
                 state_idx=last,
@@ -686,6 +729,9 @@ def confirm_end_holds[
                 stack_floor=sbt_stack_floor[guarded](stack_lo, stack_hi),
                 end_at=end,
             )
+            comptime if limited:
+                if not _charge_walk[cap](steps_addr, budget):
+                    return False
             comptime if guarded:
                 if budget < 0:
                     asking -= SBT_BUDGET // 4
@@ -871,6 +917,188 @@ def confirm_span[
                             input, s + 1, end
                         )
     return -1
+
+
+def _right_reach(nfa: NFA) -> Int:
+    """Comptime: how far behind `end` the bytes are that decide a match of
+    `nfa` ending there, or -1 without a bound. An anchor looks at the one
+    character behind it (4 bytes), and an assertion's body starts at `end` at
+    the latest. An atomic group takes the first way through its body, and
+    that may lead past `end`."""
+    var cyclic = split_cycle_flags(nfa)
+    var nested = _sbt_nested_states(nfa)
+    var cp = cyclic.unsafe_ptr()
+    var np = nested.unsafe_ptr()
+    var sp = nfa.states.unsafe_ptr()
+    var reach = 0
+    for i in range(len(nfa.states)):
+        ref st = sp[unsafe_offset=i]
+        var inside = np[unsafe_offset=i]
+        if inside and cp[unsafe_offset=i]:
+            return -1
+        match st.kind:
+            case .char | .charset | .any:
+                if inside:
+                    # Off a cycle, a state is passed once at most.
+                    reach += 1
+            case .backref:
+                if inside:
+                    return -1
+            case .atomic:
+                return -1
+            case _:
+                pass
+    return reach + 4
+
+
+@always_inline
+def confirm_span_limited[
+    origin: Origin, //, pattern: String
+](
+    full: Span[Byte, origin],
+    leftmost: Int,
+    end: Int,
+    stack_lo: Int,
+    stack_hi: Int,
+    steps_addr: Int,
+) -> Int:
+    """`confirm_span` on the step counter of a `try_` verb. The same
+    answer, unless the counter is at -1 afterwards: then none.
+
+    The first walk is `confirm_span`'s. Behind it there is only the
+    heap-stack backtracker here, for the lookaround patterns as well: it
+    counts its steps, which the Pike VM does not, and with the failure memo
+    it is as polynomial. That memo costs a step per 8 words.
+
+    Without a memo (backreferences) the counter is the walk's only budget,
+    and a walk that ends below 0 may as well have run out of stack. As in
+    `Regex._bt_limited` the heap walk then redoes the attempt with the steps
+    the attempt began with, and its count is the one that stands: a call
+    does at most about twice what it is allowed.
+
+    A step that scans a run, or compares a backreference, reads up to the
+    end of the input, which made 1,000,000 steps of `(a+)\\1` over 64 KB of
+    `a` take a second. So the input is cut where no match that ends at `end`
+    can tell the difference (`_right_reach`)."""
+    comptime nfa = _build_static_nfa(pattern)
+    comptime reach = _right_reach(nfa)
+    var input = full
+    comptime if reach >= 0:
+        input = full[: min(end + reach, len(full))]
+    comptime cyclic = split_cycle_flags(nfa)
+    comptime plan = sbt_depth_plan(nfa, cyclic)
+    comptime NS = 2 if nfa.group_count <= 0 else 2 * nfa.group_count
+    comptime memoized = sbt_fallback(nfa) != SbtFallback.heap
+    comptime ROWS = _SbtSt[pattern, nfa.start].info.loop_rows > 0
+    var memo = List[UInt64]()
+    var words = 0
+    comptime if memoized:
+        comptime NST = len(nfa.states)
+        words = hbt_memo_words(NST, len(input))
+    var stack_floor = sbt_stack_floor[plan.needs_guard](stack_lo, stack_hi)
+    var loops: SbtLoopMemo if ROWS else NoneType
+    var loops_addr = 0
+    comptime if ROWS:
+        loops = SbtLoopMemo()
+        loops_addr = loops.addr()
+    else:
+        loops = None
+    var lo = max(leftmost, 0)
+    var spent = 0
+    for s in range(lo, end + 1):
+        var slots = Array[Int, NS](fill=-1)
+        var cap = Int.max
+        comptime if memoized:
+            cap = SBT_BUDGET if len(memo) == 0 else SBT_HEAP_RETRY_BUDGET
+        var steps = Pointer[Int, MutAnyOrigin](unsafe_from_address=steps_addr)
+        var allowance = min(cap, steps[])
+        var budget = allowance
+        var r = _sbt_try_match[
+            pattern=pattern,
+            state_idx=nfa.start,
+            num_slots=NS,
+            anchored_end=True,
+            memo_on=False,
+        ](
+            input,
+            s,
+            slots,
+            budget,
+            memo_addr=loops_addr,
+            stack_floor=stack_floor,
+            end_at=end,
+        )
+        comptime if ROWS:
+            loops.alive()
+        if budget >= 0:
+            steps[] -= allowance - budget
+            if r >= 0:
+                return s
+            comptime if memoized:
+                # The starts that fail add up, as in `confirm_span`.
+                if len(memo) == 0:
+                    spent += allowance - budget
+                    if spent > SBT_BUDGET + SBT_WALK_STEPS * (s - lo):
+                        if not take_steps(steps_addr, words >> 3):
+                            return -1
+                        memo = _new_memo(words)
+            continue
+        comptime if memoized:
+            # All of `cap`: see `_charge_walk`.
+            if not take_steps(steps_addr, cap):
+                return -1
+            if len(memo) == 0:
+                if not take_steps(steps_addr, words >> 3):
+                    return -1
+                memo = _new_memo(words)
+        var left = steps[]
+        r = _confirm_heap_limited[pattern=pattern, NS=NS](
+            input,
+            s,
+            slots,
+            end,
+            Int(memo.unsafe_ptr()) if words > 0 else 0,
+            left,
+        )
+        steps[] = left
+        if left < 0:
+            return -1
+        if r >= 0:
+            return s
+    return -1
+
+
+def _new_memo(words: Int) -> List[UInt64]:
+    """An empty failure memo. One word stands for "too big for a memo"."""
+    return List[UInt64](fill=0, length=max(words, 1))
+
+
+@no_inline
+def _confirm_heap_limited[
+    origin: Origin, //, pattern: String, NS: Int
+](
+    input: Span[Byte, origin],
+    start: Int,
+    mut slots: Array[Int, NS],
+    end: Int,
+    memo_addr: Int,
+    mut steps: Int,
+) -> Int:
+    """`_confirm_stack_continue` for `confirm_span_limited`: `steps` is what
+    the walk may do, and -1 once it did more."""
+    comptime nfa = _build_static_nfa(pattern)
+    var rt = materialize[nfa]()
+    return heapbt_match_limited[num_slots=NS, every_state=True](
+        rt,
+        input,
+        nfa.start,
+        start,
+        slots,
+        steps,
+        anchored_end=True,
+        end_at=end,
+        memo_addr=memo_addr,
+    )
 
 
 @no_inline

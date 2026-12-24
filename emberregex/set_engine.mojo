@@ -53,6 +53,7 @@ from std.math import max, min
 from std.os import abort
 
 from .constants import CHAR_NEWLINE
+from .fallback import MatchLimitExceeded
 from .nfa import NFA, NFAStateKind
 from .static_bytes import int_arr, list_arr, static_bytes, table_bytes
 from .set_ac import (
@@ -121,6 +122,8 @@ from .set_prefilter import (
     confirm_end_holds,
     confirm_guarded,
     confirm_span,
+    confirm_span_limited,
+    take_steps,
 )
 from .set_semantics import (
     EXT_STRIDE,
@@ -574,6 +577,21 @@ def _window(length: Int, pos: Int, endpos: Int) -> Tuple[Int, Int]:
     return (min(max(pos, 0), length), min(max(endpos, 0), length))
 
 
+def _step_counter(max_steps: Int) raises MatchLimitExceeded -> Int:
+    """The counter of a `try_` verb. Those run the plain verbs' code with
+    `limited` set (comptime): it counts down the Int at `steps_addr`, and
+    returns early, with a result nobody may read, once that is at -1. No
+    steps means no attempt, not no limit."""
+    if max_steps <= 0:
+        raise MatchLimitExceeded.steps
+    return max_steps
+
+
+@always_inline
+def _out_of_steps(steps_addr: Int) -> Bool:
+    return Pointer[Int, ImmAnyOrigin](unsafe_from_address=steps_addr)[] < 0
+
+
 comptime WINDOW_WALK_BUDGET = 16
 """Bytes of reverse walk per input byte that `scan` from an offset spends
 on an anchored set before the Pike VM takes over, which reads each byte
@@ -932,21 +950,32 @@ struct RegexSet[
         return self._scan_som_from[ranged=True](input[: w[1]], w[0])
 
     def _scan_som_from[
-        origin: Origin, //, ranged: Bool
-    ](self, input: Span[Byte, origin], lo: Int) -> List[SetSpan]:
+        origin: Origin, //, ranged: Bool, limited: Bool = False
+    ](self, input: Span[Byte, origin], lo: Int, steps_addr: Int = 0) -> List[
+        SetSpan
+    ]:
         """`scan_som` of the matches that start at or after `lo`. `ranged`
         (comptime) is False where `lo` is always 0, which keeps what only
-        an offset needs out of those binaries."""
+        an offset needs out of those binaries. `limited`: see
+        `_step_counter`."""
         comptime if Self._has_sem:
             return apply_semantics_spans[
                 tbl=Self._SEM, num_patterns=Self.num_patterns
-            ](self._scan_som_confirmed[ranged=ranged](input, lo))
+            ](
+                self._scan_som_confirmed[ranged=ranged, limited=limited](
+                    input, lo, steps_addr
+                )
+            )
         else:
-            return self._scan_som_confirmed[ranged=ranged](input, lo)
+            return self._scan_som_confirmed[ranged=ranged, limited=limited](
+                input, lo, steps_addr
+            )
 
     def _scan_som_confirmed[
-        origin: Origin, //, ranged: Bool = False
-    ](self, input: Span[Byte, origin], lo: Int = 0) -> List[SetSpan]:
+        origin: Origin, //, ranged: Bool = False, limited: Bool = False
+    ](
+        self, input: Span[Byte, origin], lo: Int = 0, steps_addr: Int = 0
+    ) -> List[SetSpan]:
         """Spans after start-of-match recovery and exact confirmation,
         but BEFORE the semantic post-filter.
 
@@ -963,31 +992,36 @@ struct RegexSet[
         var stack_hi = 0
         var asking = SBT_BUDGET
         comptime if Self._use_rdfa:
-            var live = self._live_ends(
+            var live = self._live_ends[limited=limited](
                 input,
                 self._scan_raw_from[ranged=ranged](input, lo),
                 stack_lo,
                 stack_hi,
                 asking,
+                steps_addr,
             )
-            return self._confirm(
+            return self._confirm[limited=limited](
                 input,
-                self._with_starts[ranged=ranged](input, lo, live),
+                self._with_starts[ranged=ranged, limited=limited](
+                    input, lo, live, steps_addr
+                ),
                 stack_lo,
                 stack_hi,
                 asking,
+                steps_addr,
             )
         else:
-            return self._confirm(
+            return self._confirm[limited=limited](
                 input,
                 set_pike_som_scan(self._nfa, input, lo),
                 stack_lo,
                 stack_hi,
                 asking,
+                steps_addr,
             )
 
     def _live_ends[
-        origin: Origin, //
+        origin: Origin, //, limited: Bool = False
     ](
         self,
         input: Span[Byte, origin],
@@ -995,6 +1029,7 @@ struct RegexSet[
         mut stack_lo: Int,
         mut stack_hi: Int,
         mut asking: Int,
+        steps_addr: Int = 0,
     ) -> List[SetMatch]:
         """The reports `_end_live` lets through, before a start is looked
         for: that takes a reverse walk per end."""
@@ -1003,22 +1038,26 @@ struct RegexSet[
         else:
             var w = 0
             for i in range(len(reports)):
-                if self._end_live(
+                if self._end_live[limited=limited](
                     input,
                     reports[i].id,
                     reports[i].end,
                     stack_lo,
                     stack_hi,
                     asking,
+                    steps_addr,
                 ):
                     reports[w] = reports[i]
                     w += 1
+                comptime if limited:
+                    if _out_of_steps(steps_addr):
+                        break
             reports.shrink(w)
             return reports^
 
     @always_inline
     def _end_live[
-        origin: Origin, //
+        origin: Origin, //, limited: Bool = False
     ](
         self,
         input: Span[Byte, origin],
@@ -1027,6 +1066,7 @@ struct RegexSet[
         mut stack_lo: Int,
         mut stack_hi: Int,
         mut asking: Int,
+        steps_addr: Int = 0,
     ) -> Bool:
         """`confirm_end_holds` of a widened id; True for the others. The
         reverse-DFA lanes ask it of all their reports (`_live_ends`), the
@@ -1035,15 +1075,19 @@ struct RegexSet[
         comptime for k in range(len(Self._confirm_ids)):
             comptime cid = Self._confirm_ids[k]
             if id == cid:
-                return confirm_end_holds[pattern=Self.patterns[cid]](
-                    input, end, stack_lo, stack_hi, asking
-                )
+                return confirm_end_holds[
+                    pattern=Self.patterns[cid], limited=limited
+                ](input, end, stack_lo, stack_hi, asking, steps_addr)
         return True
 
     def _with_starts[
-        origin: Origin, //, ranged: Bool
+        origin: Origin, //, ranged: Bool, limited: Bool = False
     ](
-        self, input: Span[Byte, origin], lo: Int, reports: List[SetMatch]
+        self,
+        input: Span[Byte, origin],
+        lo: Int,
+        reports: List[SetMatch],
+        steps_addr: Int = 0,
     ) -> List[SetSpan]:
         """The reports with their leftmost start `>= lo`, from the reverse
         DFA (sets with `_use_rdfa`). From an offset, a report no match that
@@ -1056,13 +1100,16 @@ struct RegexSet[
             # One walk serves every id reporting at this end.
             for k in range(Self.num_patterns):
                 starts[k] = -1
-            _ = reverse_som[
+            var stop = reverse_som[
                 d=Self._rdfa_v,
                 table=Self._RD_TABLE,
                 pool=Self._RD_POOL,
                 slices=Self._RD_SLICES,
                 bounded=ranged,
             ](input, end, Self.num_patterns, starts, lo)
+            comptime if limited:
+                if not take_steps(steps_addr, end - stop):
+                    break
             while i < len(reports) and reports[i].end == end:
                 var id = reports[i].id
                 i += 1
@@ -1142,8 +1189,10 @@ struct RegexSet[
         ](self._scan_for_combos[ranged=True](input[: w[1]], w[0]), w[0])
 
     def _scan_for_combos[
-        origin: Origin, //, ranged: Bool
-    ](self, input: Span[Byte, origin], lo: Int) -> List[SetMatch]:
+        origin: Origin, //, ranged: Bool, limited: Bool = False
+    ](self, input: Span[Byte, origin], lo: Int, steps_addr: Int = 0) -> List[
+        SetMatch
+    ]:
         """The reports a combination's operands are read from: confirmed,
         and through each pattern's own offset and length constraints, but
         NOT through QUIET or SINGLEMATCH (see `_scan_som_confirmed`).
@@ -1160,7 +1209,9 @@ struct RegexSet[
             else:
                 return self._scan_ends_from[ranged=ranged](input, lo)
         else:
-            var spans = self._scan_som_confirmed[ranged=ranged](input, lo)
+            var spans = self._scan_som_confirmed[
+                ranged=ranged, limited=limited
+            ](input, lo, steps_addr)
             comptime if Self._has_constraints:
                 spans = apply_semantics_spans[
                     tbl=Self._SEM, num_patterns=Self.num_patterns, operands=True
@@ -1235,10 +1286,13 @@ struct RegexSet[
         return self._spans_of(cut, self._scan_som_from[ranged=True](cut, w[0]))
 
     def _spans_of[
-        origin: Origin, //
-    ](self, input: Span[Byte, origin], var spans: List[SetSpan]) -> List[
-        SetSpan
-    ]:
+        origin: Origin, //, limited: Bool = False
+    ](
+        self,
+        input: Span[Byte, origin],
+        var spans: List[SetSpan],
+        steps_addr: Int = 0,
+    ) -> List[SetSpan]:
         """`scan_spans` given its candidates, `scan_som` of the same input.
         It never asks for a start left of the first one: every walk stops
         at the end of a span already taken."""
@@ -1302,6 +1356,9 @@ struct RegexSet[
             lo = top
             var floor = 0
             while True:
+                comptime if limited:
+                    if _out_of_steps(steps_addr):
+                        return out^
                 # The first queued candidate, from the stream or the heap.
                 var queued = next < w or len(moved) > 0
                 var from_heap = len(moved) > 0 and (
@@ -1352,14 +1409,27 @@ struct RegexSet[
                             # start per end — this span's.
                             var probe = _SpanCand(-1, floor, len(bits), floor)
                             bits.append(0)
-                            self._starts_into(
-                                input, id, floor, floor, bits, probe.bits, rev
+                            self._starts_into[limited=limited](
+                                input,
+                                id,
+                                floor,
+                                floor,
+                                bits,
+                                probe.bits,
+                                rev,
+                                steps_addr,
                             )
                             var at = _first_start(bits, probe, floor)
                             _ = bits.pop()
                             if at >= 0 and (
-                                self._gate_start(
-                                    input, id, at, floor, stack_lo, stack_hi
+                                self._gate_start[limited=limited](
+                                    input,
+                                    id,
+                                    at,
+                                    floor,
+                                    stack_lo,
+                                    stack_hi,
+                                    steps_addr,
                                 )
                                 >= 0
                             ):
@@ -1391,14 +1461,27 @@ struct RegexSet[
                             bits.resize(
                                 len(bits) + ((c.end - floor) >> 6) + 1, 0
                             )
-                            self._starts_into(
-                                input, id, c.end, floor, bits, c.bits, rev
+                            self._starts_into[limited=limited](
+                                input,
+                                id,
+                                c.end,
+                                floor,
+                                bits,
+                                c.bits,
+                                rev,
+                                steps_addr,
                             )
                         c.start = _first_start(bits, c, floor)
                         if c.start < 0:
                             continue
-                        c.start = self._gate_start(
-                            input, id, c.start, c.end, stack_lo, stack_hi
+                        c.start = self._gate_start[limited=limited](
+                            input,
+                            id,
+                            c.start,
+                            c.end,
+                            stack_lo,
+                            stack_hi,
+                            steps_addr,
                         )
                         # Back into the queue at its new place, now >= floor:
                         # it is not asked again before a span that claims
@@ -1410,7 +1493,9 @@ struct RegexSet[
                 var words = ((c.end - floor) >> 6) + 1
                 if len(bits) < words:
                     bits.resize(words, 0)
-                self._starts_into(input, id, c.end, floor, bits, 0, rev)
+                self._starts_into[limited=limited](
+                    input, id, c.end, floor, bits, 0, rev, steps_addr
+                )
                 map.merge(
                     input_len=len(input), bits=bits, floor=floor, end=c.end
                 )
@@ -1423,7 +1508,7 @@ struct RegexSet[
             return _merge_span_runs(out^, run_end)
 
     def _starts_into[
-        origin: Origin, //
+        origin: Origin, //, limited: Bool = False
     ](
         self,
         input: Span[Byte, origin],
@@ -1433,6 +1518,7 @@ struct RegexSet[
         mut bits: List[UInt64],
         off: Int,
         mut rev: PikeReverse,
+        steps_addr: Int = 0,
     ):
         """Set bit `p - floor` of the zeroed words at `bits[off...]`
         (`((end - floor) >> 6) + 1` of them) for every start `p >= floor`
@@ -1441,6 +1527,9 @@ struct RegexSet[
         One walk leftward from `end`, stopped at `floor`: the reverse DFA
         (`reverse_starts`), or the union NFA simulated backwards (`rev`)
         for sets without one."""
+        comptime if limited:
+            if not take_steps(steps_addr, end - floor):
+                return
         comptime if Self._use_rdfa:
             reverse_starts[
                 d=Self._rdfa_v,
@@ -1452,7 +1541,7 @@ struct RegexSet[
             rev.starts(self._nfa, input, id, end, floor, bits, off)
 
     def _gate_start[
-        origin: Origin, //
+        origin: Origin, //, limited: Bool = False
     ](
         self,
         input: Span[Byte, origin],
@@ -1461,6 +1550,7 @@ struct RegexSet[
         end: Int,
         mut stack_lo: Int,
         mut stack_hi: Int,
+        steps_addr: Int = 0,
     ) -> Int:
         """The start `scan_som` would report for `(id, end)` given the
         candidate start `start`: through the same exact confirm and
@@ -1477,9 +1567,14 @@ struct RegexSet[
                             var bounds = sbt_stack_bounds()
                             stack_lo = bounds.low
                             stack_hi = bounds.high
-                    start = confirm_span[pattern=cpat](
-                        input, start, end, stack_lo, stack_hi
-                    )
+                    comptime if limited:
+                        start = confirm_span_limited[pattern=cpat](
+                            input, start, end, stack_lo, stack_hi, steps_addr
+                        )
+                    else:
+                        start = confirm_span[pattern=cpat](
+                            input, start, end, stack_lo, stack_hi
+                        )
             if start < 0:
                 return -1
         comptime if Self._sem_needs_som:
@@ -1588,10 +1683,264 @@ struct RegexSet[
         _ = self._want[ranged=True](cut, w[0], want)
         return _seen_ids(want.seen)
 
-    def _want[
-        origin: ImmOrigin, //, ranged: Bool
+    # --- Verbs with a step limit --------------------------------------------
+
+    def try_scan(
+        self,
+        input: String,
+        pos: Int = 0,
+        endpos: Int = Int.max,
+        *,
+        max_steps: Int,
+    ) raises MatchLimitExceeded -> List[SetMatch]:
+        """`scan`, or `MatchLimitExceeded` once the call has done `max_steps`
+        steps without an answer: for untrusted input and a set with a
+        backreference or lookaround, whose candidates take work that is not
+        linear in the input to confirm. An answer is always the one `scan`
+        gives, and a call that ran out never returns a part of it.
+
+        `max_steps` covers the whole call and every pattern of the set. A
+        step is one state of a pattern visited while confirming (as in
+        `Regex.try_search`), or one byte read back from a reported end to
+        find where its matches start. The scan that finds the candidates is
+        not counted, and a set without anything to confirm never raises."""
+        return self.try_scan(input.as_bytes(), pos, endpos, max_steps=max_steps)
+
+    def try_scan[
+        origin: Origin, //
     ](
-        self, input: Span[Byte, origin], lo: Int, mut want: Self._Wanted[origin]
+        self,
+        input: Span[Byte, origin],
+        pos: Int = 0,
+        endpos: Int = Int.max,
+        *,
+        max_steps: Int,
+    ) raises MatchLimitExceeded -> List[SetMatch]:
+        """`try_scan` over a byte span."""
+        comptime if not Self._needs_confirm:
+            return self.scan(input, pos, endpos)
+        else:
+            var steps = _step_counter(max_steps)
+            var w = _window(len(input), pos, endpos)
+            if w[0] > w[1]:
+                return List[SetMatch]()
+            var spans = self._scan_som_from[ranged=True, limited=True](
+                input[: w[1]], w[0], Int(Pointer(to=steps))
+            )
+            if steps < 0:
+                raise MatchLimitExceeded.steps
+            return _ends_of(spans)
+
+    def try_scan_som(
+        self,
+        input: String,
+        pos: Int = 0,
+        endpos: Int = Int.max,
+        *,
+        max_steps: Int,
+    ) raises MatchLimitExceeded -> List[SetSpan]:
+        """`scan_som` within `max_steps` steps (see `try_scan`)."""
+        return self.try_scan_som(
+            input.as_bytes(), pos, endpos, max_steps=max_steps
+        )
+
+    def try_scan_som[
+        origin: Origin, //
+    ](
+        self,
+        input: Span[Byte, origin],
+        pos: Int = 0,
+        endpos: Int = Int.max,
+        *,
+        max_steps: Int,
+    ) raises MatchLimitExceeded -> List[SetSpan]:
+        """`try_scan_som` over a byte span."""
+        comptime if not Self._needs_confirm:
+            return self.scan_som(input, pos, endpos)
+        else:
+            var steps = _step_counter(max_steps)
+            var w = _window(len(input), pos, endpos)
+            if w[0] > w[1]:
+                return List[SetSpan]()
+            var spans = self._scan_som_from[ranged=True, limited=True](
+                input[: w[1]], w[0], Int(Pointer(to=steps))
+            )
+            if steps < 0:
+                raise MatchLimitExceeded.steps
+            return spans^
+
+    def try_scan_spans(
+        self,
+        input: String,
+        pos: Int = 0,
+        endpos: Int = Int.max,
+        *,
+        max_steps: Int,
+    ) raises MatchLimitExceeded -> List[SetSpan]:
+        """`scan_spans` within `max_steps` steps (see `try_scan`)."""
+        return self.try_scan_spans(
+            input.as_bytes(), pos, endpos, max_steps=max_steps
+        )
+
+    def try_scan_spans[
+        origin: Origin, //
+    ](
+        self,
+        input: Span[Byte, origin],
+        pos: Int = 0,
+        endpos: Int = Int.max,
+        *,
+        max_steps: Int,
+    ) raises MatchLimitExceeded -> List[SetSpan]:
+        """`try_scan_spans` over a byte span."""
+        comptime if not Self._needs_confirm:
+            return self.scan_spans(input, pos, endpos)
+        else:
+            var steps = _step_counter(max_steps)
+            var w = _window(len(input), pos, endpos)
+            if w[0] > w[1]:
+                return List[SetSpan]()
+            var cut = input[: w[1]]
+            var at = Int(Pointer(to=steps))
+            var spans = self._spans_of[limited=True](
+                cut,
+                self._scan_som_from[ranged=True, limited=True](cut, w[0], at),
+                at,
+            )
+            if steps < 0:
+                raise MatchLimitExceeded.steps
+            return spans^
+
+    def try_scan_combined(
+        self,
+        input: String,
+        pos: Int = 0,
+        endpos: Int = Int.max,
+        *,
+        max_steps: Int,
+    ) raises MatchLimitExceeded -> List[SetMatch]:
+        """`scan_combined` within `max_steps` steps (see `try_scan`)."""
+        return self.try_scan_combined(
+            input.as_bytes(), pos, endpos, max_steps=max_steps
+        )
+
+    def try_scan_combined[
+        origin: Origin, //
+    ](
+        self,
+        input: Span[Byte, origin],
+        pos: Int = 0,
+        endpos: Int = Int.max,
+        *,
+        max_steps: Int,
+    ) raises MatchLimitExceeded -> List[SetMatch]:
+        """`try_scan_combined` over a byte span."""
+        comptime if not Self._needs_confirm:
+            return self.scan_combined(input, pos, endpos)
+        else:
+            var steps = _step_counter(max_steps)
+            var w = _window(len(input), pos, endpos)
+            if w[0] > w[1]:
+                return List[SetMatch]()
+            var reports = self._scan_for_combos[ranged=True, limited=True](
+                input[: w[1]], w[0], Int(Pointer(to=steps))
+            )
+            if steps < 0:
+                raise MatchLimitExceeded.steps
+            return evaluate_combinations[
+                rpn=Self._COMBO_RPN,
+                num_combos=Self._num_combos,
+                num_patterns=Self.num_patterns,
+            ](reports, w[0])
+
+    def try_is_match(
+        self,
+        input: String,
+        pos: Int = 0,
+        endpos: Int = Int.max,
+        *,
+        max_steps: Int,
+    ) raises MatchLimitExceeded -> Bool:
+        """`is_match` within `max_steps` steps (see `try_scan`)."""
+        return self.try_is_match(
+            input.as_bytes(), pos, endpos, max_steps=max_steps
+        )
+
+    def try_is_match[
+        origin: Origin, //
+    ](
+        self,
+        input: Span[Byte, origin],
+        pos: Int = 0,
+        endpos: Int = Int.max,
+        *,
+        max_steps: Int,
+    ) raises MatchLimitExceeded -> Bool:
+        """`try_is_match` over a byte span."""
+        comptime if not Self._needs_confirm:
+            return self.is_match(input, pos, endpos)
+        else:
+            var steps = _step_counter(max_steps)
+            var w = _window(len(input), pos, endpos)
+            if w[0] > w[1]:
+                return False
+            var cut = Span[Byte, ImmOrigin(origin)](input)[: w[1]]
+            var want = Self._Wanted[ImmOrigin(origin)](cut, all=False)
+            var found = self._want[ranged=True, limited=True](
+                cut, w[0], want, Int(Pointer(to=steps))
+            )
+            if steps < 0:
+                raise MatchLimitExceeded.steps
+            return found
+
+    def try_matched_ids(
+        self,
+        input: String,
+        pos: Int = 0,
+        endpos: Int = Int.max,
+        *,
+        max_steps: Int,
+    ) raises MatchLimitExceeded -> List[Int]:
+        """`matched_ids` within `max_steps` steps (see `try_scan`)."""
+        return self.try_matched_ids(
+            input.as_bytes(), pos, endpos, max_steps=max_steps
+        )
+
+    def try_matched_ids[
+        origin: Origin, //
+    ](
+        self,
+        input: Span[Byte, origin],
+        pos: Int = 0,
+        endpos: Int = Int.max,
+        *,
+        max_steps: Int,
+    ) raises MatchLimitExceeded -> List[Int]:
+        """`try_matched_ids` over a byte span."""
+        comptime if not Self._needs_confirm:
+            return self.matched_ids(input, pos, endpos)
+        else:
+            var steps = _step_counter(max_steps)
+            var w = _window(len(input), pos, endpos)
+            if w[0] > w[1]:
+                return List[Int]()
+            var cut = Span[Byte, ImmOrigin(origin)](input)[: w[1]]
+            var want = Self._Wanted[ImmOrigin(origin)](cut, all=True)
+            _ = self._want[ranged=True, limited=True](
+                cut, w[0], want, Int(Pointer(to=steps))
+            )
+            if steps < 0:
+                raise MatchLimitExceeded.steps
+            return _seen_ids(want.seen)
+
+    def _want[
+        origin: ImmOrigin, //, ranged: Bool, limited: Bool = False
+    ](
+        self,
+        input: Span[Byte, origin],
+        lo: Int,
+        mut want: Self._Wanted[origin],
+        steps_addr: Int = 0,
     ) -> Bool:
         """Feed `want` the reports of the matches that start at or after
         `lo` until it has every id it wants; whether it got there. The scan
@@ -1602,7 +1951,9 @@ struct RegexSet[
         if want.left <= 0:
             return False  # every id is QUIET
         comptime if Self._needs_confirm or Self._sem_needs_som:
-            return self._want_confirmed[ranged=ranged](input, lo, want)
+            return self._want_confirmed[ranged=ranged, limited=limited](
+                input, lo, want, steps_addr
+            )
         else:
             comptime if ranged and Self._left_ctx != 0:
                 if lo > 0 and not self._starts_fresh(input, lo):
@@ -1620,9 +1971,13 @@ struct RegexSet[
             return want.left <= 0 or want.enough(rest)
 
     def _want_confirmed[
-        origin: ImmOrigin, //, ranged: Bool
+        origin: ImmOrigin, //, ranged: Bool, limited: Bool = False
     ](
-        self, input: Span[Byte, origin], lo: Int, mut want: Self._Wanted[origin]
+        self,
+        input: Span[Byte, origin],
+        lo: Int,
+        mut want: Self._Wanted[origin],
+        steps_addr: Int = 0,
     ) -> Bool:
         """`_want` over candidates: start-of-match and the exact confirm
         for one id at a time, and only for ids still wanted."""
@@ -1636,10 +1991,13 @@ struct RegexSet[
             comptime plain = not Self._needs_confirm and not Self._sem_needs_som
             var left = WINDOW_WALK_BUDGET * (len(input) - lo + 1)
             for m in reports:
+                comptime if limited:
+                    if _out_of_steps(steps_addr):
+                        return False
                 if not want.open(m.id, m.end):
                     continue
-                if not self._end_live(
-                    input, m.id, m.end, stack_lo, stack_hi, asking
+                if not self._end_live[limited=limited](
+                    input, m.id, m.end, stack_lo, stack_hi, asking, steps_addr
                 ):
                     continue
                 if walked != m.end:
@@ -1647,13 +2005,17 @@ struct RegexSet[
                     walked = m.end
                     for k in range(Self.num_patterns):
                         starts[k] = -1
-                    left -= m.end - reverse_som[
+                    var read = m.end - reverse_som[
                         d=Self._rdfa_v,
                         table=Self._RD_TABLE,
                         pool=Self._RD_POOL,
                         slices=Self._RD_SLICES,
                         bounded=ranged,
                     ](input, m.end, Self.num_patterns, starts, lo)
+                    left -= read
+                    comptime if limited:
+                        if not take_steps(steps_addr, read):
+                            return False
                     comptime if plain:
                         if left < 0:
                             var rest = set_pike_scan_until(
@@ -1662,20 +2024,41 @@ struct RegexSet[
                             return want.left <= 0 or want.enough(rest)
                 var start = starts[m.id]
                 if start >= lo:
-                    start = self._gate_start(
-                        input, m.id, start, m.end, stack_lo, stack_hi
+                    start = self._gate_start[limited=limited](
+                        input,
+                        m.id,
+                        start,
+                        m.end,
+                        stack_lo,
+                        stack_hi,
+                        steps_addr,
                     )
                 if start >= lo and want.take(m.id):
                     return True
         else:
             for sp in set_pike_som_scan(self._nfa, input, lo):
+                comptime if limited:
+                    if _out_of_steps(steps_addr):
+                        return False
                 if (
                     want.open(sp.id, sp.end)
-                    and self._end_live(
-                        input, sp.id, sp.end, stack_lo, stack_hi, asking
+                    and self._end_live[limited=limited](
+                        input,
+                        sp.id,
+                        sp.end,
+                        stack_lo,
+                        stack_hi,
+                        asking,
+                        steps_addr,
                     )
-                    and self._gate_start(
-                        input, sp.id, sp.start, sp.end, stack_lo, stack_hi
+                    and self._gate_start[limited=limited](
+                        input,
+                        sp.id,
+                        sp.start,
+                        sp.end,
+                        stack_lo,
+                        stack_hi,
+                        steps_addr,
                     )
                     >= 0
                     and want.take(sp.id)
@@ -1700,7 +2083,7 @@ struct RegexSet[
             ](self._scan_ends_from[ranged=ranged](input, lo))
 
     def _confirm[
-        origin: Origin, //
+        origin: Origin, //, limited: Bool = False
     ](
         self,
         input: Span[Byte, origin],
@@ -1708,6 +2091,7 @@ struct RegexSet[
         mut stack_lo: Int,
         mut stack_hi: Int,
         mut asking: Int,
+        steps_addr: Int = 0,
     ) -> List[SetSpan]:
         """Drop candidate reports the exact engine cannot reproduce, and
         move the survivors' starts to the exact pattern's.
@@ -1723,9 +2107,18 @@ struct RegexSet[
         else:
             var out = List[SetSpan](capacity=len(spans))
             for sp in spans:
+                comptime if limited:
+                    if _out_of_steps(steps_addr):
+                        break
                 comptime if not Self._use_rdfa:
-                    if not self._end_live(
-                        input, sp.id, sp.end, stack_lo, stack_hi, asking
+                    if not self._end_live[limited=limited](
+                        input,
+                        sp.id,
+                        sp.end,
+                        stack_lo,
+                        stack_hi,
+                        asking,
+                        steps_addr,
                     ):
                         continue
                 var start = sp.start
@@ -1739,9 +2132,19 @@ struct RegexSet[
                                 var bounds = sbt_stack_bounds()
                                 stack_lo = bounds.low
                                 stack_hi = bounds.high
-                        start = confirm_span[pattern=cpat](
-                            input, sp.start, sp.end, stack_lo, stack_hi
-                        )
+                        comptime if limited:
+                            start = confirm_span_limited[pattern=cpat](
+                                input,
+                                sp.start,
+                                sp.end,
+                                stack_lo,
+                                stack_hi,
+                                steps_addr,
+                            )
+                        else:
+                            start = confirm_span[pattern=cpat](
+                                input, sp.start, sp.end, stack_lo, stack_hi
+                            )
                         keep = start >= 0
                 if keep:
                     out.append(SetSpan(sp.id, start, sp.end))

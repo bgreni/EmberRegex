@@ -25,12 +25,12 @@ enum EngineGaveUp(Writable):
 
 
 enum MatchLimitExceeded(Writable):
-    """The error of `Regex.try_match`, `try_search` and `try_finditer`:
-    the call spent its `max_steps` before it had an answer, so whether the
-    input matches is not known."""
+    """The error of the `try_` verbs of `Regex` and `RegexSet`: the call
+    spent its `max_steps` before it had an answer, so whether the input
+    matches is not known."""
 
     case steps
-    """The whole call did more than `max_steps` steps of backtracking."""
+    """The whole call needs more than `max_steps` steps."""
 
 
 enum SbtFallback(Writable):
