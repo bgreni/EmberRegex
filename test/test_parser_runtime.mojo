@@ -1699,7 +1699,7 @@ def test_parse_posix_classes() raises:
 def test_parse_posix_class_negated_and_fallbacks() raises:
     # [:^name:] is the complement WITHIN the class (over bytes only).
     var a = parse("[[:^alpha:]]")
-    assert_equal(_nranges(a, a.root), 204)
+    assert_equal(_nranges(a, a.root), 3)
     _assert_class(a, a.root, [53, 32, 255], [97, 65, 256])
     a = parse("[[:^digit:]a]")
     _assert_class(a, a.root, [97, 120, 32], [53])

@@ -896,7 +896,9 @@ by simple lowercase instead, as Python does, so `(?iu)(s)\1` matches `sS`
 but not `sſ`. Folding applies to the characters and ranges a pattern
 lists, not to the shorthand escapes, which stay the ASCII sets they are
 (next paragraph): `(?iu)[a-z]` matches `ſ`, `(?iu)\w` does not, and
-`(?iu)[\W]` does not match `s`.
+`(?iu)[\W]` does not match `s`. A negated property or POSIX class is the
+complement of the folded one, as `[^a]` is: `(?iu)\P{Lu}` matches neither
+`A` nor `a`.
 
 #### Unicode `\d \w \s`: `(*UCP)`
 

@@ -1719,6 +1719,15 @@ struct Parser[origin: Origin](Movable):
                     ),
                     prop_at,
                 )
+            var caret = pname.strip().startswith("^")
+            if self.inline_flags.ignorecase() and (negated_prop or caret):
+                # A negated set is the complement of what the set matches
+                # under (?i), as `[^a]` is: folding the complement instead
+                # gave `\\P{Lu}` every letter back.
+                if caret:
+                    pranges = negate_ranges(pranges)
+                pranges = self._v1_fold(pranges)
+                negated_prop = negated_prop != caret
             if negated_prop:
                 pranges = negate_ranges(pranges)
             # Appending to `ranges` directly rather than through
@@ -2153,7 +2162,8 @@ struct Parser[origin: Origin](Movable):
                     "Unknown POSIX class '[:" + name + ":]'", start
                 )
             if negated:
-                uranges = negate_ranges(uranges)
+                # Folded first: see `\\P` in `_parse_escape`.
+                uranges = negate_ranges(self._v1_fold(uranges))
             if len(props) == 0:
                 props = uranges^
             else:
@@ -2167,22 +2177,20 @@ struct Parser[origin: Origin](Movable):
                 raise _regex_error(
                     "Unknown POSIX class '[:" + name + ":]'", start
                 )
-            if self.inline_flags.unicode():
-                # Over every codepoint, as `[^[:alpha:]]` and `[\D]` are:
-                # a byte complement stopped at U+00FF, so `[[:^alpha:]]`
-                # did not match α.
-                var flat = List[Int]()
-                for r in tmp.ranges:
-                    flat.append(Int(r.lo))
-                    flat.append(Int(r.hi))
-                flat = negate_ranges(flat)
-                for i in range(len(flat) // 2):
-                    cs.add_range(UInt32(flat[2 * i]), UInt32(flat[2 * i + 1]))
-                return True
-            tmp.build_bitmap()
-            for b in range(256):
-                if not tmp.contains(UInt32(b)):
-                    cs.add_range(UInt32(b), UInt32(b))
+            # In UTF-8 mode over every codepoint, as `[^[:alpha:]]` and
+            # `[\D]` are: a byte complement stopped at U+00FF, so
+            # `[[:^alpha:]]` did not match α. Folded before that: see
+            # `\\P` in `_parse_escape`.
+            var top = 0x10FFFF if self.inline_flags.unicode() else 0xFF
+            var flat = List[Int]()
+            for r in tmp.ranges:
+                flat.append(Int(r.lo))
+                flat.append(Int(r.hi))
+            flat = negate_ranges(self._v1_fold(normalize_ranges(flat)))
+            for i in range(len(flat) // 2):
+                cs.add_range(
+                    UInt32(flat[2 * i]), UInt32(min(flat[2 * i + 1], top))
+                )
             return True
         if not Self._posix_class(name, cs):
             raise _regex_error("Unknown POSIX class '[:" + name + ":]'", start)

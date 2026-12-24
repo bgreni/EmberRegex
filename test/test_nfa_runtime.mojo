@@ -995,6 +995,36 @@ def test_unicode_icase_class_folds_before_encoding() raises:
     assert_equal(cls.states[1].charset_index, 1)
 
 
+def test_negated_set_under_ignorecase_is_the_complement() raises:
+    # The complement of what the set matches under (?i) (Rust, PCRE2, the
+    # `regex` module), as `[^a]` is; not the complement folded, which gave
+    # `\\P{Lt}` its titlecase letters back and `\\P{L}` the iota that the
+    # mark U+0345 folds to.
+    def found(pattern: String, text: String) raises -> String:
+        var nfa = _nfa(pattern)
+        var bufs = _VMBuffers(len(nfa.states), 2)
+        var vm = PikeVM[2](nfa^)
+        var out = String("")
+        for c in text.codepoints():
+            if vm.search_with_bufs(String(c), bufs).matched:
+                out += String(c)
+        return out^
+
+    assert_equal(found("(?iu)\\P{L}", "a1ι\u0345"), "1")
+    var text = "aA1Ǆǅǆ"
+    assert_equal(found("(?iu)\\P{Lt}", text), "aA1")
+    assert_equal(found("(?iu)\\p{^Lt}", text), "aA1")
+    assert_equal(found("(?iu)\\P{^Lt}", text), "Ǆǅǆ")
+    assert_equal(found("(?iu)[^\\P{Lt}]", text), "Ǆǅǆ")
+    assert_equal(found("(?iu)[\\P{Lt}ǆ]", text), text)
+    assert_equal(found("(?iu)[[:^upper:]]", text), "1Ǆǅǆ")
+    assert_equal(found("(*UCP)(*UTF8)(?i)[[:^upper:]]", "aAéÉ1ª"), "1ª")
+    assert_equal(found("(?i)[[:^lower:]]", "aA1"), "1")
+    assert_equal(found("(?i)[^[:^lower:]]", "aA1"), "aA")
+    # Without (?i) the plain complement.
+    assert_equal(found("(?u)\\P{Lt}", text), "aA1Ǆǆ")
+
+
 def test_lookbehind_state_fields() raises:
     # The sub-pattern is a closed fragment (own MATCH); the LOOKBEHIND
     # state names its entry and carries the fixed byte width.
