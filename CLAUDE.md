@@ -460,10 +460,13 @@ Of the documented differences, the owner switched these to Rust
 (2026-12-24): no empty match right behind a match; flags in the middle of a
 pattern (`a(?i)b`); `\b{start}`, `\b{end}`, their `-half` forms, `\<` and
 `\>`; Rust's sets for `\w` and `\s` under `(*UCP)`, for `\p{Alpha}` and for
-`(?iu)` case folding; `\v` is `\x0b`. These stay as they are: `(?(n)...)`
-asks for the group named `n`, `findall` returns group 1, class set syntax
-needs `(?V1)`, and Unicode is opt-in. Any other difference the README
-documents stays until the owner decides on it.
+`(?iu)` case folding; `\v` is `\x0b`; `\V` is an error; a quantifier behind
+a multi-byte character repeats the whole character in byte mode too (`é+`);
+`(?-u)` half way through a UTF-8 pattern. These stay as they are:
+`(?(n)...)` asks for the group named `n`, `findall` returns group 1, class
+set syntax needs `(?V1)`, Unicode is opt-in, and the POSIX classes have their
+Unicode sets under `(*UCP)`. Any other difference the README documents stays
+until the owner decides on it.
 
 ## Investigating code behaviour
 
