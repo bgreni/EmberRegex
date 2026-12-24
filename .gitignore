@@ -17,5 +17,6 @@ docs/superpowers
 .test_cache/
 .coverage/
 comparisons/rust_regex/target/
+tools/rustref/target/
 comparisons/rebar/
 comparisons/rebar_gen/

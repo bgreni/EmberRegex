@@ -1,0 +1,249 @@
+//! The reference side of tools/rust_oracle.py: runs patterns on the `regex`
+//! crate, or on `fancy-regex` when `regex` rejects them, and prints what
+//! each verb returns.
+//!
+//! Requests, one per line of the file named by the first argument:
+//!
+//! ```text
+//! P <id> <engine> <mode> <hex pattern> <hex pattern of the full match>
+//! I <id> <n> <hex input>
+//! ```
+//!
+//! engine: `r` regex, `f` fancy-regex, `a` regex, else fancy-regex.
+//! mode: `b` bytes (`unicode(false)`), `u` text.
+//!
+//! Answers: `P <id> r|f|E [error]` per pattern and
+//! `I <id> <n> M<full match> Q<search from 0, 1, n/2, n> I<all matches>
+//! [R<replace> T<template> P<split>]` per input; `X<error>` stands for the
+//! fields of an input fancy-regex gave up on. With fancy-regex the second
+//! opinion of its unoptimised form follows as `U<all matches>` where it
+//! differs. The groups of a match are `start,end;start,end;...` with -1,-1
+//! for a group that did not take part.
+use std::io::Write;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+
+const FOLD: usize = 150;
+
+fn fnv(b: &[u8]) -> String {
+    let mut h: u64 = 1469598103934665603;
+    for &c in b {
+        h = (h ^ c as u64).wrapping_mul(1099511628211);
+    }
+    format!("{}:{}", b.len(), h % 1000000007)
+}
+
+fn fold(items: &[String]) -> String {
+    let txt = items.concat();
+    if items.len() > FOLD {
+        return format!("#{}:{}", items.len(), fnv(txt.as_bytes()));
+    }
+    txt
+}
+
+type Groups = Vec<Option<(usize, usize)>>;
+
+fn show(g: &Option<Groups>) -> String {
+    match g {
+        None => "-".to_string(),
+        Some(g) => g
+            .iter()
+            .map(|s| s.map_or("-1,-1".to_string(), |(a, b)| format!("{a},{b}")))
+            .collect::<Vec<_>>()
+            .join(";"),
+    }
+}
+
+/// `<$0|$1|$N>`, N the last group.
+fn template(n: usize) -> String {
+    if n < 2 {
+        "<${0}>".to_string()
+    } else {
+        format!("<${{0}}|${{1}}|${{{}}}>", n - 1)
+    }
+}
+
+enum Rx {
+    Bytes(regex::bytes::Regex),
+    Text(regex::Regex),
+    Fancy(fancy_regex::Regex, bool),
+}
+
+impl Rx {
+    fn new(engine: &str, text: bool, pat: &str, plain: bool) -> Result<Rx, String> {
+        if engine != "f" {
+            let r = if text {
+                regex::Regex::new(pat).map(Rx::Text)
+            } else {
+                regex::bytes::RegexBuilder::new(pat).unicode(false).build().map(Rx::Bytes)
+            };
+            match r {
+                Ok(r) => return Ok(r),
+                Err(e) if engine == "r" => return Err(e.to_string()),
+                Err(_) => (),
+            }
+        }
+        let mut b = fancy_regex::RegexBuilder::new(pat);
+        b.backtrack_limit(3_000_000);
+        if !text {
+            b.bytes_mode(fancy_regex::BytesMode::Ascii);
+        }
+        if plain {
+            b.optimize(false).seek(false);
+        }
+        b.build().map(|r| Rx::Fancy(r, text)).map_err(|e| e.to_string())
+    }
+
+    /// The first match at or after `pos`; what is before `pos` stays context.
+    fn at(&self, s: &[u8], pos: usize) -> Result<Option<Groups>, String> {
+        macro_rules! g {
+            ($c:expr) => {
+                $c.map(|c| (0..c.len()).map(|i| c.get(i).map(|m| (m.start(), m.end()))).collect())
+            };
+        }
+        Ok(match self {
+            Rx::Bytes(r) => g!(r.captures_at(s, pos)),
+            Rx::Text(r) => g!(r.captures_at(std::str::from_utf8(s).unwrap(), pos)),
+            Rx::Fancy(r, true) => {
+                g!(r.captures_from_pos(std::str::from_utf8(s).unwrap(), pos).map_err(|e| e.to_string())?)
+            }
+            Rx::Fancy(r, false) => g!(r.captures_from_pos(s, pos).map_err(|e| e.to_string())?),
+        })
+    }
+
+    fn all(&self, s: &[u8]) -> Result<Vec<Groups>, String> {
+        macro_rules! g {
+            ($c:expr) => {
+                (0..$c.len()).map(|i| $c.get(i).map(|m| (m.start(), m.end()))).collect()
+            };
+        }
+        let mut out = Vec::new();
+        match self {
+            Rx::Bytes(r) => out.extend(r.captures_iter(s).map(|c| g!(c))),
+            Rx::Text(r) => out.extend(r.captures_iter(std::str::from_utf8(s).unwrap()).map(|c| g!(c))),
+            Rx::Fancy(r, true) => {
+                for c in r.captures_iter(std::str::from_utf8(s).unwrap()) {
+                    let c = c.map_err(|e| e.to_string())?;
+                    out.push(g!(c));
+                }
+            }
+            Rx::Fancy(r, false) => {
+                for c in r.captures_iter(s) {
+                    let c = c.map_err(|e| e.to_string())?;
+                    out.push(g!(c));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// The string verbs. fancy-regex has them for text only.
+    fn cut(&self, s: &[u8]) -> String {
+        let parts;
+        let (r, t) = match self {
+            Rx::Bytes(r) => {
+                parts = r.split(s).map(fnv).collect::<Vec<_>>();
+                let t = template(r.captures_len());
+                (r.replace_all(s, &b"<#>"[..]).to_vec(), r.replace_all(s, t.as_bytes()).to_vec())
+            }
+            Rx::Text(r) => {
+                let s = std::str::from_utf8(s).unwrap();
+                parts = r.split(s).map(|x| fnv(x.as_bytes())).collect();
+                let t = template(r.captures_len());
+                (r.replace_all(s, "<#>").as_bytes().to_vec(), r.replace_all(s, &t).as_bytes().to_vec())
+            }
+            Rx::Fancy(r, true) => {
+                let s = std::str::from_utf8(s).unwrap();
+                parts = r.split(s).map(|x| x.map_or("!".into(), |x| fnv(x.as_bytes()))).collect();
+                let t = template(r.captures_len());
+                (r.replace_all(s, "<#>").as_bytes().to_vec(), r.replace_all(s, &t).as_bytes().to_vec())
+            }
+            Rx::Fancy(_, false) => return String::new(),
+        };
+        let parts: Vec<String> = parts.iter().map(|p| format!("[{p}]")).collect();
+        format!(" R{} T{} P{}", fnv(&r), fnv(&t), fold(&parts))
+    }
+}
+
+fn items(all: &[Groups]) -> String {
+    all.iter().map(|g| format!("[{}]", show(&Some(g.clone())))).collect()
+}
+
+fn unhex(s: &str) -> Vec<u8> {
+    (0..s.len() / 2).map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap()).collect()
+}
+
+struct Pat {
+    rx: Rx,
+    full: Rx,
+    plain: Option<(Rx, Rx)>,
+    text: bool,
+}
+
+fn answer(p: &Pat, s: &[u8]) -> Result<String, String> {
+    let whole = show(&p.full.at(s, 0)?);
+    let mut out = format!("M{whole} Q");
+    let mut at = vec![0, 1, s.len() / 2, s.len()];
+    at.retain(|&i| i <= s.len());
+    for i in at {
+        // A position inside a character does not exist for text.
+        if p.text && !std::str::from_utf8(s).unwrap().is_char_boundary(i) {
+            out += "[?]";
+        } else {
+            out += &format!("[{}]", show(&p.rx.at(s, i)?));
+        }
+    }
+    let all = items(&p.rx.all(s)?);
+    out += &format!(" I{}{}", all, p.rx.cut(s));
+    if let Some((q, full)) = &p.plain {
+        let other = q.all(s).map_or("?".to_string(), |x| items(&x));
+        if other != all {
+            out += &format!(" U{other}");
+        }
+        let other = full.at(s, 0).map_or("?".to_string(), |x| show(&x));
+        if other != whole {
+            out += &format!(" V{other}");
+        }
+    }
+    Ok(out)
+}
+
+fn main() {
+    std::panic::set_hook(Box::new(|_| ()));
+    let text = std::fs::read_to_string(std::env::args().nth(1).expect("request file")).unwrap();
+    let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+    let mut cur: Option<Pat> = None;
+    for line in text.lines() {
+        let f: Vec<&str> = line.split(' ').collect();
+        if f[0] == "P" {
+            let (pat, full) = (unhex(f[4]), unhex(f[5]));
+            let (pat, full) = (String::from_utf8(pat).unwrap(), String::from_utf8(full).unwrap());
+            let is_text = f[3] == "u";
+            let built = Rx::new(f[2], is_text, &pat, false).and_then(|rx| {
+                let engine = if matches!(rx, Rx::Fancy(..)) { "f" } else { "r" };
+                let plain = match engine {
+                    "f" => Some((Rx::new("f", is_text, &pat, true)?, Rx::new("f", is_text, &full, true)?)),
+                    _ => None,
+                };
+                let full = Rx::new(engine, is_text, &full, false)?;
+                Ok(Pat { rx, full, plain, text: is_text })
+            });
+            match built {
+                Ok(p) => {
+                    writeln!(out, "P {} {}", f[1], if matches!(p.rx, Rx::Fancy(..)) { "f" } else { "r" }).unwrap();
+                    cur = Some(p);
+                }
+                Err(e) => {
+                    let e = e.lines().last().unwrap_or("").to_string();
+                    writeln!(out, "P {} E {}", f[1], e).unwrap();
+                    cur = None;
+                }
+            }
+        } else if let Some(p) = &cur {
+            let s = unhex(f.get(3).unwrap_or(&""));
+            let r = catch_unwind(AssertUnwindSafe(|| answer(p, &s)));
+            let r = r.unwrap_or_else(|_| Err("panic".to_string()));
+            let r = r.unwrap_or_else(|e| format!("X{}", e.replace(' ', "_")));
+            writeln!(out, "I {} {} {}", f[1], f[2], r).unwrap();
+        }
+    }
+}

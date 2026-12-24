@@ -1,0 +1,13 @@
+[package]
+name = "rustref"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Pinned: the answers are the reference, so a new version is a decision.
+[dependencies]
+regex = "=1.13.2"
+fancy-regex = "=0.22.0"
+
+[profile.release]
+debug = false

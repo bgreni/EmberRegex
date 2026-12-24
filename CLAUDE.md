@@ -22,6 +22,11 @@ pixi run test --only eager_dfa
 # Run benchmarks against Python re for comparison
 python3 bench/bench_compare.py
 
+# Differential fuzz against Rust (regex, then fancy-regex; needs cargo).
+# Exit code 1 = a difference the README does not document. Seconds per
+# batch; `--verbs 30` also compiles 30 patterns; `profiles` lists the rest.
+python3 tools/rust_oracle.py fuzz 4242 1500 /tmp/ru/b1 --profile caps
+
 # Run the bench suite + a rebar subset against Rust regex (needs cargo;
 # clones rebar on first run). Do NOT edit emberregex/ while it runs: it
 # builds the rebar binary after timing the bench suite, from whatever the
