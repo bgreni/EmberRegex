@@ -340,9 +340,12 @@ SKIP = {
 
 # Files compiled above the default -O0.
 OPT_LEVEL = {
-    # `mojo build -O0 --emit llvm` needs 8-10 GB for them, -O1 1.7 GB.
+    # `mojo build -O0 --emit llvm` needs 7-10 GB for them, -O1 1.3-1.7 GB:
+    # two of them at once are killed on a 16 GB machine.
+    "test/test_engine_paths.mojo": 1,
     "test/test_leftmost_first_dfa.mojo": 1,
     "test/test_onepass.mojo": 1,
+    "test/test_verbs.mojo": 1,
     "test/test_word_boundary_dfa.mojo": 1,
 }
 
