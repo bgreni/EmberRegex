@@ -1161,7 +1161,7 @@ def _build_fragment(
         case .literal:
             var ch = node.char_value
             if flags.unicode() and flags.ignorecase():
-                # Python str-pattern IGNORECASE: the literal matches its whole
+                # Simple case folding: the literal matches its whole
                 # case orbit (`Ш`/`ш`, and `k` also the Kelvin sign). An orbit
                 # that is all ASCII takes the byte-level fold below.
                 var orbit = case_orbit(Int(ch))

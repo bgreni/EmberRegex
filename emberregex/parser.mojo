@@ -2423,7 +2423,7 @@ struct Parser[origin: Origin](Movable):
 
     def _v1_fold(self, ranges: List[Int]) -> List[Int]:
         """`ranges` as they are without (?i), else closed under the case
-        folding the NFA builder applies to a class: the CPython orbits in
+        folding the NFA builder applies to a class: simple case folding in
         UTF-8 mode, the ASCII letter pairs in byte mode."""
         if not self.inline_flags.ignorecase():
             return ranges.copy()

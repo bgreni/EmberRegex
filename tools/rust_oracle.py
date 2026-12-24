@@ -679,12 +679,13 @@ TOKENS = (
 
 
 SET_ITEMS = (
-    "a b k s A K S 0 _ a-f A-F g-z 0-5 é É σ ß µ ǆ ſ Ω а-я \\- \\]".split()
+    "a b i k s A K S 0 _ a-f A-F g-z 0-5 é É σ ß µ θ ǆ ſ ı İ Ω а-я \\- \\]".split()
     + ["\\p{L}", "\\P{L}", "\\p{Lu}", "\\P{Lu}", "\\P{Ll}", "\\p{Lt}", "\\P{Lt}", "\\p{Greek}", "\\P{Greek}", "\\pN", "\\PN"]
     + ["\\p{Uppercase}", "\\P{Uppercase}", "\\P{M}", "\\P{ASCII}", "\\p{White_Space}", "\\p{Alpha}", "\\P{Alpha}"]
     + ["[:%s:]" % x for x in "alpha ^alpha upper ^upper ^lower ^alnum digit ^punct space ^ascii word".split()]
 )
-SET_TEXT = "aabkszAKSZ019_ -].éÉσςΣßẞµμǆǅǄſΩωйЙ日\u0345ιª²"
+SET_LITERALS = "i k s ſ σ ß µ θ ǆ ı İ Ω Й".split()
+SET_TEXT = "aabikszAIKSZ019_ -].éÉσςΣßẞµμθϑΘϴǆǅǄſ\u212aıİΩωйЙ日\u0345ιª²"
 UCP_ITEMS = "\\w \\W \\s \\S \\d \\D".split() + [x for x in SET_ITEMS if x[:2] != "[:"]  # Rust's POSIX classes are ASCII
 UCP_TEXT = SET_TEXT + "\u0301\u0903\u203f\u200d\u200b\u24d0\u0663\u0967\x1f\x85\u00a0\u2028\u2160"
 
@@ -707,6 +708,8 @@ def set_pattern(rng):
             c = "[%s%s%s%s]" % (rng.choice(["", "^"]), c, rng.choice(["&&", "--", "~~", ""]), plain())
         elif rng.random() < 0.3:
             c = rng.choice([x for x in items if x[:2] in ("\\p", "\\P", "\\w", "\\W", "\\s", "\\S")])
+        elif rng.random() < 0.2:
+            c = rng.choice(SET_LITERALS)
         out.append(c + rng.choice(["", "", "+", "+?", "?", "{2}"]))
         if ucp and rng.random() < 0.3:
             out.insert(rng.randrange(len(out) + 1), rng.choice(["\\b", "\\b", "\\B"]))

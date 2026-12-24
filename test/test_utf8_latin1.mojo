@@ -38,19 +38,26 @@ def test_latin1_literal_not_a_raw_byte() raises:
     assert_equal(m.end, 5)
 
 
-def test_icase_unicode_folds_python_orbits() raises:
-    # (?iu) is Python str-pattern IGNORECASE: a character matches its
+def test_icase_unicode_is_simple_case_folding() raises:
+    # (?iu) is simple case folding, as in Rust: a character matches its
     # whole case orbit — Cyrillic pairs, and ASCII `s`/`k` also `ſ` and
     # the Kelvin sign (3 bytes) — and a negated class rejects the orbit.
-    # Python: re.fullmatch(r'(?i)ш[k]s[^а-я]', 'Шkſ1') -> match,
-    # ... 'ШKsП' -> None.
     var re = Regex["(?iu)ш[k]s[^а-я]"]()
     assert_true(re.match("Шkſ1").matched)
     assert_true(re.match("шKS!").matched)
     assert_false(re.match("ШKsП").matched)
     assert_false(re.match("Шxs1").matched)
-    # The orbits themselves. `[` stands between Z and a, U+10FFFF behind
-    # every cased character: neither has another case.
+    # The orbits themselves, regex-syntax's (Rust). `İ` and `ı` are no case
+    # of `i`, nor of each other; the last two came with Unicode 16.0 and
+    # 17.0. `[` stands between Z and a, U+10FFFF behind every cased
+    # character: neither has another case.
+    assert_equal(case_orbit(0x69), [0x49, 0x69])
+    assert_equal(case_orbit(0x130), [0x130])
+    assert_equal(case_orbit(0x131), [0x131])
+    assert_equal(case_orbit(0x3B9), [0x345, 0x399, 0x3B9, 0x1FBE])
+    assert_equal(case_orbit(0x1FD3), [0x390, 0x1FD3])
+    assert_equal(case_orbit(0x1C89), [0x1C89, 0x1C8A])
+    assert_equal(case_orbit(0x16EA0), [0x16EA0, 0x16EBB])
     assert_equal(case_orbit(0x4B), [0x4B, 0x6B, 0x212A])
     assert_equal(case_orbit(0x5B), [0x5B])
     assert_equal(case_orbit(0x10FFFF), [0x10FFFF])

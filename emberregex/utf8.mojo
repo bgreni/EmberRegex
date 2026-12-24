@@ -687,8 +687,8 @@ def _case_index(cps: SIMD[DType.int32, CASE_W], cp: Int, start: Int) -> Int:
 @no_inline
 def case_orbit(cp: Int) -> List[Int]:
     """Comptime: the codepoints `(?iu)` matches for literal `cp`, ascending —
-    CPython `re`'s IGNORECASE orbit (case_tables.mojo), or `[cp]` when
-    `cp` is uncased."""
+    those with its simple case folding, as in Rust's regex
+    (case_tables.mojo), or `[cp]` when `cp` is uncased."""
     var cps = _CPS
     var i = _case_index(cps, cp, 0)
     if i == CASE_NCPS or Int(cps[i]) != cp:
@@ -740,7 +740,7 @@ def normalize_ranges(ranges: List[Int]) -> List[Int]:
 
 @no_inline
 def case_fold_ranges(ranges: List[Int]) -> List[Int]:
-    """Comptime: `ranges` closed under CPython `re`'s IGNORECASE orbits,
+    """Comptime: `ranges` closed under simple case folding (`case_orbit`),
     sorted and merged — what a `(?iu)` class matches before negation.
 
     Two linear passes instead of a sort: pass 1 walks the (ascending)
