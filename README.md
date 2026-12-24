@@ -771,7 +771,7 @@ participate. For groups by name see Named Groups above.
 | `\w`, `\W` | Word character `[a-zA-Z0-9_]` / non-word (Unicode letters, numbers and `_` under `(*UCP)`) |
 | `\s`, `\S` | Whitespace `[ \t\n\r\f\v]` / non-whitespace (Unicode whitespace under `(*UCP)`) |
 | `\t`, `\n`, `\r` | Tab, newline, carriage return |
-| `\f`, `\a`, `\e` | Form feed (`\x0c`), bell (`\x07`), escape (`\x1b`) |
+| `\f`, `\v`, `\a`, `\e` | Form feed (`\x0c`), vertical tab (`\x0b`), bell (`\x07`), escape (`\x1b`) |
 | `\N` | Any character except newline, also under `(?s)` (PCRE). `\N{3}` repeats it; `\N{name}` and `\N{U+...}` are compile errors |
 | `\R` | One line break (PCRE): `\r\n`, or one of `\n` `\x0b` `\f` `\r` — plus U+0085, U+2028 and U+2029 under `(?u)`. Not atomic, see below |
 | `\Q...\E` | Literal text: nothing between the two is special, in a class too. An unterminated `\Q` runs to the end of the pattern; a quantifier after `\E` repeats the last character (`\Qab\E+` is `ab+`) |
@@ -782,7 +782,7 @@ participate. For groups by name see Named Groups above.
 | `\0oo`, `\ooo` | Octal escape: `\0` plus up to two octal digits, or exactly three (`\101` = `A`); inside a class all numeric escapes are octal |
 | `\cX` | Control character (PCRE formula: uppercase X, then XOR `0x40`) |
 | `\h`, `\H` | Horizontal whitespace `[ \t]` / negation |
-| `\v`, `\V` | Vertical whitespace `[\n\x0b\f\r]` / negation (PCRE reading, **not** Python's vertical-tab character) |
+| `\V` | Any character except vertical whitespace, `[^\n\x0b\f\r]` (PCRE). It is **not** the complement of `\v`, which is the vertical tab alone, as in Rust and Python; vertical whitespace is `[\n\x0b\f\r]` |
 | `[[:alpha:]]` | POSIX class (also `digit alnum upper lower space blank punct xdigit word cntrl print graph ascii`) |
 | `[[:^alpha:]]` | Negated POSIX class (over every codepoint in UTF-8 mode) |
 | `[abc]` | Character class |
@@ -932,7 +932,7 @@ words.findall("naïve café, 日本語_1!")   # ["naïve", "café", "日本語_1
 | `[[:alnum:]]` | `Alphabetic` or `Nd` | |
 | `[[:blank:]]` `[[:cntrl:]]` `[[:graph:]]` `[[:print:]]` | `\p{Blank}` `\p{Cc}` `\p{Graph}` `\p{Print}` | |
 | `[[:punct:]]` | `P`, and `S` outside `Alphabetic` | every ASCII `[[:punct:]]` character is still one |
-| `[[:xdigit:]]` `[[:ascii:]]`, `\h` `\v` | unchanged | |
+| `[[:xdigit:]]` `[[:ascii:]]`, `\h` `\V` | unchanged | |
 
 The sets are computed from the Unicode 17.0 tables by Python's
 definitions; CPython 3.13 itself carries Unicode 15.1, so the two differ
@@ -1114,7 +1114,7 @@ named.
 | `\N` stops where `.` does, at `\r` too in CRLF mode | in `fancy-regex` only at `\n` |
 | `a{ 1, 2 }` is text | a quantifier in `regex`; `fancy-regex` is as here |
 | `\<` and `\>` are the characters, and `\b{start}` is `\b` before the text `{start}` | word boundaries: start and end of a word, `\b{start}`, `\b{end}` and their `-half` forms |
-| `\h` is a blank, `\v` any of `\n \x0b \f \r` | `\h` (`fancy-regex`) is a hex digit, `\v` is `\x0b` alone |
+| `\h` is a blank | `\h` is a hex digit in `fancy-regex`, an error in `regex` |
 | `\R` is not atomic: `\R\n` matches `\r\n` | it is in `fancy-regex` |
 | `\g<1>` and `\g1` refer back to what group 1 captured | a subroutine call in `fancy-regex` |
 | A reference to a group that opens later, and a name used twice, are errors | `fancy-regex` takes both; a group that has not been captured fails to match |

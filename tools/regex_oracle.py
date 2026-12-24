@@ -109,7 +109,7 @@ SHORT = {
     "\\w": lambda c: (c.isalnum() and ord(c) < 128) or c == "_",
     "\\s": lambda c: c in " \t\n\r\f\v",
 }
-SAMPLE_ALPHA = list("abcxyzABC019 _-.@\n\t,;:/=<>\"'#~")
+SAMPLE_ALPHA = list("abcxyzABC019 _-.@\n\t\v,;:/=<>\"'#~")
 
 
 class Ctx:
@@ -159,7 +159,7 @@ def mk_exotic_set(ctx):
         return Node("set", "[%s\\x%02x-\\x%02x]" % ("^" if neg else "", lo, hi), None)
     if r < 0.9:
         return Node("set", rng.choice(["[^\\s\\S]", "[\\s\\S]", "[^\\w\\W]", "[\\d\\D]", "[^\\x00-\\xff]"]), None)
-    return Node("set", rng.choice(["\\101", "\\t", "[\\t ]", "[\\n]", "\\."]), None)
+    return Node("set", rng.choice(["\\101", "\\t", "[\\t ]", "[\\n]", "\\.", "\\v", "[\\v-\\r]"]), None)
 
 
 def mk_set(ctx):

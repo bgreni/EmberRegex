@@ -1446,17 +1446,14 @@ struct Parser[origin: Origin](Movable):
         elif ch == CHAR_Z_LOWER or ch == CHAR_Z_UPPER:
             return self.ast.add_node(ASTNode.anchor(AstAnchor.eos))
 
-        # Shorthand classes \h \v \d \w \s; the uppercase forms (\H \V \D
-        # \W \S) are their complements. \h / \v are the horizontal /
-        # vertical whitespace classes, PCRE and Hyperscan semantics. NOTE
-        # the deliberate divergence from Python, where \v is the single
-        # vertical-tab character rather than a class (decided 2026-07-27;
-        # Hyperscan parity is this plan's goal and \v previously errored,
-        # so nothing silently changed meaning).
+        # Shorthand classes \h \V \d \w \s; the uppercase forms (\H \V \D
+        # \W \S) are the complemented ones. \h is horizontal whitespace
+        # and \V anything but vertical whitespace (\n \x0b \f \r), as in
+        # PCRE. There is no lower-case class for \V to be the complement
+        # of: \v is the character \x0b (Rust, Python), below.
         if (
             ch == CHAR_H_LOWER
             or ch == CHAR_H_UPPER
-            or ch == CHAR_V_LOWER
             or ch == CHAR_V_UPPER
             or ch == CHAR_D_LOWER
             or ch == CHAR_D_UPPER
@@ -1470,7 +1467,7 @@ struct Parser[origin: Origin](Movable):
                 cs = CharSet()
                 cs.add_range(UInt32(CHAR_SPACE), UInt32(CHAR_SPACE))
                 cs.add_range(UInt32(CHAR_TAB), UInt32(CHAR_TAB))
-            elif ch == CHAR_V_LOWER or ch == CHAR_V_UPPER:
+            elif ch == CHAR_V_UPPER:
                 cs = CharSet()
                 cs.add_range(UInt32(CHAR_NEWLINE), UInt32(CHAR_CR))  # \n-\r
             elif self._ucp_active():
@@ -1756,6 +1753,8 @@ struct Parser[origin: Origin](Movable):
             return self.ast.add_node(ASTNode.literal(UInt32(CHAR_CR)))
         elif ch == CHAR_F_LOWER:
             return self.ast.add_node(ASTNode.literal(UInt32(CHAR_FF)))
+        elif ch == CHAR_V_LOWER:
+            return self.ast.add_node(ASTNode.literal(UInt32(CHAR_VTAB)))
         elif ch == CHAR_A_LOWER:
             return self.ast.add_node(ASTNode.literal(UInt32(CHAR_BELL)))
 
@@ -1992,11 +1991,14 @@ struct Parser[origin: Origin](Movable):
         elif esc == CHAR_r:
             return UInt32(CHAR_CR)
         # Control escapes every engine agrees on: in a class \b is
-        # BACKSPACE (not a word boundary), \f is form feed, \a is bell.
+        # BACKSPACE (not a word boundary), \f is form feed, \v is the
+        # vertical tab, \a is bell.
         elif esc == CHAR_B_LOWER:
             return UInt32(CHAR_BACKSPACE)
         elif esc == CHAR_F_LOWER:
             return UInt32(CHAR_FF)
+        elif esc == CHAR_V_LOWER:
+            return UInt32(CHAR_VTAB)
         elif esc == CHAR_A_LOWER:
             return UInt32(CHAR_BELL)
         elif esc == CHAR_E_LOWER:
@@ -2388,7 +2390,6 @@ struct Parser[origin: Origin](Movable):
                 or esc == CHAR_S
                 or esc == CHAR_H_LOWER
                 or esc == CHAR_H_UPPER
-                or esc == CHAR_V_LOWER
                 or esc == CHAR_V_UPPER
                 or esc == CHAR_P_LOWER
                 or esc == CHAR_P_UPPER
@@ -2560,11 +2561,6 @@ struct Parser[origin: Origin](Movable):
                     cs.add_range(33, 0x10FFFF)
                     cs.mark_plain(first)
                     continue
-                elif esc == CHAR_V_LOWER:
-                    self.pos += 2
-                    cs.add_range(0x0A, 0x0D)
-                    cs.mark_plain(first)
-                    continue
                 elif esc == CHAR_V_UPPER:
                     self.pos += 2
                     cs.add_range(0, 9)
@@ -2606,7 +2602,6 @@ struct Parser[origin: Origin](Movable):
                         or esc == CHAR_S
                         or esc == CHAR_H_LOWER
                         or esc == CHAR_H_UPPER
-                        or esc == CHAR_V_LOWER
                         or esc == CHAR_V_UPPER
                         or esc == CHAR_P_LOWER
                         or esc == CHAR_P_UPPER

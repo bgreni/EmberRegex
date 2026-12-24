@@ -1058,7 +1058,7 @@ def test_parse_anchors() raises:
 
 
 def test_parse_escape_classes() raises:
-    # \h \H \v \V (PCRE classes) and \d \D \w \W \s \S: the negated forms
+    # \h \H \V (PCRE classes) and \d \D \w \W \s \S: the negated forms
     # negate the CharSet itself (which is what the NFA builder reads).
     def cls(pattern: String, negated: Bool) raises -> AST:
         var a = parse(pattern)
@@ -1070,8 +1070,6 @@ def test_parse_escape_classes() raises:
     _assert_class(a, a.root, [32, 9], [10, 13, 97])
     a = cls("\\H", True)
     _assert_class(a, a.root, [10, 13, 97], [32, 9])
-    a = cls("\\v", False)
-    _assert_class(a, a.root, [10, 11, 12, 13], [9, 32, 97])
     a = cls("\\V", True)
     _assert_class(a, a.root, [9, 32, 97], [10, 11, 12, 13])
     a = cls("\\d", False)
@@ -1093,6 +1091,8 @@ def test_parse_literal_escapes() raises:
     assert_equal(_lit(parse("\\n"), 0), 10)
     assert_equal(_lit(parse("\\r"), 0), 13)
     assert_equal(_lit(parse("\\f"), 0), 12)
+    assert_equal(_lit(parse("\\v"), 0), 11)
+    assert_equal(_lit(parse("(*UCP)(*UTF8)\\v"), 0), 11)
     assert_equal(_lit(parse("\\a"), 0), 7)
     var meta = parse("\\.\\*\\+\\?\\[\\]\\(\\)\\|\\{\\}\\^\\$\\\\")
     assert_equal(_literals(meta, meta.root), ".*+?[]()|{}^$\\")
@@ -1478,7 +1478,7 @@ def test_parse_ucp_classes() raises:
     ref rs = a.charsets[0].ranges
     for i in range(1, len(rs)):
         assert_true(rs[i].lo > rs[i - 1].hi + 1, "unsorted UCP class")
-    # \\h and \\v keep their ASCII sets.
+    # \\h keeps its ASCII set.
     cls("\\h", [32, 9], [0xA0])
     # POSIX classes follow: digit/word/space are \\d/\\w/\\s, the others
     # the Unicode property of the same name.
@@ -1650,7 +1650,9 @@ def test_parse_class_shorthands() raises:
     a = cls("[\\H]")
     _assert_class(a, a.root, [10, 13, 97, 0x3B1], [32, 9])
     a = cls("[\\v]")
-    _assert_class(a, a.root, [10, 11, 12, 13], [9, 32, 97])
+    _assert_class(a, a.root, [11], [9, 10, 12, 13, 32, 97, 118])
+    a = cls("[\\v-\\r]")
+    _assert_class(a, a.root, [11, 12, 13], [10, 14])
     a = cls("[\\V]")
     _assert_class(a, a.root, [9, 32, 97, 0x3B1], [10, 11, 12, 13])
     # Mixed positive and negated members in one class.
@@ -1771,6 +1773,7 @@ def test_parse_v1_sets() raises:
     cls("[a-z&&[^aeiou]]", [98, 122], [97, 101, 117, 38, 91])
     cls("[[a-z]--[aeiou]]", [98, 122], [97, 101, 45])
     cls("[a-z--aeiou]", [98, 122], [97, 117])
+    cls("[\\s--\\v]", [9, 10, 12, 13, 32], [11])
     cls("[a-f~~d-k]", [97, 99, 103, 107], [100, 102, 108, 126])
     cls("[a-c||x-z]", [97, 99, 120, 122], [100, 124])
     # Precedence, loosest first: || ~~ && --, then juxtaposition.

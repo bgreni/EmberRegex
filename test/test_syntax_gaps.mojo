@@ -6,11 +6,10 @@ single-pattern engine (where the parser lives) and then once through a
 pattern set to prove they flow into the union builder unchanged.
 
 Expectations are CPython-verified where CPython supports the construct.
-Two deliberate divergences are pinned here rather than left to chance:
+Two choices are pinned here rather than left to chance:
 
-- `\\v` / `\\V` take the PCRE and Hyperscan reading (vertical whitespace
-  CLASS), not CPython's (the single vertical-tab character). Decided
-  2026-07-27; `\\v` previously errored, so nothing changed meaning.
+- `\\v` is the character `\\x0b`, as in Rust and Python; `\\V` is PCRE's
+  "not vertical whitespace", which neither has, and not its complement.
 - `\\Z` takes CPython's reading (end of string), not PCRE's
   (before a trailing newline), matching this library's Python-aligned
   anchor semantics.
@@ -78,13 +77,10 @@ def test_horizontal_whitespace() raises:
     assert_false(_m["a\\Hb"]("a b"))
 
 
-def test_vertical_whitespace_is_a_class() raises:
-    # PCRE / Hyperscan semantics: \v is a CLASS over \n \x0b \f \r.
-    assert_true(_m["a\\vb"]("a\nb"))
+def test_vertical_tab_and_not_vertical_whitespace() raises:
+    # \v is \x0b alone; \V leaves out all of \n \x0b \f \r.
     assert_true(_m["a\\vb"]("a\x0bb"))
-    assert_true(_m["a\\vb"]("a\x0cb"))
-    assert_true(_m["a\\vb"]("a\rb"))
-    assert_false(_m["a\\vb"]("a b"))
+    assert_false(_m["a\\vb"]("a\nb a\x0cb a\rb"))
     assert_true(_m["a\\Vb"]("axb"))
     assert_false(_m["a\\Vb"]("a\nb"))
 
@@ -223,19 +219,16 @@ def test_control_escape_pcre_formula() raises:
     assert_false(re2.match("\x1b").matched)
 
 
-def test_class_hHvV_are_classes() raises:
-    # PCRE reads \h \H \v \V inside a class as the same classes as at
-    # atom level. The old unknown-escape fallthrough made them literal
+def test_class_h_and_v_as_outside() raises:
+    # \h \H \v \V mean in a class what they mean outside one. The old unknown-escape fallthrough made them literal
     # letters, so [\h\H] matched only 'h'/'H' (hscollider charclass 11002).
     var re = Regex["[\\h\\H]+"]()
     var m = re.match(chr(0) + "hx")
     assert_true(m.matched)
     assert_equal(m.end, 3)
-    var re2 = Regex["[\\v]+"]()
-    var m2 = re2.match("\n\x0b\x0c\r")
-    assert_true(m2.matched)
-    assert_equal(m2.end, 4)
-    assert_false(re2.search("v").matched)
+    # \v is a character, so it can end a range.
+    var re2 = Regex["[\\t-\\v]+"]()
+    assert_equal(re2.search("v\r\t\n\x0b\x0c").span(), (2, 5))
 
 
 def test_class_octal_escapes() raises:
