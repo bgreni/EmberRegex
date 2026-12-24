@@ -961,6 +961,14 @@ def test_parse_conditionals() raises:
     var short = parse("(a)?(?(1)b)")
     ref cond = short.nodes[short.nodes[short.root].children[1]]
     assert_equal(len(short.nodes[cond.children[1]].children), 0)
+    # Without a branch it is an assertion (Rust's fancy-regex): the `no`
+    # arm is a class with no member.
+    for p in ["(a)?(?(1))", "(a)?(?(1)|)"]:
+        var bare = parse(p)
+        ref c = bare.nodes[bare.nodes[bare.root].children[1]]
+        ref no = bare.nodes[c.children[1]]
+        assert_true(no.kind == ASTNodeKind.char_class, p)
+        assert_equal(len(bare.charsets[no.charset_index].ranges), 0)
 
     # Python's errors.
     assert_true("group reference 0" in _err("(a)(?(0)b)"))

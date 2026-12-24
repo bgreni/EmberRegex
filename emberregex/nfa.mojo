@@ -1749,8 +1749,8 @@ comptime MAX_COND_GROUPS = 8
 def _lower_conditionals(mut nfa: NFA, groups: List[Int]) raises:
     """Compile the conditionals (`(?(N)yes|no)`) away. A condition asks one
     bit, "has group N been captured", and the bit is set by the group's
-    closing SAVE and never cleared (Perl's rule; Python alone clears it
-    for a group that is open again). So the pattern is regular in the
+    closing SAVE and never cleared (the rule of Rust's fancy-regex; Python
+    clears it for a group that is open again). So the pattern is regular in the
     states AND those bits: this builds the product of the two, in which
     every condition is known, and each conditional SPLIT is replaced by
     the arm it takes. Every engine and analysis sees a plain NFA.

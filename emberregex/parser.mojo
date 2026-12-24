@@ -1086,7 +1086,11 @@ struct Parser[origin: Origin](Movable):
 
         Python's rules: a number may name a group that opens later (it is
         checked at the end of the parse), a name must be defined to the
-        left, each branch is one sequence, and `|no` is optional."""
+        left, each branch is one sequence, and `|no` is optional.
+
+        With no branch at all, `(?(N))` is the condition as an assertion:
+        it fails when group N has not been captured (Rust's fancy-regex;
+        to Python it would say nothing)."""
         var at = self.pos - 2
         self.pos += 1  # consume '('
         if not self._at_end() and (
@@ -1162,7 +1166,16 @@ struct Parser[origin: Origin](Movable):
         else:
             no = self.ast.add_node(ASTNode.concat(List[Int]()))
         self._expect(CHAR_RPAREN)
+        if self._is_empty_concat(yes) and self._is_empty_concat(no):
+            # The class without a member: nothing matches it.
+            no = self.ast.add_node(
+                ASTNode.char_class(self.ast.add_charset(CharSet()))
+            )
         return self.ast.add_node(ASTNode.conditional(group, yes, no))
+
+    def _is_empty_concat(self, node_idx: Int) -> Bool:
+        ref node = self.ast.nodes[node_idx]
+        return node.kind == ASTNodeKind.concat and len(node.children) == 0
 
     def _call_error(self) -> Error:
         """`(?R)`, `(?1)`, `(?-1)`, `(?&name)`, `(?P>name)`: recursion

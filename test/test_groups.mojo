@@ -95,8 +95,8 @@ def test_conditional() raises:
     assert_equal(l.end, 3)
     assert_false(l.group_matched(1))
 
-    # Inside its own group: once captured, a group stays captured (PCRE2
-    # and Perl). Python has (0, 6) here.
+    # Inside its own group: once captured, a group stays captured (Rust's
+    # fancy-regex). Python has (0, 6) here.
     var own = Regex["(?:(a(?(1)b|c))d)+"]()
     assert_equal(own.search("acdacd").end, 3)
     assert_equal(own.search("acdabd").end, 6)

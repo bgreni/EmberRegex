@@ -747,6 +747,13 @@ def test_conditionals_are_compiled_away() raises:
     # pattern, with the group behind it.
     assert_equal(len(_nfa("(?(1)b|c)(a)").states), 5)
 
+    # `(?(1))` is an assertion, from fancy-regex 0.22 (Python: (0, 1) on "b").
+    var bare = _nfa("(a)?(?(1))b")
+    var bufs = _VMBuffers(len(bare.states), 2)
+    var vm = PikeVM[2](bare^)
+    assert_false(vm.search_with_bufs("b", bufs).matched)
+    assert_equal(vm.search_with_bufs("ab", bufs).end, 2)
+
     # A hand-built AST can ask about a group the NFA does not have. Left
     # alone, the condition would be a choice between the arms.
     var ast = AST()
