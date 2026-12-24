@@ -385,7 +385,14 @@ def _confirmed_anchor(anchor: AstAnchor, flags: RegexFlags) -> Int:
     match anchor:
         case .bol | .eol:
             return RegexFlags.CRLF if flags.multiline() and flags.crlf() else 0
-        case .word_boundary | .not_word_boundary:
+        case (
+            .word_boundary
+            | .not_word_boundary
+            | .word_start
+            | .word_end
+            | .word_start_half
+            | .word_end_half
+        ):
             return RegexFlags.UCP if flags.ucp() and flags.unicode() else 0
         case .bos | .eos:
             return 0

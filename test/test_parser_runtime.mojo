@@ -1049,6 +1049,41 @@ def test_parse_anchors() raises:
     assert_equal(anchor("\\Z"), AstAnchor.eos)
     assert_equal(anchor("\\b"), AstAnchor.word_boundary)
     assert_equal(anchor("\\B"), AstAnchor.not_word_boundary)
+    # Rust's word edges. The name may have blanks around and in it under
+    # (?x) only; a repetition is still one.
+    assert_equal(anchor("\\b{start}"), AstAnchor.word_start)
+    assert_equal(anchor("\\<"), AstAnchor.word_start)
+    assert_equal(anchor("\\b{end}"), AstAnchor.word_end)
+    assert_equal(anchor("\\>"), AstAnchor.word_end)
+    assert_equal(anchor("\\b{start-half}"), AstAnchor.word_start_half)
+    assert_equal(anchor("\\b{end-half}"), AstAnchor.word_end_half)
+    var x = parse("(?x)\\b{ st art #}\n -half }")
+    assert_equal(
+        x.nodes[_after_flags(x)].anchor_type, AstAnchor.word_start_half
+    )
+    var twice = parse("\\b{2}")
+    _assert_quant(twice, twice.root, 2, 2, True)
+    _assert_quant(parse("\\<{2}"), parse("\\<{2}").root, 2, 2, True)
+    for bad in [
+        "\\b{ start }",
+        "\\b{Start}",
+        "\\b{start_half}",
+        "\\b{start",
+        "\\b{",
+        "\\b{}",
+        "\\b{!}",
+        "\\B{start}",
+    ]:
+        assert_equal(
+            _err(bad),
+            (
+                "RegexError at position 2: Expected \\b{start}, \\b{end},"
+                " \\b{start-half} or \\b{end-half} (\\{ is the character)"
+            ),
+        )
+    # In a class they are the characters.
+    var cls = parse("[\\<\\>]")
+    _assert_class(cls, cls.root, [60, 62], [92, 98])
     # (?m) is a flag on the AST, not a different anchor node: the NFA
     # builder does the multiline promotion.
     var m = parse("(?m)^")
@@ -1097,8 +1132,8 @@ def test_parse_literal_escapes() raises:
     assert_equal(_literals(meta, meta.root), ".*+?[]()|{}^$\\")
     # Python's rule outside a class too: any escaped non-alphanumeric is
     # itself (rebar's veryl lexer writes `\-` and `\#`) ...
-    var punct = parse("\\-\\#\\@\\/\\'\\\"\\:\\,\\~\\&\\ \\<\\=")
-    assert_equal(_literals(punct, punct.root), "-#@/'\":,~& <=")
+    var punct = parse("\\-\\#\\@\\/\\'\\\"\\:\\,\\~\\&\\ \\=")
+    assert_equal(_literals(punct, punct.root), "-#@/'\":,~& =")
     # ... a non-ASCII escape is its codepoint under (?u) ...
     var uesc = parse("(?u)\\é")
     assert_equal(_lit(uesc, _after_flags(uesc)), 0xE9)

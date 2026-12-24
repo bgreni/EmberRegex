@@ -190,10 +190,18 @@ def _bit_walk(
                     case (
                         .word_boundary
                         | .not_word_boundary
+                        | .word_start
+                        | .word_end
+                        | .word_start_half
+                        | .word_end_half
                         | .bol_crlf
                         | .eol_crlf
                         | .word_boundary_u
                         | .not_word_boundary_u
+                        | .word_start_u
+                        | .word_end_u
+                        | .word_start_half_u
+                        | .word_end_half_u
                         | .none
                     ):
                         # These never reach here (can_use_dfa gates

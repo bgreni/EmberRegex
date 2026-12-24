@@ -510,7 +510,14 @@ def _rev_flat_closure(
             match sat:
                 case .bol | .bol_multiline:
                     continue  # kept, not walked past
-                case .word_boundary | .not_word_boundary:
+                case (
+                    .word_boundary
+                    | .not_word_boundary
+                    | .word_start
+                    | .word_end
+                    | .word_start_half
+                    | .word_end_half
+                ):
                     match wb_mode:
                         case .pending:
                             continue  # kept, not walked past

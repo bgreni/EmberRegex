@@ -33,6 +33,7 @@ from emberregex.onepass import (
 )
 from emberregex.parser import parse
 from emberregex.constants import CHAR_NEWLINE, is_word_byte
+from emberregex.set_engine import _left_context
 from emberregex.simd_kernels import (
     AccelKind,
     HAS_FAST_BYTE_SHUFFLE,
@@ -343,6 +344,12 @@ def test_what_an_anchor_leads_to() raises:
     var no = (False, False, False)
     assert_equal(hits("\\b(?:a|^)b"), (True, False, False))
     assert_equal(hits("(?m)\\B(^)b"), (True, False, False))
+    for edge in ["\\<", "\\>", "\\b{start-half}", "\\b{end-half}"]:
+        assert_equal(hits(String(edge, "(?:a|^)b")), (True, False, False))
+    # What a set may slice off on the left of a window: nothing here.
+    for edge in ["\\b", "\\<", "\\>", "\\b{start-half}"]:
+        assert_equal(_left_context(_nfa(String(edge, "a"))), 2, edge)
+    assert_equal(_left_context(_nfa("a\\b{end-half}")), 0)
     assert_equal(hits("\\b(?:a|b)^"), no)  # behind a byte
     assert_equal(hits("^\\b(a|)*b"), no)
     assert_equal(hits("(?m)a$(?:|(\\n))"), (False, True, False))

@@ -333,13 +333,24 @@ def build_onepass(nfa: NFA, enabled: Bool, out result: OnePass):
                         has_bol_ml = True
                     case .eol | .eol_multiline | .none:
                         pass
-                    case .word_boundary | .not_word_boundary:
+                    case (
+                        .word_boundary
+                        | .not_word_boundary
+                        | .word_start
+                        | .word_end
+                        | .word_start_half
+                        | .word_end_half
+                    ):
                         pass
                     case (
                         .bol_crlf
                         | .eol_crlf
                         | .word_boundary_u
                         | .not_word_boundary_u
+                        | .word_start_u
+                        | .word_end_u
+                        | .word_start_half_u
+                        | .word_end_half_u
                     ):
                         # Decided by a byte on either side, or by whole
                         # characters; a state's context is the class of
@@ -517,19 +528,34 @@ def build_onepass(nfa: NFA, enabled: Bool, out result: OnePass):
                             need2 |= Int(OP_NEED_EOL)
                         case .eol_multiline:
                             need2 |= Int(OP_NEED_EOL_ML)
-                        case .word_boundary | .not_word_boundary:
+                        case (
+                            .word_boundary
+                            | .not_word_boundary
+                            | .word_start
+                            | .word_end
+                            | .word_start_half
+                            | .word_end_half
+                        ):
                             var prev_word = ctx == _CTX_WORD
-                            # Either anchor holds before exactly one of
-                            # the two kinds of next byte.
-                            if _wb_holds(at, prev_word, True):
+                            # Behind this byte an anchor holds before
+                            # one of the two kinds of next byte, or, a
+                            # word edge, before both or neither.
+                            var word = _wb_holds(at, prev_word, True)
+                            var other = _wb_holds(at, prev_word, False)
+                            live = word or other
+                            if not other:
                                 need2 |= Int(OP_NEED_WORD)
-                            else:
+                            elif not word:
                                 need2 |= Int(OP_NEED_NONWORD)
                         case (
                             .bol_crlf
                             | .eol_crlf
                             | .word_boundary_u
                             | .not_word_boundary_u
+                            | .word_start_u
+                            | .word_end_u
+                            | .word_start_half_u
+                            | .word_end_half_u
                             | .none
                         ):
                             live = False

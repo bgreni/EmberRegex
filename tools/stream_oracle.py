@@ -147,8 +147,8 @@ def run[p: StaticString](pid: Int, inputs: List[Inp], lo: Int):
 
 U_ATOMS = ["é", "ñ", "日", "本", "a", "b", "(?:é|ab)", "(?:日本|日)", "[α-ω]", "[^a]", ".", "[é-ü]", "[aé日]", "\\w", "[^é]", "(é)", "(?:aé|a)", "😀", "[😀-😎]"]
 U_QUANT = ["", "", "", "+", "*", "?", "+?", "*?", "{2}", "{1,3}", "{2,}", "{1,2}?"]
-U_EDGE = ["", "", "", "", "^", "(?m)^", "\\b", "\\B"]
-U_TAIL = ["", "", "", "", "$", "(?m)$", "\\b", "\\B"]
+U_EDGE = ["", "", "", "", "^", "(?m)^", "\\b", "\\B", "\\<", "\\b{start-half}"]
+U_TAIL = ["", "", "", "", "$", "(?m)$", "\\b", "\\B", "\\>", "\\b{end-half}"]
 U_CHARS = "éñ日本ab αβω\nzü😀😅"
 L_ATOMS = ["a", "a", "b", "c", "ab", "(?:ab)", "(?:a|bc)", "[ab]", "[^c]", ".", "(?:a|b)", "(b)", "(?:ab?)"]
 L_QUANT = ["", "", "*", "*", "+", "+", "?", "*?", "+?", "{0,3}", "{2}", "{2,}"]
@@ -165,7 +165,8 @@ def gen_atoms(rng, uni):
     multi = "(?m)" in head + tail
     head, tail = head.replace("(?m)", ""), tail.replace("(?m)", "")
     flag = "(?m)" if multi else ""
-    return ("(?u)" if uni else "") + flag + head + body + tail, flag + head + body + (tail if multi or tail != "$" else "\\Z")
+    py = flag + head + body + (tail if multi or tail != "$" else "\\Z")
+    return ("(?u)" if uni else "") + flag + head + body + tail, ro.WORD_EDGE.sub(lambda m: ro.edge_py(m[0]), py)
 
 
 def atom_inputs(rng, uni):

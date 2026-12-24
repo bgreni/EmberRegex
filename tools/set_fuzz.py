@@ -23,8 +23,8 @@ What a set is made of:
 
 - members by KIND: `ref` (backreferences, by number and by name, some
   under `(?i:)`), `look` (lookahead, lookbehind), `anch` (`^`, `$`, scoped
-  and global `(?m)`), `crlf` (the same and `.` in CRLF mode, `(?R)`),
-  `ucpb` (`\b` and `\B` under `(*UCP)`), `name` (named groups), `edit`
+  and global `(?m)`, word edges), `crlf` (the same and `.` in CRLF mode, `(?R)`),
+  `ucpb` (`\b`, `\B` and the word edges under `(*UCP)`), `name` (named groups), `edit`
   (edit or Hamming distance 1-2), `v1` (`(?V1)` set operations), `utf`
   (`(?u)`), `ucp` (classes under `(*UTF8)(*UCP)`), `plain`;
 - flag groups between the parts of all of these (`a(?i)b|c`);
@@ -59,7 +59,7 @@ except ImportError:
     regex = None
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from regex_oracle import midway
+from regex_oracle import WORD_EDGE, edge_py, midway
 
 warnings.simplefilter("ignore")
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -81,7 +81,7 @@ CRLF_END = r"(?:\Z|(?=\r)|(?<!\r)(?=\n))"
 
 def spelled(p):
     """`p` as CPython has to read it: every `$` outside (?m) is the end of
-    input, `(?R)` is spelled out in `^`, `$` and `.`, and a flag group holds
+    input, the word edges are lookarounds, `(?R)` is spelled out in `^`, `$` and `.`, and a flag group holds
     for the rest of its group."""
     out, i, scopes = [], 0, [set()]
     while i < len(p):
@@ -90,7 +90,10 @@ def spelled(p):
         put = None
         if text == "\\":
             step = 2
-            if p[i:i + 2] == r"\B":  # CPython before 3.14: not in ""
+            edge = WORD_EDGE.match(p, i)
+            if edge:
+                step, put = edge.end() - i, edge_py(edge[0])
+            elif p[i:i + 2] == r"\B":  # CPython before 3.14: not in ""
                 put = r"(?:\B|(?<![\s\S])(?![\s\S]))"
         elif text == "[":
             step = p.index("]", i + 2) + 1 - i
@@ -167,12 +170,14 @@ class Grammar:
             return pick(["[ab]", "[bc]", "[^a]", ".", "\\w", "[^\\n]", "\\n",
                          "[a\\n]", "\\s"])
         if self.kind == "anch" and r < 0.74:
-            return pick(["^", "$", "(?m:^)", "(?m:$)", "\\A"])
+            return pick(["^", "$", "(?m:^)", "(?m:$)", "\\A", "\\<",
+                         "\\>", "\\b{start-half}", "\\b{end-half}"])
         if self.kind == "crlf" and r < 0.78:
             return pick(["^", "$", "^", "$", "(?-R:^)", "(?-m:$)", "\\r",
                          "\\r\\n", "\\A", "."])
         if self.kind == "ucpb" and r < 0.7:
-            return pick(["\\b", "\\B", "\\b", "(?a:\\b)", "é", "é", "[aé]", "a"])
+            return pick(["\\b", "\\B", "\\<", "\\>", "\\b{start-half}",
+                         "\\b{end-half}", "(?a:\\b)", "(?a:\\<)", "é", "é", "[aé]", "a"])
         if depth > 2 or r >= 0.9:
             return pick("abc")
         if r < 0.82:
@@ -183,7 +188,7 @@ class Grammar:
         if self.rng.random() < 0.05:
             return self.rng.choice(["(?i)", "(?i)", "(?-i)", "(?s)", "(?i-s)"])
         a = self.atom(depth)
-        zero_width = a in ("^", "$", "\\A", "\\b", "\\B") or a.startswith(
+        zero_width = a in ("^", "$", "\\A", "\\b", "\\B") or WORD_EDGE.match(a) or a.startswith(
             ("(?m:", "(?a:", "(?-", "(?=", "(?!", "(?<"))
         if zero_width or self.rng.random() < 0.68:
             return a
@@ -199,8 +204,8 @@ class Grammar:
         return "|".join(self.concat(depth) for _ in range(n))
 
 
-MARKS = {"ref": r"\\\d|\?P=", "look": r"\(\?<?[=!]", "anch": r"[\^$]|\\A",
-         "crlf": r"[\^$]", "ucpb": r"\\[bB]"}
+MARKS = {"ref": r"\\\d|\?P=", "look": r"\(\?<?[=!]", "anch": r"[\^$]|\\[A<>b]",
+         "crlf": r"[\^$]", "ucpb": r"\\[bB<>]"}
 
 
 def grammar_pattern(rng, kind):

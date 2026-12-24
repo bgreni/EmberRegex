@@ -56,7 +56,7 @@ from .constants import (
     is_crlf_line_start,
     is_word_byte,
 )
-from .utf8 import backref_icase_unicode, is_unicode_word_boundary
+from .utf8 import backref_icase_unicode, unicode_word_sides
 from .nfa import (
     _build_static_nfa,
     _nfa_has_backref,
@@ -154,10 +154,25 @@ def _sbt_check_anchor[
             return is_crlf_line_start(input, input_len, pos)
         case .eol_crlf:
             return is_crlf_line_end(input, input_len, pos)
-        case .word_boundary_u:
-            return is_unicode_word_boundary(input, input_len, pos)
-        case .not_word_boundary_u:
-            return not is_unicode_word_boundary(input, input_len, pos)
+        case .word_start | .word_end:
+            comptime start = anchor_type == AnchorKind.word_start
+            var left = pos > 0 and is_word_byte(input.unsafe_get(pos - 1))
+            var right = pos < input_len and is_word_byte(input.unsafe_get(pos))
+            return left != start and right == start
+        case .word_start_half:
+            return pos == 0 or not is_word_byte(input.unsafe_get(pos - 1))
+        case .word_end_half:
+            return pos == input_len or not is_word_byte(input.unsafe_get(pos))
+        case (
+            .word_boundary_u
+            | .not_word_boundary_u
+            | .word_start_u
+            | .word_end_u
+            | .word_start_half_u
+            | .word_end_half_u
+        ):
+            comptime table = anchor_type.word_table()
+            return (table >> unicode_word_sides(input, input_len, pos)) & 1 != 0
         case .none:
             return False
 

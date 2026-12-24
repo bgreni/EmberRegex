@@ -13,6 +13,7 @@ shapes engine selection leaves on the backtracker.
 """
 
 from emberregex import Regex
+from emberregex.simd_kernels import HAS_FAST_BYTE_SHUFFLE
 from emberregex.static_bytes import int_arr, static_bytes, table_bytes
 from emberregex.static_dfa import (
     EDFA_MATCH_IF_NONWORD,
@@ -516,6 +517,34 @@ def test_differential_bare_anchors() raises:
     _differential["\\b"](_ALPHA, "\\b")
     _differential["\\B\\B"](_ALPHA, "\\B\\B")
     _differential["\\B"](_ALPHA_DENSE, "\\B")
+
+
+def test_word_edges_ride_the_same_lanes() raises:
+    # `\\<`, `\\>` and the half edges are conditions on the two bits `\\b`
+    # tests, so the same tables run them.
+    comptime S = Regex["\\<(?:[a-z]+|\\d+)o\\>"]
+    assert_true(S._use_lf_dfa)
+    assert_equal(
+        S._lfdfa.num_states, Regex["\\b(?:[a-z]+|\\d+)o\\b"]._lfdfa.num_states
+    )
+    _differential["\\<(?:[a-z]+|\\d+)o\\>"](_ALPHA, "\\<(?:[a-z]+|\\d+)o\\>")
+    # Half edges hold beside either kind of byte, or neither, whatever is
+    # on the other side: matches without a next-byte condition, and dead
+    # ones.
+    comptime H = (
+        "\\b{start-half}[a-z.]+?\\b{end-half}|-\\b{start-half}|a\\<|\\>b"
+    )
+    comptime HR = Regex[H]
+    assert_true(HR._use_lf_dfa)
+    _differential[H](_ALPHA_ASCII, "half edges")
+    # The backtracker, whose candidates are word starts.
+    comptime B = Regex["\\b{start}\\w+"]
+    assert_false(B._strategy.use_dfa)
+    comptime if HAS_FAST_BYTE_SHUFFLE:
+        assert_true(B._use_word_start)
+    _differential["\\b{start}\\w+"](_ALPHA, "\\b{start}\\w+")
+    var re = B()
+    assert_equal(re.findall("ab, c_d \u00e9f"), ["ab", "c_d", "f"])
 
 
 def test_long_word_match_rides_the_lf_lane() raises:

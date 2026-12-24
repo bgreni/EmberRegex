@@ -755,6 +755,9 @@ def test_differential_loops() raises:
     _differential["(?:([a-z])|(\\d)|[=;&])+"](_alpha_kvloop(), "kvtok")
     _differential["(?:(a)|b)+$"](_alpha_ab(), "(?:(a)|b)+$")
     _differential["(?:(a)|b)+\\b"](_alpha_ab(), "(?:(a)|b)+\\b")
+    comptime EDGES = "(?:(a)\\>|b\\b{end-half}| \\b{start-half}|x\\<|\\n)+"
+    assert_true(Regex[EDGES]._use_onepass)
+    _differential[EDGES](_alpha_ab(), "word edges")
     _differential["(?m)(?:(a)|b)+$"](_alpha_ab(), "(?m)(?:(a)|b)+$")
     _differential["(?:(x)|y)+?z"](_alpha_xy(), "(?:(x)|y)+?z")
     _differential["(a*)"](_alpha_ab(), "(a*)")

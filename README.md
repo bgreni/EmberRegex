@@ -505,7 +505,7 @@ in memory; text it no longer needs goes only once that is half of it, so
 These do not compile as a stream, and the error names the reason:
 
 - backreferences and lookaround;
-- `^` and `$` in CRLF mode, and `\b` under `(*UCP)`;
+- `^` and `$` in CRLF mode, and `\b` and the word edges under `(*UCP)`;
 - atomic groups and possessive quantifiers that the compiler cannot drop;
 - a pattern that goes on after `(?m)$` (`(?m)a$\nb`);
 - a pattern that can match the empty string;
@@ -530,7 +530,7 @@ question:
 | `a+` on `aaa`        | `(0, 3)`                           | ends 1, 2 and 3                      |
 | Keeps text           | where a match could still begin    | never                                |
 | After `close()`      | `scan()` raises until `reset()`    | `scan()` goes on as if the text had not ended: call `reset()` first |
-| `\b`, `\B`           | yes                                | refused                              |
+| `\b`, `\B`, `\<`, …  | yes                                | refused                              |
 | Lazy quantifiers     | decide the end, as in `finditer()` | change nothing: every end is reported |
 
 ### Escaping literal text
@@ -803,7 +803,7 @@ participate. For groups by name see Named Groups above.
 | `[a-z]` | Character range |
 | `[^abc]` | Negated class |
 | `\p{L}`, `\P{L}`, `\pL` | Unicode property / negation, also as a class member (`[\p{L}\d_]`) — only in UTF-8 mode (`(?u)`), a compile error without it; see below |
-| `\.`, `\-`, `\#`, … | Any escaped non-alphanumeric character is that character (Python's rule); an escaped ASCII letter or digit that is not a known escape is a compile error |
+| `\.`, `\-`, `\#`, … | Any escaped non-alphanumeric character is that character (Python's rule), but for `\<` and `\>` outside a class, which are word edges; an escaped ASCII letter or digit that is not a known escape is a compile error |
 
 `\R` is the plain alternation `(?:\r\n|[\n\x0b\f\r])` with `\r\n` tried
 first. PCRE makes it an atomic group — once it has taken `\r\n` it never
@@ -956,9 +956,10 @@ what `\p{L}` costs to compile. Under `(?i)` `\d`, `\w` and
 `\s` are not case-folded (they are sets, not listed characters), as in
 Python; `\p{...}` and the POSIX classes are.
 
-`\b` and `\B` follow: under `(*UCP)` they test the same word characters as
-`\w`, so `\bcaf\b` does not match in `café`. Malformed UTF-8 counts as no
-word character. No DFA table models that boundary — it takes the whole
+`\b`, `\B` and the word edges (`\<`, `\b{start-half}`, …) follow: under
+`(*UCP)` they test the same word characters as `\w`, so `\bcaf\b` does not
+match in `café`. Malformed UTF-8 counts as no word character, but a half edge
+does not hold beside it, as in Rust. No DFA table models that boundary — it takes the whole
 character on either side — so such a pattern runs on the backtracker,
 where the ASCII `\b` keeps its pattern on the DFA lanes. `(?a:\b)` is the
 ASCII boundary inside a `(*UCP)` pattern, and without `(*UCP)` `\b` is
@@ -1008,10 +1009,22 @@ backreference to an empty capture is another: `(x?)(?:\1(y?))+?\2z` on
 | `\z`, `\Z` | End of string — never promoted by MULTILINE (`\Z` is Python's, not PCRE's before-trailing-newline) |
 | `\b` | Word boundary (between ASCII word characters and others; Unicode ones under `(*UCP)`) |
 | `\B` | Non-word boundary |
+| `\b{start}`, `\<` | Start of a word: a word character on the right, none on the left (Rust) |
+| `\b{end}`, `\>` | End of a word: a word character on the left, none on the right |
+| `\b{start-half}` | No word character on the left, whatever is on the right |
+| `\b{end-half}` | No word character on the right, whatever is on the left |
 | `(?=...)` | Positive lookahead |
 | `(?!...)` | Negative lookahead |
 | `(?<=...)` | Positive lookbehind |
 | `(?<!...)` | Negative lookbehind |
+
+The half edges put a word filter around a pattern that need not begin or
+end with a word character itself: `\b{start-half}-?\d+\b{end-half}` finds
+`-3` in `x -3`, where `\b-?\d+\b` finds `3` and `\b` would want a word
+character before the `-`. All four cost what `\b` costs and run on the same
+engines. A brace behind `\b` that is neither one of these names nor a
+repetition is a compile error (`\b\{` is the text), and so is
+`\B{start}`.
 
 A lookbehind body may match text of different lengths, as long as the
 longest is bounded: `(?<=\$|USD )\d+`, `(?<=^|,)a`, `(?<!a{1,3})b`, and in
@@ -1086,6 +1099,7 @@ places where it deliberately does not:
 | A lookbehind may have a variable, bounded length (see Anchors and Assertions) | every lookbehind needs one fixed length |
 | A group that did not participate reads `""` from `group_str()` and `groupdict()`; `group_matched()` tells it from an empty capture | `None` |
 | A mistake in a `replace()` template — a reference to a group the pattern does not have included — is copied as written; `replace[template]` and `check_template()` reject it. `\n` stays a backslash and an `n`, and there are no octal escapes | an exception; `\n` is a newline, `\0` and `\101` are characters |
+| `\<`, `\>`, `\b{start}`, `\b{end}`, `\b{start-half}` and `\b{end-half}` are word edges, as in Rust | the characters `<` and `>`; `\b` before the text `{start}` |
 | `(?i)` behind pattern content holds for the rest of the group, as in Rust and PCRE | an error |
 | `^*a` and a backreference inside the group it names (`(?:(a\|b\1)c)+`) compile; the reference means the group's last completed capture, as in Rust's `fancy-regex`; a brace with nothing to repeat is text (`{2}`, `x\|{2}`, as in PCRE) | all are errors |
 | A possessive quantifier is the atomic group its documentation says it is: `(?:b{2,}){2}+` matches `bbbb` | each repetition of the body is atomic by itself, so the first `b{2,}` keeps all four |
@@ -1126,10 +1140,10 @@ named.
 | `a*+`, `a++`, `a?+` and `a{2}+` are possessive | in `regex` they repeat the repetition: `(?:a*)+`; `fancy-regex` is as here |
 | `a**` and `a{2}{3}` are errors | in `regex` they repeat the repetition |
 | `[[:foo:]]`, `[b--]` and `a{2,1}` are errors | a nested class, a difference with nothing, and (`fancy-regex`) a repetition |
-| Under `(?u)`, `\B` holds around a byte that is not UTF-8 | it does not |
+| Under `(?u)`, `\B` holds around a byte that is not UTF-8, and so do the half edges without `(*UCP)` | they do not |
+| `[\<]` is the class of `<` | an error in `regex`; `fancy-regex` is as here |
 | `\N` stops where `.` does, at `\r` too in CRLF mode | in `fancy-regex` only at `\n` |
 | `a{ 1, 2 }` is text | a quantifier in `regex`; `fancy-regex` is as here |
-| `\<` and `\>` are the characters, and `\b{start}` is `\b` before the text `{start}` | word boundaries: start and end of a word, `\b{start}`, `\b{end}` and their `-half` forms |
 | `\h` is a blank | `\h` is a hex digit in `fancy-regex`, an error in `regex` |
 | `\R` is not atomic: `\R\n` matches `\r\n` | it is in `fancy-regex` |
 | `\g<1>` and `\g1` refer back to what group 1 captured | a subroutine call in `fancy-regex` |
@@ -1291,8 +1305,8 @@ var db = RegexSet[["(\\w)\\1", "foo(?=bar)"]]()
 db.scan("aa ab foobar")   # (0,2) (0,9) (1,9) — "aa", "oo", "foo"; "ab" is not reported
 ```
 
-`(?mR)^` and `(?mR)$` (CRLF mode) and `\b` and `\B` under `(*UCP)` take the
-same road: `(?mR)^foo$` scans for `foo` and confirms each one. A pattern
+`(?mR)^` and `(?mR)$` (CRLF mode) and `\b`, `\B` and the word edges under
+`(*UCP)` take the same road: `(?mR)^foo$` scans for `foo` and confirms each one. A pattern
 with nothing beside such constructs — `(?mR)^$` — widens to one that
 matches everywhere, and is refused like a pattern that matches the empty
 string.
@@ -1381,7 +1395,7 @@ Additional search accelerations applied regardless of engine:
 
 - **SIMD literal prefix scan** — when the pattern starts with a fixed string (e.g. `<` in `<\w+>`), memmem on its two rarest bytes skips non-candidate positions. An alternation of literals at the start (`(?:GET|POST) /...`) gets a Teddy scan instead.
 - **Required literals** — a literal every match must contain after an unbounded gap (`\w+\.txt`) is found with memmem first: no occurrence means no match, and a reverse DFA over the part before it recovers where the match starts (Rust regex's ReverseInner). A required byte, with the bytes that can follow it when those are at most four (`a`, then `b` or `c`, in `(\w*)a(b|c)`), or the set of required literals it sits in (`ASIA|AKIA|...` in the AWS-key pattern), fails a search fast.
-- **First-byte bitmap** — 256-bit SIMD bitmap rejects positions where the first byte can't match; a pattern led by `\b` and a word character only tries word starts.
+- **First-byte bitmap** — 256-bit SIMD bitmap rejects positions where the first byte can't match; a pattern led by `\b` or `\<` and a word character only tries word starts.
 - **Position-skip optimization** — when the DFA dies at position P after starting at S, skips directly to P rather than trying every position in between. The backtracker does the same for a pattern led by a greedy class loop: a failed attempt rules out every later start in the same run.
 - **DFA acceleration** — states that loop on a byte class, and bounded counting runs like `[^"]{0,30}`, are skipped with a SIMD scan instead of stepped byte by byte. Each walk drops a kind of skip that stops paying.
 - **BOL/MULTILINE position skip** — patterns anchored at `^` with MULTILINE only try positions after each `\n`, reducing O(n) to O(lines).

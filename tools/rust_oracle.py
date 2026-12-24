@@ -121,9 +121,16 @@ def _escape(pat, i, incls, uni, rules, seen=()):
         m = re.match(r"x\{[^}]*\}|x..|u\{[^}]*\}|u.{4}|U.{8}|[pP]\{[^}]*\}|[pP].", rest)
         n = m.end() if m else 1
         return i + 1 + n, pat[i : i + 1 + n], c not in "dDwWsSpP"
+    edge = ro.WORD_EDGE.match(pat, i)
+    if edge:
+        # `\0`: spelled out at the end of `to_rust`.
+        name = {"\\<": "\\b{start}", "\\>": "\\b{end}"}.get(edge[0], edge[0])
+        return edge.end(), name + "\0" * uni, False
+    if re.match(r"[bB]\{\s*([^\s\d,]|$)", rest):
+        return i + 3, "\\" + c + "{", False  # not a brace that is text: both refuse it
     if uni and c and c in "bB":
         rules.add("ASCII \\d \\w \\s \\b")
-        return i + 2, "\\" + c + "\0", False  # spelled out at the end of `to_rust`
+        return i + 2, "\\" + c + "\0", False
     if c == "R":
         rules.add("\\R")
         return i + 2, "(?:\\r\\n|[\\n\\x0b\\x0c\\r%s])" % ("\\u{85}\\u{2028}\\u{2029}" if uni else ""), False
@@ -135,9 +142,6 @@ def _escape(pat, i, incls, uni, rules, seen=()):
         return i + 2, "\\z", False
     if c == "e":
         return i + 2, "\\x1b", True
-    if c and c in "<>":
-        rules.add("\\< and \\>")
-        return i + 2, c, True
     m = re.match(r"[gk](?:<([^>]+)>|\{([^}]+)\}|'([^']+)')|g(-?\d+)", rest)
     if m:
         name = next(x for x in m.groups() if x)
@@ -148,9 +152,6 @@ def _escape(pat, i, incls, uni, rules, seen=()):
             if int(name) < 1:
                 raise Skip("relative reference to nothing")
         return i + 1 + m.end(), "\\" + name if name.isdigit() else "(?P=%s)" % name, True
-    if c == "b" and re.match(r"b\{(start|end)(-half)?\}", rest):
-        rules.add("\\b{start}")
-        return i + 2, "\\b(?:)", False
     m = re.match(r"x\{[^}]*\}|x..|u\{[^}]*\}|u.{4}|U.{8}|[pP]\{[^}]*\}|[pP].|\d+", rest)
     n = m.end() if m else 1
     return i + 1 + n, pat[i : i + 1 + n], True
@@ -321,7 +322,8 @@ def to_rust(pat, uni):
         w = "[%s]" % WORD
         text = text.replace("\\b\0", "(?:(?<!%s)(?=%s)|(?<=%s)(?!%s))" % (w, w, w, w))
         text = text.replace("\\B\0", "(?:(?<!%s)(?!%s)|(?<=%s)(?=%s))" % (w, w, w, w))
-    return text.replace("\\b\0", "(?-u:\\b)"), fancy, rules
+        text = re.sub(ro.WORD_EDGE.pattern + "\0", lambda m: ro.edge_py(m[0][:-1]).replace("\\w", w), text)
+    return re.sub(r"(\\b(?:\{[a-z-]+\})?)\0", r"(?-u:\1)", text), fancy, rules
 
 
 def _forward(pat):
@@ -667,7 +669,7 @@ TOKENS = (
     + ["(", ")", "(?:", ")", "[", "]", "[^", "*", "+", "?", "(", ")", "[", "]"]
     + ["{2}", "{1,2}", "{,2}", "{2,}", "{,}", "{ 1,2 }", "{1", "{x}", "*+", "++", "?+", "{2}+", "*?", "+?"]
     + ["\\" + c for c in "dDwWsSbBhHvVNRAZzaefnrtQECKGXOkgcop0189.*+?()[]{}|^$-#&~<>_ \"'/%@!,:;=`y"]
-    + ["\\x61", "\\x{61}", "\\u0061", "\\u{61}", "\\101", "\\cA", "\\o{101}", "\\Qa.\\E", "\\b{start}", "\\b{end}"]
+    + ["\\x61", "\\x{61}", "\\u0061", "\\u{61}", "\\101", "\\cA", "\\o{101}", "\\Qa.\\E", "\\b{start}", "\\b{end}", "\\b{start-half}", "\\b{end-half}", "\\b{foo}", "\\b{ end }", "\\B{end}"]
     + ["a-c", "&&", "--", "~~", "[:alpha:]", "[:^alpha:]", "[:foo:]", "[a-c]", "[^b]", "[b-c]", "[\\d-", "[]a]", "[a&&b]"]
     + ["(?i)", "(?-i)", "(?x)", "(?-x)", "(?s)", "(?m)", "(?U)", "(?R)", "(?mR)", "(?u)", "(?-u)", "(?i-)", "(?ii)", "(?)", "(?i:", "(?-i:", "(?x:", "(?#a)", "(?=", "(?!", "(?<=", "(?<!", "(?>"]
     + ["(?P<n>", "(?<n>", "(?'n'", "(?P=n)", "\\k<n>", "\\k{n}", "\\k'n'", "\\1", "\\2", "\\g1", "\\g{1}", "\\g<1>", "\\g{-1}"]

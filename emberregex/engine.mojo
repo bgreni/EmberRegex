@@ -579,15 +579,19 @@ def _word_bytes() -> List[Int]:
 
 
 def _leads_with_word_boundary(nfa: NFA) -> Bool:
-    """Comptime: the start reaches a `\\b` through SAVEs alone."""
+    """Comptime: the start reaches a `\\b`, or the start of a word (whole
+    or half), through SAVEs alone. Before a word byte all three say that
+    none is on the left."""
     var s = nfa.start
     while s >= 0 and nfa.states[s].kind == NFAStateKind.save:
         s = nfa.states[s].out1
-    return (
-        s >= 0
-        and nfa.states[s].kind == NFAStateKind.anchor
-        and nfa.states[s].anchor_type == AnchorKind.word_boundary
-    )
+    if s < 0:
+        return False
+    match nfa.states[s].anchor_type:
+        case .word_boundary | .word_start | .word_start_half:
+            return True
+        case _:
+            return False
 
 
 def _bitmap_within_words(bitmap: SIMD[DType.uint8, BITMAP_WIDTH]) -> Bool:
@@ -1565,6 +1569,10 @@ def _exists_plan(nfa: NFA, cyclic: List[Bool]) -> Tuple[Bool, Int]:
                             | .eol_multiline
                             | .word_boundary
                             | .not_word_boundary
+                            | .word_start
+                            | .word_end
+                            | .word_start_half
+                            | .word_end_half
                         ):
                             ahead = 1
                         case _:

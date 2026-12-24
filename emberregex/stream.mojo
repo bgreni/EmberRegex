@@ -108,7 +108,14 @@ def _stream_refusal(nfa: NFA) -> String:
                 match nfa.states[i].anchor_type:
                     case .bol | .eol | .bol_multiline | .eol_multiline:
                         pass
-                    case .word_boundary | .not_word_boundary:
+                    case (
+                        .word_boundary
+                        | .not_word_boundary
+                        | .word_start
+                        | .word_end
+                        | .word_start_half
+                        | .word_end_half
+                    ):
                         has_wb = True
                     case _:
                         return (

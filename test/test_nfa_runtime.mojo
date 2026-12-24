@@ -38,7 +38,12 @@ from emberregex.backtrack import (
     sbt_save_once_bytes,
     sbt_state_plan,
 )
-from emberregex.executor import PikeVM, _VMBuffers, _bt_check_anchor
+from emberregex.executor import (
+    PikeVM,
+    _VMBuffers,
+    _bt_check_anchor,
+    _nfa_anchor_holds,
+)
 from emberregex.fallback import SbtFallback
 from emberregex.nfa import (
     NFA,
@@ -334,6 +339,68 @@ def test_ucp_word_boundary_lowering() raises:
     ]:
         var ascii = _nfa(p)
         assert_true(ascii.has_word_boundary and ascii.can_use_dfa, p)
+
+
+def test_word_edges_at_every_position() raises:
+    # The word edges by their definition (Rust), in ASCII and under UCP:
+    # "a" and "é" stand for the word characters, "é" for one only the UCP
+    # kinds know, "-" and "日"'s first two bytes for the rest. Beside those
+    # two bytes, which are no character, the half edges of UCP do not hold.
+    var ascii: List[AnchorKind] = [
+        .word_start,
+        .word_end,
+        .word_start_half,
+        .word_end_half,
+    ]
+    for ucp in [False, True]:
+        var prefix = String("(*UTF8)(*UCP)") if ucp else String("(?u)")
+        var names: List[String] = ["\\<", "\\>", "\\b{start-half}"]
+        names.append("\\b{end-half}")
+        for e in range(4):
+            var nfa = _nfa(prefix + names[e])
+            var at = 0
+            while nfa.states[at].kind != NFAStateKind.anchor:
+                at += 1
+            ref st = nfa.states[at]
+            var kind = ascii[e].under_ucp() if ucp else ascii[e]
+            assert_equal(st.anchor_type, kind)
+            assert_equal(nfa.can_use_dfa, not ucp)
+            assert_equal(nfa.has_word_boundary, not ucp)
+            for l in range(5):
+                for r in range(5):
+                    var text = List[Byte]()
+                    text.extend(_side(l))
+                    var pos = len(text)
+                    text.extend(_side(r))
+                    # 0 nothing, 1 "a", 2 "é", 3 "-", 4 not a character
+                    var left = l == 1 or (ucp and l == 2)
+                    var right = r == 1 or (ucp and r == 2)
+                    var want: Bool
+                    if e == 0:
+                        want = not left and right
+                    elif e == 1:
+                        want = left and not right
+                    elif e == 2:
+                        want = not left and not (ucp and l == 4)
+                    else:
+                        want = not right and not (ucp and r == 4)
+                    assert_equal(
+                        _nfa_anchor_holds(nfa, st, Span(text), len(text), pos),
+                        want,
+                        String(names[e], " ucp=", ucp, " ", l, " ", r),
+                    )
+
+
+def _side(which: Int) -> List[Byte]:
+    if which == 0:
+        return []
+    elif which == 1:
+        return [97]
+    elif which == 2:
+        return [0xC3, 0xA9]
+    elif which == 3:
+        return [45]
+    return [0xE6, 0x97]
 
 
 def test_crlf_line_anchors_at_every_position() raises:
@@ -1496,6 +1563,8 @@ def test_light_copy_round_trips_every_field() raises:
         "(?mR)^[a-z]+\\d*?$",
         "\\bfoo\\B(?:x|yz){2,4}",
         "(*UCP)(*UTF8)\\bfoo\\B",
+        "\\<\\>\\b{start-half}\\b{end-half}",
+        "(*UCP)(*UTF8)\\<\\>\\b{start-half}\\b{end-half}",
         "(a)(b+)?\\1",
         "(?i)(k)\\1",
         "(?iu)(\\w)\\1",

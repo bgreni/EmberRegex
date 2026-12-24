@@ -17,7 +17,7 @@ from .constants import (
     is_crlf_line_start,
     is_word_byte,
 )
-from .utf8 import backref_icase_unicode, word_boundary_in
+from .utf8 import backref_icase_unicode, word_sides_in
 from .nfa import NFA, NFAState, NFAStateKind
 from .ast import AnchorKind
 from .result import MatchResult
@@ -1338,6 +1338,7 @@ def _heapbt_core[
     return -1
 
 
+@always_inline
 def _bt_check_anchor[
     origin: Origin, //
 ](
@@ -1355,15 +1356,30 @@ def _bt_check_anchor[
             return pos == input_len
         case .eol_multiline:
             return pos == input_len or input.unsafe_get(pos) == CHAR_NEWLINE
-        case .word_boundary | .not_word_boundary:
-            var left = pos > 0 and is_word_byte(input.unsafe_get(pos - 1))
-            var right = pos < input_len and is_word_byte(input.unsafe_get(pos))
-            return (left != right) == (anchor_type == AnchorKind.word_boundary)
         case .bol_crlf:
             return is_crlf_line_start(input, input_len, pos)
         case .eol_crlf:
             return is_crlf_line_end(input, input_len, pos)
-        case .word_boundary_u | .not_word_boundary_u:
+        case (
+            .word_boundary
+            | .not_word_boundary
+            | .word_start
+            | .word_end
+            | .word_start_half
+            | .word_end_half
+        ):
+            var left = pos > 0 and is_word_byte(input.unsafe_get(pos - 1))
+            var right = pos < input_len and is_word_byte(input.unsafe_get(pos))
+            var sides = 2 * Int(left) + Int(right)
+            return (anchor_type.word_table() >> sides) & 1 != 0
+        case (
+            .word_boundary_u
+            | .not_word_boundary_u
+            | .word_start_u
+            | .word_end_u
+            | .word_start_half_u
+            | .word_end_half_u
+        ):
             assert False, "needs the NFA's word set: _nfa_anchor_holds"
             return False
         case .none:
@@ -1380,16 +1396,17 @@ def _nfa_anchor_holds[
     input_len: Int,
     pos: Int,
 ) -> Bool:
-    """Does the ANCHOR `state` of `nfa` hold at `pos`? `\\b` and `\\B` under
+    """Does the ANCHOR `state` of `nfa` hold at `pos`? Word anchors under
     UCP come with the word set they test (`NFAState.charset_index`); the
     others are a matter of the bytes around `pos`."""
     if state.charset_index < 0:
         return _bt_check_anchor(state.anchor_type, input, input_len, pos)
     ref words = nfa.charsets.unsafe_get(state.charset_index).ranges
-    return word_boundary_in(
+    var sides = word_sides_in(
         words.unsafe_ptr().unsafe_bitcast[Int32](),
         len(words),
         input,
         input_len,
         pos,
-    ) == (state.anchor_type == AnchorKind.word_boundary_u)
+    )
+    return (state.anchor_type.word_table() >> sides) & 1 != 0

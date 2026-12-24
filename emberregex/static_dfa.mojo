@@ -170,11 +170,8 @@ def _wb_holds(
     """Comptime: does a word-boundary anchor of `anchor_kind` hold between
     a byte of class `prev_word` and one of class `next_word`? Out of
     input on either side counts as non-word (backtrack.mojo semantics)."""
-    match anchor_kind:
-        case .word_boundary:
-            return prev_word != next_word
-        case _:
-            return prev_word == next_word
+    var at = 2 * Int(prev_word) + Int(next_word)
+    return (anchor_kind.word_table() >> at) & 1 != 0
 
 
 def _nfa_has_word_anchor(nfa: NFA) -> Bool:
@@ -376,7 +373,14 @@ def _flat_closure(
                             top += 1
                     case .eol | .eol_multiline:
                         _bs_set(bits, s)
-                    case .word_boundary | .not_word_boundary:
+                    case (
+                        .word_boundary
+                        | .not_word_boundary
+                        | .word_start
+                        | .word_end
+                        | .word_start_half
+                        | .word_end_half
+                    ):
                         match wb_mode:
                             case .pending:
                                 _bs_set(bits, s)
@@ -393,6 +397,10 @@ def _flat_closure(
                         | .eol_crlf
                         | .word_boundary_u
                         | .not_word_boundary_u
+                        | .word_start_u
+                        | .word_end_u
+                        | .word_start_half_u
+                        | .word_end_half_u
                         | .none
                     ):
                         # Not an anchor kind, or one that `can_use_dfa`
@@ -462,6 +470,10 @@ def _closure_pool(
                         | .eol_multiline
                         | .word_boundary
                         | .not_word_boundary
+                        | .word_start
+                        | .word_end
+                        | .word_start_half
+                        | .word_end_half
                     ):
                         # EOL kinds and word anchors: pending self members.
                         _bs_set(clo[s], s)
@@ -470,6 +482,10 @@ def _closure_pool(
                         | .eol_crlf
                         | .word_boundary_u
                         | .not_word_boundary_u
+                        | .word_start_u
+                        | .word_end_u
+                        | .word_start_half_u
+                        | .word_end_half_u
                         | .none
                     ):
                         # An ANCHOR state without a kind contributes NOTHING,
@@ -782,7 +798,11 @@ comptime _EOL_KINDS = (1 << AnchorKind.eol.code()) | (
 
 comptime _wb_cont_reaches_bol = _anchor_cont_hits[
     (1 << AnchorKind.word_boundary.code())
-    | (1 << AnchorKind.not_word_boundary.code()),
+    | (1 << AnchorKind.not_word_boundary.code())
+    | (1 << AnchorKind.word_start.code())
+    | (1 << AnchorKind.word_end.code())
+    | (1 << AnchorKind.word_start_half.code())
+    | (1 << AnchorKind.word_end_half.code()),
     (1 << AnchorKind.bol.code()) | (1 << AnchorKind.bol_multiline.code()),
     False,
 ]

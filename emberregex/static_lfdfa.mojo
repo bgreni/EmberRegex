@@ -181,7 +181,14 @@ def _lf_closure(
                     case .eol | .eol_multiline:
                         pool.append(s)
                         count += 1
-                    case .word_boundary | .not_word_boundary:
+                    case (
+                        .word_boundary
+                        | .not_word_boundary
+                        | .word_start
+                        | .word_end
+                        | .word_start_half
+                        | .word_end_half
+                    ):
                         match wb_mode:
                             case .pending:
                                 pool.append(s)
@@ -199,6 +206,10 @@ def _lf_closure(
                         | .eol_crlf
                         | .word_boundary_u
                         | .not_word_boundary_u
+                        | .word_start_u
+                        | .word_end_u
+                        | .word_start_half_u
+                        | .word_end_half_u
                         | .none
                     ):
                         # Not an anchor kind, or one that `can_use_dfa`

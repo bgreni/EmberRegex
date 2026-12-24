@@ -554,7 +554,7 @@ def _ends_of(spans: List[SetSpan]) -> List[SetMatch]:
 def _left_context(nfa: NFA) -> Int:
     """Comptime: what the matches of a union can depend on to the left of
     where they start: 0 nothing, 1 only whether the byte before is a
-    newline (`(?m)^`), 2 anything else (`^`, `\\b`, `\\B`). A lookbehind is
+    newline (`(?m)^`), 2 anything else (`^`, `\\b`, `\\<`). A lookbehind is
     not in the union (set_prefilter.mojo); the exact confirm resolves it."""
     var context = 0
     for i in range(len(nfa.states)):
@@ -564,6 +564,8 @@ def _left_context(nfa: NFA) -> Int:
             case .bol_multiline:
                 context = max(context, 1)
             case .bol | .word_boundary | .not_word_boundary:
+                return 2
+            case .word_start | .word_end | .word_start_half:
                 return 2
             case _:
                 pass

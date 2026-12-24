@@ -1622,11 +1622,13 @@ struct Parser[origin: Origin](Movable):
 
         # Word boundary anchors
         if ch == CHAR_B_LOWER:
-            return self.ast.add_node(ASTNode.anchor(AstAnchor.word_boundary))
+            return self.ast.add_node(ASTNode.anchor(self._word_edge(True)))
         elif ch == CHAR_B_UPPER:
-            return self.ast.add_node(
-                ASTNode.anchor(AstAnchor.not_word_boundary)
-            )
+            return self.ast.add_node(ASTNode.anchor(self._word_edge(False)))
+        elif ch == CHAR_LESS_THAN:
+            return self.ast.add_node(ASTNode.anchor(AstAnchor.word_start))
+        elif ch == CHAR_GREATER_THAN:
+            return self.ast.add_node(ASTNode.anchor(AstAnchor.word_end))
 
         # \N: any character but a newline, whatever (?s) says (PCRE,
         # Perl) — the class [^\n], or [^\r\n] in CRLF mode. `\N{3}` is
@@ -1919,6 +1921,67 @@ struct Parser[origin: Origin](Movable):
         if self.inline_flags.unicode() and ch >= 0xC0:
             return self.ast.add_node(ASTNode.literal(self._utf8_tail(ch)))
         return self.ast.add_node(ASTNode.literal(UInt32(ch)))
+
+    def _word_edge(mut self, lower: Bool) raises -> AstAnchor:
+        """The anchor behind `\\b` (`lower`) or `\\B`: with a name in braces
+        one of Rust's word edges. A brace that starts like a repetition is
+        left to the quantifier."""
+        var plain = (
+            AstAnchor.word_boundary if lower else AstAnchor.not_word_boundary
+        )
+        if self._at_end() or self._peek() != CHAR_LBRACE:
+            return plain
+        var brace = self.pos
+        self.pos += 1
+        var name = String()
+        while True:
+            self._skip_verbose()  # `(?x)`, between the letters too
+            if self._at_end():
+                break
+            var ch = self._peek()
+            var low = ch | 0x20
+            if ch != CHAR_MINUS and (low < CHAR_A_LOWER or low > CHAR_Z_LOWER):
+                break
+            name += chr(Int(ch))
+            self.pos += 1
+        if name == "" and not self._at_end():
+            var ch = self._peek()
+            if (
+                self._is_digit(ch)
+                or ch == CHAR_COMMA
+                or ch == CHAR_SPACE
+                and self._blanks_then_digit()
+            ):
+                self.pos = brace
+                return plain
+        if lower and not self._at_end() and self._peek() == CHAR_RBRACE:
+            self.pos += 1
+            if name == "start":
+                return AstAnchor.word_start
+            elif name == "end":
+                return AstAnchor.word_end
+            elif name == "start-half":
+                return AstAnchor.word_start_half
+            elif name == "end-half":
+                return AstAnchor.word_end_half
+        raise _regex_error(
+            (
+                "Expected \\b{start}, \\b{end}, \\b{start-half} or"
+                " \\b{end-half} (\\{ is the character)"
+            ),
+            brace,
+        )
+
+    def _blanks_then_digit(self) -> Bool:
+        """Is a digit next, blanks aside (`\\b{ 2}`)?"""
+        var i = self.pos
+        while (
+            i < len(self.pattern) and self.pattern.unsafe_get(i) == CHAR_SPACE
+        ):
+            i += 1
+        return i < len(self.pattern) and self._is_digit(
+            self.pattern.unsafe_get(i)
+        )
 
     def _ucp_active(self) -> Bool:
         """True where `\\d \\w \\s` and the POSIX classes mean their

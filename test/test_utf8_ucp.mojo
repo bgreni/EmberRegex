@@ -9,7 +9,8 @@ VM. A file of its own because `\\w` is L | N — as heavy an elaboration as
 
 from emberregex import Regex, RegexFlags, RegexSet
 from emberregex.set_nfa import build_union_nfa
-from emberregex.utf8 import is_unicode_word_boundary
+from emberregex.ast import AnchorKind
+from emberregex.utf8 import unicode_word_sides
 from std.testing import (
     assert_equal,
     assert_false,
@@ -17,6 +18,11 @@ from std.testing import (
     assert_true,
     TestSuite,
 )
+
+
+def is_unicode_word_boundary(b: Span[Byte, _], n: Int, pos: Int) -> Bool:
+    var table = AnchorKind.word_boundary_u.word_table()
+    return (table >> unicode_word_sides(b, n, pos)) & 1 != 0
 
 
 def test_ucp_digits_and_spaces() raises:

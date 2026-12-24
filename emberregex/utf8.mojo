@@ -933,14 +933,13 @@ comptime _UCP_WORD_S = table_bytes[DType.int32](
 
 
 @no_inline
-def is_unicode_word_boundary(
-    input: Span[Byte, _], input_len: Int, pos: Int
-) -> Bool:
-    """`AnchorKind.word_boundary_u` at `pos`, on the static table. For the
-    specialized backtracker, whose code for such an anchor names it; an
+def unicode_word_sides(input: Span[Byte, _], input_len: Int, pos: Int) -> Int:
+    """What is on the two sides of `pos`, as an index into
+    `AnchorKind.word_table`, on the static table. For the specialized
+    backtracker, whose code for a word anchor under UCP names it; an
     engine every pattern links reads the word set of the NFA instead
-    (`word_boundary_in`), or all of them would carry the table."""
-    return _word_boundary_in(
+    (`word_sides_in`), or all of them would carry the table."""
+    return _word_sides_in(
         static_bytes[_UCP_WORD_S]().ptr().unsafe_bitcast[Int32](),
         _UCP_WORD_CELLS // 2,
         input,
@@ -950,45 +949,49 @@ def is_unicode_word_boundary(
 
 
 @no_inline
-def word_boundary_in(
+def word_sides_in(
     words: Pointer[Int32, _],
     num: Int,
     input: Span[Byte, _],
     input_len: Int,
     pos: Int,
-) -> Bool:
-    """`is_unicode_word_boundary` on `words`, `num` sorted (lo, hi) pairs:
-    for the engines that read the word set of an NFA."""
-    return _word_boundary_in(words, num, input, input_len, pos)
+) -> Int:
+    """`unicode_word_sides` on `words`, `num` sorted (lo, hi) pairs: for the
+    engines that read the word set of an NFA."""
+    return _word_sides_in(words, num, input, input_len, pos)
 
 
 @always_inline
-def _word_boundary_in(
+def _word_sides_in(
     words: Pointer[Int32, _],
     num: Int,
     input: Span[Byte, _],
     input_len: Int,
     pos: Int,
-) -> Bool:
-    """Is exactly one of the characters on the two sides of `pos` in
-    `words`, `num` sorted (lo, hi) pairs? The character on the left is the
-    well-formed UTF-8 sequence that ends at `pos`, the one on the right the
-    one that starts there. The edges of the input and malformed bytes are
-    no word characters, and neither is a side of `pos` inside a sequence."""
-    var left = False
+) -> Int:
+    """2 if the character on the left of `pos` is in `words`, `num` sorted
+    (lo, hi) pairs, plus 1 if the one on the right is. The character on the
+    left is the well-formed UTF-8 sequence that ends at `pos`, the one on the
+    right the one that starts there. Where there is input but no character
+    (malformed bytes, or `pos` inside a sequence), 8 for the left and 4 for
+    the right instead."""
+    var sides = 0
     if pos > 0:
         var q = pos - 1
         while q > 0 and pos - q < 4 and Int(input.unsafe_get(q)) & 0xC0 == 0x80:
             q -= 1
         var cp = 0
-        if _utf8_decode_at(input, q, pos, cp) == pos - q:
-            left = _in_ranges(words, num, cp)
-    var right = False
+        if _utf8_decode_at(input, q, pos, cp) != pos - q:
+            sides = 8
+        elif _in_ranges(words, num, cp):
+            sides = 2
     if pos < input_len:
         var cp = 0
-        if _utf8_decode_at(input, pos, input_len, cp) > 0:
-            right = _in_ranges(words, num, cp)
-    return left != right
+        if _utf8_decode_at(input, pos, input_len, cp) <= 0:
+            sides |= 4
+        elif _in_ranges(words, num, cp):
+            sides |= 1
+    return sides
 
 
 @always_inline

@@ -115,9 +115,13 @@ def _matches_empty(
             case .save:
                 stack.append(st.out1)
             case .anchor:
-                var at = st.anchor_type
-                if at != .word_boundary and at != .word_boundary_u:
-                    stack.append(st.out1)
+                match st.anchor_type:
+                    case .word_boundary | .word_start | .word_end:
+                        pass  # not in an empty input
+                    case .word_boundary_u | .word_start_u | .word_end_u:
+                        pass
+                    case _:
+                        stack.append(st.out1)
             case _:
                 pass
         # CHAR/CHARSET/ANY/BACKREF consume — path cannot match empty

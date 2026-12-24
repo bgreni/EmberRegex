@@ -487,6 +487,27 @@ def sprinkle(n, rng, flags=MIDWAY, p=0.3):
     return n
 
 
+# The word edges, which Python lacks, as assertions it has.
+WORD_EDGE = re.compile(r"\\[<>]|\\b\{(start|end)(-half)?\}")
+
+
+def edge_py(edge):
+    start = edge in ("\\<", "\\b{start}", "\\b{start-half}")
+    half = r"(?<!\w)" if start else r"(?!\w)"
+    return half if "half" in edge else "(?:%s%s)" % (half, r"(?=\w)" if start else r"(?<=\w)")
+
+
+def word_edges(n, rng, p=0.4):
+    """`n` with word edges for some of its `\\b` and `\\B`."""
+    if n.k == "anc" and n.a in ("\\b", "\\B") and rng.random() < p:
+        return Node("anc", rng.choice(["\\<", "\\>", "\\b{start}", "\\b{end}", "\\b{start-half}", "\\b{end-half}"]))
+    if n.k in ("alt", "cat"):
+        return Node(n.k, [word_edges(x, rng, p) for x in n.a])
+    if n.k in ("grp", "rep", "look"):
+        return Node(n.k, word_edges(n.a, rng, p), n.b, n.c, n.d)
+    return n
+
+
 def render(n, py=False):
     k = n.k
     if k == "mf":
@@ -550,7 +571,7 @@ def render(n, py=False):
             return "\\Z"
         if py and n.a == "$" and not PY_MULTILINE[0]:
             return "\\Z"
-        return n.a
+        return edge_py(n.a) if py and WORD_EDGE.fullmatch(n.a) else n.a
     if k == "ref":
         return "\\%d" % n.a
     if k == "look":
@@ -1693,6 +1714,7 @@ def gen_pattern(rng, prof):
         flags += "s"
     if prof.get("midway"):
         node = sprinkle(node, rng, p=prof["midway"])
+    node = word_edges(node, rng)
     return t, flags, node, ctx
 
 

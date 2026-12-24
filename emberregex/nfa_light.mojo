@@ -108,6 +108,22 @@ def _anchor_of_code(code: Int) -> AnchorKind:
             return .word_boundary_u
         case 7:
             return .not_word_boundary_u
+        case 10:
+            return .word_start
+        case 11:
+            return .word_end
+        case 12:
+            return .word_start_half
+        case 13:
+            return .word_end_half
+        case 14:
+            return .word_start_u
+        case 15:
+            return .word_end_u
+        case 16:
+            return .word_start_half_u
+        case 17:
+            return .word_end_half_u
         case _:
             abort(String("nfa_light: no AnchorKind has code ", code))
 

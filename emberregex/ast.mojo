@@ -48,6 +48,14 @@ enum AstAnchor(Writable):
     """A word boundary (`\\b`)."""
     case not_word_boundary
     """Not a word boundary (`\\B`)."""
+    case word_start
+    """The start of a word (`\\b{start}`, `\\<`)."""
+    case word_end
+    """The end of a word (`\\b{end}`, `\\>`)."""
+    case word_start_half
+    """No word character on the left (`\\b{start-half}`)."""
+    case word_end_half
+    """No word character on the right (`\\b{end-half}`)."""
     case bos
     """Beginning of the string, whatever the flags (`\\A`)."""
     case eos
@@ -90,6 +98,22 @@ enum AnchorKind(Writable):
     case eol_crlf
     """`$` with MULTILINE and CRLF: at end of input, before a `\\r`, and
     before a `\\n` that no `\\r` precedes."""
+    case word_start
+    """`\\b{start}`: a word character on the right and none on the left."""
+    case word_end
+    """`\\b{end}`: a word character on the left and none on the right."""
+    case word_start_half
+    """`\\b{start-half}`: no word character on the left."""
+    case word_end_half
+    """`\\b{end-half}`: no word character on the right."""
+    case word_start_u
+    """`\\b{start}` under UCP, as `word_boundary_u` is `\\b`."""
+    case word_end_u
+    """`\\b{end}` under UCP."""
+    case word_start_half_u
+    """`\\b{start-half}` under UCP."""
+    case word_end_half_u
+    """`\\b{end-half}` under UCP."""
 
     def code(self) -> Int:
         """A dense integer for the kind (`none` is -1), for the passes that
@@ -117,6 +141,22 @@ enum AnchorKind(Writable):
                 return 8
             case .eol_crlf:
                 return 9
+            case .word_start:
+                return 10
+            case .word_end:
+                return 11
+            case .word_start_half:
+                return 12
+            case .word_end_half:
+                return 13
+            case .word_start_u:
+                return 14
+            case .word_end_u:
+                return 15
+            case .word_start_half_u:
+                return 16
+            case .word_end_half_u:
+                return 17
 
     def is_bol_kind(self) -> Bool:
         """`bol` or `bol_multiline`: holds at 0, else only after a `\\n`.
@@ -142,13 +182,56 @@ enum AnchorKind(Writable):
                 return False
 
     def is_word_kind(self) -> Bool:
-        """`word_boundary` or `not_word_boundary`: the ASCII kinds, which
-        a class of the byte on either side decides (not the `_u` ones)."""
+        """`\\b`, `\\B` and the four word edges: the ASCII kinds, which a
+        class of the byte on either side decides (not the `_u` ones)."""
         match self:
             case .word_boundary | .not_word_boundary:
                 return True
+            case .word_start | .word_end | .word_start_half | .word_end_half:
+                return True
             case _:
                 return False
+
+    def word_table(self) -> Int:
+        """When a word anchor holds, as a truth table: bit `2 * l + r` is
+        the answer with a word character on the left (`l`) and on the right
+        (`r`). For the `_u` kinds 4 more in the index says that the bytes on
+        the right are no character, and 8 the same of the left: `\\b` and
+        `\\B` take those for a character outside `\\w`, a half edge does not
+        hold beside them (Rust). 0 for the other kinds."""
+        match self:
+            case .word_boundary | .word_boundary_u:
+                return 0x6666
+            case .not_word_boundary | .not_word_boundary_u:
+                return 0x9999
+            case .word_start | .word_start_u:
+                return 0x2222
+            case .word_end | .word_end_u:
+                return 0x4444
+            case .word_start_half | .word_start_half_u:
+                return 0x0033
+            case .word_end_half | .word_end_half_u:
+                return 0x0505
+            case _:
+                return 0
+
+    def under_ucp(self) -> Self:
+        """The `_u` kind of an ASCII word anchor."""
+        match self:
+            case .word_boundary:
+                return .word_boundary_u
+            case .not_word_boundary:
+                return .not_word_boundary_u
+            case .word_start:
+                return .word_start_u
+            case .word_end:
+                return .word_end_u
+            case .word_start_half:
+                return .word_start_half_u
+            case .word_end_half:
+                return .word_end_half_u
+            case _:
+                return self
 
 
 struct ASTNode(Copyable, Movable):
