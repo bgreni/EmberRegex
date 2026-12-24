@@ -70,12 +70,12 @@ from .static_rdfa import RDFA, build_reverse_dfa, rdfa_find_start
 
 
 enum StreamError(Writable):
-    """Why a `RegexStream` took no more text."""
+    """Why a `RegexStream` or a `SetStream` took no more text."""
 
     case hold_exceeded
-    """A match could still begin more than `max_hold` bytes back. The
-    stream gave that text up, so nothing it said from there on would be
-    sure. `reset()` starts it over."""
+    """`RegexStream` only: a match could still begin more than `max_hold`
+    bytes back. The stream gave that text up, so nothing it said from there
+    on would be sure. `reset()` starts it over."""
     case closed
     """`close()` was called: the text had ended there. `reset()` starts
     the stream over."""
@@ -90,8 +90,8 @@ enum StreamError(Writable):
                 )
             case .closed:
                 writer.write(
-                    "RegexStream: scan() or close() after close(); reset()"
-                    " starts the stream over"
+                    "RegexStream or SetStream: scan() or close() after"
+                    " close(); reset() starts the stream over"
                 )
 
 

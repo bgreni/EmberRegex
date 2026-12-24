@@ -4,6 +4,6 @@
 from emberregex import SetStream
 
 
-def main():
+def main() raises:
     var st = SetStream[["foo(?=bar)", "baz"]]()
     _ = st.scan("foobar")

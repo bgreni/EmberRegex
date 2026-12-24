@@ -4,6 +4,6 @@
 from emberregex import SetStream
 
 
-def main():
+def main() raises:
     var st = SetStream[["(a+)b\\1"]]()
     _ = st.scan("aabaa")

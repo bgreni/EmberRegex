@@ -5,6 +5,6 @@
 from emberregex import SetStream
 
 
-def main():
+def main() raises:
     var st = SetStream[["\\bcat\\b", "dog"]]()
     _ = st.scan("catdog")

@@ -53,6 +53,7 @@ from .set_engine import RegexSet
 from .set_nfa import build_union_subset_nfa, matches_empty_buffer
 from .set_pike import SetMatch
 from .set_prefilter import widened_constructs
+from .stream import StreamError
 
 
 def _check_streamable(
@@ -171,28 +172,33 @@ struct SetStream[patterns: List[String], allow_empty: Bool = False](
     )
 
     var _st: BitStreamState[Self._K]
+    var _closed: Bool
 
     def __init__(out self):
         """Open a stream at global offset 0."""
         comptime assert Self._stream_ok, "diagnosed in _check_streamable"
         self._st = bitnfa_stream_open[d=Self._bn]()
+        self._closed = False
 
     def reset(mut self):
         """Rewind to offset 0, discarding all stream state."""
         self._st = bitnfa_stream_open[d=Self._bn]()
+        self._closed = False
 
     def offset(self) -> Int:
         """Global offset of the next byte the stream expects."""
         return self._st.offset
 
-    def scan(mut self, input: String) -> List[SetMatch]:
-        """Consume one write; report `(id, end)` at GLOBAL offsets."""
+    def scan(mut self, input: String) raises StreamError -> List[SetMatch]:
+        """Consume one write; report `(id, end)` at GLOBAL offsets. Raises
+        `StreamError.closed` after `close()`."""
         return self.scan(input.as_bytes())
 
     def scan[
         origin: Origin, //
-    ](mut self, input: Span[Byte, origin]) -> List[SetMatch]:
+    ](mut self, input: Span[Byte, origin]) raises StreamError -> List[SetMatch]:
         """Span overload of scan()."""
+        self._check_open()
         var out = List[SetMatch]()
         bitnfa_stream_chunk[
             d=Self._bn,
@@ -206,9 +212,12 @@ struct SetStream[patterns: List[String], allow_empty: Bool = False](
 
     def scan_vectored[
         origin: Origin, //
-    ](mut self, chunks: List[Span[Byte, origin]]) -> List[SetMatch]:
+    ](mut self, chunks: List[Span[Byte, origin]]) raises StreamError -> List[
+        SetMatch
+    ]:
         """Scan a list of spans as if they were contiguous — Hyperscan's
         `hs_scan_vector`. Falls straight out of streaming."""
+        self._check_open()
         var out = List[SetMatch]()
         for c in chunks:
             bitnfa_stream_chunk[
@@ -221,11 +230,14 @@ struct SetStream[patterns: List[String], allow_empty: Bool = False](
             ](self._st, c, out)
         return out^
 
-    def close(mut self) -> List[SetMatch]:
+    def close(mut self) raises StreamError -> List[SetMatch]:
         """Finish the stream: resolve end-of-stream anchors and flush the
         held step. A stream is only equivalent to block mode once this
-        has been called. A `scan()` after it is not refused, it goes on as
-        if the text had not ended: call `reset()` first."""
+        has been called. The text ends here: every later `scan()`,
+        `scan_vectored()` or `close()` raises `StreamError.closed`, until
+        `reset()`."""
+        self._check_open()
+        self._closed = True
         var out = List[SetMatch]()
         bitnfa_stream_close[
             d=Self._bn,
@@ -233,3 +245,8 @@ struct SetStream[patterns: List[String], allow_empty: Bool = False](
             slices=Self._db._BN_SLICES,
         ](self._st, out)
         return out^
+
+    @always_inline
+    def _check_open(self) raises StreamError:
+        if self._closed:
+            raise StreamError.closed

@@ -9,7 +9,13 @@ offset arithmetic, and empty writes.
 """
 
 from emberregex import SetMatch, SetStream, RegexSet
-from std.testing import assert_equal, assert_false, assert_true, TestSuite
+from std.testing import (
+    assert_equal,
+    assert_false,
+    assert_raises,
+    assert_true,
+    TestSuite,
+)
 
 
 def assert_reports(
@@ -34,7 +40,7 @@ def assert_reports(
 
 def _stream_all[
     patterns: List[String]
-](data: List[Byte], cuts: List[Int]) -> List[SetMatch]:
+](data: List[Byte], cuts: List[Int]) raises -> List[SetMatch]:
     """Feed `data` in the writes delimited by `cuts`, then close."""
     var st = SetStream[patterns]()
     var out = List[SetMatch]()
@@ -120,6 +126,25 @@ def test_stream_reset() raises:
     assert_equal(st.offset(), 0)
     assert_reports(st.scan("ab"), [SetMatch(0, 2)], "after reset")
     _ = st.close()
+
+
+def test_a_closed_stream_takes_no_more() raises:
+    comptime P: List[String] = ["(?m)ab$"]
+    var st = SetStream[P]()
+    _ = st.scan("ab")
+    var fork = st.copy()
+    assert_reports(st.close(), [SetMatch(0, 2)], "close")
+    # Going on would make the end just reported the middle of a line.
+    with assert_raises(contains="after close()"):
+        _ = st.scan("b")
+    with assert_raises(contains="after close()"):
+        _ = st.scan_vectored([String("b").as_bytes()])
+    with assert_raises(contains="after close()"):
+        _ = st.close()
+    assert_equal(st.offset(), 2)
+    assert_reports(fork.scan("\n"), [SetMatch(0, 2)], "the fork is open")
+    st.reset()
+    assert_reports(st.scan("ab\n"), [SetMatch(0, 2)], "after reset")
 
 
 def test_stream_copy_forks() raises:

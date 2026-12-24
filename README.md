@@ -1113,9 +1113,10 @@ var c = st.close()
 ```
 
 `SetStream[patterns, allow_empty]` takes no flags, `ext` or combinations. It
-also has `scan_vectored(chunks)`, which scans a `List` of spans as one text,
-`offset()`, the number of bytes read so far, and `reset()`. Copying a stream
-forks it.
+also has `scan_vectored(chunks)`, which scans a `List` of spans as one text, and
+`offset()`, the number of bytes read so far. After `close()`, every further
+`scan()`, `scan_vectored()` or `close()` raises `StreamError.closed`; `reset()`
+starts over at offset 0. Copying a stream forks it.
 
 A set stream reports ends, and every one of them. For one pattern and the spans
 `finditer()` gives, see [Searching a stream](#searching-a-stream).

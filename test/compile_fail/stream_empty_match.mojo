@@ -6,6 +6,6 @@
 from emberregex import SetStream
 
 
-def main():
+def main() raises:
     var st = SetStream[["dog", "a*"], True]()
     _ = st.scan("dogaa")
