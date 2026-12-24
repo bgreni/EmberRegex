@@ -35,7 +35,9 @@ the two `got.txt`).
 
 Profiles (`--profile`, see PROFILES) weight the templates: `default`,
 `dfa`, `caps`, `bt`, `anchors`, `lazyq` (grammar plus lane-directed
-shapes), `nl` / `nlc` / `nlmix` (nullable loop bodies), `cata` / `cata2`
+shapes), `chars` (the default mix with characters of two to four bytes,
+quantified in every spelling; the other grammar profiles have a few; best
+with `--allbytes`), `nl` / `nlc` / `nlmix` (nullable loop bodies), `cata` / `cata2`
 / `lookcata` (budget and stack exhaustion, Pike fallback), `real` /
 `idiom` / `idiomcap` (real-world shapes), `lanes2` / `sandwich` /
 `shortlit` / `longlit` / `wbm` / `capbt` / `bigalt` / `look` (one lane or
@@ -47,7 +49,9 @@ What the oracle deliberately mirrors instead of flagging (README,
 `\Z`); the iteration verbs have Rust's rules for empty matches (`matches`):
 none right behind a match, and after one the search resumes one position on
 (Python retries a non-empty match at the same position); `findall`
-returns group 1 alone when there are several; `\B` on the empty string.
+returns group 1 alone when there are several; `\B` on the empty string; a
+quantifier repeats a whole character of several bytes, for which Python
+gets a group (`whole_chars`).
 
 Inputs are bytes: ASCII, valid UTF-8, and raw bytes that are not UTF-8
 at all, from empty to 70 KB, with the pattern's own samples placed at
@@ -508,6 +512,33 @@ def word_edges(n, rng, p=0.4):
     return n
 
 
+CHARS = "ééÉèñ日本😀ß"
+
+
+def multibyte(n, rng, p=0.45):
+    """`n` with characters of several bytes for some of its literals, and
+    for some of the sets a quantifier repeats. `b` is another spelling."""
+    if n.k == "lit" and rng.random() < p:
+        ch = rng.choice(CHARS)
+        return Node("lit", ch, rng.choice([None] * 7 + ["\\" + ch, "\\Q%s\\E" % ch, ch + "(?#c)"]))
+    if n.k == "rep" and n.a.k in ("lit", "set") and rng.random() < p:
+        return Node("rep", multibyte(Node("lit", "a"), rng, 1), n.b, n.c, n.d)
+    if n.k in ("alt", "cat"):
+        return Node(n.k, [multibyte(x, rng, p) for x in n.a])
+    if n.k in ("grp", "rep", "look"):
+        return Node(n.k, multibyte(n.a, rng, p), n.b, n.c, n.d)
+    return n
+
+
+_REPEATED = re.compile(r"\\.|" + CLASS.pattern + r"|([^\x00-\x7f])(?=(?:\(\?#[^)]*\))*[*+?{])", re.S)
+
+
+def whole_chars(t):
+    """A byte-mode pattern for Python, where a quantifier repeats the last
+    BYTE of the character before it: `é+` becomes `(?:é)+`."""
+    return _REPEATED.sub(lambda m: "(?:%s)" % m[1] if m[1] else m[0], t)
+
+
 def render(n, py=False):
     k = n.k
     if k == "mf":
@@ -517,7 +548,7 @@ def render(n, py=False):
             return raw_to_py(n.a, not PY_MULTILINE[0] and "(?m)" not in n.a)
         return n.a
     if k == "lit":
-        return esc_lit(n.a)
+        return n.b if n.b and not py else esc_lit(n.a)
     if k == "set":
         return n.b if (py and n.b) else n.a
     if k == "cat":
@@ -614,6 +645,9 @@ def sample(n, rng, flags, groups, budget):
         ch = n.a
         if "i" in flags and rng.random() < 0.5:
             ch = ch.swapcase()
+        if ch > "\x7f" and rng.random() < 0.06:  # cut short, or its last byte twice
+            b = n.a.encode()
+            ch = rng.choice([b[:-1], b[1:], b + b[-1:]]).decode("utf-8", "surrogateescape")
         return ch
     if k == "set":
         return set_sample(n.b or n.a, rng, flags)
@@ -1689,6 +1723,10 @@ PROFILES = {
         w_empty=0.3,
         empty_alt=0.25,
     ),
+    "chars": dict(
+        tw=dict(prefix=6, inner=6, teddy=8, altnl=5, onepass=5, ladder=5, anchor=5, backref=5, look=7, lazy=6, empty=4, random=22, capture=8),
+        chars=1.0,
+    ),
     "lazyq": dict(
         tw=dict(lazy=14, random=14, ladder=8, overflow=4, capture=5, altnl=4, onepass=3),
         lazy=0.5,
@@ -1715,17 +1753,19 @@ def gen_pattern(rng, prof):
     if prof.get("midway"):
         node = sprinkle(node, rng, p=prof["midway"])
     node = word_edges(node, rng)
+    if rng.random() < prof.get("chars", 0.08) and "raw" not in prof and "raw_gen" not in prof:
+        node = multibyte(node, rng)
     return t, flags, node, ctx
 
 
 def render_py(node, flags):
     """The pattern without its leading `flags`, as Python reads it."""
     PY_MULTILINE[0] = "m" in flags
-    text = render(node, True)
+    text = whole_chars(render(node, True))
     if "(?" in text and any(x in text for x in map("(?%s)".__mod__, MIDWAY)):
         # `$` is translated where the flags are known.
         PY_MULTILINE[0] = True
-        return midway(render(node, True), "m" in flags, True)
+        return midway(whole_chars(render(node, True)), "m" in flags, True)
     return text
 
 

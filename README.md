@@ -868,7 +868,9 @@ var m = re.search("hi αβγ there")   # matches "αβγ"
 ```
 
 Without `(?u)`, `[α]` keeps its byte-mode reading ("either UTF-8 byte of
-α"), which is deliberate and pinned by a test. `\p{...}` has no byte-mode
+α"), which is deliberate and pinned by a test. Outside a class `α` is its
+bytes in a row, which a quantifier repeats as one (`α{2}` is `αα`), and
+`(?i)` folds ASCII only. `\p{...}` has no byte-mode
 reading — a property is a set of codepoints — so a pattern that uses it
 without `(?u)` does not compile.
 
@@ -995,6 +997,10 @@ Two caveats worth knowing:
 | `*?`, `+?`, `??`, `{n,m}?` | Lazy (non-greedy) variants |
 | `*+`, `++`, `?+`, `{n,m}+` | Possessive variants: take as many as possible and give none back. `X*+` is `(?>X*)` |
 
+A quantifier repeats the character in front of it, with or without `(?u)`:
+`é+` matches `éé`, though `é` is two bytes. Bytes written as escapes are
+taken one by one: `\xc3\xa9+` repeats the `\xa9`.
+
 A repeated group that can match the empty string follows Python (and
 PCRE / Perl): an optional iteration that matches empty ends the
 repetition. `(a*)*` on `aa` reports group 1 as that final empty
@@ -1109,6 +1115,7 @@ places where it deliberately does not:
 | A group that did not participate reads `""` from `group_str()` and `groupdict()`; `group_matched()` tells it from an empty capture | `None` |
 | A mistake in a `replace()` template — a reference to a group the pattern does not have included — is copied as written; `replace[template]` and `check_template()` reject it. `\n` stays a backslash and an `n`, and there are no octal escapes | an exception; `\n` is a newline, `\0` and `\101` are characters |
 | `\<`, `\>`, `\b{start}`, `\b{end}`, `\b{start-half}` and `\b{end-half}` are word edges, as in Rust | the characters `<` and `>`; `\b` before the text `{start}` |
+| A quantifier repeats a whole character without `(?u)` too, as in Rust: `é+` matches `éé` | a `bytes` pattern repeats the last byte: `é+` is `\xc3\xa9+` |
 | `(?i)` behind pattern content holds for the rest of the group, as in Rust and PCRE | an error |
 | `^*a` and a backreference inside the group it names (`(?:(a\|b\1)c)+`) compile; the reference means the group's last completed capture, as in Rust's `fancy-regex`; a brace with nothing to repeat is text (`{2}`, `x\|{2}`, as in PCRE) | all are errors |
 | A possessive quantifier is the atomic group its documentation says it is: `(?:b{2,}){2}+` matches `bbbb` | each repetition of the body is atomic by itself, so the first `b{2,}` keeps all four |
@@ -1130,6 +1137,9 @@ named.
 | --- | --- |
 | Matching is over bytes unless the pattern says `(?u)`, and under it `\d`, `\w`, `\s` and `\b` stay ASCII unless it also says `(*UCP)` | Unicode is the default for all of it |
 | Unicode 17.0 | Unicode 16.0 |
+| Without `(?u)`, `\x{e9}`, `\u{e9}`, `\u00e9` and `\U000000e9` are the byte E9, as `\xe9` is, and such an escape above U+00FF is an error | with `unicode(false)` they are the character, in UTF-8, and `\xe9` is the byte; `fancy-regex` takes `\x{e9}` for the byte too |
+| Without `(?u)`, `[é]` is the class of its two bytes | an error with `unicode(false)` |
+| Without `(?u)`, a lookbehind and a backreference work on bytes: `(?<=é)x` matches in `éx`, `(?i)(éi)\1` matches `éIéi` | `fancy-regex` goes back one byte for a character, tries a lookbehind that can match empty between characters only, and ignores case only where the captured text is ASCII: it finds neither. It also takes `é` and `.` for equally long arms of an alternation and does not go back into one |
 | Under `(*UCP)` the POSIX classes have their Unicode sets: `[[:alpha:]]` matches `é` | always the ASCII ones |
 | `$` and `\Z` match only at the very end | the same for `$`; `\Z` (`fancy-regex`) also before trailing line feeds |
 | `(a\|)*` on `aa` ends with an empty iteration: group 1 is `(2, 2)`, as in Python | group 1 is `(1, 2)` |
@@ -1151,6 +1161,7 @@ named.
 | Under `(?u)`, `\B` holds around a byte that is not UTF-8, and so do the half edges without `(*UCP)` | they do not |
 | Under `(*UCP)`, a stray continuation byte behind a character is malformed text to `\b` and the word edges: on `a` and the byte `A9`, `\>` holds at 1 only | the character before the stray byte still counts as the left neighbour: `\>` holds at 1 and 2 |
 | `[\<]` is the class of `<` | an error in `regex`; `fancy-regex` is as here |
+| `\é`, an escaped character that is not ASCII, is that character | an error in `regex`; `fancy-regex` is as here |
 | `\N` stops where `.` does, at `\r` too in CRLF mode | in `fancy-regex` only at `\n` |
 | `a{ 1, 2 }` is text | a quantifier in `regex`; `fancy-regex` is as here |
 | `\h` is a blank | `\h` is a hex digit in `fancy-regex`, an error in `regex` |

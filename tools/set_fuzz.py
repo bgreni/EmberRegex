@@ -26,7 +26,8 @@ What a set is made of:
   and global `(?m)`, word edges), `crlf` (the same and `.` in CRLF mode, `(?R)`),
   `ucpb` (`\b`, `\B` and the word edges under `(*UCP)`), `name` (named groups), `edit`
   (edit or Hamming distance 1-2), `v1` (`(?V1)` set operations), `utf`
-  (`(?u)`), `ucp` (classes under `(*UTF8)(*UCP)`), `plain`;
+  (`(?u)`), `char` (characters of several bytes, with quantifiers, in
+  byte mode), `ucp` (classes under `(*UTF8)(*UCP)`), `plain`;
 - flag groups between the parts of all of these (`a(?i)b|c`);
 - fillers that steer it to a LANE: the lanes are a comptime function of
   the patterns, so the summary prints which ones the batch reached and
@@ -64,11 +65,11 @@ except ImportError:
     regex = None
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from regex_oracle import WORD_EDGE, edge_py, midway
+from regex_oracle import WORD_EDGE, edge_py, midway, whole_chars
 
 warnings.simplefilter("ignore")
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-KINDS = ["ref", "ref", "look", "look", "anch", "crlf", "ucpb", "name", "edit", "utf", "plain"]
+KINDS = ["ref", "ref", "look", "look", "anch", "crlf", "ucpb", "name", "edit", "utf", "char", "plain"]
 LANES = ["rose", "rose+mdfa", "rose+bit", "rose+pike", "mdfa", "bit", "pike",
          "literal", "ac", "free", "free", "free"]
 NO_EXT = [-1] * 5
@@ -129,7 +130,7 @@ def spelled(p):
             put = r"[^\r\n]"
         out.append(p[i:i + step] if put is None else put)
         i += step
-    return midway("".join(out))
+    return midway(whole_chars("".join(out)))
 
 
 class Grammar:
@@ -169,6 +170,8 @@ class Grammar:
         if self.kind == "look" and r < 0.26:
             body = pick(["a", "b", "ab", "[ab]", "\\n", "c|b", "^", "(?:ca|bb)"])
             return pick(["(?<=", "(?<!"]) + body + ")"
+        if self.kind == "char" and r < 0.35:
+            return pick(["é", "é", "è", "日"])
         if r < 0.5:
             return pick("aaabbbcc")
         if r < 0.62:
@@ -210,7 +213,7 @@ class Grammar:
 
 
 MARKS = {"ref": r"\\\d|\?P=", "look": r"\(\?<?[=!]", "anch": r"[\^$]|\\[A<>b]",
-         "crlf": r"[\^$]", "ucpb": r"\\[bB<>]"}
+         "crlf": r"[\^$]", "ucpb": r"\\[bB<>]", "char": r"[^\x00-\x7f][*+?{]"}
 
 
 def grammar_pattern(rng, kind):
@@ -466,6 +469,8 @@ class Case:
         letters = list("aabbc\n")
         if {m.kind for m in self.members} & {"utf", "ucp", "ucpb"}:
             letters += ["é", "é"]
+        if "char" in {m.kind for m in self.members}:
+            letters += ["é", "é", "é", "è", "日"]
         if "utf" in {m.kind for m in self.members}:
             letters += ["É", "s", "ſ", "S"]
         if {m.kind for m in self.members} & {"ucp", "ucpb"}:

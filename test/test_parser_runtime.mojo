@@ -1581,8 +1581,9 @@ def test_parse_ucp_classes() raises:
 
 def test_parse_utf8_literals() raises:
     # In UTF-8 mode a multi-byte character is ONE literal (2/3/4-byte
-    # lead bytes), so a quantifier binds the whole codepoint; byte mode
-    # keeps each byte its own literal and quantifies only the last one.
+    # lead bytes). Byte mode keeps one literal per byte, in the enclosing
+    # sequence, unless a quantifier repeats the character: then they are
+    # one node (what else that covers: test_nfa_runtime).
     var a = parse("(?u)é")
     assert_equal(_lit(a, _after_flags(a)), 0xE9)
     a = parse("(?u)€")
@@ -1593,11 +1594,11 @@ def test_parse_utf8_literals() raises:
     var q = _after_flags(a)
     _assert_quant(a, q, 1, -1)
     assert_equal(_lit(a, _child(a, q, 0)), 0xE9)
+    a = parse("caf€")
+    assert_equal(_literals(a, a.root), "caf\xe2\x82\xac")
     a = parse("é+")
-    assert_equal(_nchildren(a, a.root), 2)
-    assert_equal(_lit(a, _child(a, a.root, 0)), 0xC3)
-    _assert_quant(a, _child(a, a.root, 1), 1, -1)
-    assert_equal(_lit(a, _child(a, _child(a, a.root, 1), 0)), 0xA9)
+    _assert_quant(a, a.root, 1, -1)
+    assert_equal(_literals(a, _child(a, a.root, 0)), "\xc3\xa9")
     # A lead byte with its continuation bytes cut off at the end of the
     # pattern does not read past the end: only the lead bits survive.
     var lead = List[UInt8]()

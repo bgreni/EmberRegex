@@ -30,7 +30,8 @@ Profiles: every one of regex_oracle.py's (byte mode; the crates run with
 and `\b`); `cond`
 (conditionals and backreferences on open, closed and later groups, under
 atomic groups and lookaround); `syntax` (random strings of syntax tokens:
-which side accepts what, and with which meaning).
+which side accepts what, and with which meaning). `chars` and, now and
+then, the other byte-mode ones quantify characters of several bytes.
 
 How a difference is judged. The pattern goes to Rust twice: as it is, and
 as `to_rust` spells what the README says it means (`\h` is `[\x20\t]`, a
@@ -83,6 +84,22 @@ class Skip(Exception):
     """A construct `to_rust` has no Rust spelling for."""
 
 
+def byte_member(c, uni, rules):
+    """Class member `c` for the crates: without (?u) it is its bytes."""
+    if uni or c < "\x80" or c[0] == "\\":
+        return c
+    rules.add("[é] as the class of two bytes")
+    return "".join("\\x%02x" % b for b in c.encode())
+
+
+def byte_groups(text, rules):
+    """`text` of a lookbehind without (?u) for fancy-regex, which steps one
+    byte back for a character: each spelled as its bytes."""
+    if not text.isascii():
+        rules.add("a character in a lookbehind")
+    return re.sub(r"[^\x00-\x7f]", lambda m: "(?:%s)" % "".join("\\x%02x" % b for b in m[0].encode()), text)
+
+
 def _escape(pat, i, incls, uni, rules, seen=()):
     """The escape at `pat[i]`: (its end, Rust's spelling, may it start a range)."""
     c = pat[i + 1] if i + 1 < len(pat) else ""
@@ -95,7 +112,10 @@ def _escape(pat, i, incls, uni, rules, seen=()):
         return i + 1 + m.end(), "\\x%02x" % (int(m[0], 8) & 255), True
     if c == "c" and i + 2 < len(pat):
         rules.add("\\cX")
-        return i + 3, "\\x%02x" % (ord(pat[i + 2].upper()) ^ 64), True
+        if pat[i + 2] > "\x7f" and uni:
+            raise Skip("\\c before a character above U+007F")
+        first, *rest = pat[i + 2].encode().upper()  # `\c` takes one byte
+        return i + 3, "".join("\\x%02x" % b for b in [first ^ 64, *rest]), True
     m = re.match(r"o\{([0-7]+)\}", rest)
     if m:
         rules.add("\\o{...}")
@@ -104,7 +124,16 @@ def _escape(pat, i, incls, uni, rules, seen=()):
         end = pat.find("\\E", i)
         end = len(pat) if end < 0 else end
         rules.add("\\Q...\\E")
-        return end + 2, "".join("\\x{%x}" % ord(x) for x in pat[i + 2 : end]), True
+        # Without (?u) fancy-regex takes `\x{e9}` for a byte.
+        text = [x if x > "\x7f" else "\\x{%x}" % ord(x) for x in pat[i + 2 : end]]
+        return end + 2, "".join(byte_member(x, uni, rules) if incls else x for x in text), True
+    if c > "\x7f":
+        rules.add("an escaped \\é")
+        return i + 2, byte_member(c, uni, rules) if incls else c, True
+    m = re.match(r"[xu]\{0*([89a-fA-F][0-9a-fA-F])\}|(?:u00|U0{6})([89a-fA-F][0-9a-fA-F])", rest)
+    if m and not uni:
+        rules.add("\\x{e9} and \\u00e9 as a byte")
+        return i + 1 + m.end(), "\\x" + (m[1] or m[2]), True
     if incls and c == "b":
         rules.add("[\\b]")
         return i + 2, "\\x08", True
@@ -194,9 +223,12 @@ def to_rust(pat, uni):
     i = 0
     if re.match(r"(?:\(\?[a-zA-Z]+\))*\(\?[a-zA-Z]*V", pat) or pat.startswith("(*"):
         raise Skip("(?V1) or a verb")
+    if not uni and re.search(r"\(\?[a-zA-Z]*u", pat) and re.search(r"[^\x00-\x7f]|\\[xuU]", pat):
+        raise Skip("byte mode and (?u) in one pattern with characters above U+007F")
     verbose, scopes = False, []  # (?x) at the cursor, and what it was outside of each open group
     atom = False  # something a quantifier can repeat
     possessive = False
+    behind = None  # the depth of the outermost lookbehind
     while i < len(pat):
         c = pat[i]
         if pat.startswith("\\E", i):
@@ -204,7 +236,7 @@ def to_rust(pat, uni):
             i += 2
         elif c == "\\":
             i, s, _ = _escape(pat, i, False, uni, rules, out)
-            out.append(s)
+            out.append(byte_groups(s, rules) if behind and not uni else s)
             atom = True
         elif c == "[":
             j = i + 1
@@ -241,7 +273,7 @@ def to_rust(pat, uni):
                     else:
                         if c in "-[":
                             rules.add("class set syntax")
-                        s, j = ("\\" + c if c in "-[&~^" else c), j + 1
+                        s, j = ("\\" + c if c in "-[&~^" else byte_member(c, uni, rules)), j + 1
                     out.append(s)
                     open_ = False
                     continue
@@ -252,7 +284,7 @@ def to_rust(pat, uni):
                         rules.add("(?x) in a class")
                     out.append("\\x%02x" % ord(c))
                 else:
-                    out.append("\\" + c if c in "[&~-^]" else c)
+                    out.append("\\" + c if c in "[&~-^]" else byte_member(c, uni, rules))
                 j, open_ = j + 1, True
             out.append(pat[j : j + 1])  # nothing when the class is not closed
             i, atom = j + 1, True
@@ -275,12 +307,15 @@ def to_rust(pat, uni):
                 atom = m[0][-1] == ")" and m[0].startswith("(?P=")
                 if m[0][-1] != ")" or m[0][:3] == "(?(":
                     scopes.append(verbose)
+                if behind is None and m[0] in ("(?<=", "(?<!"):
+                    behind = len(scopes)
                 if re.fullmatch(r"\(\?[a-zA-Z-]*[:)]", m[0]):
                     verbose = verbose_after(verbose, m[0])
                 continue
             atom = False
         elif c == ")":
             verbose = scopes.pop() if scopes else verbose
+            behind = behind if behind and len(scopes) >= behind else None
             out.append(c)
             i, atom = i + 1, True
         elif c == "#" and verbose:
@@ -314,7 +349,7 @@ def to_rust(pat, uni):
             out.append(s)
             atom = False
         else:
-            out.append(c)
+            out.append(byte_groups(c, rules) if behind and not uni else c)
             i += 1
             atom = atom or not (verbose and c.isspace())
     text = "".join(out)
@@ -359,6 +394,7 @@ WE_REFUSE = [
     (r"Invalid escape sequence '\\O'", r"\\O", "\\O, and letters fancy-regex takes in a class"),
     ("Invalid escape sequence .*in character class", r"\[.*\\[ABGKORXYZzgkyNQE]", "\\O, and letters fancy-regex takes in a class"),
     ("DEFINE", r"DEFINE", "(?(DEFINE)...)"),
+    (r"> U\+00FF needs UTF-8 mode", r"\\[xuU]", "\\u263a without (?u)"),
 ]
 RUST_REFUSES = [
     ("Changing Unicode mode inline", "(?-u) in fancy-regex"),
@@ -673,6 +709,7 @@ TOKENS = (
     + ["\\x61", "\\x{61}", "\\u0061", "\\u{61}", "\\101", "\\cA", "\\o{101}", "\\Qa.\\E", "\\b{start}", "\\b{end}", "\\b{start-half}", "\\b{end-half}", "\\b{foo}", "\\b{ end }", "\\B{end}"]
     + ["a-c", "&&", "--", "~~", "[:alpha:]", "[:^alpha:]", "[:foo:]", "[a-c]", "[^b]", "[b-c]", "[\\d-", "[]a]", "[a&&b]"]
     + ["(?i)", "(?-i)", "(?x)", "(?-x)", "(?s)", "(?m)", "(?U)", "(?R)", "(?mR)", "(?u)", "(?-u)", "(?i-)", "(?ii)", "(?)", "(?i:", "(?-i:", "(?-)", "(?-:", "(?x:", "(?#a)", "(?=", "(?!", "(?<=", "(?<!", "(?>"]
+    + ["é", "é", "日", "é+", "é{2}", "é*?", "é++", "日?", "\\é", "\\Qaé\\E", "(?-u:é+)", "[é]", "[^é]", "\\x{e9}", "\\u00e9", "\\u{e9}", "\\xe9", "\\xc3\\xa9", "\\u263a"]
     + ["(?P<n>", "(?<n>", "(?'n'", "(?P=n)", "\\k<n>", "\\k{n}", "\\k'n'", "\\1", "\\2", "\\g1", "\\g{1}", "\\g<1>", "\\g{-1}"]
     + ["(?(1)", "(?(1)a|b)", "(?|", "(?1)", "(?R)", "(?~", "(*FAIL)"]
 )
@@ -757,6 +794,10 @@ def make_cases(profile, seed, npat, ninputs):
                 pat += ")"
             texts = ["", "\n", "\r\n", "a\n", "\x0b", "\x01A", "a]", "[a", "<a>", "a{2}", "a&&b-~", "{ 1,2 }a{x}{1", "aabb"]
             al = "aabbcAB01 _-]{}^$.|&~<>,:#[\n\r\x08\x0bZQEhn\\"
+            # fancy-regex runs a lookbehind that can match empty (`(?<!a?)`)
+            # between characters only; `chars` has the others.
+            if "(?u" not in pat and "(?<=" not in pat and "(?<!" not in pat:
+                texts += ["é", "éé", "xééé", "éa日日é", "a\udca9é\udca9", "\udce9\udce9", "日\udc97é"]
             texts += ["".join(rng.choice(al) for _ in range(rng.randint(1, 12))) for _ in range(ninputs - len(texts))]
         else:
             prof = dict(ro.PROFILES["default" if uni else profile])
@@ -1229,6 +1270,14 @@ def explain(case, s, ours, ref):
                 warnings.simplefilter("ignore")
                 rx = re.compile(py.encode())
                 if not nullable_loop(py.encode()):
+                    ref = re.search(r"\\[1-9]|\(\?P=", py) and re.search(r"\(\?[a-z]*i", py)
+                    # An alternation is handed to regex, and never gone back
+                    # into, when its arms are equally long: in characters.
+                    arms = "|" in py and not py.isascii() and to_rust(case.pat, False)[1]
+                    if (arms or ref and not s.isascii()) and all(model_line(PyModel(rx), s)[v] == ours[v] for v in "MQI"):
+                        if ref and not s.isascii():
+                            return "fancy-regex: (?i) and a reference to text that is not ASCII"
+                        return "fancy-regex takes a character for one byte in an alternation"
                     return None
         except (re.error, RecursionError, OverflowError):
             return None

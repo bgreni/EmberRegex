@@ -86,6 +86,8 @@ LANES = [
     ("(?i)foo", None),
     ("[^\\n]+\\.txt", None),
     ("a(b)?c?", None),
+    ("é{1,2}?a?", "(?:é){1,2}?a?"),  # a character is one atom, unlike in Python
+    ("(é+|日)*b?", "((?:é)+|日)*b?"),
 ]
 LANE_INPUTS = [
     "", "a", "ab", "b", "aab\nab c", "xab-abb", "abcd abcd", "foobar foo",
@@ -93,7 +95,7 @@ LANE_INPUTS = [
     "ab\na\nabx", "axbxx", "<a> <bc>x", "xyxxy yx", "aabbc c", "ab1cd22x",
     "ab1cd22abcdefg1234567890hijklmnop12x", "the foo  foo is", "going sing in",
     "abcdefghijklmnopqrstuvwxyz abc", "abcdef\nabcde\nab", "aaaaaaab-aab",
-    "FOO foO", "x.txt y.txt", "ac abc", "\n\nab\n", "a" * 40 + "b" + "a" * 30,
+    "FOO foO", "x.txt y.txt", "ééé日b é\udca9", "ac abc", "\n\nab\n", "a" * 40 + "b" + "a" * 30,
 ]
 UTF8 = [
     ("(?u).", "."), ("(?u)..", ".."), ("(?u)[^a]", "[^a]"), ("(?u)é", "é"),

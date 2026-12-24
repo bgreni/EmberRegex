@@ -165,6 +165,11 @@ def test_byte_mode_unchanged() raises:
     assert_true(_m["(?u)[α]{2}"]("αα"))
 
 
+def test_quantified_character_in_byte_mode() raises:
+    # A character outside a class is one atom without (?u) too.
+    assert_equal(_span["é+"]("xééé\u00e8"), (1, 7))
+
+
 def test_codepoint_literal_escape() raises:
     assert_true(_m["(?u)\\u03B1"]("xαy"))
     assert_false(_m["(?u)\\u03B1"]("xβy"))

@@ -11,10 +11,11 @@ or many short ones, empty ones among them). One of the random ones goes on
 with a copy of the stream halfway. Pieces are bytes, so they end inside
 UTF-8 characters too.
 
-Profiles are regex_oracle.py's and two of this file's: `loops`, short
+Profiles are regex_oracle.py's and three of this file's: `loops`, short
 patterns full of loops over three letters, where which byte a match begins
 at depends on the most history, and `utf8`, (?u) patterns made of
-multi-byte atoms, with Python's str matches as the reference.
+multi-byte atoms, with Python's str matches as the reference. `chars` is
+those atoms in byte mode, where a quantifier repeats a whole character too.
 
 A pattern the stream refuses is a compile error, so the batch asks first:
 OUTDIR/admit (or --admit, to share one between batches) runs the same
@@ -154,9 +155,10 @@ L_ATOMS = ["a", "a", "b", "c", "ab", "(?:ab)", "(?:a|bc)", "[ab]", "[^c]", ".", 
 L_QUANT = ["", "", "*", "*", "+", "+", "?", "*?", "+?", "{0,3}", "{2}", "{2,}"]
 
 
-def gen_atoms(rng, uni):
+def gen_atoms(rng, profile):
     """(library pattern, Python pattern) out of the atoms above."""
-    atoms, quants = (U_ATOMS, U_QUANT) if uni else (L_ATOMS, L_QUANT)
+    uni = profile == "utf8"
+    atoms, quants = (L_ATOMS, L_QUANT) if profile == "loops" else (U_ATOMS, U_QUANT)
     arms = []
     for _ in range(rng.choice([1, 1, 1, 2, 3])):
         arms.append("".join(rng.choice(atoms) + rng.choice(quants) for _ in range(rng.randrange(1, 4))))
@@ -166,14 +168,15 @@ def gen_atoms(rng, uni):
     head, tail = head.replace("(?m)", ""), tail.replace("(?m)", "")
     flag = "(?m)" if multi else ""
     py = flag + head + body + (tail if multi or tail != "$" else "\\Z")
+    py = py if uni else ro.whole_chars(py)
     return ("(?u)" if uni else "") + flag + head + body + tail, ro.WORD_EDGE.sub(lambda m: ro.edge_py(m[0]), py)
 
 
-def atom_inputs(rng, uni):
+def atom_inputs(rng, chars):
     out = []
     for _ in range(20):
         n = rng.choice([2, 4, 8, 8, 16, 40, 120])
-        chars = rng.sample(U_CHARS, rng.randrange(2, 7)) if uni else rng.choice(["ab", "abc", "aabbc\n", "aaab", "abc d"])
+        chars = rng.sample(U_CHARS, rng.randrange(2, 7)) if chars else rng.choice(["ab", "abc", "aabbc\n", "aaab", "abc d"])
         out.append("".join(rng.choice(chars) for _ in range(rng.randrange(1, n + 1))))
     return out
 
@@ -193,14 +196,14 @@ def candidates(rng, prof_name):
     """(library pattern, compiled Python pattern, texts), until the profile
     has nothing new."""
     seen = set()
-    if prof_name in ("utf8", "loops"):
+    if prof_name in ("utf8", "loops", "chars"):
         uni = prof_name == "utf8"
         while True:
-            lib, py = gen_atoms(rng, uni)
+            lib, py = gen_atoms(rng, prof_name)
             if lib in seen:
                 continue
             seen.add(lib)
-            yield lib, re.compile(py, re.A) if uni else re.compile(py.encode()), atom_inputs(rng, uni)
+            yield lib, re.compile(py, re.A) if uni else re.compile(py.encode()), atom_inputs(rng, prof_name != "loops")
     prof = dict(ro.PROFILES[prof_name])
     ro.SHORT_MODE[0] = bool(prof.get("short"))
     ro.HUGE_P[0] = 0.1

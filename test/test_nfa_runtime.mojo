@@ -69,7 +69,7 @@ from emberregex.optimize import (
     literal_alt_unpack_from,
     loop_body_bitmap,
 )
-from emberregex.parser import parse
+from emberregex.parser import Parser, parse
 from emberregex.set_literal import LiteralSet, litset_pack, litset_unpack_from
 from emberregex.simd_kernels import (
     AccelKind,
@@ -952,6 +952,62 @@ def test_unicode_literals_lower_to_utf8_byte_chains() raises:
     assert_equal(len(ascii.states), 3)
     _assert_state(ascii, 1, NFAStateKind.char, 2, -1)
     assert_equal(ascii.states[1].char_value, 97)
+
+
+def test_quantifier_repeats_a_whole_character_in_byte_mode() raises:
+    # Rust's reading: a character written as itself is one atom, whatever
+    # its bytes. So the quantified form is that of the group.
+    for pair in [
+        ("é+", "(?:é)+"),
+        ("a日{2}b", "a(?:日){2}b"),
+        ("😀{,3}?", "(?:😀){,3}?"),
+        ("éñ*?|ñ??é", "é(?:ñ)*?|(?:ñ)??é"),
+        ("é++é", "(?:é)++é"),
+        ("é(?#c)+", "(?:é)+"),
+        ("(?x)é # c\n +", "(?x)(?:é)+"),
+        ("(?i)É+k", "(?i)(?:É)+k"),
+        ("\\é+", "(?:é)+"),
+        ("\\Qñé\\E+", "ñ(?:é)+"),
+        ("\\Qé+", "é\\+"),
+        ("(?<=aé{2})x", "(?<=a(?:é){2})x"),
+        ("(?P<n>é+)(?P=n)", "(?P<n>(?:é)+)(?P=n)"),
+        ("(a)?(?(1)é+|ñ*)", "(a)?(?(1)(?:é)+|(?:ñ)*)"),
+        ("(?u)é(?-u:é+.)", "(?u)é(?-u:(?:é)+.)"),
+        ("(?-u)é+", "(?-u)(?:é)+"),
+        ("a(?u:é+)é+", "a(?u:é+)(?:é)+"),
+        # Bytes written as escapes are atoms of one byte.
+        ("\\xc3\\xa9+", "\\xc3(?:\\xa9)+"),
+    ]:
+        assert_true(nfa_pack(_nfa(pair[0])) == nfa_pack(_nfa(pair[1])), pair[0])
+
+    # A pattern that is not UTF-8 there: every byte is an atom.
+    var broken: List[List[Int]] = [
+        [0xC3],
+        [0xA9],
+        [0xE2, 0x82],
+        [0xF0, 0x9F, 0x98],
+        [0xC1, 0x81],  # overlong
+        [0xE0, 0x9F, 0xBF],
+        [0xF0, 0x8F, 0xBF, 0xBF],
+        [0xED, 0xA0, 0x80],  # a surrogate
+        [0xF4, 0x90, 0x80, 0x80],  # above U+10FFFF
+        [0xF5, 0x80, 0x80, 0x80],
+    ]
+    for bad in broken:
+        var raw = List[UInt8]()
+        var escaped = String()
+        for b in bad:
+            raw.append(UInt8(b))
+            escaped += "\\o{" + oct(b, prefix="") + "}"
+        raw.append(UInt8(ord("+")))
+        var p = Parser(Span(raw))
+        var ast = p.parse()
+        var flags = ast.flags
+        var got = build_nfa(ast^, flags)
+        assert_true(nfa_pack(got) == nfa_pack(_nfa(escaped + "+")), escaped)
+    # The rest of a character behind the end of the pattern is not read.
+    var cut = Parser("é".as_bytes()[0:1])
+    assert_equal(len(cut.parse().nodes), 1)
 
 
 def test_unicode_dot_is_one_codepoint() raises:

@@ -198,6 +198,10 @@ struct Parser[origin: Origin](Movable):
     var bare_group: Bool
     """True when the atom just parsed was a comment or a bare flag group:
     nothing a quantifier could repeat (see `_parse_quantified`)."""
+    var char_tail: Int
+    """How many LITERAL nodes right behind the atom just parsed belong to
+    it: the other bytes of a multi-byte character in byte mode
+    (`_literal_char`). 0 between two atoms."""
     var in_quote: Bool
     """True between `\\Q` and `\\E`: every byte is a literal there —
     metacharacters, `|`, `)` and (?x) whitespace included. See
@@ -227,6 +231,7 @@ struct Parser[origin: Origin](Movable):
         self.scope_remove = 0
         self.switched = False
         self.bare_group = False
+        self.char_tail = 0
         self.in_quote = False
         self.ungreedy = False
         self.cond_refs = List[Int]()
@@ -390,7 +395,8 @@ struct Parser[origin: Origin](Movable):
             if self._quote_marks():
                 # Inside \Q...\E: the next byte is an atom whatever it
                 # is, and (?x) skips nothing.
-                parts.append(self._parse_quantified())
+                var quoted = self._parse_quantified()
+                self._add_part(parts, quoted)
                 continue
             self._skip_verbose()
             if self._at_quote_mark():
@@ -409,7 +415,7 @@ struct Parser[origin: Origin](Movable):
                 self._close_run(parts, first, add, remove)
                 first = len(parts)
                 continue
-            parts.append(part)
+            self._add_part(parts, part)
 
         self._close_run(parts, first, self.scope_add, self.scope_remove)
         if len(parts) == 0:
@@ -421,6 +427,14 @@ struct Parser[origin: Origin](Movable):
 
         var node = ASTNode.concat(parts^)
         return self.ast.add_node(node^)
+
+    def _add_part(mut self, mut parts: List[Int], part: Int):
+        """`part` and the rest of its character, unless a quantifier took
+        it whole."""
+        parts.append(part)
+        for i in range(self.char_tail):
+            parts.append(part + 1 + i)
+        self.char_tail = 0
 
     def _plain_run(mut self, mut parts: List[Int]):
         """The literals at the current position that the productions below
@@ -457,7 +471,10 @@ struct Parser[origin: Origin](Movable):
             plain = next_plain
 
     def _parse_quantified(mut self) raises -> Int:
-        """quantified = atom ('*' | '+' | '?' | '{n,m}')?  ('?' | '+')?"""
+        """quantified = atom ('*' | '+' | '?' | '{n,m}')?  ('?' | '+')?
+
+        An atom of several nodes (`char_tail`) that nothing repeats is left
+        to the caller as it is."""
         self.bare_group = False
         var atom_idx = self._parse_atom()
         var bare = self.bare_group
@@ -550,6 +567,13 @@ struct Parser[origin: Origin](Movable):
             if again[0]:
                 raise _regex_error("Quantifier without preceding element", at)
 
+        if self.char_tail > 0:
+            # A character of several bytes is repeated as one.
+            var bytes = List[Int](capacity=self.char_tail + 1)
+            for i in range(self.char_tail + 1):
+                bytes.append(atom_idx + i)
+            self.char_tail = 0
+            atom_idx = self.ast.add_node(ASTNode.concat(bytes^))
         var node = self.ast.add_node(
             ASTNode.quantifier(atom_idx, min_rep, max_rep, greedy)
         )
@@ -707,7 +731,7 @@ struct Parser[origin: Origin](Movable):
         return self.in_quote and not self._at_end()
 
     def _quoted_char(mut self) -> UInt32:
-        """The next character of a `\\Q...\\E` run, as itself: one byte,
+        """The next class member of a `\\Q...\\E` run, as itself: one byte,
         or one codepoint in UTF-8 mode."""
         var ch = self._advance()
         if self.inline_flags.unicode() and ch >= 0xC0:
@@ -815,6 +839,45 @@ struct Parser[origin: Origin](Movable):
             cp = (cp << 6) | (UInt32(self._advance()) & 0x3F)
         return cp
 
+    def _utf8_len(self, at: Int) -> Int:
+        """The length of the UTF-8 character that begins at byte `at` of the
+        pattern, or 1 when none does (a stray continuation byte, a sequence
+        that is cut short, overlong, a surrogate or above U+10FFFF)."""
+        var p = self.pattern.unsafe_ptr()
+        var lead = p[unsafe_offset=at]
+        if lead < 0xC2 or lead > 0xF4:
+            return 1
+        var n = 2 if lead < 0xE0 else 3 if lead < 0xF0 else 4
+        if at + n > len(self.pattern):
+            return 1
+        var second = p[unsafe_offset=at + 1]
+        var lo = 0xA0 if lead == 0xE0 else 0x90 if lead == 0xF0 else 0x80
+        var hi = 0x9F if lead == 0xED else 0x8F if lead == 0xF4 else 0xBF
+        if Int(second) < lo or Int(second) > hi:
+            return 1
+        for i in range(2, n):
+            if p[unsafe_offset=at + i] & 0xC0 != 0x80:
+                return 1
+        return n
+
+    def _literal_char(mut self, lead: Byte) -> Int:
+        """The atom of the character whose first byte was just consumed.
+
+        In UTF-8 mode that is one LITERAL, the codepoint. In byte mode it
+        is one LITERAL per byte, in a row, of which this is the first:
+        `char_tail` counts the others, and only a quantifier makes one node
+        of them (`é+` is `(?:é)+`). Without one the tree is that of the
+        bytes, so a word with such a character in it stays a plain
+        literal. A byte that begins no character is an atom by itself."""
+        if lead >= 0xC0 and self.inline_flags.unicode():
+            return self.ast.add_node(ASTNode.literal(self._utf8_tail(lead)))
+        var first = self.ast.add_node(ASTNode.literal(UInt32(lead)))
+        if lead >= 0xC0:
+            self.char_tail = self._utf8_len(self.pos - 1) - 1
+            for _ in range(self.char_tail):
+                _ = self.ast.add_node(ASTNode.literal(UInt32(self._advance())))
+        return first
+
     def _parse_control(mut self) raises -> UInt32:
         """`\\cX`, after the `c`. PCRE/Perl formula: uppercase X, then XOR
         0x40 (identical to & 0x1F for letters, differs for punctuation:
@@ -860,7 +923,7 @@ struct Parser[origin: Origin](Movable):
         if self.in_quote:
             # Between \Q and \E every character is itself.
             self.content_seen = True
-            return self.ast.add_node(ASTNode.literal(self._quoted_char()))
+            return self._literal_char(self._advance())
         var ch = self._peek()
         if ch != CHAR_LPAREN:
             # Any non-group atom is content; groups decide for themselves
@@ -888,14 +951,7 @@ struct Parser[origin: Origin](Movable):
             )
         else:
             self.pos += 1
-            # In UTF-8 mode a multi-byte character is ONE atom, so a
-            # following quantifier applies to the whole codepoint. Byte
-            # mode leaves each byte its own literal, which concatenates
-            # to the same sequence but makes `α+` quantify only the last
-            # byte — the reason this branch exists.
-            if self.inline_flags.unicode() and ch >= 0xC0:
-                return self.ast.add_node(ASTNode.literal(self._utf8_tail(ch)))
-            return self.ast.add_node(ASTNode.literal(UInt32(ch)))
+            return self._literal_char(ch)
 
     def _consume_verbs(mut self) raises:
         """Consume the leading `(*UTF8)`, `(*UCP)`, `(*ANYCRLF)` and
@@ -1926,9 +1982,7 @@ struct Parser[origin: Origin](Movable):
                 "Invalid escape sequence '\\" + chr(Int(ch)) + "'",
                 self.pos - 2,
             )
-        if self.inline_flags.unicode() and ch >= 0xC0:
-            return self.ast.add_node(ASTNode.literal(self._utf8_tail(ch)))
-        return self.ast.add_node(ASTNode.literal(UInt32(ch)))
+        return self._literal_char(ch)
 
     def _word_edge(mut self, lower: Bool) raises -> AstAnchor:
         """The anchor behind `\\b` (`lower`) or `\\B`: with a name in braces
