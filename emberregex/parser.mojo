@@ -142,23 +142,50 @@ def _is_plain(ch: Byte) -> Bool:
     return (w >> UInt64(ch & 63)) & 1 == 1
 
 
+struct _Scope(ImplicitlyCopyable, Movable):
+    """What a group must find again behind its `)`: a flag group inside it
+    (`(a(?i)b)c`) holds to its end only."""
+
+    var flags: RegexFlags
+    var ungreedy: Bool
+    var add: Int
+    var remove: Int
+
+    def __init__(
+        out self, flags: RegexFlags, ungreedy: Bool, add: Int, remove: Int
+    ):
+        self.flags = flags
+        self.ungreedy = ungreedy
+        self.add = add
+        self.remove = remove
+
+
 struct Parser[origin: Origin](Movable):
     """Recursive descent parser for regex patterns."""
 
     var pattern: Span[Byte, Self.origin]
     var pos: Int
     var ast: AST
-    var inline_flags: RegexFlags  # collected from (?i), (?m), (?s) in the pattern
+    var inline_flags: RegexFlags
+    """The flags in force at the cursor."""
+    var head_flags: RegexFlags
+    """The flags of the whole pattern: its verbs and the flag groups before
+    any content. They end up in `AST.flags`."""
     var content_seen: Bool
-    """True once any real construct has been parsed. Bare global flag
-    groups like (?i) are only legal BEFORE any content (Python's rule) —
-    the old anywhere-goes reading applied them retroactively, which
-    matches no other engine. Comments (?#...) and other bare flag groups
-    do not count as content."""
+    """True once any real construct has been parsed. A bare flag group
+    before that is a flag of the pattern (`head_flags`); behind it, it
+    holds for the rest of the enclosing group (`_switch_flags`). Comments
+    (?#...) and other bare flag groups do not count as content."""
+    var scope_add: Int
+    var scope_remove: Int
+    """What the flag groups met so far in the enclosing group change of the
+    flags it was entered with, as a SCOPED_FLAGS node says it."""
+    var switched: Bool
+    """The atom just parsed was a flag group behind content
+    (`_parse_concat` reads and clears it)."""
     var bare_group: Bool
-    """True when the atom just parsed was a comment or a bare global
-    flag group: nothing a quantifier could repeat (see
-    `_parse_quantified`)."""
+    """True when the atom just parsed was a comment or a bare flag group:
+    nothing a quantifier could repeat (see `_parse_quantified`)."""
     var in_quote: Bool
     """True between `\\Q` and `\\E`: every byte is a literal there —
     metacharacters, `|`, `)` and (?x) whitespace included. See
@@ -182,7 +209,11 @@ struct Parser[origin: Origin](Movable):
         # Growing moves every node, ~40 us each in the comptime interpreter.
         self.ast.nodes.reserve(len(pattern) + 1)
         self.inline_flags = RegexFlags()
+        self.head_flags = RegexFlags()
         self.content_seen = False
+        self.scope_add = 0
+        self.scope_remove = 0
+        self.switched = False
         self.bare_group = False
         self.in_quote = False
         self.ungreedy = False
@@ -192,6 +223,7 @@ struct Parser[origin: Origin](Movable):
     def parse(mut self) raises -> AST:
         """Parse the pattern and return the AST."""
         self._consume_verbs()
+        self.head_flags = self.inline_flags
         var root = self._parse_alternation()
         self.ast.root = root
         if not self._at_end():
@@ -212,7 +244,7 @@ struct Parser[origin: Origin](Movable):
         # pooled charsets get one)
         for i in range(len(self.ast.charsets)):
             self.ast.charsets[i].build_bitmap()
-        if self.inline_flags.ucp() and not self.inline_flags.unicode():
+        if self.head_flags.ucp() and not self.head_flags.unicode():
             # PCRE applies UCP to 8-bit patterns too (code points below
             # 256); here the Unicode sets only exist as UTF-8 automata.
             raise _regex_error(
@@ -222,8 +254,8 @@ struct Parser[origin: Origin](Movable):
                 ),
                 0,
             )
-        # Store inline flags on the AST so callers can access them
-        self.ast.flags = self.inline_flags
+        # Store the pattern's flags on the AST so callers can access them
+        self.ast.flags = self.head_flags
         var result = self.ast^
         self.ast = AST()
         return result^
@@ -259,8 +291,67 @@ struct Parser[origin: Origin](Movable):
 
     # --- Grammar productions ---
 
+    def _enter_scope(mut self) -> _Scope:
+        """Start a group: the flag groups in it add up from nothing."""
+        var outer = _Scope(
+            self.inline_flags, self.ungreedy, self.scope_add, self.scope_remove
+        )
+        self.scope_add = 0
+        self.scope_remove = 0
+        return outer
+
+    def _leave_scope(mut self, outer: _Scope):
+        """End a group, at its `)`: its flag groups are over."""
+        self.inline_flags = outer.flags
+        self.ungreedy = outer.ungreedy
+        self.scope_add = outer.add
+        self.scope_remove = outer.remove
+
+    def _switch_flags(mut self, add: RegexFlags, remove: RegexFlags):
+        """A flag group behind content, `a(?i)b`: from here to the end of
+        the enclosing group, its later alternatives included (Rust, PCRE,
+        Perl). `_parse_concat` puts what follows under the change."""
+        self.inline_flags = RegexFlags(
+            (self.inline_flags.value | add.value) & ~remove.value
+        )
+        # (?x) is over once the pattern is read; without it `a(?x) b c` is
+        # the same tree as `abc`.
+        comptime READ = ~RegexFlags.VERBOSE
+        self.scope_add = (self.scope_add | (add.value & READ)) & ~remove.value
+        self.scope_remove = (
+            self.scope_remove | (remove.value & READ)
+        ) & ~self.scope_add
+        self.switched = True
+
+    def _close_run(
+        mut self, mut parts: List[Int], first: Int, add: Int, remove: Int
+    ):
+        """Put `parts[first:]`, the part of a branch between two flag groups,
+        under the change of flags that was in force there."""
+        if add | remove == 0 or first == len(parts):
+            return
+        var run = parts[first]
+        if len(parts) - first > 1:
+            var kids = List[Int](capacity=len(parts) - first)
+            for i in range(first, len(parts)):
+                kids.append(parts[i])
+            run = self.ast.add_node(ASTNode.concat(kids^))
+        while len(parts) > first:
+            _ = parts.pop()
+        parts.append(
+            self.ast.add_node(
+                ASTNode.scoped_flags(run, RegexFlags(add), RegexFlags(remove))
+            )
+        )
+
     def _parse_alternation(mut self) raises -> Int:
-        """alternation = concat ('|' concat)*"""
+        """alternation = concat ('|' concat)*, the whole of a group."""
+        var outer = self._enter_scope()
+        var node = self._parse_branches()
+        self._leave_scope(outer)
+        return node
+
+    def _parse_branches(mut self) raises -> Int:
         var first = self._parse_concat()
         if self._at_end() or self._peek() != CHAR_PIPE:
             return first
@@ -281,6 +372,7 @@ struct Parser[origin: Origin](Movable):
     def _parse_concat(mut self) raises -> Int:
         """concat = quantified+"""
         var parts = List[Int]()
+        var first = 0  # of the parts read under the flags in force now
         while True:
             self._plain_run(parts)
             if self._quote_marks():
@@ -297,8 +389,17 @@ struct Parser[origin: Origin](Movable):
                 or self._peek() == CHAR_RPAREN
             ):
                 break
-            parts.append(self._parse_quantified())
+            var add = self.scope_add
+            var remove = self.scope_remove
+            var part = self._parse_quantified()
+            if self.switched:
+                self.switched = False
+                self._close_run(parts, first, add, remove)
+                first = len(parts)
+                continue
+            parts.append(part)
 
+        self._close_run(parts, first, self.scope_add, self.scope_remove)
         if len(parts) == 0:
             # Empty alternative — create empty concat
             var node = ASTNode.concat(List[Int]())
@@ -992,6 +1093,7 @@ struct Parser[origin: Origin](Movable):
                 group_index = self._open_named_group(CHAR_GREATER_THAN)
             elif Self._is_flag_char(modifier) or modifier == CHAR_MINUS:
                 # Inline flags: (?i), (?m), (?s), (?x), (?i-m), (?-i), etc.
+                var at = self.pos
                 var was_ungreedy = self.ungreedy
                 var add_flags, remove_flags = self._parse_inline_flags()
                 if remove_flags.version1() or (
@@ -1010,26 +1112,21 @@ struct Parser[origin: Origin](Movable):
                         self.pos,
                     )
                 if not self._at_end() and self._peek() == CHAR_RPAREN:
-                    # (?flags) or (?-flags) — apply globally. Only legal
-                    # before any content: applying retroactively matches
-                    # no engine (Python/JS reject; PCRE/Perl/Ruby/Rust
-                    # apply rightward only). Use (?flags:...) to scope.
+                    # (?flags) or (?-flags): before any content a flag of
+                    # the pattern, behind it one of the rest of the group.
+                    self.bare_group = True
                     if was_content_seen:
-                        raise _regex_error(
-                            (
-                                "global flags not at the start of"
-                                " the pattern — use (?flags:...)"
-                                " to scope flags to part of it"
-                            ),
-                            self.pos,
-                        )
+                        self._check_midway(at, add_flags, remove_flags)
+                        self.pos += 1  # consume ')'
+                        self._switch_flags(add_flags, remove_flags)
+                        return -1  # no node: `_parse_concat` drops it
                     self.content_seen = was_content_seen
                     self.pos += 1  # consume ')'
                     self.inline_flags = RegexFlags(
                         (self.inline_flags.value | add_flags.value)
                         & ~remove_flags.value
                     )
-                    self.bare_group = True
+                    self.head_flags = self.inline_flags
                     var node = ASTNode.concat(List[Int]())
                     return self.ast.add_node(node^)
                 elif not self._at_end() and self._peek() == CHAR_COLON:
@@ -1070,6 +1167,34 @@ struct Parser[origin: Origin](Movable):
             return inner
 
         return self.ast.add_node(ASTNode.group(inner, group_index))
+
+    def _check_midway(
+        self, at: Int, add: RegexFlags, remove: RegexFlags
+    ) raises:
+        """Refuse a flag group behind content, its letters from `at` to the
+        cursor, that cannot mean what it says there."""
+        if self.pos == at + 1 and self.pattern.unsafe_get(at) == CHAR_MINUS:
+            raise _regex_error("Expected a flag after '(?-'", self.pos)
+        for i in range(at, self.pos):
+            if self.pattern.unsafe_get(i) == CHAR_V_UPPER:
+                raise _regex_error(
+                    (
+                        "V1 is a global flag: write (?V1) once, at the"
+                        " start of the pattern"
+                    ),
+                    self.pos,
+                )
+        if remove.unicode() and self.head_flags.unicode():
+            # A search in UTF-8 mode does not look for a match inside a
+            # character, so one of bytes could be missed.
+            raise _regex_error(
+                (
+                    "(?-u) cannot end UTF-8 mode half way: the pattern is"
+                    " in it from the start; (?-u:...) reads one part as"
+                    " bytes"
+                ),
+                self.pos,
+            )
 
     def _parse_lookbehind(mut self, negated: Bool) raises -> Int:
         """A lookbehind, after its `(?<=` or `(?<!`."""
@@ -1150,6 +1275,7 @@ struct Parser[origin: Origin](Movable):
             )
         if group not in self.ast.cond_groups:
             self.ast.cond_groups.append(group)
+        var outer = self._enter_scope()
         var yes = self._parse_concat()
         var no: Int
         if not self._at_end() and self._peek() == CHAR_PIPE:
@@ -1165,6 +1291,7 @@ struct Parser[origin: Origin](Movable):
                 )
         else:
             no = self.ast.add_node(ASTNode.concat(List[Int]()))
+        self._leave_scope(outer)
         self._expect(CHAR_RPAREN)
         if self._is_empty_concat(yes) and self._is_empty_concat(no):
             # The class without a member: nothing matches it.

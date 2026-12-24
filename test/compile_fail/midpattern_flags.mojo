@@ -1,11 +1,10 @@
-# A bare inline-flag group after pattern content must be rejected: the old
-# behavior applied it retroactively to the WHOLE pattern, which matches no
-# other engine (Python/JS error; PCRE2/Perl/Ruby/Rust apply rightward only).
-# We take the Python side: compile error.
-# EXPECT-ERROR: global flags not at the start
+# Flags behind pattern content hold for the rest of the group, except the two
+# that are one decision for the whole pattern: the class syntax (?V1), and
+# leaving UTF-8 mode.
+# EXPECT-ERROR: V1 is a global flag
 from emberregex import Regex
 
 
 def main():
-    var re = Regex["a(?i)b"]()
+    var re = Regex["a(?V1)[b--c]"]()
     _ = re.search("ab")

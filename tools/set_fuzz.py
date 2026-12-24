@@ -27,6 +27,7 @@ What a set is made of:
   `ucpb` (`\b` and `\B` under `(*UCP)`), `name` (named groups), `edit`
   (edit or Hamming distance 1-2), `v1` (`(?V1)` set operations), `utf`
   (`(?u)`), `ucp` (classes under `(*UTF8)(*UCP)`), `plain`;
+- flag groups between the parts of all of these (`a(?i)b|c`);
 - fillers that steer it to a LANE: the lanes are a comptime function of
   the patterns, so the summary prints which ones the batch reached and
   which kinds rode on each. Read it: a batch that never leaves one lane
@@ -57,6 +58,9 @@ try:
 except ImportError:
     regex = None
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from regex_oracle import midway
+
 warnings.simplefilter("ignore")
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 KINDS = ["ref", "ref", "look", "look", "anch", "crlf", "ucpb", "name", "edit", "utf", "plain"]
@@ -77,7 +81,8 @@ CRLF_END = r"(?:\Z|(?=\r)|(?<!\r)(?=\n))"
 
 def spelled(p):
     """`p` as CPython has to read it: every `$` outside (?m) is the end of
-    input, and `(?R)` is spelled out in `^`, `$` and `.`."""
+    input, `(?R)` is spelled out in `^`, `$` and `.`, and a flag group holds
+    for the rest of its group."""
     out, i, scopes = [], 0, [set()]
     while i < len(p):
         step = 1
@@ -98,7 +103,8 @@ def spelled(p):
                     scopes[-1] = now
                 else:
                     scopes.append(now)
-                on = m[1].replace("R", "")
+                on, off = m[1].replace("R", ""), (m[2] or "").replace("R", "")
+                on += "-" + off if off else ""
                 put = "(?%s%s" % (on, m[3]) if on or m[3] == ":" else ""
             else:
                 scopes.append(scopes[-1])
@@ -115,7 +121,7 @@ def spelled(p):
             put = r"[^\r\n]"
         out.append(p[i:i + step] if put is None else put)
         i += step
-    return "".join(out)
+    return midway("".join(out))
 
 
 class Grammar:
@@ -174,6 +180,8 @@ class Grammar:
         return pick(["(?:", "(?i:", "(?s:"]) + self.alternation(depth + 1) + ")"
 
     def item(self, depth):
+        if self.rng.random() < 0.05:
+            return self.rng.choice(["(?i)", "(?i)", "(?-i)", "(?s)", "(?i-s)"])
         a = self.atom(depth)
         zero_width = a in ("^", "$", "\\A", "\\b", "\\B") or a.startswith(
             ("(?m:", "(?a:", "(?-", "(?=", "(?!", "(?<"))

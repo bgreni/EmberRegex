@@ -265,6 +265,46 @@ def test_crlf_mode_lowering() raises:
     dot("(*ANYCRLF)(*LF).", False, True)
 
 
+def test_flags_behind_content_hold_to_the_end_of_the_group() raises:
+    # `a(?i)b` is `a(?i:b)`, the later alternatives of the group included
+    # (Rust, PCRE, Perl): the same NFA, so no engine knows the difference.
+    for pair in [
+        ("a(?i)b", "a(?i:b)"),
+        ("a(?i)b|c", "a(?i:b)|(?i:c)"),
+        ("(a(?i)b|c)d|e", "(a(?i:b)|(?i:c))d|e"),
+        ("(?:(?i)a)b", "(?i:a)b"),
+        ("|(?i)a", "|(?i:a)"),
+        ("a|(?i)|b", "a||(?i:b)"),
+        ("a(?i)", "a"),
+        # They add up, and a later one can take an earlier one back.
+        ("a(?i)b(?s).|c(?-i).d", "a(?i:b)(?is:.)|(?is:c)(?s:.d)"),
+        ("(?i)a(?-i)b", "(?i)a(?-i:b)"),
+        ("(?s)a(?i-s).", "(?s)a(?i-s:.)"),
+        ("a(?i)(?-i)b", "ab"),
+        # Every reader of a flag.
+        ("^a$(?m)^b$", "^a$(?m:^b$)"),
+        ("x(?mR)$^.", "x(?mR:$^.)"),
+        ("(a)\\1(?i)\\1", "(a)\\1(?i:\\1)"),
+        ("(?=a(?i)b)c", "(?=a(?i:b))c"),
+        ("(?<=(?i)a|b)c", "(?<=(?i:a)|(?i:b))c"),
+        ("(?>a(?i)b|ab)c", "(?>a(?i:b)|(?i:ab))c"),
+        ("(a)?(?(1)b(?i)c|d)e", "(a)?(?(1)b(?i:c)|(?i:d))e"),
+        ("[a](?i)[b-c]\\w", "[a](?i:[b-c]\\w)"),
+        ("x.(?u).\u00e9+", "x.(?u:.\u00e9+)"),
+        ("(*UCP)(*UTF8)\\w(?a)\\w\\b", "(*UCP)(*UTF8)\\w(?a:\\w\\b)"),
+        # These two are over once the pattern is read.
+        ("a(?x) b # c\n c", "abc"),
+        ("(?x)a (?-x) b", "(?x)a\\ b"),
+        ("(a(?x) b ) c", "(ab) c"),
+        ("a+(?U)a+b+?", "a+a+?b+"),
+        ("(a(?U)b+)b+", "(ab+?)b+"),
+        # A brace with nothing to repeat is text, as at the start.
+        ("a(?i){2}", "a\\{2\\}"),
+    ]:
+        var got = _nfa(pair[0])
+        assert_true(nfa_pack(got) == nfa_pack(_nfa(pair[1])), pair[0])
+
+
 def test_ucp_word_boundary_lowering() raises:
     # Under UCP `\b` and `\B` are kinds of their own that no table models.
     # They share one word set in the charset pool: the one `\w` matches.

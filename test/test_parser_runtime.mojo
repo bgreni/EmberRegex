@@ -847,14 +847,13 @@ def test_parse_ungreedy_and_ascii_flags() raises:
             " \\p{...} names one Unicode class"
         ),
     )
-    # Like every bare flag group, (?U) is legal only before any content.
-    assert_equal(
-        _err("a(?U)a+"),
-        (
-            "RegexError at position 4: global flags not at the start of the"
-            " pattern — use (?flags:...) to scope flags to part of it"
-        ),
-    )
+    # Behind content it holds to the end of the group it stands in.
+    a = parse("(b+(?U)a+|b+)a+")
+    var arms = _child(a, _child(a, a.root, 0), 0)
+    _assert_quant(a, _child(a, _child(a, arms, 0), 0), 1, -1, True)
+    _assert_quant(a, _child(a, _child(a, arms, 0), 1), 1, -1, False)
+    _assert_quant(a, _child(a, arms, 1), 1, -1, False)
+    _assert_quant(a, _child(a, a.root, 1), 1, -1, True)
 
 
 def test_escape_round_trips_every_byte() raises:
@@ -1319,22 +1318,10 @@ def test_parse_global_flags() raises:
     assert_equal(parse("(?i-m)a").flags.value, RegexFlags.IGNORECASE)
     assert_equal(parse("(?-i)a").flags.value, 0)
     assert_equal(parse("(?im)(?-m)a").flags.value, RegexFlags.IGNORECASE)
-    assert_equal(
-        _err("a(?i)b"),
-        (
-            "RegexError at position 4: global flags not at the start of the"
-            " pattern — use (?flags:...) to scope flags to part of it"
-        ),
-    )
-    # A branch separator is content too: `|(?i)a` used to compile, with
-    # the flag applied to the whole pattern.
-    assert_equal(
-        _err("|(?i)a"),
-        (
-            "RegexError at position 4: global flags not at the start of the"
-            " pattern — use (?flags:...) to scope flags to part of it"
-        ),
-    )
+    # Behind content, a branch separator included, a flag group is not a
+    # flag of the pattern (test_nfa_runtime has what it means there).
+    assert_equal(parse("(?s)a(?i)b").flags.value, RegexFlags.DOTALL)
+    assert_equal(parse("|(?i)a").flags.value, 0)
     assert_equal(
         _err("(?i"),
         "RegexError at position 3: Expected ')' or ':' after inline flags",
@@ -1343,6 +1330,32 @@ def test_parse_global_flags() raises:
         _err("(?i}"),
         "RegexError at position 3: Expected ')' or ':' after inline flags",
     )
+
+
+def test_parse_flags_behind_content_that_cannot_hold() raises:
+    var at = "RegexError at position "
+    var nothing = ": Quantifier without preceding element"
+    assert_equal(_err("a(?i)*"), at + "5" + nothing)
+    assert_equal(_err("a(?i)(?#c)+"), at + "10" + nothing)
+    assert_equal(_err("a(?x) ?"), at + "6" + nothing)
+    assert_equal(_err("a(?)b"), at + "2: Unknown group modifier '(?)'")
+    assert_equal(_err("a(?-)b"), at + "4: Expected a flag after '(?-'")
+    assert_equal(
+        _err("a(?iz)b"), at + "4: Expected ')' or ':' after inline flags"
+    )
+    # One class syntax and one mode for a whole pattern. UTF-8 mode can
+    # begin half way, and end again if that is where it began.
+    var v1 = ": V1 is a global flag: write (?V1) once, at the start of"
+    assert_equal(_err("a(?V1)[b]"), at + "5" + v1 + " the pattern")
+    assert_equal(_err("(?V1)a(?iV0)[b]"), at + "11" + v1 + " the pattern")
+    assert_equal(
+        _err("(?u)a(?-u)b"),
+        at
+        + "9: (?-u) cannot end UTF-8 mode half way: the pattern is in it from"
+        " the start; (?-u:...) reads one part as bytes",
+    )
+    assert_equal(_err("a(?u)b(?-u)c"), "")
+    assert_equal(_err("(*UCP)a(?u)b"), _err("(*UCP)ab"))
 
 
 def test_parse_scoped_flags() raises:

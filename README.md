@@ -599,10 +599,24 @@ re4.match("a\nb").matched  # True
 `RegexFlags(...).has(RegexFlags.DOTALL)`, or `.dotall()` and so on, asks a value
 for one flag.
 
-Bare inline flag groups like `(?i)` must appear **before any pattern
-content** (Python's rule — `a(?i)b` is a compile error). To apply flags
-to part of a pattern, use a scoped group: `a(?i:b)` or `(?-i:...)`;
-`(?U:...)` and `(?-U:...)` scope ungreedy mode the same way.
+A flag group before any pattern content is a flag of the whole pattern. One
+further on holds **from there to the end of the group it stands in**, the
+later alternatives included, as in Rust, PCRE and Perl:
+
+| Pattern | Is |
+| --- | --- |
+| `a(?i)b\|c` | `a(?i:b)\|(?i:c)` |
+| `(a(?i)b)c` | `(a(?i:b))c` |
+| `(?i)a(?-i)b` | `(?i:a)b` |
+| `a(?x) b # c` | `ab`: blanks and comments from there on |
+
+A scoped group `a(?i:b)` says the same with its end in sight; `(?U:...)`
+and `(?-U:...)` scope ungreedy mode the same way. Three flags are refused
+half way: `(?V1)` is one decision for a whole pattern; `(?-u)` cannot end the
+UTF-8 mode a pattern started in (`(?u)` can begin half way, and end again);
+and a bare `(?R)` would be recursion in PCRE (`(?R:...)` and `(?mR)` are
+flags anywhere). A flag group is nothing a quantifier can repeat: `a(?i)*` is
+an error.
 
 #### CRLF mode: `(?R)`
 
@@ -1072,6 +1086,7 @@ places where it deliberately does not:
 | A lookbehind may have a variable, bounded length (see Anchors and Assertions) | every lookbehind needs one fixed length |
 | A group that did not participate reads `""` from `group_str()` and `groupdict()`; `group_matched()` tells it from an empty capture | `None` |
 | A mistake in a `replace()` template — a reference to a group the pattern does not have included — is copied as written; `replace[template]` and `check_template()` reject it. `\n` stays a backslash and an `n`, and there are no octal escapes | an exception; `\n` is a newline, `\0` and `\101` are characters |
+| `(?i)` behind pattern content holds for the rest of the group, as in Rust and PCRE | an error |
 | `^*a` and a backreference inside the group it names (`(?:(a\|b\1)c)+`) compile; the reference means the group's last completed capture, as in Rust's `fancy-regex`; a brace with nothing to repeat is text (`{2}`, `x\|{2}`, as in PCRE) | all are errors |
 | A possessive quantifier is the atomic group its documentation says it is: `(?:b{2,}){2}+` matches `bbbb` | each repetition of the body is atomic by itself, so the first `b{2,}` keeps all four |
 | A conditional on the group it stands in asks for the group's last completed capture, as in Rust's `fancy-regex`: `(?:(a(?(1)b\|c))d)+` on `acdacd` gives `(0, 3)` | false again while the group is open, unless it reopened where it last ended: `(0, 6)`, but `(?:(a(?(1)b\|c)))+` on `acab` gives `(0, 4)` |
@@ -1102,7 +1117,8 @@ named.
 | `(?(n)x\|y)`, as `(?(<n>)x\|y)`, asks for the group named `n`, as in Python | in `fancy-regex` the bare `n` is a pattern to match; `(?(<n>)x\|y)` is as here |
 | `(?:(a)\|a)(?(1)x\|b)` matches `ab`, as in Perl and PCRE | `fancy-regex` does not go back into a part that it hands to `regex`, so it finds nothing |
 | Under `(?U)`, `a*+`, `a++` and `a?+` stay greedy, as in PCRE | in `fancy-regex` they take the lazy choice: `(?U)a*+` on `aa` gives `(0, 0)` |
-| A flag in the middle of a pattern (`a(?i)b`) is an error, as in Python; write `a(?i:b)` | it applies to the rest of the group |
+| Half way through a pattern a bare `(?R)` is an error (PCRE's recursion), and so is `(?-u)` in a pattern that started in UTF-8 mode; `(?R:...)`, `(?mR)` and `(?-u:...)` are not | both are flags (`(?-u)`: `regex` only) |
+| `(?ii)`, `(?i-i)` and `(?i-)` are accepted; the letters behind the `-` win | in `fancy-regex` too; errors in `regex` |
 | In a class `[`, `&&`, `--` and `~~` are characters; `(?V1)` makes them set syntax, where `~~`, `&&` and `--` bind in this order, `--` tightest | always set syntax, the operators binding alike from left to right; no `\|\|` |
 | `\p{Alpha}` is `L`; blocks by `In...` and `blk=` | `\p{Alpha}` is `Alphabetic`; `Age`, `gcb`, `wb` and `sb` keys, `\p{sc!=Greek}` and `\N{2}`, no blocks |
 | Whitespace in a class counts under `(?x)` | `regex` ignores it; `fancy-regex` is as here |

@@ -394,8 +394,103 @@ def raw_to_py(t, dollar):
     return "".join(out)
 
 
+CLASS = re.compile(r"\[\^?\]?(?:\\.|\[:\^?\w+:\]|[^\]\\])*\]", re.S)
+
+
+def midway(t, multiline=False, py=False):
+    """`t` with each flag group that stands behind content (`a(?i)b|c`),
+    which holds for the rest of its group, spelled as the scoped groups it
+    means: `a(?i:b)|(?i:c)`. Python knows no other spelling. With `py`,
+    `$` and `\\z` become `\\Z` where (?m) is off (at the head: unless
+    `multiline`)."""
+    out = []
+    stack = []
+    f = dict(add="", rem="", open=False, m=multiline, x=False)
+
+    def close():
+        if f["open"]:
+            out.append(")")
+        f["open"] = False
+
+    def reopen():
+        if f["add"] or f["rem"]:
+            out.append("(?%s%s:" % (f["add"], f["rem"] and "-" + f["rem"]))
+            f["open"] = True
+
+    def modes(g, on, off):
+        for c in "mx":
+            g[c] = (g[c] or c in on) and c not in off
+
+    i = 0
+    while i < len(t):
+        c = t[i]
+        if c == "\\":
+            out.append("\\Z" if py and t[i + 1 : i + 2] == "z" else t[i : i + 2])
+            i += 2
+        elif c == "[":
+            m = CLASS.match(t, i)
+            out.append(m[0])
+            i = m.end()
+        elif c == "#" and f["x"]:
+            j = t.find("\n", i)
+            out.append(t[i:] + "\n" if j < 0 else t[i : j + 1])
+            i = len(t) if j < 0 else j + 1
+        elif c == "(":
+            m = re.match(r"\(\?([a-zA-Z]*)-?((?:(?<=-)[a-zA-Z]+)?)([:)])", t[i:])
+            if m and m[3] == ")":
+                on, off = m[1], m[2]
+                close()
+                f["add"] = "".join(x for x in dict.fromkeys(f["add"] + on) if x not in off)
+                f["rem"] = "".join(x for x in dict.fromkeys(f["rem"] + off) if x not in f["add"])
+                modes(f, on, off)
+                reopen()
+                i += m.end()
+                continue
+            stack.append(f)
+            f = dict(f, add="", rem="", open=False)
+            if m:
+                modes(f, m[1], m[2])
+            out.append(m[0] if m else "(")
+            i += m.end() if m else 1
+        elif c in "|)":
+            close()
+            if c == ")" and stack:
+                f = stack.pop()
+            out.append(c)
+            if c == "|":
+                reopen()
+            i += 1
+        else:
+            out.append("\\Z" if py and c == "$" and not f["m"] else c)
+            i += 1
+    close()
+    return "".join(out)
+
+
+MIDWAY = ["i", "i", "i", "-i", "s", "-s", "m", "-m", "x", "-x", "is", "i-s", "im", "s-i"]
+
+
+def sprinkle(n, rng, flags=MIDWAY, p=0.3):
+    """`n` with flag groups between its parts."""
+    if n.k == "alt":
+        arms = [sprinkle(x, rng, flags, p) for x in n.a]
+        return Node("alt", [Node("cat", [Node("mf", rng.choice(flags)), x]) if rng.random() < p / 3 else x for x in arms])
+    if n.k == "cat":
+        out = []
+        for x in n.a:
+            if rng.random() < p:
+                out.append(Node("mf", rng.choice(flags)))
+            out.append(sprinkle(x, rng, flags, p))
+        return Node("cat", out)
+    if n.k in ("grp", "rep", "look"):
+        return Node(n.k, sprinkle(n.a, rng, flags, p), n.b, n.c, n.d)
+    return n
+
+
 def render(n, py=False):
     k = n.k
+    if k == "mf":
+        return "(?%s)" % n.a
     if k == "raw":
         if py:
             return raw_to_py(n.a, not PY_MULTILINE[0] and "(?m)" not in n.a)
@@ -529,8 +624,7 @@ def sample(n, rng, flags, groups, budget):
         if "i" in flags and rng.random() < 0.4:
             s = s.swapcase()
         return s
-    if k == "look":
-        return ""
+    # "look", "mf"
     return ""
 
 
@@ -1563,6 +1657,11 @@ PROFILES = {
         cap=0.8,
         w_grp=2.0,
     ),
+    "flags": dict(
+        tw=dict(prefix=8, inner=6, teddy=8, altnl=5, onepass=5, anchor=6, backref=6, look=6, lazy=4, random=20, capture=8, pure=4),
+        w_anc=0.9,
+        midway=0.3,
+    ),
     "anchors": dict(
         tw=dict(anchor=14, empty=8, random=14, inner=4, teddy=4, lazy=4, look=3, altnl=4),
         w_anc=1.8,
@@ -1592,7 +1691,20 @@ def gen_pattern(rng, prof):
         flags += "m"
     if rng.random() < prof.get("p_s", 0.12) or prof.pop("_force_s", False):
         flags += "s"
+    if prof.get("midway"):
+        node = sprinkle(node, rng, p=prof["midway"])
     return t, flags, node, ctx
+
+
+def render_py(node, flags):
+    """The pattern without its leading `flags`, as Python reads it."""
+    PY_MULTILINE[0] = "m" in flags
+    text = render(node, True)
+    if "(?" in text and any(x in text for x in map("(?%s)".__mod__, MIDWAY)):
+        # `$` is translated where the flags are known.
+        PY_MULTILINE[0] = True
+        return midway(render(node, True), "m" in flags, True)
+    return text
 
 
 # ---------------------------------------------------------------------------
@@ -2043,8 +2155,7 @@ def generate(seed, npat, outdir, profname, pike, pikelook, huge, m_inputs, allby
         tries += 1
         t, flags, node, ctx = gen_pattern(rng, prof)
         body_lib = render(node, False)
-        PY_MULTILINE[0] = "m" in flags
-        body_py = render(node, True)
+        body_py = render_py(node, flags)
         if len(body_lib) > prof.get("maxlen", 90) and not prof.get("raw"):
             continue
         libpat = ("(?%s)" % flags if flags else "") + body_lib
@@ -2069,7 +2180,7 @@ def generate(seed, npat, outdir, profname, pike, pikelook, huge, m_inputs, allby
             continue
         seen.add(libpat)
         pid = len(pats)
-        inputs = gen_inputs(node, flags, body_lib, rng, m_inputs)
+        inputs = gen_inputs(node, flags + ("i" if prof.get("midway") else ""), body_lib, rng, m_inputs)
         for j, s in enumerate(inputs):
             if s == "" and "\\B" in body_lib:
                 # python < 3.14 quirk: \B never matches the empty string

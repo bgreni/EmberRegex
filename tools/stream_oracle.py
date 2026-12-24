@@ -208,9 +208,8 @@ def candidates(rng, prof_name):
         stale += 1
         _, flags, node, ctx = ro.gen_pattern(rng, prof)
         body = ro.render(node, False)
-        ro.PY_MULTILINE[0] = "m" in flags
         fl = "(?%s)" % flags if flags else ""
-        lib, py = fl + body, fl + ro.render(node, True)
+        lib, py = fl + body, fl + ro.render_py(node, flags)
         if len(body) > prof.get("maxlen", 90) or lib in seen:
             continue
         try:

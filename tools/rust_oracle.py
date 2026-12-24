@@ -23,7 +23,8 @@ The reference is tools/rustref (cargo, versions pinned; the first build
 fetches the crates).
 
 Profiles: every one of regex_oracle.py's (byte mode; the crates run with
-`unicode(false)`); `utf8` ((?u) patterns over multi-byte text);
+`unicode(false)`; `flags`, flag groups between the parts of a pattern, has
+(?U) and (?R) here as well); `utf8` ((?u) patterns over multi-byte text);
 `sets` (bracket classes of properties, POSIX classes and letters, under
 `(?i)` and with the operators of `(?V1)`); `cond`
 (conditionals and backreferences on open, closed and later groups, under
@@ -155,16 +156,43 @@ def _escape(pat, i, incls, uni, rules, seen=()):
     return i + 1 + n, pat[i : i + 1 + n], True
 
 
+def verbose_after(verbose, group):
+    """Is (?x) on behind the flag group, or inside the scoped one?"""
+    on, _, off = group.partition("-")
+    return (verbose or "x" in on) and "x" not in off
+
+
+def ends_in_comment(pat):
+    """Does a (?x) comment run to the end of `pat`?"""
+    verbose, scopes, i = False, [], 0
+    while i < len(pat):
+        m = re.compile(r"\\.|\(\?#[^)]*\)|\(\?[a-zA-Z-]*[:)]|[()]|\[|#[^\n]*", re.S).match(pat, i)
+        t = m[0] if m else pat[i]
+        if t == "[":
+            m = ro.CLASS.match(pat, i)
+        elif t[0] == "(" and t[-1] != ")":
+            scopes.append(verbose)
+        elif t == ")" and scopes:
+            verbose = scopes.pop()
+        elif t[0] == "#" and verbose and m.end() == len(pat):
+            return True
+        elif t[0] == "#" and not verbose:
+            m = None
+        if t[:2] == "(?" and t[2] != "#":
+            verbose = verbose_after(verbose, t)
+        i = m.end() if m else i + 1
+    return False
+
+
 def to_rust(pat, uni):
     """`pat` as the README defines it, spelled for the crates:
     (pattern, needs fancy-regex, names of the rewriting rules used)."""
     rules = set()
     out = []
     i = 0
-    m = re.match(r"(?:\(\?[a-zA-Z]+\))*", pat)
-    lead, verbose = m[0], "x" in m[0]
-    if "V" in m[0] or pat.startswith("(*"):
+    if re.match(r"(?:\(\?[a-zA-Z]+\))*\(\?[a-zA-Z]*V", pat) or pat.startswith("(*"):
         raise Skip("(?V1) or a verb")
+    verbose, scopes = False, []  # (?x) at the cursor, and what it was outside of each open group
     atom = False  # something a quantifier can repeat
     possessive = False
     while i < len(pat):
@@ -231,6 +259,7 @@ def to_rust(pat, uni):
             if m:
                 rules.add("(?'name'...)")
                 out.append("(?<%s>" % m[1])
+                scopes.append(verbose)
                 i += m.end()
             elif pat.startswith("(?#", i):
                 end = pat.find(")", i)
@@ -242,8 +271,20 @@ def to_rust(pat, uni):
                 out.append(m[0])
                 i += m.end()
                 atom = m[0][-1] == ")" and m[0].startswith("(?P=")
+                if m[0][-1] != ")" or m[0][:3] == "(?(":
+                    scopes.append(verbose)
+                if re.fullmatch(r"\(\?[a-zA-Z-]*[:)]", m[0]):
+                    verbose = verbose_after(verbose, m[0])
                 continue
             atom = False
+        elif c == ")":
+            verbose = scopes.pop() if scopes else verbose
+            out.append(c)
+            i, atom = i + 1, True
+        elif c == "#" and verbose:
+            end = pat.find("\n", i)
+            out.append(pat[i:] if end < 0 else pat[i : end + 1])
+            i = len(pat) if end < 0 else end + 1
         elif c == "|":
             out.append(c)
             i, atom = i + 1, False
@@ -261,7 +302,7 @@ def to_rust(pat, uni):
                 s = "{0,%s}" % m[5]
             i = m.end()
             if pat[i : i + 1] == "+":
-                if "U" in lead:
+                if re.search(r"\(\?[a-zA-Z]*U", pat):
                     raise Skip("(?U) with a possessive quantifier")
                 possessive = True
                 rules.add("possessive quantifier")
@@ -297,7 +338,8 @@ def _forward(pat):
 # difference.
 _QUANT = r"(?:[*+?]|\{\d*(?:,\d*)?\})"
 WE_REFUSE = [
-    ("global flags not at the start", r".\(\?[a-zA-Z-]+\)", "flags in the middle of a pattern"),
+    ("recursion", r".\(\?R\)", "(?R) half way"),
+    ("cannot end UTF-8 mode", r"^\(\?\w*u.*\(\?\w*-\w*u\w*\)", "(?-u) half way"),
     ("Lookbehind requires a bounded", r"\(\?<[=!]", "unbounded lookbehind"),
     ("captured inside a lookaround or atomic group", r"\(\?\(", "condition on a group of a lookaround"),
     ("conditionals on more than 8", r"\(\?\(", "more than 8 conditions"),
@@ -316,6 +358,7 @@ WE_REFUSE = [
     ("DEFINE", r"DEFINE", "(?(DEFINE)...)"),
 ]
 RUST_REFUSES = [
+    ("Changing Unicode mode inline", "(?-u) in fancy-regex"),
     ("[Tt]arget of repeat operator|repetition operator missing", "quantifier on a lookaround or an empty group"),
     ("size limit|exceeds|too big|too deep", "Rust's size limit"),
     ("ran out of memory", "fancy-regex runs out of memory"),
@@ -626,7 +669,7 @@ TOKENS = (
     + ["\\" + c for c in "dDwWsSbBhHvVNRAZzaefnrtQECKGXOkgcop0189.*+?()[]{}|^$-#&~<>_ \"'/%@!,:;=`y"]
     + ["\\x61", "\\x{61}", "\\u0061", "\\u{61}", "\\101", "\\cA", "\\o{101}", "\\Qa.\\E", "\\b{start}", "\\b{end}"]
     + ["a-c", "&&", "--", "~~", "[:alpha:]", "[:^alpha:]", "[:foo:]", "[a-c]", "[^b]", "[b-c]", "[\\d-", "[]a]", "[a&&b]"]
-    + ["(?i)", "(?x)", "(?s)", "(?m)", "(?U)", "(?R)", "(?i:", "(?-i:", "(?x:", "(?#a)", "(?=", "(?!", "(?<=", "(?<!", "(?>"]
+    + ["(?i)", "(?-i)", "(?x)", "(?-x)", "(?s)", "(?m)", "(?U)", "(?R)", "(?mR)", "(?u)", "(?-u)", "(?i-)", "(?ii)", "(?)", "(?i:", "(?-i:", "(?x:", "(?#a)", "(?=", "(?!", "(?<=", "(?<!", "(?>"]
     + ["(?P<n>", "(?<n>", "(?'n'", "(?P=n)", "\\k<n>", "\\k{n}", "\\k'n'", "\\1", "\\2", "\\g1", "\\g{1}", "\\g<1>", "\\g{-1}"]
     + ["(?(1)", "(?(1)a|b)", "(?|", "(?1)", "(?R)", "(?~", "(*FAIL)"]
 )
@@ -702,8 +745,17 @@ def make_cases(profile, seed, npat, ninputs):
             if prof.get("raw"):
                 node.d = node.d or "ab"
             pat = ("(?%s)" % flags if flags else "") + ro.render(node, False)
-            ro.PY_MULTILINE[0] = "m" in flags
-            py = ("(?%s)" % flags if flags else "") + ro.render(node, True)
+            if profile == "flags":
+                extra = ro.sprinkle(node, rng, ["U", "-U", "Rs", "mR", "-R", "iU"], 0.1)
+                # Python has neither (?U) nor (?R), so it cannot explain a
+                # loop whose body can match empty.
+                try:
+                    if not nullable_loop(ro.render_py(node, flags).encode()):
+                        node = extra
+                        pat = ("(?%s)" % flags if flags else "") + ro.render(node, False)
+                except re.error:
+                    pass  # a `#` behind a `(?x)` took a parenthesis with it
+            py = ("(?%s)" % flags if flags else "") + ro.render_py(node, flags)
             texts = ro.gen_inputs(node, flags, pat, rng, ninputs)[: 2 * ninputs]
             texts = rng.sample(texts, min(ninputs, len(texts)))
             if len(pat) > prof.get("maxlen", 90) and not prof.get("raw"):
@@ -895,7 +947,7 @@ def build_rust(core):
 
 def full_of(pat):
     # A `(?x)` comment ends at the line break.
-    return "\\A(?:%s%s)\\z" % (pat, "\n" if re.match(r"(\(\?\w+\))*\(\?\w*x\w*\)", pat) else "")
+    return "\\A(?:%s%s)\\z" % (pat, "\n" if ends_in_comment(pat) else "")
 
 
 def ask(binary, requests, path, core, timeout=600):
@@ -1149,7 +1201,7 @@ def explain(case, s, ours, ref):
     if model is None:
         if case.uni:
             return explain_text(case, s, ours) if case.py else None
-        py = case.py or ro.raw_to_py(case.pat, "(?m" not in case.pat)
+        py = case.py or ro.midway(case.pat, py=True)
         try:
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")

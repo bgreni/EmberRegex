@@ -218,6 +218,10 @@ def test_caseless_prefix_scoped_and_mixed() raises:
     assert_equal(r.start, 2)
     assert_equal(r.end, 8)
     assert_false(re.search("zzaBcdefzz").matched)
+    # A flag behind content reaches the literals of the later branches.
+    var half = Regex["abc(?i)def|ghi"]()
+    var s = "zzaBcdef ABCdef abcDeF gHi Abcdef"
+    assert_equal(half.findall(s), ["abcDeF", "gHi"])
     # Charset-of-one extends the filter prefix.
     var re2 = Regex["delt[a]"]()
     var r2 = re2.search("the delta value")
