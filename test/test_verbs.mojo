@@ -107,6 +107,16 @@ def test_input_types() raises:
     assert_equal(re.search("xbc").span(), (1, 2))
     assert_equal(re.replace(bytes[:3], "-"), "x-c")
     assert_equal(re.split(bytes[:3]), ["x", "c"])
+    # A piece of an earlier result: as it is where text comes back, and as
+    # the replacement. (Of a String: a view of a literal turns into one by
+    # itself.)
+    var lines = String("xbc:-:xbd")
+    var piece = lines.split(":")
+    assert_equal(re.findall(piece[0]), ["b"])
+    assert_equal(re.split(piece[0]), ["x", "c"])
+    assert_equal(re.search(piece[0].as_bytes()).group_str(piece[0], 0), "b")
+    assert_equal(re.replace(text, piece[1]), "x-c")
+    assert_equal(re.subn(bytes[:3], piece[1])[0], "x-c")
 
 
 def _window[p: String](text: String, i: Int, j: Int, want: String) raises:

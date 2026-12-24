@@ -112,9 +112,10 @@ Only `input` and `replacement` are required. `count` and `maxsplit` default to
 
 Every verb takes its input as a `String` or as a `Span[Byte]`, so a slice
 of a file or a network buffer is searched where it lies, without a copy.
-A `List[Byte]` converts to a span by itself; a `StringSpan` needs
-`.as_bytes()`. All offsets are byte offsets
-into the span:
+A `List[Byte]` converts to a span by itself. A `StringSpan`, such as a
+piece another verb returned, goes into `findall`, `findall_groups`,
+`split` and `group_str` as it is, and into the other verbs as
+`s.as_bytes()`. All offsets are byte offsets into the span:
 
 ```mojo
 var re = Regex["\\d+"]()
@@ -159,7 +160,7 @@ itself. `String(s)` makes the copy where an owned value is needed:
 | `var l: List[String] = re.findall(text)`, `sort()` of the results, views of several inputs in one list, results that outlive the input | `[String(s) for s in re.findall(text)]` |
 | `d[s]` and `s in d` with a `Dict[String, V]` or a `Set[String]` | `d[String(s)]` |
 | `re.findall(text) == ["ab", "cd"]` | `[String(s) for s in re.findall(text)] == ["ab", "cd"]`; in a test, `assert_equal(re.findall(text), ["ab", "cd"])` works as it is |
-| `re.search(s)`, `re.findall(s)`, ... on a piece of an earlier result | `re.search(s.as_bytes())` |
+| `re.search(s)`, `re.match(s)`, `re.replace(s, ...)`, ... on a piece of an earlier result | `re.search(s.as_bytes())` |
 | `"ab" in re.findall(text)` | `"ab" in [String(s) for s in re.findall(text)]` |
 | `return m.group_str(text, 1)` in the function given to `replace` | `return String(m.group_str(text, 1))` |
 | `m.group_str(text, 1) if m.matched else "none"` | `String(m.group_str(text, 1)) if m.matched else "none"` |

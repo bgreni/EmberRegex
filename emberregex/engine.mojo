@@ -5814,7 +5814,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             results.append(text_of(input[pos:end]))
 
     def replace(
-        mut self, input: String, replacement: String, count: Int = 0
+        mut self, input: String, replacement: StringSpan[_], count: Int = 0
     ) -> String:
         """Replace the non-overlapping matches with replacement string:
         the first `count` of them, or all when `count` is 0 (none when it
@@ -5840,7 +5840,10 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     def replace[
         origin: Origin, //
     ](
-        mut self, input: Span[Byte, origin], replacement: String, count: Int = 0
+        mut self,
+        input: Span[Byte, origin],
+        replacement: StringSpan[_],
+        count: Int = 0,
     ) -> String:
         """`replace` over a byte span (valid UTF-8: the result is a
         `String`)."""
@@ -5858,7 +5861,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     def replace(
         mut self,
         input: String,
-        replacement: String,
+        replacement: StringSpan[_],
         count: Int = 0,
         *,
         pos: Int,
@@ -5882,7 +5885,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     ](
         mut self,
         input: Span[Byte, origin],
-        replacement: String,
+        replacement: StringSpan[_],
         count: Int = 0,
         *,
         pos: Int,
@@ -5904,7 +5907,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     def subn(
         mut self,
         input: String,
-        replacement: String,
+        replacement: StringSpan[_],
         count: Int = 0,
         *,
         pos: Int = 0,
@@ -5925,7 +5928,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     ](
         mut self,
         input: Span[Byte, origin],
-        replacement: String,
+        replacement: StringSpan[_],
         count: Int = 0,
         *,
         pos: Int = 0,
@@ -6206,7 +6209,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         mut self,
         mut output: String,
         input: Span[Byte, origin],
-        replacement: String,
+        replacement: StringSpan[_],
         limit: Int,
         pos: Int,
         endpos: Int,
@@ -7357,7 +7360,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             )
         return results^
 
-    def _pike_replace(self, input: String, replacement: String) -> String:
+    def _pike_replace(
+        self, input: String, replacement: StringSpan[_]
+    ) -> String:
         """`replace` on the Pike VM."""
         comptime NAMES = static_bytes[
             group_name_table(Self.pattern, Self.flags.value)
