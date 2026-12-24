@@ -150,6 +150,8 @@ def test_explicit_flags_param() raises:
         | RegexFlags.UNICODE
     )
     assert_equal(apply_flags("ab", ALL), "(?imsxu)ab")
+    var some = RegexFlags(RegexFlags.DOTALL | RegexFlags.UCP)
+    assert_true(some.dotall() and some.ucp() and not some.multiline())
     assert_equal(
         apply_flags("[a--b]", RegexFlags.VERSION1 | RegexFlags.IGNORECASE),
         "(?iV1)[a--b]",

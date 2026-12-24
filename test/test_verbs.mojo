@@ -185,6 +185,8 @@ def test_text_is_a_view_of_the_input() raises:
         assert_equal(offset(parts[5]), at)
         assert_equal(offset(parts[6]), at + 1)
         assert_equal(offset(alt.split(text.as_bytes(), pos=2)[1]), at + 1)
+        # No match in the window: the one piece is the window.
+        assert_equal(offset(alt.split(text.as_bytes(), pos=at + 1)[0]), at + 1)
         assert_equal(offset(pair.split(text)[0]), 0)
         var rows = alt.findall_groups(text)
         assert_equal(offset(rows[1][1]), at)

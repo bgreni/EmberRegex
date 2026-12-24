@@ -24,8 +24,25 @@ comptime BOUNDED: List[String] = [
     "(?!z)(?:k\\d|\\d+)",
 ]
 # No reverse DFA; a `min_length` and a combination on top.
-comptime WORDS: List[String] = ["(\\w+) \\1\\b", "\\bab\\b"]
-comptime MIN_4: List[Int] = [-1, -1, 4, -1, -1, -1, -1, -1, -1, -1]
+comptime WORDS: List[String] = ["(\\w+) \\1\\b", "\\bab\\b", "q{2,4}"]
+# `min_length` 4 for the first, 3 for the last.
+comptime MIN_4: List[Int] = [
+    -1,
+    -1,
+    4,
+    -1,
+    -1,
+    -1,
+    -1,
+    -1,
+    -1,
+    -1,
+    -1,
+    -1,
+    3,
+    -1,
+    -1,
+]
 
 comptime VERBS = 6
 
@@ -129,6 +146,12 @@ def test_a_limit_raises_or_agrees() raises:
         _ = bounded.needed(verb, "aaaax aab aaaz ay abcababcab")
         _ = words.needed(verb, "ab ab, abab ab ab abc")
         _ = words.needed(verb, "ab ab ab ab", 1, 10)
+        # A window that ends before it starts has no match, not even at 1 step.
+        assert_equal(refs.needed(verb, "foo foo", 5, 3), 1)
+        # Behind the span 0-4 only two bytes are left, and three are asked for.
+        _ = words.needed(verb, "qqqqqq")
+    assert_equal(words.plain(2, "qqqqqq"), "2,0,4;")
+    assert_equal(words.plain(2, "qqqqqqq"), "2,0,4;2,4,7;")
 
 
 def test_abandoned_walks() raises:
@@ -197,6 +220,7 @@ def test_how_far_behind_an_end_the_confirm_looks() raises:
     assert_equal(reach("a(?!bcd$)a"), 7)
     assert_equal(reach("a(?=b(?!cd))"), 7)
     assert_equal(reach("a(?=b*c)"), -1)
+    assert_equal(reach("a(?=(?:bc)*d)"), -1)
     assert_equal(reach("(a)(?=\\1)"), -1)
     assert_equal(reach("(?>a|ab)b"), -1)
 

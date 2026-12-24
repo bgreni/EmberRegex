@@ -129,6 +129,8 @@ def test_out_of_stack_is_not_out_of_steps() raises:
     var m = re.try_search(text, max_steps=10_000_000)
     assert_equal(_key(m), "0-120002 119998 119999")
     assert_equal(_key(m), _key(re.search(text)))
+    # A window that ends before it starts holds no match to look for.
+    assert_true(not re.try_match(text, 3, 1, max_steps=1).matched)
 
 
 def test_a_bounded_pattern_never_raises() raises:
