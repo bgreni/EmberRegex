@@ -1868,7 +1868,7 @@ def _unhex(s: StringSpan) -> String:
     return String(StringSpan(unsafe_from_utf8=Span(out)))
 
 
-def _ck(s: String) -> String:
+def _ck(s: StringSpan[_]) -> String:
     var h: UInt64 = 1469598103934665603
     for c in s.as_bytes():
         h = (h ^ UInt64(c)) * 1099511628211

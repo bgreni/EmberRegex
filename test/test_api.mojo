@@ -84,12 +84,6 @@ def test_findall_with_capture_group() raises:
     assert_equal(results[1], "baz")
 
 
-def _assert_strings(got: List[String], want: List[String]) raises:
-    assert_equal(len(got), len(want))
-    for i in range(len(want)):
-        assert_equal(got[i], want[i])
-
-
 def test_findall_group_that_did_not_participate() raises:
     """Python's rule: a match in which group 1 did not participate
     contributes "" — not the whole match, which is what this returned
@@ -98,14 +92,14 @@ def test_findall_group_that_did_not_participate() raises:
     comptime ALT = Regex["(a)|b"]
     assert_false(ALT._use_dfa_span)
     var alt = ALT()
-    _assert_strings(alt.findall("ab"), ["a", ""])
-    _assert_strings(alt._pike_findall("ab"), ["a", ""])
+    assert_equal(alt.findall("ab"), ["a", ""])
+    assert_equal(alt._pike_findall("ab"), ["a", ""])
     comptime OPT = Regex["(a)?b"]
     assert_false(OPT._use_dfa_span)
     var opt = OPT()
-    _assert_strings(opt.findall("xaxbx"), [""])
-    _assert_strings(opt._pike_findall("xaxbx"), [""])
-    _assert_strings(opt.findall("ab b"), ["a", ""])
+    assert_equal(opt.findall("xaxbx"), [""])
+    assert_equal(opt._pike_findall("xaxbx"), [""])
+    assert_equal(opt.findall("ab b"), ["a", ""])
 
 
 def test_findall_no_match() raises:
@@ -238,7 +232,7 @@ def test_groups_by_name() raises:
     assert_equal(re.group_span["last"](m), (7, 10))
     assert_true(re.group_matched["first"](m))
     # group_names() is indexed by group number; 0 is the whole match.
-    _assert_strings(R.group_names(), ["", "first", "last"])
+    assert_equal(R.group_names(), ["", "first", "last"])
     var d = R.groupdict(m, input)
     assert_equal(len(d), 2)
     assert_equal(d["first"], "Jane")
@@ -275,7 +269,7 @@ def test_groups_by_name_mixed_and_unmatched() raises:
     assert_false(KV.group_matched["value"](all[1]))
     assert_equal(KV.group_span["value"](all[1]), (-1, -1))
     # A pattern without names: an all-"" list, an empty dict.
-    _assert_strings(Regex["(\\w+)"].group_names(), ["", ""])
+    assert_equal(Regex["(\\w+)"].group_names(), ["", ""])
     var plain = Regex["(\\w+)"]()
     assert_equal(len(plain.groupdict(plain.search("ab"), "ab")), 0)
 

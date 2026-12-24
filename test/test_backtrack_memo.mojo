@@ -199,7 +199,7 @@ def test_findall_agrees_with_pike_on_ambiguous_loop() raises:
         var m = re._pike_search(rest)
         if not m.matched:
             break
-        want.append(m.group_str(rest, 1))
+        want.append(String(m.group_str(rest, 1)))
         pos += m.end if m.end > m.start else m.start + 1
     assert_equal(len(found), len(want))
     for i in range(len(found)):

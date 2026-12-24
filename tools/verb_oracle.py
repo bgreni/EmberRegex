@@ -218,7 +218,7 @@ def expected(rx, data, i, j):
 # probe
 
 RUN = r'''
-def _pieces(parts: List[String]) -> String:
+def _pieces[o: ImmOrigin, //](parts: List[StringSpan[o]]) -> String:
     var items = List[String]()
     for i in range(len(parts)):
         items.append("[" + _ck(parts[i]) + "]")

@@ -96,12 +96,12 @@ except the `try_` ones and a `replace` / `subn` whose function does.
 | `finditer(input, pos, endpos)` | `List[Match]` |
 | `iter(input, pos, endpos)` | `MatchIter`, for a `for` loop |
 | `spans(input, pos, endpos)` | `List[Tuple[Int, Int]]` |
-| `findall(input, pos, endpos)` | `List[String]` |
-| `findall_groups(input, pos, endpos)` | `List[List[String]]` |
+| `findall(input, pos, endpos)` | `List[StringSpan]` |
+| `findall_groups(input, pos, endpos)` | `List[List[StringSpan]]` |
 | `replace(input, replacement, count, *, pos, endpos)` | `String`; `replacement` is a template, or a function (then the argument is named `f`) |
 | `replace[template](input, count, *, pos, endpos)` | `String` |
 | `subn(...)`, `subn[template](...)` | `Tuple[String, Int]`; the arguments of `replace` |
-| `split(input, maxsplit, *, keep_groups, pos, endpos)` | `List[String]` |
+| `split(input, maxsplit, *, keep_groups, pos, endpos)` | `List[StringSpan]` |
 | `try_match`, `try_search`, `try_finditer` | see [Limiting the work](#limiting-the-work-on-untrusted-input) |
 
 Only `input` and `replacement` are required. `count` and `maxsplit` default to
@@ -123,9 +123,52 @@ print(re.search(buf).span())                       # (1, 3)
 print(re.findall("abc 42 7".as_bytes()[4:]))       # ["42", "7"]
 ```
 
-`findall`, `replace` and `split` build `String`s, so what they cut out of
+`findall`, `replace` and `split` return text, so what they cut out of
 the input must be valid UTF-8. For arbitrary bytes use `finditer()` or
 `spans()`, which return offsets only.
+
+### Output: views into the input
+
+Text that is cut out of the input comes back as a `StringSpan`: a pointer
+into the input and a length, not a copy, as in Rust. That is `findall`,
+`findall_groups`, `split`, `group_str` and the values of `groupdict`.
+Verbs that build new text (`replace`, `subn`, `escape`) return a `String`.
+
+The compiler keeps the input alive for as long as a view of it is used,
+a temporary included, and rejects a view used after the input was changed,
+reassigned or moved:
+
+```mojo
+var re = Regex["[a-z]+"]()
+var text = String("ab cd")
+var words = re.findall(text)
+print(words[0] == "ab", words[0] + "!", ",".join(words))   # True ab! ab,cd
+text += " ef"
+print(words[0])       # error: use of invalidated interior reference
+```
+
+(Bytes that are overwritten in place, `buf[0] = ...` on a `List[Byte]`, show
+through its views, and a `String` changed through a second `ArcPointer` to it
+leaves them dangling, as it does the standard library's own `s.strip()`.) A `StringSpan` compares, prints, concatenates, parses
+(`Int(s)`) and hashes like a `String`, but it does not turn into one by
+itself. `String(s)` makes the copy where an owned value is needed:
+
+| No longer compiles (it did when these were `String`s) | Write |
+| --- | --- |
+| `var s: String = m.group_str(text, 1)`, `f(s)` where `f` takes a `String` | `String(m.group_str(text, 1))` |
+| `var l: List[String] = re.findall(text)`, `sort()` of the results, views of several inputs in one list, results that outlive the input | `[String(s) for s in re.findall(text)]` |
+| `d[s]` and `s in d` with a `Dict[String, V]` or a `Set[String]` | `d[String(s)]` |
+| `re.findall(text) == ["ab", "cd"]` | `[String(s) for s in re.findall(text)] == ["ab", "cd"]`; in a test, `assert_equal(re.findall(text), ["ab", "cd"])` works as it is |
+| `re.search(s)`, `re.findall(s)`, ... on a piece of an earlier result | `re.search(s.as_bytes())` |
+| `"ab" in re.findall(text)` | `"ab" in [String(s) for s in re.findall(text)]` |
+| `return m.group_str(text, 1)` in the function given to `replace` | `return String(m.group_str(text, 1))` |
+| `m.group_str(text, 1) if m.matched else "none"` | `String(m.group_str(text, 1)) if m.matched else "none"` |
+| `s = m.group_str(s, 1)`, `s = " ".join(re.findall(s))`: the result goes into the input itself | `var t = String(m.group_str(s, 1))`, then `s = t^` (`s = String(...)` is refused too: the new value would be built where the old one is still being read) |
+| `s += m.group_str(s, 1)` | `s += String(m.group_str(s, 1))` |
+
+One expression still compiles and means something else:
+`m.group_str(text, 1) or "none"` was a `String` and is now a `Bool`. Write
+`String(m.group_str(text, 1)) or "none"`.
 
 ### Matching
 
@@ -178,7 +221,7 @@ re.count("1 22 333")      # 3
 
 ### Find All
 
-`findall()` returns all non-overlapping matches as a list of strings. If the pattern has a capture group, it returns group 1's text instead of the full match, and `""` for a match in which group 1 did not participate (as Python does for a one-group pattern):
+`findall()` returns the text of all non-overlapping matches, as [views into the input](#output-views-into-the-input). If the pattern has a capture group, it returns group 1's text instead of the full match, and `""` for a match in which group 1 did not participate (as Python does for a one-group pattern):
 
 ```mojo
 var re = Regex["\\d+"]()
@@ -216,8 +259,7 @@ two.findall("abcd ef")    # ["ab", "bc", "cd", "ef"]
 ### Find Iter
 
 `finditer()` returns all non-overlapping matches as `MatchResult` values
-(spans plus capture slots) without allocating a `String` per match — slice
-lazily with `span()` / `group_str()`:
+(spans plus capture slots); `group_str()` reads the text of a group:
 
 ```mojo
 var re = Regex["(\\w+)@(\\w+)"]()
@@ -317,7 +359,8 @@ var r = commas.subn("a,b,c", ";")        # r[0] = "a;b;c", r[1] = 2
 
 ### Split
 
-`split()` divides the input at each match of the pattern:
+`split()` divides the input at each match of the pattern. The pieces are
+[views into the input](#output-views-into-the-input):
 
 ```mojo
 var re = Regex["[,;\\s]+"]()
@@ -632,8 +675,8 @@ member, usable on the type (`Regex[p].group_count`) or on a value:
 | `group_index["name"]()` | `Int` | Number of the group called `name`, resolved at compile time; an unknown name does not compile |
 | `group_index(name)` | `Int` | The same lookup for a run-time `String`: `-1` when the pattern has no such group (an index the `MatchResult` accessors answer with `""`, `(-1, -1)` and `False`) |
 | `group_names()` | `List[String]` | Name of every group, indexed by group number: entry 0 is the whole match and always `""`, as is the entry of an unnamed group |
-| `groupdict(result, input)` | `Dict[String, String]` | Text of every named group, by name. A group that did not participate maps to `""` (Python: `None`); empty when nothing matched |
-| `group_str["name"](result, input)` | `String` | `result.group_str(input, n)` by name |
+| `groupdict(result, input)` | `Dict[String, StringSpan]` | Text of every named group, by name. A group that did not participate maps to `""` (Python: `None`); empty when nothing matched |
+| `group_str["name"](result, input)` | `StringSpan` | `result.group_str(input, n)` by name |
 | `group_span["name"](result)` | `Tuple[Int, Int]` | `result.group_span(n)` by name |
 | `group_matched["name"](result)` | `Bool` | `result.group_matched(n)` by name |
 
@@ -695,7 +738,7 @@ type has the name `Regex[p].Match`:
 | `result.start` | `Int` | Start byte offset of the match |
 | `result.end` | `Int` | End byte offset of the match |
 | `result.span()` | `Tuple[Int, Int]` | `(start, end)` of the full match |
-| `result.group_str(input, n)` | `String` | Text captured by group `n`; group 0 is the whole match. `""` when the group did not participate |
+| `result.group_str(input, n)` | `StringSpan` | Text captured by group `n`, a [view into `input`](#output-views-into-the-input); group 0 is the whole match. `""` when the group did not participate |
 | `result.group_span(n)` | `Tuple[Int, Int]` | `(start, end)` of group `n`; `(-1, -1)` when it did not participate |
 | `result.group_matched(n)` | `Bool` | Whether group `n` participated in the match |
 | `result.group_count` | `Int` (comptime) | Number of capture groups |

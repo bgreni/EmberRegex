@@ -40,7 +40,7 @@ from .nfa import (
     NFAStateKind,
 )
 from .ast import AnchorKind
-from .result import MatchResult, string_of
+from .result import MatchResult, string_of, text_of
 from .template import (
     Template,
     append_group,
@@ -5666,8 +5666,11 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         self._each_in[windowed](input, pos, endpos, False, add)
         return out^
 
-    def findall(mut self, input: String) -> List[String]:
-        """Find all non-overlapping matches and return their text.
+    def findall[
+        origin: ImmOrigin, //
+    ](mut self, input: StringSpan[origin]) -> List[StringSpan[origin]]:
+        """The text of all non-overlapping matches, each a view into
+        `input` (Rust's `find_iter` slices); `String(s)` copies one.
 
         With capture groups, returns group 1's text instead, and "" for
         a match in which group 1 did not participate (Python's rule for a
@@ -5677,15 +5680,19 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
 
     def findall[
         origin: Origin, //
-    ](mut self, input: Span[Byte, origin]) -> List[String]:
+    ](mut self, input: Span[Byte, origin]) -> List[
+        StringSpan[ImmOrigin(origin)]
+    ]:
         """`findall` over a byte span."""
         return self._findall_in[False](
             Span[Byte, ImmOrigin(origin)](input), 0, Int.max
         )
 
-    def findall(
-        mut self, input: String, pos: Int, endpos: Int = Int.max
-    ) -> List[String]:
+    def findall[
+        origin: ImmOrigin, //
+    ](
+        mut self, input: StringSpan[origin], pos: Int, endpos: Int = Int.max
+    ) -> List[StringSpan[origin]]:
         """`findall` in a window of the input (see `search`)."""
         return self._findall_in[True](input.as_bytes(), pos, endpos)
 
@@ -5693,7 +5700,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         origin: Origin, //
     ](
         mut self, input: Span[Byte, origin], pos: Int, endpos: Int = Int.max
-    ) -> List[String]:
+    ) -> List[StringSpan[ImmOrigin(origin)]]:
         """`findall` in a window of a byte span."""
         return self._findall_in[True](
             Span[Byte, ImmOrigin(origin)](input), pos, endpos
@@ -5703,11 +5710,11 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     def _findall_in[
         origin: ImmOrigin, //, windowed: Bool
     ](mut self, input: Span[Byte, origin], pos: Int, endpos: Int) -> List[
-        String
+        StringSpan[origin]
     ]:
         # Not a wrapper over finditer(): materializing the intermediate
         # MatchResult list measured 1.3-1.9x on findall-heavy rows.
-        var results = List[String]()
+        var results = List[StringSpan[origin]]()
 
         @always_inline
         def add(
@@ -5719,9 +5726,11 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         self._each_in[windowed](input, pos, endpos, True, add)
         return results^
 
-    def findall_groups(
-        mut self, input: String, pos: Int = 0, endpos: Int = Int.max
-    ) -> List[List[String]]:
+    def findall_groups[
+        origin: ImmOrigin, //
+    ](
+        mut self, input: StringSpan[origin], pos: Int = 0, endpos: Int = Int.max
+    ) -> List[List[StringSpan[origin]]]:
         """The text of every capture group of every match: one inner list
         per match with groups 1..N in order, "" for a group that did not
         participate — what Python's `findall` returns as tuples for a
@@ -5736,7 +5745,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         input: Span[Byte, origin],
         pos: Int = 0,
         endpos: Int = Int.max,
-    ) -> List[List[String]]:
+    ) -> List[List[StringSpan[ImmOrigin(origin)]]]:
         """`findall_groups` over a byte span."""
         return self._findall_groups_in(
             Span[Byte, ImmOrigin(origin)](input), pos, endpos
@@ -5746,17 +5755,19 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     def _findall_groups_in[
         origin: ImmOrigin, //
     ](mut self, input: Span[Byte, origin], pos: Int, endpos: Int) -> List[
-        List[String]
+        List[StringSpan[origin]]
     ]:
-        var results = List[List[String]]()
+        var results = List[List[StringSpan[origin]]]()
 
         @always_inline
         def add(
             start: Int, end: Int, var slots: Array[Int, Self._num_slots]
         ) {mut results, var input} -> Bool:
-            var row = List[String](capacity=max(1, Self._group_count))
+            var row = List[StringSpan[origin]](
+                capacity=max(1, Self._group_count)
+            )
             comptime if Self._group_count == 0:
-                row.append(string_of(input[start:end]))
+                row.append(text_of(input[start:end]))
             for g in range(Self._group_count):
                 row.append(Self._group_text(input, slots, g))
             results.append(row^)
@@ -5768,39 +5779,39 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     @staticmethod
     @always_inline
     def _group_text[
-        origin: Origin, //
+        origin: ImmOrigin, //
     ](
         input: Span[Byte, origin],
         slots: Array[Int, Self._num_slots],
         g: Int,
-    ) -> String:
+    ) -> StringSpan[origin]:
         """Text of the capture group in slot pair `g` (group `g + 1`), ""
         when it did not participate."""
         var s = slots[2 * g]
         var e = slots[2 * g + 1]
         if s < 0 or e < 0:
-            return String()
-        return string_of(input[s:e])
+            return StringSpan[origin]()
+        return text_of(input[s:e])
 
     @staticmethod
     @always_inline
     def _findall_append[
-        origin: Origin, //
+        origin: ImmOrigin, //
     ](
-        mut results: List[String],
+        mut results: List[StringSpan[origin]],
         input: Span[Byte, origin],
         pos: Int,
         end: Int,
         slots: Array[Int, Self._num_slots],
     ):
-        """findall's per-match string: the whole span for a pattern
+        """findall's per-match text: the whole span for a pattern
         without groups; with groups, group 1's text, and "" when group 1
         did not participate in this match (Python: `re.findall("(a)|b",
         "ab")` is `["a", ""]`)."""
         comptime if Self._num_slots >= 2:
             results.append(Self._group_text(input, slots, 0))
         else:
-            results.append(string_of(input[pos:end]))
+            results.append(text_of(input[pos:end]))
 
     def replace(
         mut self, input: String, replacement: String, count: Int = 0
@@ -6285,28 +6296,30 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             output += StringSpan(unsafe_from_utf8=input[prev_end:])
         return limit - left
 
-    def split(
+    def split[
+        origin: ImmOrigin, //
+    ](
         mut self,
-        input: String,
+        input: StringSpan[origin],
         maxsplit: Int = 0,
         *,
         keep_groups: Bool = False,
-    ) -> List[String]:
+    ) -> List[StringSpan[origin]]:
         """Split input by matches of the pattern: at the first `maxsplit`
         of them, or at all when it is 0 (at none when it is negative, as
-        in Python).
+        in Python). The pieces are views into `input`.
 
         `keep_groups=True` also returns the text of every capture group
         between the pieces, as Python always does; a group that did not
         participate is "" (Python: None)."""
-        var parts = List[String]()
+        var parts = List[StringSpan[origin]]()
         if (
             self._split_in[False](
                 parts, input.as_bytes(), maxsplit, keep_groups, 0, Int.max
             )
             == 0
         ):
-            # No match anywhere: one part, the input itself (no copy).
+            # No match anywhere: one part, the input itself.
             parts.append(input)
         return parts^
 
@@ -6318,9 +6331,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         maxsplit: Int = 0,
         *,
         keep_groups: Bool = False,
-    ) -> List[String]:
+    ) -> List[StringSpan[ImmOrigin(origin)]]:
         """`split` over a byte span."""
-        var parts = List[String]()
+        var parts = List[StringSpan[ImmOrigin(origin)]]()
         var bytes = Span[Byte, ImmOrigin(origin)](input)
         if (
             self._split_in[False](
@@ -6328,30 +6341,30 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             )
             == 0
         ):
-            parts.append(string_of(input))
+            parts.append(text_of(input))
         return parts^
 
-    def split(
+    def split[
+        origin: ImmOrigin, //
+    ](
         mut self,
-        input: String,
+        input: StringSpan[origin],
         maxsplit: Int = 0,
         *,
         keep_groups: Bool = False,
         pos: Int,
         endpos: Int = Int.max,
-    ) -> List[String]:
+    ) -> List[StringSpan[origin]]:
         """`split` in a window (see `search`): the pieces of
         `input[pos:endpos]`."""
-        var parts = List[String]()
+        var parts = List[StringSpan[origin]]()
         if (
             self._split_in[True](
                 parts, input.as_bytes(), maxsplit, keep_groups, pos, endpos
             )
             == 0
         ):
-            parts.append(
-                string_of(_window_bytes(input.as_bytes(), pos, endpos))
-            )
+            parts.append(text_of(_window_bytes(input.as_bytes(), pos, endpos)))
         return parts^
 
     def split[
@@ -6364,9 +6377,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         keep_groups: Bool = False,
         pos: Int,
         endpos: Int = Int.max,
-    ) -> List[String]:
+    ) -> List[StringSpan[ImmOrigin(origin)]]:
         """`split` in a window of a byte span."""
-        var parts = List[String]()
+        var parts = List[StringSpan[ImmOrigin(origin)]]()
         var bytes = Span[Byte, ImmOrigin(origin)](input)
         if (
             self._split_in[True](
@@ -6374,7 +6387,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             )
             == 0
         ):
-            parts.append(string_of(_window_bytes(bytes, pos, endpos)))
+            parts.append(text_of(_window_bytes(bytes, pos, endpos)))
         return parts^
 
     @always_inline
@@ -6382,7 +6395,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         origin: ImmOrigin, //, windowed: Bool
     ](
         mut self,
-        mut parts: List[String],
+        mut parts: List[StringSpan[origin]],
         whole: Span[Byte, origin],
         limit: Int,
         keep_groups: Bool,
@@ -6412,7 +6425,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             var input,
             var keep_groups,
         } -> Bool:
-            parts.append(string_of(input[prev_end:start]))
+            parts.append(text_of(input[prev_end:start]))
             comptime if Self._group_count > 0:
                 if keep_groups:
                     for g in range(Self._group_count):
@@ -6426,7 +6439,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         # Without groups to report the spans are enough.
         self._each_match(input, start, keep_groups, add)
         if left != limit:
-            parts.append(string_of(input[prev_end:]))
+            parts.append(text_of(input[prev_end:]))
         return limit - left
 
     @always_inline
@@ -6788,18 +6801,21 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         return names^
 
     @staticmethod
-    def groupdict(
-        m: MatchResult[Self._num_slots], input: String
-    ) -> Dict[String, String]:
+    def groupdict[
+        origin: ImmOrigin, //
+    ](m: MatchResult[Self._num_slots], input: StringSpan[origin]) -> Dict[
+        String, StringSpan[origin]
+    ]:
         """Python's `Match.groupdict()`: the text of every NAMED group of
-        match `m` over `input`, by name. A group that did not participate
-        maps to "" (as `group_str` reads it; Python's default is None) —
-        ask `group_matched` to tell that from an empty capture. Empty for
-        a failed match or a pattern without named groups."""
+        match `m` over `input`, by name, as views into `input` (the names
+        are owned). A group that did not participate maps to "" (as
+        `group_str` reads it; Python's default is None) — ask
+        `group_matched` to tell that from an empty capture. Empty for a
+        failed match or a pattern without named groups."""
         comptime NAMES = static_bytes[
             group_name_table(Self.pattern, Self.flags.value)
         ]()
-        var out = Dict[String, String]()
+        var out = Dict[String, StringSpan[origin]]()
         if not m.matched:
             return out^
         var table = NAMES.as_bytes()
@@ -6816,8 +6832,10 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
 
     @staticmethod
     def group_str[
-        name: String
-    ](m: MatchResult[Self._num_slots], input: String) -> String:
+        origin: ImmOrigin, //, name: String
+    ](m: MatchResult[Self._num_slots], input: StringSpan[origin]) -> StringSpan[
+        origin
+    ]:
         """`m.group_str(input, n)` for the group called `name`. The name
         is a compile-time parameter — `re.group_str["year"](m, input)` —
         so it costs what the number costs and a typo does not compile."""
@@ -6826,7 +6844,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     @staticmethod
     def group_str[
         origin: Origin, //, name: String
-    ](m: MatchResult[Self._num_slots], input: Span[Byte, origin]) -> String:
+    ](m: MatchResult[Self._num_slots], input: Span[Byte, origin]) -> StringSpan[
+        ImmOrigin(origin)
+    ]:
         """`group_str[name]` over a byte span."""
         return m.group_str(input, Self.group_index[name]())
 
@@ -7308,7 +7328,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     # the lanes with. No verb calls them.
 
     def _pike_finditer(
-        self, input: String
+        self, input: StringSpan[_]
     ) -> List[MatchResult[Self._num_slots]]:
         """`finditer` on the Pike VM."""
         var results = List[MatchResult[Self._num_slots]]()
@@ -7326,9 +7346,11 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         self._pike_each(input.as_bytes(), 0, add)
         return results^
 
-    def _pike_findall(self, input: String) -> List[String]:
+    def _pike_findall[
+        origin: ImmOrigin, //
+    ](self, input: StringSpan[origin]) -> List[StringSpan[origin]]:
         """`findall` on the Pike VM."""
-        var results = List[String]()
+        var results = List[StringSpan[origin]]()
         for m in self._pike_finditer(input):
             Self._findall_append(
                 results, input.as_bytes(), m.start, m.end, m.slots
@@ -7358,13 +7380,15 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         output += StringSpan(unsafe_from_utf8=bytes[prev_end:])
         return output^
 
-    def _pike_split(self, input: String) -> List[String]:
+    def _pike_split[
+        origin: ImmOrigin, //
+    ](self, input: StringSpan[origin]) -> List[StringSpan[origin]]:
         """`split` on the Pike VM."""
-        var parts = List[String]()
+        var parts = List[StringSpan[origin]]()
         var bytes = input.as_bytes()
         var prev_end = 0
         for m in self._pike_finditer(input):
-            parts.append(string_of(bytes[prev_end : m.start]))
+            parts.append(text_of(bytes[prev_end : m.start]))
             prev_end = m.end
-        parts.append(string_of(bytes[prev_end:]))
+        parts.append(text_of(bytes[prev_end:]))
         return parts^

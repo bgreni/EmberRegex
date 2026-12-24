@@ -17,7 +17,7 @@ from emberregex.backtrack import sbt_memo_rows_of, split_cycle_flags
 from emberregex.engine import _exists_plan
 from emberregex.nfa import build_nfa
 from emberregex.parser import parse
-from emberregex.result import string_of
+from emberregex.result import string_of, text_of
 from emberregex.simd_kernels import HAS_FAST_BYTE_SHUFFLE
 
 comptime LIT = "ab"
@@ -135,21 +135,93 @@ def _window[p: String](text: String, i: Int, j: Int, want: String) raises:
     assert_equal(len(texts), len(spans))
     var bytes = text.as_bytes()
     var replaced = String()
-    var parts = List[String]()
+    var parts = List[StringSpan[ImmOrigin(type_of(bytes).origin)]]()
     var prev = 0
     for k in range(len(all)):
         ref a = all[k]
         assert_equal(a.span(), spans[k])
         assert_equal(texts[k], a.group_str(text, min(1, a.group_count)))
         replaced += string_of(bytes[prev : a.start]) + "."
-        parts.append(string_of(bytes[max(prev, i) : a.start]))
+        parts.append(text_of(bytes[max(prev, i) : a.start]))
         prev = a.end
-    parts.append(string_of(bytes[max(prev, i) : max(j, i)]))
+    parts.append(text_of(bytes[max(prev, i) : max(j, i)]))
     assert_equal(
         re.replace(text, ".", pos=i, endpos=j),
         replaced + string_of(bytes[prev:]),
     )
     assert_equal(re.split(text, pos=i, endpos=j), parts)
+
+
+def test_text_is_a_view_of_the_input() raises:
+    # Text cut out of the input is not copied: each piece points at its own
+    # bytes, inline (short) and heap (long) Strings alike. A group that did
+    # not participate is empty and still a pointer.
+    comptime R = Regex["(?P<sep>,)|(;)(?=c)"]
+    var alt = R()
+    var pair = Regex[SPAN]()
+    for pad in [0, 40]:
+        var text = String("a,b") + "x" * pad + ";c"
+        var base = Int(text.unsafe_ptr())
+        var at = 3 + pad
+
+        def offset(s: StringSpan[_]) {imm base} -> Int:
+            return Int(s.unsafe_ptr()) - base
+
+        var parts = alt.split(text, keep_groups=True)
+        assert_equal(parts[2], "")
+        assert_equal(offset(parts[0]), 0)
+        assert_equal(offset(parts[1]), 1)
+        assert_equal(offset(parts[3]), 2)
+        assert_equal(offset(parts[5]), at)
+        assert_equal(offset(parts[6]), at + 1)
+        assert_equal(offset(alt.split(text.as_bytes(), pos=2)[1]), at + 1)
+        assert_equal(offset(pair.split(text)[0]), 0)
+        var rows = alt.findall_groups(text)
+        assert_equal(offset(rows[1][1]), at)
+        assert_true(Int(rows[1][0].unsafe_ptr()) != 0)
+        assert_equal(offset(alt.findall(text)[0]), 1)
+        assert_equal(offset(alt.findall(text.as_bytes(), 1)[0]), 1)
+        var m = alt.search(text)
+        assert_equal(offset(m.group_str(text, 0)), 1)
+        assert_equal(offset(m.group_str(text, 1)), 1)
+        assert_true(Int(m.group_str(text, 2).unsafe_ptr()) != 0)
+        assert_equal(offset(R.group_str["sep"](m, text)), 1)
+        assert_equal(offset(R.groupdict(m, text)["sep"]), 1)
+
+
+@no_inline
+def _overwrite(n: Int) -> Int:
+    """Takes and fills the blocks and stack slots a freed String of about
+    `n` bytes leaves behind."""
+    var total = 0
+    for i in range(16):
+        var s = String("#") * (n + i)
+        total += s.byte_length()
+    return total
+
+
+def test_views_keep_a_temporary_input_alive() raises:
+    # The input is a String nobody holds: 0-23 bytes are stored inside the
+    # String itself, more on the heap. (Changing or moving an input that
+    # has a name is a compile error: compile_fail/view_after_change.)
+    var alt = Regex["(?P<sep>,)|(;)(?=c)"]()
+    var lf = Regex[LF]()
+    for n in [0, 1, 19, 20, 21, 54, 200]:
+        var parts = alt.split("ab," + "x" * n)
+        var bytes_parts = alt.split(("ab," + "x" * n).as_bytes())
+        var found = lf.findall("ab," + "1" * n)
+        var rows = lf.findall_groups("ab," + "1" * n)
+        var m = lf.search("ab")
+        var piece = m.group_str("ab," + "1" * n, 0)
+        assert_true(_overwrite(n) > 0)
+        assert_equal(parts[0], "ab")
+        assert_equal(parts[1], "x" * n)
+        assert_equal(bytes_parts, parts)
+        assert_equal(len(found), 2 if n else 1)
+        assert_equal(found[0], "a")
+        assert_equal(found[len(found) - 1], "1" * n if n else "a")
+        assert_equal(rows[len(rows) - 1][0], "1" * n if n else "a")
+        assert_equal(piece, "a")
 
 
 def test_windows() raises:

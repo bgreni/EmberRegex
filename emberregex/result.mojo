@@ -4,14 +4,25 @@ from std.collections import Array
 
 
 @always_inline
+def text_of[
+    origin: Origin, //
+](bytes: Span[Byte, origin]) -> StringSpan[ImmOrigin(origin)]:
+    """`bytes` (which must be valid UTF-8) as text, in place: what every
+    verb that hands back a piece of its input returns. The origin is the
+    input's, so the compiler keeps the input alive as long as the piece is
+    used, and rejects a use after the input was changed or moved."""
+    return StringSpan[ImmOrigin(origin)](unsafe_from_utf8=bytes)
+
+
+@always_inline
 def string_of[origin: Origin, //](bytes: Span[Byte, origin]) -> String:
     """An owned `String` holding `bytes` (which must be valid UTF-8).
 
     Spelled through `StringSpan` on purpose. On Mojo 1.3.0
     `String(unsafe_from_utf8=span)` measured 1.5-1.8x slower than this
     spelling (13 vs 8.7 ns for a 12-byte span, 55 vs 35 ns for 40 bytes);
-    on 1.1.0 the two were equal. Every match the search verbs hand back as
-    a `String` goes through here."""
+    on 1.1.0 the two were equal. The verbs that build a `String` even when
+    nothing was replaced, and the group names, go through here."""
     return String(StringSpan(unsafe_from_utf8=bytes))
 
 
@@ -84,28 +95,33 @@ struct MatchResult[num_slots: Int](Copyable, Movable, Writable):
             return index == 0 and self.matched
         return self.slots[2 * index - 2] != -1
 
-    def group_str(self, input: String, index: Int) -> String:
+    def group_str[
+        origin: ImmOrigin, //
+    ](self, input: StringSpan[origin], index: Int) -> StringSpan[origin]:
         """`group_str` over `input`'s bytes."""
         return self.group_str(input.as_bytes(), index)
 
     def group_str[
         origin: Origin, //
-    ](self, input: Span[Byte, origin], index: Int) -> String:
-        """Extract the text matched by group `index`: 0 is the whole
-        match (Python's `group(0)`), 1.. the capture groups.
+    ](self, input: Span[Byte, origin], index: Int) -> StringSpan[
+        ImmOrigin(origin)
+    ]:
+        """The text matched by group `index`: 0 is the whole match
+        (Python's `group(0)`), 1.. the capture groups.
 
-        Returns empty string if the group didn't match, if nothing
-        matched, or for an index the pattern has no group for.
+        It is a view into `input`, not a copy; `String(...)` makes one.
+        Empty if the group didn't match, if nothing matched, or for an
+        index the pattern has no group for.
         """
         if index < 1 or index > Self.group_count or not self.matched:
             if index == 0 and self.matched:
-                return string_of(input[self.start : self.end])
-            return ""
+                return text_of(input[self.start : self.end])
+            return StringSpan[ImmOrigin(origin)]()
         var s = self.slots[2 * index - 2]
         var e = self.slots[2 * index - 1]
         if s == -1 or e == -1:
-            return ""
-        return string_of(input[s:e])
+            return StringSpan[ImmOrigin(origin)]()
+        return text_of(input[s:e])
 
     def write_to(self, mut writer: Some[Writer]):
         if self.matched:
