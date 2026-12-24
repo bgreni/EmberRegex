@@ -15,7 +15,7 @@ def _m[p: String](s: String) raises -> Bool:
 
 
 def test_unicode_class_negated_shorthands() raises:
-    # Inside a class, `\D` `\W` `\S` `\H` `\V` complement over EVERY
+    # Inside a class, `\D` `\W` `\S` `\H` complement over EVERY
     # codepoint under (?u), like their atom-level forms (and Python,
     # Rust): `[\D]` accepts α, not just the bytes up to U+00FF. The
     # in-class forms used to hard-code the complement as byte ranges

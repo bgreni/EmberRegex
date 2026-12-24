@@ -74,7 +74,7 @@ WORD, SPACE = "0-9A-Za-z_", "\\t\\n\\x0b\\x0c\\r\\x20"
 QUANT = re.compile(r"[*+?]|\{(\d+)(,?)(\d*)\}|\{(,)(\d*)\}")
 POSIX = re.compile(r"\[:\^?[a-z]+:\]")
 ONE = {
-    "h": "[\\x20\\t]", "H": "[^\\x20\\t]", "V": "[^\\n\\x0b\\x0c\\r]",
+    "h": "[\\x20\\t]", "H": "[^\\x20\\t]",
     "Z": "\\z", "e": "\\x1b",
 }  # fmt: skip
 
@@ -108,8 +108,8 @@ def _escape(pat, i, incls, uni, rules, seen=()):
     if incls and c == "b":
         rules.add("[\\b]")
         return i + 2, "\\x08", True
-    if c in "hHV" and c:
-        rules.add("\\h and \\V")
+    if c in "hH" and c:
+        rules.add("\\h")
         return i + 2, ONE[c], False
     if uni and c and c in "dDwWsS":
         body = {"d": "0-9", "w": WORD, "s": SPACE}[c.lower()]

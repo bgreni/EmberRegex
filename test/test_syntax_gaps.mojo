@@ -1,6 +1,6 @@
 """Phase-8 tests: syntax gaps (MULTIPATTERN_PLAN.md Part I).
 
-`\\A \\z \\Z`, `\\h \\H \\v \\V`, POSIX bracket expressions and `(?# …)`.
+`\\A \\z \\Z`, `\\h \\H \\v`, POSIX bracket expressions and `(?# …)`.
 These are parser-level additions, so they are exercised on the
 single-pattern engine (where the parser lives) and then once through a
 pattern set to prove they flow into the union builder unchanged.
@@ -8,8 +8,8 @@ pattern set to prove they flow into the union builder unchanged.
 Expectations are CPython-verified where CPython supports the construct.
 Two choices are pinned here rather than left to chance:
 
-- `\\v` is the character `\\x0b`, as in Rust and Python; `\\V` is PCRE's
-  "not vertical whitespace", which neither has, and not its complement.
+- `\\v` is the character `\\x0b`, as in Rust and Python, and `\\V`, a class
+  in PCRE, is an error (test_parser_runtime).
 - `\\Z` takes CPython's reading (end of string), not PCRE's
   (before a trailing newline), matching this library's Python-aligned
   anchor semantics.
@@ -66,7 +66,7 @@ def test_string_anchors_in_a_set() raises:
     assert_equal(len(db.scan("xabcdx")), 0)
 
 
-# --- \h \H \v \V ------------------------------------------------------------
+# --- \h \H \v ---------------------------------------------------------------
 
 
 def test_horizontal_whitespace() raises:
@@ -77,12 +77,10 @@ def test_horizontal_whitespace() raises:
     assert_false(_m["a\\Hb"]("a b"))
 
 
-def test_vertical_tab_and_not_vertical_whitespace() raises:
-    # \v is \x0b alone; \V leaves out all of \n \x0b \f \r.
+def test_vertical_tab() raises:
+    # \v is \x0b alone, not all of \n \x0b \f \r.
     assert_true(_m["a\\vb"]("a\x0bb"))
     assert_false(_m["a\\vb"]("a\nb a\x0cb a\rb"))
-    assert_true(_m["a\\Vb"]("axb"))
-    assert_false(_m["a\\Vb"]("a\nb"))
 
 
 # --- POSIX bracket expressions ----------------------------------------------
@@ -220,7 +218,7 @@ def test_control_escape_pcre_formula() raises:
 
 
 def test_class_h_and_v_as_outside() raises:
-    # \h \H \v \V mean in a class what they mean outside one. The old unknown-escape fallthrough made them literal
+    # \h \H \v mean in a class what they mean outside one. The old unknown-escape fallthrough made them literal
     # letters, so [\h\H] matched only 'h'/'H' (hscollider charclass 11002).
     var re = Regex["[\\h\\H]+"]()
     var m = re.match(chr(0) + "hx")

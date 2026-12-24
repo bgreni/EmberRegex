@@ -796,7 +796,6 @@ participate. For groups by name see Named Groups above.
 | `\0oo`, `\ooo` | Octal escape: `\0` plus up to two octal digits, or exactly three (`\101` = `A`); inside a class all numeric escapes are octal |
 | `\cX` | Control character (PCRE formula: uppercase X, then XOR `0x40`) |
 | `\h`, `\H` | Horizontal whitespace `[ \t]` / negation |
-| `\V` | Any character except vertical whitespace, `[^\n\x0b\f\r]` (PCRE). It is **not** the complement of `\v`, which is the vertical tab alone, as in Rust and Python; vertical whitespace is `[\n\x0b\f\r]` |
 | `[[:alpha:]]` | POSIX class (also `digit alnum upper lower space blank punct xdigit word cntrl print graph ascii`) |
 | `[[:^alpha:]]` | Negated POSIX class (over every codepoint in UTF-8 mode) |
 | `[abc]` | Character class |
@@ -950,7 +949,7 @@ words.findall("naïve café, 日本語_1!")   # ["naïve", "café", "日本語_1
 | `[[:alnum:]]` | `Alphabetic` or `Nd` | |
 | `[[:blank:]]` `[[:cntrl:]]` `[[:graph:]]` `[[:print:]]` | `\p{Blank}` `\p{Cc}` `\p{Graph}` `\p{Print}` | |
 | `[[:punct:]]` | `P`, and `S` outside `Alphabetic` | every ASCII `[[:punct:]]` character is still one |
-| `[[:xdigit:]]` `[[:ascii:]]`, `\h` `\V` | unchanged | |
+| `[[:xdigit:]]` `[[:ascii:]]`, `\h` | unchanged | |
 
 The sets of `\d`, `\w` and `\s` are those of Rust's `regex`, computed from
 the Unicode 17.0 tables; the crate itself carries Unicode 16.0, so the two
@@ -1085,6 +1084,7 @@ is not supported`), rather than a generic syntax error:
 | `(?(?=...)yes\|no)` | Conditional on an assertion (PCRE, Perl) |
 | `(?R)`, `(?1)`, `(?-1)`, `(?&name)`, `(?P>name)` | Recursion and subroutine calls (PCRE). At the head of a pattern `(?R)` is CRLF mode |
 | `(?\|...)` | Branch reset group (PCRE) |
+| `\V` | Any character but vertical whitespace (PCRE): write `[^\n\x0b\f\r]`. `\v` is the vertical tab alone, as in Rust and Python; all of vertical whitespace is `[\n\x0b\f\r]` |
 | `\K`, `\G`, `\X` | Match-start reset, previous-match anchor, grapheme cluster (PCRE) |
 | `(*SKIP)`, `(*FAIL)`, `(*COMMIT)`, … | Backtracking verbs, and every leading verb except `(*UTF8)` / `(*UTF)`, `(*UCP)`, `(*ANYCRLF)` and `(*LF)` (PCRE) |
 
@@ -1158,7 +1158,7 @@ named.
 | `\g<1>` and `\g1` refer back to what group 1 captured | a subroutine call in `fancy-regex` |
 | A reference to a group that opens later, and a name used twice, are errors | `fancy-regex` takes both; a group that has not been captured fails to match |
 | A trailing group under `{0}` still counts: `(a){0}` has one group | `regex` drops it |
-| `\cA`, `\101`, `\0`, `\o{101}`, `\Q...\E`, `\V`, `\k{name}`, `\g{-1}` and a repeated lookaround (`(?=a)*`) compile | errors |
+| `\cA`, `\101`, `\0`, `\o{101}`, `\Q...\E`, `\k{name}`, `\g{-1}` and a repeated lookaround (`(?=a)*`) compile | errors |
 | `(?~...)`, `\K`, `\G`, `\O`, `(*FAIL)`, recursion, `(?(DEFINE)...)`, a condition on an assertion (`(?((?=a))a\|b)`), on a relative group (`(?(-1)...)`) or on a group captured in a lookaround, a conditional with three branches, `(?<=a+)`, names with `.`, `[`, `]` or letters outside ASCII | `fancy-regex` has them (names: both) |
 
 ## Multi-Pattern Scanning

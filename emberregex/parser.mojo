@@ -128,6 +128,18 @@ def _unsupported(construct: String, what: String, position: Int) -> Error:
     )
 
 
+def _no_vertical_class(position: Int) -> Error:
+    """`\\V`, PCRE's complement of a `\\v` that is a class there. Here `\\v`
+    is the character `\\x0b`, and `\\V` is an error, as in Rust and Python."""
+    return _regex_error(
+        (
+            "Invalid escape sequence '\\V': write [^\\n\\x0b\\f\\r] for any"
+            " character but vertical whitespace"
+        ),
+        position,
+    )
+
+
 comptime _PLAIN_LO: UInt64 = 0x7FFFB0EFFFFFFFFF
 comptime _PLAIN_HI: UInt64 = 0xE7FFFFFFA7FFFFFF
 """The ASCII bytes that are themselves outside a class and outside (?x),
@@ -1573,15 +1585,12 @@ struct Parser[origin: Origin](Movable):
         elif ch == CHAR_Z_LOWER or ch == CHAR_Z_UPPER:
             return self.ast.add_node(ASTNode.anchor(AstAnchor.eos))
 
-        # Shorthand classes \h \V \d \w \s; the uppercase forms (\H \V \D
-        # \W \S) are the complemented ones. \h is horizontal whitespace
-        # and \V anything but vertical whitespace (\n \x0b \f \r), as in
-        # PCRE. There is no lower-case class for \V to be the complement
-        # of: \v is the character \x0b (Rust, Python), below.
+        # Shorthand classes \h \d \w \s; the uppercase forms (\H \D \W
+        # \S) are the complemented ones. \h is horizontal whitespace, as
+        # in PCRE.
         if (
             ch == CHAR_H_LOWER
             or ch == CHAR_H_UPPER
-            or ch == CHAR_V_UPPER
             or ch == CHAR_D_LOWER
             or ch == CHAR_D_UPPER
             or ch == CHAR_W_LOWER
@@ -1594,9 +1603,6 @@ struct Parser[origin: Origin](Movable):
                 cs = CharSet()
                 cs.add_range(UInt32(CHAR_SPACE), UInt32(CHAR_SPACE))
                 cs.add_range(UInt32(CHAR_TAB), UInt32(CHAR_TAB))
-            elif ch == CHAR_V_UPPER:
-                cs = CharSet()
-                cs.add_range(UInt32(CHAR_NEWLINE), UInt32(CHAR_CR))  # \n-\r
             elif self._ucp_active():
                 # (*UCP): the Unicode set, appended straight to `ranges`
                 # for the reason the \p arm below gives.
@@ -1697,6 +1703,8 @@ struct Parser[origin: Origin](Movable):
             )
         if ch == CHAR_X_UPPER:
             raise _unsupported("\\X", "extended grapheme cluster", self.pos - 2)
+        if ch == CHAR_V_UPPER:
+            raise _no_vertical_class(self.pos - 2)
 
         # \e: the escape character, 0x1B (PCRE, Perl).
         if ch == CHAR_E_LOWER:
@@ -2239,6 +2247,8 @@ struct Parser[origin: Origin](Movable):
             return cp
         elif esc == CHAR_C_LOWER:
             return self._parse_control()
+        elif esc == CHAR_V_UPPER:
+            raise _no_vertical_class(self.pos - 2)
         # Python's rule: an escaped ASCII letter or digit that is not a
         # recognized escape is an ERROR ([\p{L}] silently becoming the
         # literal set {p,{,L,}} was worse than a rejection). Escaped
@@ -2577,7 +2587,6 @@ struct Parser[origin: Origin](Movable):
                 or esc == CHAR_S
                 or esc == CHAR_H_LOWER
                 or esc == CHAR_H_UPPER
-                or esc == CHAR_V_UPPER
                 or esc == CHAR_P_LOWER
                 or esc == CHAR_P_UPPER
             ):
@@ -2748,12 +2757,6 @@ struct Parser[origin: Origin](Movable):
                     cs.add_range(33, 0x10FFFF)
                     cs.mark_plain(first)
                     continue
-                elif esc == CHAR_V_UPPER:
-                    self.pos += 2
-                    cs.add_range(0, 9)
-                    cs.add_range(14, 0x10FFFF)
-                    cs.mark_plain(first)
-                    continue
                 elif esc == CHAR_P_LOWER or esc == CHAR_P_UPPER:
                     self._class_property(props)
                     continue
@@ -2789,7 +2792,6 @@ struct Parser[origin: Origin](Movable):
                         or esc == CHAR_S
                         or esc == CHAR_H_LOWER
                         or esc == CHAR_H_UPPER
-                        or esc == CHAR_V_UPPER
                         or esc == CHAR_P_LOWER
                         or esc == CHAR_P_UPPER
                     ):

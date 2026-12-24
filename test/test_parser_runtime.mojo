@@ -1092,7 +1092,7 @@ def test_parse_anchors() raises:
 
 
 def test_parse_escape_classes() raises:
-    # \h \H \V (PCRE classes) and \d \D \w \W \s \S: the negated forms
+    # \h \H (PCRE classes) and \d \D \w \W \s \S: the negated forms
     # negate the CharSet itself (which is what the NFA builder reads).
     def cls(pattern: String, negated: Bool) raises -> AST:
         var a = parse(pattern)
@@ -1104,8 +1104,6 @@ def test_parse_escape_classes() raises:
     _assert_class(a, a.root, [32, 9], [10, 13, 97])
     a = cls("\\H", True)
     _assert_class(a, a.root, [10, 13, 97], [32, 9])
-    a = cls("\\V", True)
-    _assert_class(a, a.root, [9, 32, 97], [10, 11, 12, 13])
     a = cls("\\d", False)
     _assert_class(a, a.root, [48, 57], [47, 58, 97])
     a = cls("\\D", True)
@@ -1141,6 +1139,16 @@ def test_parse_literal_escapes() raises:
     assert_equal(
         _err("\\q"), "RegexError at position 0: Invalid escape sequence '\\q'"
     )
+    # \V, a class in PCRE, is one of them (Rust, Python), in a class and as
+    # the end of a range too; the message says what to write.
+    for bad in ["a\\V", "[\\V]", "[a-\\V]", "(?V1)[a[\\V]]", "(*UCP)(?u)\\V"]:
+        assert_true(
+            _err(bad).endswith(
+                ": Invalid escape sequence '\\V': write [^\\n\\x0b\\f\\r] for"
+                " any character but vertical whitespace"
+            ),
+            bad,
+        )
     assert_equal(_err("abc\\"), "RegexError at position 3: Trailing backslash")
 
 
@@ -1709,8 +1717,6 @@ def test_parse_class_shorthands() raises:
     _assert_class(a, a.root, [11], [9, 10, 12, 13, 32, 97, 118])
     a = cls("[\\v-\\r]")
     _assert_class(a, a.root, [11, 12, 13], [10, 14])
-    a = cls("[\\V]")
-    _assert_class(a, a.root, [9, 32, 97, 0x3B1], [10, 11, 12, 13])
     # Mixed positive and negated members in one class.
     a = cls("[\\d\\H]")
     _assert_class(a, a.root, [48, 10, 97], [32, 9])
