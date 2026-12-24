@@ -166,11 +166,10 @@ def test_dfa_lane() raises:
 
 
 def test_empty_matches_inside_a_character() raises:
-    # `\\B` holds inside a character, and the table's scan could not tell
-    # which of the matches that start there to refuse: the backtracker.
+    # `\\B` holds inside a character: the verbs refuse those of the table's
+    # matches (`_lf_unrefused`, `_each_match`).
     comptime R = Regex["(?u)(?-u:\\xa9)x|\\B|(?-u:\\xc3\\xa9)a"]
-    assert_true(R._refuses and R._strategy.use_dfa)
-    assert_false(R._use_lf_dfa)
+    assert_true(R._refuses and R._use_lf_dfa)
     var re = R()
     # 1 and 5 are boundaries where the empty match counts, 2 finds `A9 78`,
     # 6 is refused.
@@ -217,6 +216,23 @@ def test_in_a_set() raises:
     for m in db.scan_som(Span(b)):
         out += String(m.id, "@", m.start, "-", m.end, " ")
     assert_equal(out, "0@1-2 1@1-2 2@1-3 ")
+    # Ends where only an empty match does are dropped inside a character.
+    b = _bytes("78 E6 97 A5 78")
+    assert_equal(len(db.scan_som(Span(b))), 0)
+
+
+def test_handover_inside_a_character() raises:
+    # The walk that starts at 1, inside the character, spends its budget; the
+    # Pike VM goes on from there, where an empty match is still none.
+    comptime R = Regex["(?u)(?:(?-u:(?:[\\xa9a]+)+)(?=b)|\\B)"]
+    assert_false(R._use_lf_dfa or R._use_dfa_span)
+    var b = _bytes("C3 A9")
+    b.resize(62, 0x61)
+    var re = R()
+    var sp = re.spans(Span(b))
+    assert_equal(sp[0][0], 0)
+    assert_equal(sp[1][0], 3)
+    assert_equal(len(sp), 60)
 
 
 def main() raises:

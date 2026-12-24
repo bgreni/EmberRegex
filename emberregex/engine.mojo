@@ -2357,7 +2357,6 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         and not Self._strategy.use_teddy
         and Self._lfdfa.valid
         and Self._rdfa.valid
-        and not (Self._refuses and Self.nfa.has_word_boundary)
         and not (
             Self.nfa.has_word_boundary
             and Self._use_scan_filter
@@ -2375,7 +2374,6 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         Self._use_dfa_span_candidate
         and Self._lfdfa.valid
         and Self._rdfa.valid
-        and not (Self._refuses and Self.nfa.has_word_boundary)
         and not (
             Self.nfa.has_word_boundary
             and Self._use_scan_filter
@@ -3921,6 +3919,33 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         return (last, tstart)
 
     @no_inline
+    def _lf_unrefused[
+        origin: Origin, wo: MutOrigin, //
+    ](
+        mut self,
+        input: Span[Byte, origin],
+        first: Int,
+        found: Tuple[Int, Int],
+        mut walk: _LFWalk[Self._num_slots, Self._span_lane, wo],
+        mut slots: Array[Int, Self._num_slots],
+    ) -> Tuple[Int, Int]:
+        """The first match from `found` on that is not `_refused`: what
+        `_each_match` does between two matches, for the verbs that want one.
+        After LF_MID_CHAR_REFUSALS the Pike VM finishes in one pass."""
+        var rng = found
+        var refused = 0
+        while rng[0] == rng[1] and Self._refused(input, rng[0], first):
+            var from_ = rng[0] + 1
+            refused += 1
+            if refused > LF_MID_CHAR_REFUSALS and not inside_char(input, from_):
+                var r = self._pike_search(input, from_)
+                slots = r.slots.copy()
+                return (r.start, r.end) if r.matched else (-1, -1)
+            slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
+            rng = self._lf_next_match(input, from_, walk, slots, fill=True)
+        return rng
+
+    @no_inline
     def _lf_scan_match[
         origin: Origin, wo: MutOrigin, //
     ](
@@ -3951,6 +3976,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             Self._is_unicode
             and Self.nfa.has_word_boundary
             and Self._can_be_empty
+            and not Self._refuses
         ):
             # UTF-8 mode: the scan restarts at every BYTE, and `\B` holds
             # between the bytes of a multi-byte character (none of them
@@ -3962,7 +3988,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             # scan resumes at the next character: nothing starts before
             # it (the scan is leftmost) and nothing but an empty match
             # can start inside a character. (With a byte part something
-            # can: `_refuses` keeps such a pattern off this lane.)
+            # can: `_lf_unrefused` and `_each_match` refuse instead.)
             # The scan's own first position is the caller's and is taken
             # as given.
             #
@@ -4638,6 +4664,8 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 fill=True,
                 lit_hint=lit_hint,
             )
+            comptime if Self._refuses and Self.nfa.has_word_boundary:
+                rng = self._lf_unrefused(input, start_pos, rng, walk, slots)
             if rng[0] < 0:
                 return MatchResult[Self._num_slots].no_match()
             return MatchResult[Self._num_slots](
@@ -5269,12 +5297,12 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             )
             var walk = _LFWalk(Pointer(to=pike))
             var slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
-            return (
-                self._lf_next_match(
-                    input, start, walk, slots, fill=True, lit_hint=lit_pos
-                )[0]
-                >= 0
+            var rng = self._lf_next_match(
+                input, start, walk, slots, fill=True, lit_hint=lit_pos
             )
+            comptime if Self._refuses:
+                rng = self._lf_unrefused(input, start, rng, walk, slots)
+            return rng[0] >= 0
         elif Self._use_lazy_lf:
             var p = self._llf_candidate(input, len(input), start)
             if p < 0:
