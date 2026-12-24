@@ -1096,6 +1096,8 @@ struct Parser[origin: Origin](Movable):
                 var at = self.pos
                 var was_ungreedy = self.ungreedy
                 var add_flags, remove_flags = self._parse_inline_flags()
+                if modifier == CHAR_MINUS and self.pos == at + 1:
+                    raise _regex_error("Expected a flag after '(?-'", self.pos)
                 if remove_flags.version1() or (
                     add_flags.version1()
                     and not self._at_end()
@@ -1173,8 +1175,6 @@ struct Parser[origin: Origin](Movable):
     ) raises:
         """Refuse a flag group behind content, its letters from `at` to the
         cursor, that cannot mean what it says there."""
-        if self.pos == at + 1 and self.pattern.unsafe_get(at) == CHAR_MINUS:
-            raise _regex_error("Expected a flag after '(?-'", self.pos)
         for i in range(at, self.pos):
             if self.pattern.unsafe_get(i) == CHAR_V_UPPER:
                 raise _regex_error(

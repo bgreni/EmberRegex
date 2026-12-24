@@ -1375,6 +1375,8 @@ def test_parse_flags_behind_content_that_cannot_hold() raises:
     assert_equal(_err("a(?x) ?"), at + "6" + nothing)
     assert_equal(_err("a(?)b"), at + "2: Unknown group modifier '(?)'")
     assert_equal(_err("a(?-)b"), at + "4: Expected a flag after '(?-'")
+    assert_equal(_err("(?-)b"), at + "3: Expected a flag after '(?-'")
+    assert_equal(_err("(?-:b)"), at + "3: Expected a flag after '(?-'")
     assert_equal(
         _err("a(?iz)b"), at + "4: Expected ')' or ':' after inline flags"
     )
