@@ -1,0 +1,12 @@
+# Fetched or built by the scripts here; never committed.
+/vendor/
+/data/
+/build/
+/results/
+/cases.round.jsonl
+# Compiler output that an engine's own tool may leave next to its sources.
+__pycache__/
+target/
+bin/
+obj/
+node_modules/

@@ -1,0 +1,16 @@
+{
+  "resharp": {
+    "bench/static_lazy_tag": "<(.[^>\\n]*)>",
+    "bench/lf_dfa_lazy_findall_64KB": "<[^>\\n]*>",
+    "holdout/c-comment-256k": "/\\*~(_*\\*/_*)\\*/",
+    "holdout/c-comment-strip-4k": "/\\*~(_*\\*/_*)\\*/",
+    "holdout/c-comment-near-miss-256k": "/\\*~(_*\\*/_*)\\*/",
+    "holdout/c-comment-unclosed-4k": "/\\*~(_*\\*/_*)\\*/",
+    "rebar-wild/ruff-unnecessary-coding-comment": "(?m)^[ \\t\\f]*#.*coding[:=][ \\t]*utf-?8",
+    "rebar-curated/unstructured-to-json": "(?m)^([^ \\n]+ [^ \\n]+) ([DIWEF])[1234]: ((?:(?:\\[[^\\]\\n]*\\]|\\([^\\)\\n]*\\)): )*)(.*) \\{([^\\}\\n]*)\\}$",
+    "rebar-curated/unstructured-to-json-one-line": "(?m)^([^ \\n]+ [^ \\n]+) ([DIWEF])[1234]: ((?:(?:\\[[^\\]\\n]*\\]|\\([^\\)\\n]*\\)): )*)(.*) \\{([^\\}\\n]*)\\}$",
+    "holdout/bold-lazy-256k": "<b>(.*&~(_*</b>_*))</b>",
+    "holdout/pem-blocks-256k": "-----BEGIN [A-Z ]+-----~(_*-----END [A-Z ]+-----_*)-----END [A-Z ]+-----",
+    "holdout/line-or-block-comment-256k": "//[^\\n]*|/\\*~(_*\\*/_*)\\*/"
+  }
+}

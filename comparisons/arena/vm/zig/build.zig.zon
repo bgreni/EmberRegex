@@ -1,0 +1,10 @@
+.{
+    .name = .arena_ezi,
+    .version = "0.0.0",
+    .fingerprint = 0x308a1a8e4f5e8c08,
+    .minimum_zig_version = "0.17.0",
+    .dependencies = .{
+        .ezi_gex = .{ .path = "../../vendor/ezi-gex" },
+    },
+    .paths = .{""},
+}

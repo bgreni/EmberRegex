@@ -1,0 +1,26 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- build_rust_vm.py sets BaseIntermediateOutputPath, PatternsFile and the
+       output directory, so nothing is written next to the sources. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net11.0</TargetFramework>
+    <RootNamespace>Arena</RootNamespace>
+    <AssemblyName>arena-dotnet</AssemblyName>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <Optimize>true</Optimize>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <ConcurrentGarbageCollection>false</ConcurrentGarbageCollection>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <NoWarn>$(NoWarn);CS8981;SYSLIB1045;NU1903</NoWarn>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="Main.cs;Translate.cs" />
+    <Compile Include="$(PatternsFile)" />
+    <PackageReference Include="Resharp" Version="[1.0.6]" />
+    <!-- Resharp needs it and does not say so. -->
+    <PackageReference Include="FSharp.Core" Version="[10.1.405]" />
+  </ItemGroup>
+</Project>

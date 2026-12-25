@@ -1,0 +1,27 @@
+[package]
+name = "arena-rust"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# Every version is pinned with '='; Cargo.lock pins the rest.
+[dependencies]
+regex = "=1.13.2"
+regex-automata = "=0.4.19"
+regex-syntax = "=0.8.12"
+aho-corasick = "=1.1.5"
+fancy-regex = { version = "=0.22.0", features = ["perf-dfa-full", "variable-lookbehinds"] }
+resharp = { version = "=0.8.2", features = ["regex_set", "experimental_capture_groups"] }
+regexr = { version = "=0.6.2", features = ["full"] }
+ferroni = "=2.9.2"
+irgx = "=2.6.1"
+serde_json = "=1.0.157"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "unwind"
+debug = false
+
+[workspace]
