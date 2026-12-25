@@ -3792,6 +3792,14 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             var hit = True
             comptime if not Self._can_be_empty:
                 hit = _sbt_first_byte_test[FB, FB1](input.unsafe_get(p))
+                comptime if Self._use_word_start:
+                    comptime wm = build_class_masks(_word_bytes())
+                    hit = hit and not (
+                        p > 0
+                        and _class_contains[wm[0], wm[1], wm[2]](
+                            input.unsafe_get(p - 1)
+                        )
+                    )
             if hit:
                 var budget = LF_SBT_ATTEMPT_BUDGET
                 var end = self._sbt_match_at(input, p, slots, budget, loops)
@@ -3916,7 +3924,10 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             # accelerated restart state as the prefilter.) Returns
             # input_len, never -1, when no such byte remains — the
             # attempt/scan at input_len answers empty matches.
-            return self._next_candidate_pos(input, input_len, pos)
+            comptime if Self._use_word_start:
+                return self._next_word_start(input, pos)
+            else:
+                return self._next_candidate_pos(input, input_len, pos)
         else:
             return pos
 
@@ -8636,17 +8647,25 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     ](self, input: Span[Byte, origin], input_len: Int, pos: Int) -> Int:
         """`_bt_candidate` without a literal to look for."""
         comptime if Self._use_word_start:
-            comptime km = build_class_masks(
-                stops_from_bitmap(Self._first_byte_bitmap)
-            )
-            comptime wm = build_class_masks(_word_bytes())
-            return find_word_start[
-                kind=km[0], t0=km[1], t1=km[2], wkind=wm[0], w0=wm[1], w1=wm[2]
-            ](input, pos)
+            return self._next_word_start(input, pos)
         elif Self._strategy.first_byte_useful:
             return self._next_candidate_pos(input, input_len, pos)
         else:
             return pos
+
+    @always_inline
+    def _next_word_start[
+        origin: Origin, //
+    ](self, input: Span[Byte, origin], pos: Int) -> Int:
+        """`_next_candidate_pos` for `_use_word_start` patterns: the next
+        of those positions that begins a word."""
+        comptime km = build_class_masks(
+            stops_from_bitmap(Self._first_byte_bitmap)
+        )
+        comptime wm = build_class_masks(_word_bytes())
+        return find_word_start[
+            kind=km[0], t0=km[1], t1=km[2], wkind=wm[0], w0=wm[1], w1=wm[2]
+        ](input, pos)
 
     @always_inline
     def _bt_fail_next[

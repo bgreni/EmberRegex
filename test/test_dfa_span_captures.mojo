@@ -343,7 +343,13 @@ def test_near_match() raises:
     assert_equal(_near[Amb]("a" * 60 + "b", pos, on), -1)
     assert_equal(pos, 0)
     assert_false(on)
-    on = True
+    # A leading `\\b`: at the starts of words only.
+    comptime Word = "\\b(?:(\\w{6})|(\\w{5}))\\b"
+    assert_true(Regex[Word]._near_ok and Regex[Word]._use_word_start)
+    pos = 0
+    assert_equal(_near[Word]("a apple", pos, on), 2)
+    var six = Regex[Word]()
+    assert_equal(len(six.spans("sherlock holmes, " * 9 + "watson")), 10)
     # An attempt that fails outside the leading loop says nothing about the
     # run behind it.
     comptime Opt = "([A-Z]*)(cb)"
