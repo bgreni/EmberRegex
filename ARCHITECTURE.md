@@ -431,7 +431,8 @@ the classic table overflows, `match()` keeps the lazy DFA of `dfa.mojo`,
 but the search verbs of an anchor- and lookaround-free pattern build the
 leftmost-first and reverse automata at runtime instead: the same ordered
 state lists, truncation and restart bit as the comptime table, interned
-in an open-addressing table, with transitions per byte class. A
+in an open-addressing table that starts with 256 slots and grows with the
+states, with transitions per byte class. A
 transition is stored as its target's row byte offset plus MATCH / START
 tag bits, so the walker's fast loop is one register-offset load and one
 unsigned compare per byte, four bytes at a time. On START (the bare

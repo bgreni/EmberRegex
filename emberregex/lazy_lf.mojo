@@ -43,6 +43,8 @@ dfa.mojo; clearing that stops paying (fewer than
 `LLF_MIN_CLEARS` clears) raises, and the caller re-runs on the Pike VM.
 """
 
+from std.memory import bitcast
+
 from .charset import BITMAP_WIDTH, CharSet
 from .nfa import NFA, NFAStateKind
 from .fallback import EngineGaveUp
@@ -80,15 +82,18 @@ comptime LLF_ID_MASK = LLF_FRESH_TAG - 1
 # Bytes per transition entry: the forward values' row scale.
 comptime LLF_ROW_BYTES = 4
 
-comptime _TABLE_SIZE = 4 * LLF_STATE_CAP  # power of two, load <= 1/4
+comptime _TABLE_FIRST = 256
+"""Slots of a cache's hash table at first: a power of two. It grows with the
+states, at a load of 1/4, because most walks build a handful."""
 
 
 def lazy_lf_eligible(nfa: NFA) -> Bool:
     """Comptime: True when the NFA has no ANCHOR, lookaround or BACKREF
     state — nothing whose outcome depends on a position context the
     lazy leftmost-first states do not carry."""
+    var states = nfa.states.unsafe_ptr()
     for i in range(len(nfa.states)):
-        match nfa.states[i].kind:
+        match states[unsafe_offset=i].kind:
             case .anchor | .lookahead | .lookbehind | .backref:
                 return False
             case .atomic | .cut:
@@ -131,6 +136,30 @@ def _only_continuation_bytes(cs: CharSet) -> Bool:
     return cont
 
 
+def _bit(b: Int) -> SIMD[DType.uint64, 4]:
+    """Bit `b` of 256; none for 256."""
+    var out = SIMD[DType.uint64, 4](0)
+    if b < 256:
+        out[b >> 6] = UInt64(1) << UInt64(b & 63)
+    return out
+
+
+def _boundaries(cs: CharSet) -> SIMD[DType.uint64, 4]:
+    """The bytes that are in the set where the one before is not, or the other
+    way round; bit 0 says nothing."""
+    var words = SIMD[DType.uint64, 4](0)
+    if cs.bitmap_valid:
+        words = bitcast[DType.uint64, 4](cs.bitmap)
+    else:
+        for b in range(256):
+            if cs.contains(UInt32(b)):
+                words |= _bit(b)
+    var last = words >> 63
+    return words ^ (
+        (words << 1) | SIMD[DType.uint64, 4](0, last[0], last[1], last[2])
+    )
+
+
 struct _Cache(Copyable, Movable):
     """One direction's states: transitions by byte class, a flag per state,
     member lists in a flat pool, and the intern table."""
@@ -141,6 +170,7 @@ struct _Cache(Copyable, Movable):
     var off: List[Int]
     var cnt: List[Int]
     var pool: List[Int32]
+    var hash: List[UInt64]
     var table: List[Int32]  # id + 1, 0 = empty
     var clears: Int
     var built: Int
@@ -153,7 +183,8 @@ struct _Cache(Copyable, Movable):
         self.off = List[Int]()
         self.cnt = List[Int]()
         self.pool = List[Int32]()
-        self.table = List[Int32](fill=0, length=_TABLE_SIZE)
+        self.hash = List[UInt64]()
+        self.table = List[Int32]()
         self.clears = 0
         self.built = 0
         self.bytes = 0
@@ -168,6 +199,7 @@ struct _Cache(Copyable, Movable):
         self.off.clear()
         self.cnt.clear()
         self.pool.clear()
+        self.hash.clear()
         for i in range(len(self.table)):
             self.table.unsafe_get(i) = 0
         self.clears += 1
@@ -182,15 +214,19 @@ struct _Cache(Copyable, Movable):
         var h: UInt64 = 0x9E3779B97F4A7C15 if restart else 0x2545F4914F6CDD1D
         for i in range(len(members)):
             h = (h ^ UInt64(members.unsafe_get(i))) * 0x100000001B3
-        var mask = _TABLE_SIZE - 1
-        var slot = Int((h ^ (h >> 29)) & UInt64(mask))
+        h ^= h >> 29
+        if 4 * len(self.flag) >= len(self.table):
+            self._grow()
+        var mask = len(self.table) - 1
+        var slot = Int(h & UInt64(mask))
         while True:
             var e = Int(self.table.unsafe_get(slot))
             if e == 0:
                 break
             var id = e - 1
             if (
-                self.cnt.unsafe_get(id) == len(members)
+                self.hash.unsafe_get(id) == h
+                and self.cnt.unsafe_get(id) == len(members)
                 and self.restart.unsafe_get(id) == restart
             ):
                 var o = self.off.unsafe_get(id)
@@ -206,6 +242,7 @@ struct _Cache(Copyable, Movable):
             slot = (slot + 1) & mask
         var id = len(self.flag)
         self.table.unsafe_get(slot) = Int32(id + 1)
+        self.hash.append(h)
         self.off.append(len(self.pool))
         self.cnt.append(len(members))
         for i in range(len(members)):
@@ -215,6 +252,16 @@ struct _Cache(Copyable, Movable):
         self.trans.resize(len(self.trans) + ncls, LLF_UNKNOWN)
         self.built += 1
         return id
+
+    @no_inline
+    def _grow(mut self):
+        var size = max(_TABLE_FIRST, 4 * len(self.table))
+        self.table = List[Int32](fill=0, length=size)
+        for id in range(len(self.hash)):
+            var slot = Int(self.hash.unsafe_get(id) & UInt64(size - 1))
+            while self.table.unsafe_get(slot) != 0:
+                slot = (slot + 1) & (size - 1)
+            self.table.unsafe_get(slot) = Int32(id + 1)
 
 
 struct LazyLF(Copyable, Movable):
@@ -230,10 +277,13 @@ struct LazyLF(Copyable, Movable):
     var stack: List[Int]
     var scratch: List[Int]
     var members: List[Int]
-    # Reversed edges: epsilon predecessors, consuming predecessors
-    # (states whose out1 is the key), and the MATCH states.
-    var eps_pred: List[List[Int]]
-    var con_pred: List[List[Int]]
+    # Reversed edges, as lists threaded through `*_next`: the epsilon edges
+    # into a state (edge 2 * s + k is the k-th way out of state s), and the
+    # consuming states whose out1 it is; and the MATCH states.
+    var eps_head: List[Int32]
+    var eps_next: List[Int32]
+    var con_head: List[Int32]
+    var con_next: List[Int32]
     var matches: List[Int]
 
     var fwd: _Cache
@@ -262,15 +312,17 @@ struct LazyLF(Copyable, Movable):
         self.track_fresh = track_fresh
         self.mid_char = List[Bool]()
         self.ready = False
-        self.cls = List[UInt8](fill=0, length=256)
+        self.cls = List[UInt8]()
         self.ncls = 1
         self.mark = List[Int]()
         self.stamp = 0
         self.stack = List[Int]()
         self.scratch = List[Int]()
         self.members = List[Int]()
-        self.eps_pred = List[List[Int]]()
-        self.con_pred = List[List[Int]]()
+        self.eps_head = List[Int32]()
+        self.eps_next = List[Int32]()
+        self.con_head = List[Int32]()
+        self.con_next = List[Int32]()
         self.matches = List[Int]()
         self.fwd = _Cache()
         self.f_start = 0
@@ -282,60 +334,60 @@ struct LazyLF(Copyable, Movable):
         self.r_seed = 0
         self.r_run_start = 0
 
+    @always_inline
+    def _eps_edge(mut self, edge: Int, to: Int):
+        if to >= 0 and to < len(self.eps_head):
+            self.eps_next[edge] = self.eps_head[to]
+            self.eps_head[to] = Int32(edge)
+
     def ensure_init(mut self, nfa: NFA):
         if self.ready:
             return
         self.ready = True
         var n = len(nfa.states)
         self.mark = List[Int](fill=0, length=n)
-        for _ in range(n):
-            self.eps_pred.append(List[Int]())
-            self.con_pred.append(List[Int]())
+        self.eps_head = List[Int32](fill=-1, length=n)
+        self.eps_next = List[Int32](fill=-1, length=2 * n)
+        self.con_head = List[Int32](fill=-1, length=n)
+        self.con_next = List[Int32](fill=-1, length=n)
         # Byte classes: a boundary wherever some consuming state's
-        # membership changes between adjacent bytes.
-        var boundary = List[Bool](fill=False, length=257)
+        # membership changes between adjacent bytes. Bit b: at b.
+        var boundary = SIMD[DType.uint64, 4](0)
         var seen_cs = List[Bool](fill=False, length=len(nfa.charsets))
         for s in range(n):
             ref st = nfa.states.unsafe_get(s)
             match st.kind:
                 case .split:
-                    if st.out1 >= 0 and st.out1 < n:
-                        self.eps_pred[st.out1].append(s)
-                    if st.out2 >= 0 and st.out2 < n:
-                        self.eps_pred[st.out2].append(s)
+                    self._eps_edge(2 * s, st.out1)
+                    self._eps_edge(2 * s + 1, st.out2)
                 case .save:
-                    if st.out1 >= 0 and st.out1 < n:
-                        self.eps_pred[st.out1].append(s)
+                    self._eps_edge(2 * s, st.out1)
                 case .match:
                     self.matches.append(s)
                 case _:
                     if st.out1 >= 0 and st.out1 < n:
-                        self.con_pred[st.out1].append(s)
+                        self.con_next[s] = self.con_head[st.out1]
+                        self.con_head[st.out1] = Int32(s)
                     match st.kind:
                         case .char:
                             var c = Int(st.char_value)
                             if c < 256:
-                                boundary[c] = True
-                                boundary[c + 1] = True
+                                boundary |= _bit(c) | _bit(c + 1)
                         case .any:
-                            boundary[10] = True
-                            boundary[11] = True
+                            boundary |= _bit(10) | _bit(11)
                         case .charset:
                             var ci = st.charset_index
                             if not seen_cs[ci]:
                                 seen_cs[ci] = True
-                                ref cs = nfa.charsets.unsafe_get(ci)
-                                var prev = cs.contains(0)
-                                for b in range(1, 256):
-                                    var cur = cs.contains(UInt32(b))
-                                    if cur != prev:
-                                        boundary[b] = True
-                                    prev = cur
+                                boundary |= _boundaries(
+                                    nfa.charsets.unsafe_get(ci)
+                                )
                         case _:
                             pass
+        self.cls = List[UInt8](fill=0, length=256)
         var c = 0
         for b in range(256):
-            if b > 0 and boundary[b]:
+            if b > 0 and (boundary[b >> 6] >> UInt64(b & 63)) & 1 != 0:
                 c += 1
             self.cls[b] = UInt8(c)
         self.ncls = c + 1
@@ -539,8 +591,10 @@ struct LazyLF(Copyable, Movable):
         while i < len(self.members):
             var t = self.members.unsafe_get(i)
             i += 1
-            for k in range(len(self.eps_pred.unsafe_get(t))):
-                var p = self.eps_pred.unsafe_get(t).unsafe_get(k)
+            var e = Int(self.eps_head.unsafe_get(t))
+            while e >= 0:
+                var p = e >> 1
+                e = Int(self.eps_next.unsafe_get(e))
                 if self.mark.unsafe_get(p) != self.stamp:
                     self.mark.unsafe_get(p) = self.stamp
                     self.members.append(p)
@@ -576,13 +630,14 @@ struct LazyLF(Copyable, Movable):
         var o = self.rev.off.unsafe_get(cur)
         for i in range(self.rev.cnt.unsafe_get(cur)):
             var t = Int(self.rev.pool.unsafe_get(o + i))
-            for k in range(len(self.con_pred.unsafe_get(t))):
-                var c = self.con_pred.unsafe_get(t).unsafe_get(k)
+            var c = Int(self.con_head.unsafe_get(t))
+            while c >= 0:
                 if self.mark.unsafe_get(c) != self.stamp and _consumes(
                     nfa, c, b
                 ):
                     self.mark.unsafe_get(c) = self.stamp
                     self.members.append(c)
+                c = Int(self.con_next.unsafe_get(c))
         if len(self.members) == 0:
             self.rev.trans.unsafe_get(cur * self.ncls + col) = LLF_DEAD
             return -1

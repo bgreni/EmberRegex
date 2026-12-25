@@ -31,6 +31,7 @@ from emberregex.engine import _build_static_nfa
 from emberregex.fallback import EngineGaveUp
 from emberregex.lazy_lf import (
     LazyLF,
+    _consumes,
     LLF_ID_MASK,
     LLF_MATCH_TAG,
     LLF_MIN_CLEARS,
@@ -249,6 +250,26 @@ def test_lazy_lf_reverse_walk_counts_its_bytes() raises:
     assert_equal(lf2.rev.clears, LLF_MIN_CLEARS)
 
 
+def test_a_byte_class_holds_what_no_state_tells_apart() raises:
+    # Sets that begin at, end at and span the multiples of 64, 0 and 255.
+    for p in [
+        r"[\x00-\x3f]",
+        r"[\x30-\x4f\x80-\xc8]x|\xff",
+        r"[^\xc0-\xfe]y|.a",
+    ]:
+        var nfa = _build_static_nfa(String(p))
+        var lf = LazyLF()
+        lf.ensure_init(nfa)
+        for b in range(1, 256):
+            var apart = False
+            for s in range(len(nfa.states)):
+                apart |= _consumes(nfa, s, UInt8(b)) != _consumes(
+                    nfa, s, UInt8(b - 1)
+                )
+            assert_equal(lf.cls[b] != lf.cls[b - 1], apart)
+        assert_equal(lf.ncls, Int(lf.cls[255]) + 1)
+
+
 def test_a_reverse_clear_keeps_the_state_it_steps_from() raises:
     # The step that finds the cache full empties it and writes its result
     # in the row of the state it came from, which is interned again: with
@@ -265,9 +286,18 @@ def test_a_reverse_clear_keeps_the_state_it_steps_from() raises:
     assert_true(lf.rev.flag[seed])
     var t = lf._r_step(nfa, seed, Byte(ord("b")), 0)
     var fill = 0
+    # The hash table is small until there are states to put in it, or a first
+    # search of one word would pay for 64 K slots. It finds what it held
+    # before it grew.
+    assert_true(len(lf.rev.table) < LLF_STATE_CAP)
+    var first = lf.rev.count()
     while lf.rev.count() < LLF_STATE_CAP:
         _ = lf.rev.intern([fill, fill + 1], False, False, lf.ncls)
         fill += 1
+    assert_true(len(lf.rev.table) >= 4 * LLF_STATE_CAP)
+    for i in range(fill):
+        var id = lf.rev.intern([i, i + 1], False, False, lf.ncls)
+        assert_equal(id, first + i)
     # `a` this time: a transition that is not there yet.
     var u = lf._r_step(nfa, seed, Byte(ord("a")), 0)
     assert_equal(lf.rev.clears, 1)
