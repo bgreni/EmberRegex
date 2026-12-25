@@ -13,7 +13,12 @@ newlines and bytes >= 0x80.
 
 from emberregex import Regex
 from emberregex.constants import is_word_byte
-from emberregex.engine import _LFWalk, _SpanPike, LF_CLASSIC_WINDOW
+from emberregex.engine import (
+    _LFWalk,
+    _SpanPike,
+    LF_CLASSIC_WINDOW,
+    LF_TRY_CREDIT,
+)
 from emberregex.simd_kernels import HAS_FAST_BYTE_SHUFFLE
 from emberregex.static_bytes import int_arr, static_bytes, table_bytes
 from emberregex.static_dfa import (
@@ -398,6 +403,30 @@ def test_short_token_attempts() raises:
     _assert_pike_agreement["(?:[a-z][0-9]){1,9}"](
         "a1b2, c3 d ee4 " + String("f5") * 12 + " g66 (h7)", "pairs"
     )
+    # Its loops are simple and none leads: behind a match the backtracker is
+    # asked first, on a credit that matches earn and failures use up.
+    assert_true(T._lf_sbt_first)
+    assert_false(S._lf_sbt_first)
+
+    def credit(input: String) raises -> Int:
+        var re = T()
+        var want = re._pike_finditer(input)
+        var pike = _SpanPike[T._num_slots, T._span_lane]()
+        var walk = _LFWalk(Pointer(to=pike))
+        var slots = Array[Int, T._num_slots](fill=-1)
+        var pos = 0
+        for i in range(len(want) + 1):
+            var rng = re._lf_next_match(
+                input.as_bytes(), pos, walk, slots, fill=False
+            )
+            var end = want[i].end if i < len(want) else -1
+            assert_equal(rng[1], end, String(input, " end ", i))
+            pos = rng[1]
+        return walk.credit
+
+    assert_true(credit("a1 b2 c3d4 e5") > LF_TRY_CREDIT)
+    assert_equal(credit("the first match is far a1"), LF_TRY_CREDIT)
+    assert_true(credit("a1 the quick brown dogs jumped b2 c3 ") <= 0)
     # The attempt itself: an end, the stop of a failure, the two edges.
     comptime F = S._EDFA_FLAGS
 

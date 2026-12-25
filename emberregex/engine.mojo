@@ -1414,6 +1414,19 @@ comptime ALL_NEG_ONES[Size: Int] = Array[Int, Size](fill=-1)
 # the lane stops speculating for the rest of the walk.
 comptime LF_SBT_ATTEMPT_BUDGET = 2048
 
+# Capture-free patterns with simple loops: the backtracker is asked first
+# (`Regex._lf_try_sbt`), on credit. An attempt costs what it cost, and a
+# little more; a match pays LF_TRY_PAY back. So a text whose candidates
+# mostly match stays with the backtracker, and any other has cost the
+# credit once.
+comptime LF_TRY_CREDIT = 48
+comptime LF_TRY_CREDIT_MAX = 128
+comptime LF_TRY_BUDGET = 512
+comptime LF_TRY_PAY = 32
+comptime LF_TRY_CHARGE = 4
+# The largest NFA for it: every state is an instantiation.
+comptime LF_TRY_MAX_STATES = 64
+
 # What the attempts that FAIL may cost one call before the unanchored
 # scan takes over (capture lane, see Regex._lf_next_match): each is
 # charged its backtracker steps plus LF_FAIL_CHARGE for the setup and the
@@ -1995,6 +2008,8 @@ struct _LFWalk[num_slots: Int, span: Bool, origin: MutOrigin](
     """
 
     var speculate: Bool
+    # What `_lf_try_sbt` may still lose in this walk: none, no attempt.
+    var credit: Int
     var pike: Pointer[_SpanPike[Self.num_slots, Self.span], Self.origin]
     # The forward walker's acceleration still pays on this input; the
     # first walk that finds it does not clears it for the rest of the verb
@@ -2008,6 +2023,7 @@ struct _LFWalk[num_slots: Int, span: Bool, origin: MutOrigin](
         pike: Pointer[_SpanPike[Self.num_slots, Self.span], Self.origin],
     ):
         self.speculate = True
+        self.credit = LF_TRY_CREDIT
         self.pike = pike
         self.accel = True
 
@@ -2045,6 +2061,7 @@ struct MatchIter[
     # points at its `_SpanPike`, so it is put together for each step and
     # never kept: the pointer would dangle once the iterator moved.
     var _speculate: Bool
+    var _credit: Int
     var _accel: Bool
     var _pike: _SpanPike[Self._R._num_slots, Self._R._span_lane]
     var _memo: List[UInt64]
@@ -2072,6 +2089,7 @@ struct MatchIter[
         self._input = input
         self._pos = pos
         self._speculate = True
+        self._credit = LF_TRY_CREDIT
         self._accel = True
         self._pike = _SpanPike[Self._R._num_slots, Self._R._span_lane](
             Self._R._lf_loops
@@ -2148,12 +2166,14 @@ struct MatchIter[
         elif Self._R._use_lf_lane:
             var walk = _LFWalk(Pointer(to=self._pike))
             walk.speculate = self._speculate
+            walk.credit = self._credit
             walk.accel = self._accel
             var slots = materialize[ALL_NEG_ONES[Self._R._num_slots]]()
             var rng = re._lf_next_match(
                 input, self._pos, walk, slots, fill=True
             )
             self._speculate = walk.speculate
+            self._credit = walk.credit
             self._accel = walk.accel
             return Self.Element(
                 matched=rng[0] >= 0, start=rng[0], end=rng[1], slots=slots^
@@ -2723,10 +2743,25 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     comptime _lf_anchored_sbt = Self._use_dfa_span or (
         Self.nfa.has_lazy and not Self._sbt_general_loop
     )
+    # The classic-table patterns that ask the backtracker first
+    # (`_lf_try_sbt`). It decides a token in one or two cycles per byte
+    # where a table step is five: each load waits for the one before.
+    comptime _lf_sbt_first = (
+        Self._use_lf_dfa
+        and Self._lf_anchored_classic
+        and len(Self.nfa.states) <= LF_TRY_MAX_STATES
+        and not Self._sbt_general_loop
+        # `[a-z]+ing` walks a run and then all the ways back; behind `^` it
+        # does so once a line.
+        and (
+            not Self._lead_loop[0]
+            or Self._strategy.start_anchor == AnchorKind.bol_multiline
+        )
+    )
     # Do the attempts that share a walk's memo read or write it?
     comptime _lf_loops = (
         _SbtSt[Self._pat, Self._start].info.loop_rows > 0
-    ) if Self._lf_anchored_sbt else False
+    ) if Self._lf_anchored_sbt or Self._lf_sbt_first else False
     # The run a failed attempt rules out (see `_bt_fail_next`). UTF-8
     # mode: only for an ASCII class, whose run ends between characters.
     comptime _lead_class = _lead_loop_class(Self.nfa)
@@ -3545,6 +3580,13 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 s0 = self._lf_candidate(input, input_len, p)
                 if s0 < 0:
                     return (-1, -1)
+            comptime if Self._lf_sbt_first:
+                # Only behind a match: a verb's loop is a tokenizer then.
+                if pos > 0 and walk.credit > 0:
+                    var r = self._lf_try_sbt(input, s0, walk, slots)
+                    if r[1] >= 0 or r[0] < 0:
+                        return r
+                    s0 = r[0]
             comptime if Self._lf_anchored_classic:
                 # Capture-free only (`_lf_anchored_classic` is off on
                 # the capture lane), so no slots to fill here.
@@ -3727,6 +3769,48 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         return self._lf_scan_match(
             input, c[1] - 1, walk.pike, slots, False, walk.accel, c[0]
         )
+
+    @always_inline
+    def _lf_try_sbt[
+        origin: Origin, wo: MutOrigin, //
+    ](
+        self,
+        input: Span[Byte, origin],
+        pos: Int,
+        mut walk: _LFWalk[Self._num_slots, Self._span_lane, wo],
+        mut slots: Array[Int, Self._num_slots],
+    ) -> Tuple[Int, Int]:
+        """The backtracker at the candidates from `pos` on, while `walk` has
+        credit: a match, (-1, -1) when there is none, or (s, -1) when the
+        credit ran out and nothing starts before `s`."""
+        comptime BY_CLASS = Self._classic_class_scan and (
+            Self._strategy.start_anchor != AnchorKind.bol_multiline
+        )
+        var input_len = len(input)
+        var s0 = pos
+        while True:
+            comptime if BY_CLASS:
+                s0 = self._next_candidate_pos(input, input_len, s0)
+            var budget = LF_TRY_BUDGET
+            var end = self._sbt_match_at(
+                input, s0, slots, budget, walk.pike[].loops
+            )
+            if end >= 0:
+                walk.credit = min(walk.credit + LF_TRY_PAY, LF_TRY_CREDIT_MAX)
+                return (s0, end)
+            if end == -2:
+                walk.credit = 0
+                return (s0, -1)
+            if s0 >= input_len:
+                return (-1, -1)
+            s0 = self._bt_fail_next(input, s0)
+            comptime if not BY_CLASS:
+                s0 = self._lf_candidate(input, input_len, s0)
+                if s0 < 0:
+                    return (-1, -1)
+            walk.credit -= LF_TRY_BUDGET - budget + LF_TRY_CHARGE
+            if walk.credit <= 0:
+                return (s0, -1)
 
     @no_inline
     def _lf_classic_attempts[

@@ -320,6 +320,15 @@ replaces each conditional by the branch it takes. A state carries only the
 bits a later condition asks for, so everything behind the last condition
 exists once, and no engine ever sees the construct.
 
+Behind a verb's first match a capture-free pattern whose loops are all over
+one class asks the backtracker first (`Regex._lf_sbt_first`,
+`_lf_try_sbt`): straight-line code decides a token such as an ISO date in
+one or two cycles per byte, a table step takes five, and a success needs no
+reverse walk. The attempts run on credit: a match earns some, a failure
+costs its steps, and once it is used up the table lanes have the rest of
+the text. A pattern that begins with a loop (`[a-z]+ing`) is left out,
+because a failing attempt there gives the run back a byte at a time.
+
 Capture groups do not keep a pattern off these tables — SAVE states are
 epsilon to every determinizer — only backreferences and lookaround do. A
 capture pattern of the admitted shape runs its search-family verbs on the
