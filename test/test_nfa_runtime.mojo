@@ -15,9 +15,8 @@ numbering every downstream table keys off, not just the language.
 """
 
 from emberregex.ast import AST, ASTNode, AnchorKind
+from emberregex.choices import sbt_choices
 from emberregex.backtrack import (
-    SBT_ARM_VISITS,
-    SBT_ARM_VISITS_REST,
     SBT_LAST_BYTES_MAX_STATES,
     SBT_RUN_LITERAL,
     SBT_RUN_MIN,
@@ -26,10 +25,8 @@ from emberregex.backtrack import (
     SBT_RUN_UNIFORM,
     _SP_STRIDE,
     _exit_is_eol_then_match,
-    _sbt_arm_filter,
     _sbt_counted_shape,
     _sbt_is_simple_body,
-    _sbt_loop_filter,
     _sbt_required_run,
     sbt_atomic_saves,
     sbt_depth_plan,
@@ -1533,37 +1530,29 @@ def test_first_bytes_of_a_pattern() raises:
     assert_equal(loop_body_bitmap(_nfa("\\b"), 0).reduce_or(), 0)
 
 
-def test_arm_filter() raises:
-    # (pattern, bytes of the start SPLIT's preferred arm, its only byte);
-    # no bytes: the arm is not filtered.
+def test_bytes_an_arm_goes_on_at() raises:
+    # (pattern, the ASCII bytes at which the start SPLIT's preferred arm can
+    # lead to a match); "*": all of them, because it needs none.
     for c in [
-        ("ab|c", "a", ord("a")),
-        ("(?:a|(b))x|c", "ab", -1),
-        ("(?:ax|ay)|c", "a", ord("a")),
-        ("(?:|\\b)a|c", "a", ord("a")),  # two ways to one state
-        ("[^\\x00-yz]|c", "{|}~\x7f", -1),
-        ("a*|c", "", -1),
-        ("(?s:.)|c", "", -1),  # every byte
-        ("(?=a)a|c", "", -1),
+        ("ab|c", "a"),
+        ("(?:a|(b))x|c", "ab"),
+        ("(?:ax|ay)|c", "a"),
+        ("(?:|\\b)a|c", "a"),  # two ways to one state
+        ("[^\\x00-yz]|c", "{|}~\x7f"),
+        ("a*|c", "*"),
+        ("(?s:.)|c", "*"),
+        ("(?=a)a|c", "a"),
+        ("$a|c", ""),
+        ("(?m:$)[\\na]|c", "\n"),
     ]:
         var nfa = _nfa(c[0])
         assert_equal(nfa.states[nfa.start].kind, NFAStateKind.split)
-        var arm = _sbt_arm_filter(
-            nfa, nfa.states[nfa.start].out1, SBT_ARM_VISITS
-        )
-        assert_equal(arm.prune, c[1] != "", c[0])
-        assert_equal(arm.single, c[2], c[0])
-        if arm.prune:
-            for b in range(128):
-                var has = (arm.bits[b >> 3] >> UInt8(b & 7)) & 1 == 1
-                assert_equal(has, chr(b) in c[1], c[0])
-    # `.`: all but the newline.
-    var dot = _nfa(".|c")
-    var arm = _sbt_arm_filter(dot, dot.states[dot.start].out1, SBT_ARM_VISITS)
-    assert_true(arm.prune)
-    assert_true((~arm.bits).ne(SIMD[DType.uint8, 32](0)).reduce_or())
-    assert_equal(arm.bits[1], 0xFB)
-    assert_equal(arm.single, -1)
+        var set = sbt_choices(nfa, split_cycle_flags[fast=False](nfa)).search[
+            nfa.states[nfa.start].out1
+        ]
+        for b in range(128):
+            var has = (set[b >> 3] >> UInt8(b & 7)) & 1 == 1
+            assert_equal(has, chr(b) in c[1] or c[1] == "*", c[0])
 
 
 def test_last_bytes_of_a_pattern() raises:
@@ -1855,6 +1844,7 @@ def _check_state_plan(
     var n = len(nfa.states)
     var cyc = split_cycle_flags[fast=False](nfa)
     var plan = sbt_state_plan(nfa, cyc, needs_guard)
+    var ch = sbt_choices(nfa, cyc)
     var once = sbt_save_once_bytes(nfa, cyc)
     var lb = sbt_last_bytes(nfa)
     assert_true(plan.byte_length() >= n * _SP_STRIDE, what)
@@ -1885,6 +1875,12 @@ def _check_state_plan(
             assert_equal(info.cs_negated, cs.negated, what)
         assert_equal(info.eol_then_match, _exit_is_eol_then_match(nfa, s), what)
         assert_equal(info.save_once, once.as_bytes()[s] != 0, what)
+        assert_equal(info.choice, ch.flags[s], what)
+        assert_equal(info.join, ch.join[s], what)
+        assert_equal(info.enters, ch.enters[s], what)
+        assert_equal(info.inner, ch.inner[s], what)
+        assert_true(_same_set(info.search, ch.search[s]), what)
+        assert_true(_same_set(info.pinned, ch.pinned[s]), what)
         assert_equal(info.lb_prunable, lb.prunable[s], what)
         assert_equal(info.lb_ep, lb.ep[s], what)
         assert_true(_same_set(info.lb_ne, lb.ne[s]), what)
@@ -1892,21 +1888,15 @@ def _check_state_plan(
         # wherever the plan claims to know it.
         var c = _sbt_counted_shape(nfa, s)
         var cok = c.ok and not needs_guard
-        var owns_counted = False
         if info.cnt_known:
             assert_equal(info.counted.ok, cok, what)
             if cok:
                 counted += 1
-                owns_counted = True
                 assert_equal(info.counted.lo, c.lo, what)
                 assert_equal(info.counted.hi, c.hi, what)
                 assert_equal(info.counted.body, c.body, what)
                 assert_equal(info.counted.exit, c.exit, what)
                 assert_equal(info.counted.greedy, c.greedy, what)
-                var lf = _sbt_loop_filter(nfa, c.body, c.exit)
-                assert_true(info.lf.mode == lf.mode, what)
-                assert_true(_same_set(info.lf.exit_bits, lf.exit_bits), what)
-                assert_true(_same_set(info.lf.stop_bits, lf.stop_bits), what)
         else:
             assert_false(info.counted.ok, what)
         if st.kind != NFAStateKind.split:
@@ -1915,24 +1905,6 @@ def _check_state_plan(
         var lazy = (not st.greedy) and _sbt_is_simple_body(nfa, s, st.out2)
         assert_equal(info.simple_loop, loop, what)
         assert_equal(info.simple_lazy, lazy, what)
-        if owns_counted:
-            continue
-        if loop or lazy:
-            var lf = _sbt_loop_filter(
-                nfa, st.out1, st.out2
-            ) if loop else _sbt_loop_filter(nfa, st.out2, st.out1)
-            assert_true(info.lf.mode == lf.mode, what)
-            assert_true(_same_set(info.lf.exit_bits, lf.exit_bits), what)
-            assert_true(_same_set(info.lf.stop_bits, lf.stop_bits), what)
-        else:
-            var a1 = _sbt_arm_filter(nfa, st.out1, SBT_ARM_VISITS)
-            var a2 = _sbt_arm_filter(nfa, st.out2, SBT_ARM_VISITS_REST)
-            assert_equal(info.a1.prune, a1.prune, what)
-            assert_equal(info.a1.single, a1.single, what)
-            assert_true(_same_set(info.a1.bits, a1.bits), what)
-            assert_equal(info.a2.prune, a2.prune, what)
-            assert_equal(info.a2.single, a2.single, what)
-            assert_true(_same_set(info.a2.bits, a2.bits), what)
     # The walker's entry state is always inside the plan's counted walk.
     assert_true(
         sbt_info_at(
@@ -1966,10 +1938,11 @@ def test_state_plan_records_match_the_reference_helpers() raises:
         ("a{0,3}?a{0,3}", 2, 0, 0, 0),  # mixed greediness: two runs
         ("(?m)^(\\w+)\\s*=\\s*(.*?)$", 0, 0, 0, 0),  # simple loops, EOL exit
         ("(foo|bar|ba[rz])+(?=x)\\1(?<!y)", 0, 0, 0, 0),  # arm filters, backref
-        # A general loop anywhere puts the NFA under the depth guard, and
-        # the counted form is refused for all of it.
+        # A recursive loop anywhere puts the NFA under the depth guard, and
+        # the counted form is refused for all of it,
         ("(?:a|a{2,3})+b", 0, 0, 0, 0),
-        ("(?i)k{2,4}(?:ab|cd)*z", 0, 0, 0, 0),
+        # ... unless the loop is walked as one, which needs no guard.
+        ("(?i)k{2,4}(?:ab|cd)*z", 1, 0, 0, 0),
         # Fixed runs. 36 copies of one class: the first 5 start a run of
         # 32 or more (31 copies: none does). 21 literal bytes: the first
         # 6 start a run of 16 or more. `x`, 36 hex digits, `y`: 7, and
@@ -2010,7 +1983,7 @@ def test_state_plan_records_match_the_reference_helpers() raises:
         assert_equal(got[2], cases[i][3], cases[i][0])
         assert_equal(got[3], cases[i][4], cases[i][0])
         total += _check_state_plan(nfa, False, cases[i][0])[0]
-    # With the guard lifted the two guarded patterns show their chains too.
+    # With the guard lifted the guarded pattern shows its chain too.
     assert_equal(total, 12)
 
 

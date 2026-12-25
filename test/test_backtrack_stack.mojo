@@ -44,11 +44,16 @@ def test_plan_off_for_patterns_without_a_recursive_cycle() raises:
         comptime (_sbt_needs_depth_guard(Regex["([a-z]+)@(\\w+)"].nfa))
     )
     assert_false(comptime (_sbt_needs_depth_guard(Regex["<(.+?)>"].nfa)))
+    # Nor do these: the next byte says whether a pass follows, so the walk
+    # of a pass ends where it began and the loop is one (`CH_LOOP`).
+    assert_false(comptime (_sbt_needs_depth_guard(Regex["((?:ab)+)c"].nfa)))
+    assert_false(
+        comptime (_sbt_needs_depth_guard(Regex["(?:(\\d)-|(;))*x"].nfa))
+    )
     assert_equal(sbt_stack_floor[False](), 0)
 
 
 def test_plan_on_for_recursive_cycles() raises:
-    assert_true(comptime (_sbt_needs_depth_guard(Regex["((?:ab)+)c"].nfa)))
     assert_true(comptime (_sbt_needs_depth_guard(Regex["((?:a|a{2,})+)b"].nfa)))
     assert_true(comptime (_sbt_needs_depth_guard(Regex["((?:a|aa)+)b"].nfa)))
     assert_true(comptime (_sbt_needs_depth_guard(Regex["((?:a*?b?)+)c"].nfa)))
@@ -61,7 +66,7 @@ def test_general_splits_cut_every_cycle() raises:
     # acyclic. That is computed, not assumed — pin it for every shape
     # this file walks deeply.
     assert_true(
-        comptime (sbt_depth_plan_of(Regex["((?:ab)+)c"].nfa).splits_are_fvs)
+        comptime (sbt_depth_plan_of(Regex["((?:ab|a)+)c"].nfa).splits_are_fvs)
     )
     assert_true(
         comptime (
@@ -86,7 +91,7 @@ def test_guard_trips_and_is_not_luck() raises:
     """The same walk, twice: with the guard disabled it finishes well
     inside SBT_BUDGET, with a tight floor it concedes. So the concession
     can only have come from the stack guard."""
-    comptime P = "((?:ab)+)c"
+    comptime P = "((?:ab|a)+)c"
     comptime R = Regex[P]
     assert_false(R._strategy.use_dfa)
     assert_true(comptime (_sbt_needs_depth_guard(R.nfa)))

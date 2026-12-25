@@ -170,12 +170,14 @@ def test_mode_filter_when_exit_overlaps() raises:
     assert_equal(M0, SbtGiveback.filter)
 
 
-def test_mode_off_when_exit_can_be_empty() raises:
+def test_mode_possessive_when_exit_needs_the_end() raises:
+    # `$` holds at the end and in front of a newline behind which nothing
+    # follows: no byte of the run is one.
     comptime M = sbt_loop_modes(Regex["(a+)(?:b|$)"].nfa)
     comptime NM = len(M)
     comptime M0 = M[0]
     assert_equal(NM, 1)
-    assert_equal(M0, SbtGiveback.all)
+    assert_equal(M0, SbtGiveback.possessive)
 
 
 def test_mode_off_when_exit_covers_the_body() raises:

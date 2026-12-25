@@ -11,14 +11,13 @@ every result still agrees with the Pike VM.
 
 from emberregex import Regex
 from emberregex.backtrack import (
-    SBT_ARM_VISITS,
     SBT_BUDGET,
     SBT_MEMO_BUDGET_FACTOR,
     SBT_LOOP_ROWS,
     SBT_MEMO_BUDGET_MIN,
     SbtLoopMemo,
     _SbtSt,
-    _sbt_arm_filter,
+    _sbt_single_byte,
     _sbt_try_match,
     sbt_memo_budget,
     sbt_memo_rows_of,
@@ -494,17 +493,14 @@ def test_slots_written_through_an_address() raises:
 def test_split_arms_filtered_by_first_byte() raises:
     comptime P = "(if)|(else)|(x+)"
     comptime R = Regex[P]
-    comptime st = R.nfa.states[R._start]
     # The first arm must start with 'i', and only with it.
-    comptime a1 = _sbt_arm_filter(R.nfa, st.out1, SBT_ARM_VISITS)
-    assert_true(a1.prune)
-    assert_equal(a1.single, ord("i"))
+    comptime first = _SbtSt[P, R.nfa.states[R._start].out1].info
+    comptime single = _sbt_single_byte(first.search)
+    assert_equal(single, ord("i"))
     # An arm that can match the empty string is never filtered.
     comptime E = Regex["(a*)|b"]
-    comptime e1 = _sbt_arm_filter(
-        E.nfa, E.nfa.states[E._start].out1, SBT_ARM_VISITS
-    )
-    assert_false(e1.prune)
+    comptime e1 = _SbtSt["(a*)|b", E.nfa.states[E._start].out1].info.search
+    assert_equal(e1.reduce_and(), 0xFF)
     # Same answers as without the filter...
     assert_equal(_sbt_end[P]("if"), 2)
     assert_equal(_sbt_end[P]("else"), 4)
@@ -512,8 +508,8 @@ def test_split_arms_filtered_by_first_byte() raises:
     assert_equal(_sbt_end[P]("ix"), -1)
     assert_equal(_sbt_end[P](""), -1)
     assert_equal(_sbt_end["(a*)|b"]("b"), 0)
-    # ...for a fraction of the work: on a byte no arm starts with, the
-    # two SPLITs of the chain are the only states that run (three arms
+    # ...for a fraction of the work: on a byte no arm starts with, only the
+    # two SPLITs of the chain and the head of the last arm run (three arms
     # entered and failed cost a unit per state they reached).
     var slots = Array[Int, R._num_slots](fill=-1)
     var budget = SBT_BUDGET
@@ -521,7 +517,7 @@ def test_split_arms_filtered_by_first_byte() raises:
         pattern=R.pattern, state_idx=R._start, num_slots=R._num_slots
     ]("zzz".as_bytes(), 0, slots, budget, 0, 0, -1)
     assert_equal(end, -1)
-    assert_true(SBT_BUDGET - budget <= 2)
+    assert_true(SBT_BUDGET - budget <= 4)
 
 
 def _loop_memo_steps[p: String](text: String, shared: Bool) raises -> Int:

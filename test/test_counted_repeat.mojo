@@ -43,6 +43,7 @@ from emberregex.engine import _sbt_run
 from emberregex.nfa import NFA
 from std.collections import Array
 from std.testing import assert_true, assert_false, assert_equal, TestSuite
+from std.time import perf_counter_ns
 
 
 # --- comptime shape detection ----------------------------------------------
@@ -622,6 +623,33 @@ def test_counted_giveback_stops_when_the_budget_runs_out() raises:
     assert_true(lh.matched)
     assert_equal(lh.end, 31)
     assert_equal(lh.end, l._pike_match(run + "c").end)
+
+
+def test_lazy_count_does_not_scan_past_its_last_copy() raises:
+    """The exit of this loop needs a `,` or the end of the input, so the
+    loop skips to the next one, over digits in this text: an attempt may
+    look at three bytes, not at all the digits behind it. 8 times the text
+    takes 8 times as long, and 64 times when each attempt scans the rest."""
+    comptime P = "(?<!x)\\d{1,3}?(?:,|$)"
+    var re = Regex[P]()
+    assert_false(Regex[P]._strategy.use_dfa)
+    var best = [1 << 62, 1 << 62]
+    var texts = [String("1234567890") * 500, String("1234567890") * 4000]
+    for _ in range(5):
+        for k in range(2):
+            var t0 = perf_counter_ns()
+            var m = re.search(texts[k])
+            var t = Int(perf_counter_ns() - t0)
+            best[k] = min(best[k], t)
+            assert_equal(m.start, texts[k].byte_length() - 3)
+    assert_true(
+        best[1] < 24 * best[0],
+        String("5 KB ", best[0], " ns, 40 KB ", best[1], " ns"),
+    )
+    # The end of the input counts as an exit, one past the last copy not.
+    assert_equal(_sbt_end[P]("1234"), -1)
+    assert_equal(_sbt_end[P]("123"), 3)
+    assert_equal(_sbt_end[P]("123,"), 4)
 
 
 def main() raises:

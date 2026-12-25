@@ -1,0 +1,686 @@
+"""What the next byte decides: comptime analyses that let the specialized
+backtracker (backtrack.mojo) run a pattern without choice points.
+
+A backtracker tries an alternative, and what is behind it, and comes back for
+the next one. Where at most one alternative can lead to a match, given the
+byte that comes next, there is nothing to come back for, and three things
+follow that this module finds out, once per pattern:
+
+- an alternation picks its arm and is done with it. The arms then need not
+  walk the rest of the pattern themselves, each its own copy of it: they are
+  walked up to the state where they meet (`join`), and the walk goes on there,
+  once;
+- a loop with any body becomes a loop (`CH_LOOP`): its body is walked up to
+  the loop's own SPLIT, and the walk starts over from where that ended. The
+  recursion per iteration, its frames and the stack guard go;
+- a SAVE no alternative can be tried behind writes its slot and is done
+  (`CH_COMMIT`): there is nobody to put the old value back for.
+
+All of it rests on one table, `SbtChoices.search` / `.pinned`: for every state,
+the bytes at which a walk from that state can still lead to a match of the
+whole pattern. It reads through everything of zero width, MATCH included, which
+`first_byte_bitmap_of` has to give up on.
+"""
+
+from .ast import AnchorKind
+from .charset import BITMAP_WIDTH
+from .constants import CHAR_CR, CHAR_NEWLINE
+from .nfa import NFA, NFAStateKind
+from .optimize import _any_byte_bitmap, loop_body_bitmap
+
+
+comptime _Set = SIMD[DType.uint8, BITMAP_WIDTH]
+
+comptime CH_AT_END = 1 << 0
+"""The state can lead to a match without taking another byte."""
+comptime CH_SURE = 1 << 1
+"""A walk for a match with no end pin cannot fail from this state."""
+comptime CH_EXCL_SEARCH = 1 << 2
+"""A general SPLIT: at most one of its arms can lead to a match, at any
+position, in a walk with no end pin."""
+comptime CH_EXCL_PINNED = 1 << 3
+"""The same in a walk pinned to an end."""
+comptime CH_LOOP = 1 << 4
+"""A general loop that can be walked as one (see `_loop_ok`)."""
+comptime CH_SAVES = 1 << 5
+"""A CH_LOOP's body, or an arm in front of `join`, writes a slot."""
+comptime CH_COMMIT = 1 << 6
+"""No alternative is tried after a walk from this state has failed."""
+
+# States a walk over a loop's body, or over the arms of an alternation, may
+# visit before the shape is left to the general code.
+comptime CH_REGION_MAX = 128
+# Rounds the table may take to settle. One that needs more says nothing.
+comptime _ROUNDS_MAX = 12
+
+
+struct SbtChoices(Movable):
+    """The answers of `sbt_choices`, one entry per state."""
+
+    var search: List[_Set]
+    """Bytes at which a walk from the state can lead to a match, where there
+    is a byte: a superset. For walks without an end pin."""
+    var pinned: List[_Set]
+    """The same for a walk pinned to an end, at positions in front of it: at
+    the end itself CH_AT_END answers."""
+    var flags: List[Int]
+    """`CH_*` bits."""
+    var join: List[Int]
+    """A general SPLIT whose arms are walked up to the state they meet at:
+    that state. -1 for every other one."""
+    var enters: List[Int]
+    """A state that is the first of the body of CH_LOOPs, as in `(?:ab)+`,
+    whose first pass begins behind the SPLIT: the outermost of them."""
+    var inner: List[Int]
+    """A CH_LOOP's SPLIT: the next one inside it with the same first state."""
+    var segments: Bool
+    """Some state has CH_LOOP or a `join`."""
+
+    def __init__(out self, n: Int):
+        self.search = List[_Set](unsafe_uninit_length=n + 1)
+        self.pinned = List[_Set](unsafe_uninit_length=n + 1)
+        self.flags = List[Int](unsafe_uninit_length=n + 1)
+        self.join = List[Int](unsafe_uninit_length=n + 1)
+        self.enters = List[Int](unsafe_uninit_length=n + 1)
+        self.inner = List[Int](unsafe_uninit_length=n + 1)
+        self.segments = False
+
+
+@always_inline
+def _is_choice(nfa: NFA, s: Int) -> Bool:
+    """Is `s` a SPLIT the walker takes a decision at? Not a no-op one, and not
+    a join (`NFAState.join_state`), whose way on is known when it is
+    reached."""
+    ref st = nfa.states.unsafe_ptr()[unsafe_offset=s]
+    match st.kind:
+        case .split:
+            return st.out1 >= 0 and st.out2 >= 0 and not st.negated
+        case _:
+            return False
+
+
+@always_inline
+def _simple_body(nfa: NFA, s: Int) -> Int:
+    """The body of the single-byte loop whose SPLIT is `s`, or -1."""
+    var sp = nfa.states.unsafe_ptr()
+    ref st = sp[unsafe_offset=s]
+    var b = st.out1 if st.greedy else st.out2
+    if (
+        b >= 0
+        and b < len(nfa.states)
+        and sp[unsafe_offset=b].out1 == s
+        and sp[unsafe_offset=b].kind.is_consuming()
+    ):
+        return b
+    return -1
+
+
+def _fill_sets(nfa: NFA, mut ch: SbtChoices) -> Bool:
+    """The byte sets, CH_AT_END and CH_SURE: the least solution of "what a
+    state's ways on admit", state by state until nothing changes. False when
+    it has not settled after `_ROUNDS_MAX` rounds."""
+    var n = len(nfa.states)
+    var sp = nfa.states.unsafe_ptr()
+    var cp = nfa.charsets.unsafe_ptr()
+    var fu = ch.search.unsafe_ptr()
+    var fp = ch.pinned.unsafe_ptr()
+    var fl = ch.flags.unsafe_ptr()
+    var jn = ch.join.unsafe_ptr()
+    var eps_l = List[Int](unsafe_uninit_length=n + 1)
+    var eps = eps_l.unsafe_ptr()
+    var ne = 0
+    for i in range(n):
+        var s = n - 1 - i
+        ref st = sp[unsafe_offset=s]
+        jn[unsafe_offset=s] = -1
+        var u = _Set(0)
+        var p = _Set(0)
+        var f = 0
+        match st.kind:
+            case .char:
+                var ch0 = Int(st.char_value)
+                if ch0 < 256:
+                    u[ch0 >> 3] = UInt8(1) << UInt8(ch0 & 7)
+                p = u
+            case .any:
+                u = _any_byte_bitmap()
+                p = u
+            case .charset:
+                ref cs = cp[unsafe_offset=st.charset_index]
+                u = ~cs.bitmap if cs.negated else cs.bitmap
+                p = u
+            case .match:
+                u = _Set(0xFF)
+                f = CH_AT_END | CH_SURE
+            case .cut:
+                # The body has succeeded, whatever comes behind it.
+                u = _Set(0xFF)
+                p = u
+                f = CH_AT_END | CH_SURE
+            case .backref:
+                u = _Set(0xFF)
+                p = u
+                f = CH_AT_END
+            case _:
+                eps[unsafe_offset=ne] = s
+                ne += 1
+        fu[unsafe_offset=s] = u
+        fp[unsafe_offset=s] = p
+        fl[unsafe_offset=s] = f
+    # Every other round goes the other way: a concatenation's next state
+    # comes later in the NFA and the next SPLIT of an alternation's chain
+    # comes earlier. One way alone, the 57 ways that `\\p{L}` begins with
+    # took as many rounds and counted as unsettled.
+    for r in range(_ROUNDS_MAX):
+        var changed = False
+        for i in range(ne):
+            var s = eps[unsafe_offset=i if r & 1 == 0 else ne - 1 - i]
+            ref st = sp[unsafe_offset=s]
+            var o1 = st.out1
+            if o1 < 0 or o1 >= n:
+                return False
+            var u = fu[unsafe_offset=o1]
+            var p = fp[unsafe_offset=o1]
+            var f = fl[unsafe_offset=o1] & (CH_AT_END | CH_SURE)
+            match st.kind:
+                case .split:
+                    var o2 = st.out2
+                    if o2 >= n:
+                        return False
+                    if o2 >= 0:
+                        u |= fu[unsafe_offset=o2]
+                        p |= fp[unsafe_offset=o2]
+                        var f2 = fl[unsafe_offset=o2] & (CH_AT_END | CH_SURE)
+                        if st.negated:
+                            # A join: which way it is does not depend on
+                            # what the other one can do.
+                            f = (f & f2 & CH_SURE) | ((f | f2) & CH_AT_END)
+                        else:
+                            f |= f2
+                case .anchor:
+                    f &= ~CH_SURE
+                    match st.anchor_type:
+                        case .eol:
+                            u = _Set(0)
+                            p = u
+                        case .eol_multiline | .eol_crlf:
+                            var nl = _Set(0)
+                            nl[Int(CHAR_NEWLINE) >> 3] = UInt8(1) << (
+                                CHAR_NEWLINE & 7
+                            )
+                            nl[Int(CHAR_CR) >> 3] |= UInt8(1) << (CHAR_CR & 7)
+                            u &= nl
+                            p &= nl
+                        case _:
+                            pass
+                case .lookahead:
+                    f &= ~CH_SURE
+                    var b = st.sub_start
+                    if b < 0 or b >= n:
+                        return False
+                    if not st.negated:
+                        u &= fu[unsafe_offset=b]
+                        p &= fu[unsafe_offset=b]
+                    elif sp[unsafe_offset=b].kind.is_consuming():
+                        # `(?!\\d)`: one class and nothing else.
+                        match sp[unsafe_offset=sp[unsafe_offset=b].out1].kind:
+                            case .match:
+                                u &= ~fu[unsafe_offset=b]
+                                p &= ~fu[unsafe_offset=b]
+                            case _:
+                                pass
+                case .lookbehind | .atomic:
+                    f &= ~CH_SURE
+                case _:
+                    pass
+            if (
+                f != fl[unsafe_offset=s]
+                or u.ne(fu[unsafe_offset=s]).reduce_or()
+                or p.ne(fp[unsafe_offset=s]).reduce_or()
+            ):
+                changed = True
+                fu[unsafe_offset=s] = u
+                fp[unsafe_offset=s] = p
+                fl[unsafe_offset=s] = f
+        if not changed:
+            return True
+    return False
+
+
+struct _Marks:
+    """A visited set for many walks over one NFA, and the walks' stack."""
+
+    var seen: List[Int]
+    var stack: List[Int]
+    var mark: Int
+
+    def __init__(out self, n: Int):
+        self.seen = List[Int](unsafe_uninit_length=n + 1)
+        self.stack = List[Int](unsafe_uninit_length=3 * n + 4)
+        self.mark = 0
+        var p = self.seen.unsafe_ptr()
+        for i in range(n):
+            p[unsafe_offset=i] = 0
+
+
+def _nullable(nfa: NFA, start: Int, stop: Int, mut m: _Marks) -> Bool:
+    """Can a walk get from `start` to `stop` without taking a byte?"""
+    var n = len(nfa.states)
+    var sp = nfa.states.unsafe_ptr()
+    var seen = m.seen.unsafe_ptr()
+    var stk = m.stack.unsafe_ptr()
+    m.mark += 1
+    var mark = m.mark
+    stk[unsafe_offset=0] = start
+    var top = 1
+    while top > 0:
+        top -= 1
+        var s = stk[unsafe_offset=top]
+        if s == stop:
+            return True
+        if s < 0 or s >= n or seen[unsafe_offset=s] == mark:
+            continue
+        seen[unsafe_offset=s] = mark
+        ref st = sp[unsafe_offset=s]
+        match st.kind:
+            case .char | .charset | .any | .match | .cut:
+                pass
+            case .split:
+                stk[unsafe_offset=top] = st.out1
+                stk[unsafe_offset=top + 1] = st.out2
+                top += 2
+            case .atomic:
+                # The group may match empty.
+                stk[unsafe_offset=top] = sp[unsafe_offset=st.sub_start].out1
+                top += 1
+            case _:
+                stk[unsafe_offset=top] = st.out1
+                top += 1
+    return False
+
+
+def _region(
+    nfa: NFA,
+    ch: SbtChoices,
+    start: Int,
+    stop: Int,
+    excl: Int,
+    mut m: _Marks,
+    mut left: Int,
+) -> Int:
+    """The states between `start` and `stop`, as a sum: 1 when every way from
+    `start` comes to `stop`, + 2 when some state between them writes a slot,
+    and + 4 when at every state between them at most one way on can lead to a
+    match (`excl`: CH_EXCL_SEARCH or CH_EXCL_PINNED, the kind of walk). The
+    walk from `start` then has one way to get to `stop`, if any. `left` is
+    the number of states it may look at."""
+    var n = len(nfa.states)
+    var sp = nfa.states.unsafe_ptr()
+    var fl = ch.flags.unsafe_ptr()
+    var sets = (ch.search if excl == CH_EXCL_SEARCH else ch.pinned).unsafe_ptr()
+    var seen = m.seen.unsafe_ptr()
+    var stk = m.stack.unsafe_ptr()
+    m.mark += 1
+    var mark = m.mark
+    var saves = False
+    var single = True
+    stk[unsafe_offset=0] = start
+    var top = 1
+    while top > 0:
+        top -= 1
+        var s = stk[unsafe_offset=top]
+        if s == stop:
+            continue
+        if s < 0 or s >= n:
+            return 0
+        if seen[unsafe_offset=s] == mark:
+            continue
+        seen[unsafe_offset=s] = mark
+        left -= 1
+        if left < 0:
+            return 0
+        ref st = sp[unsafe_offset=s]
+        match st.kind:
+            case .match | .cut:
+                return 0
+            case .split:
+                stk[unsafe_offset=top] = st.out1
+                top += 1
+                if st.out2 >= 0:
+                    stk[unsafe_offset=top] = st.out2
+                    top += 1
+                if _is_choice(nfa, s):
+                    var b = _simple_body(nfa, s)
+                    if b >= 0:
+                        var exit = st.out2 if st.greedy else st.out1
+                        if (
+                            loop_body_bitmap(nfa, b) & sets[unsafe_offset=exit]
+                        ).reduce_or() != 0:
+                            single = False
+                    elif fl[unsafe_offset=s] & excl == 0:
+                        single = False
+            case .save:
+                saves = True
+                stk[unsafe_offset=top] = st.out1
+                top += 1
+            case .lookahead | .lookbehind:
+                # An assertion that holds hands its captures on.
+                saves = True
+                stk[unsafe_offset=top] = st.out1
+                top += 1
+            case .atomic:
+                # Its body has one way through as it is.
+                saves = True
+                stk[unsafe_offset=top] = sp[unsafe_offset=st.sub_start].out1
+                top += 1
+            case _:
+                stk[unsafe_offset=top] = st.out1
+                top += 1
+    return 1 + 2 * Int(saves) + 4 * Int(single)
+
+
+def _meeting_points(nfa: NFA) -> List[Int]:
+    """Per state, the first state behind it that every way on from it comes
+    to (its immediate postdominator), or -1. Cooper, Harvey and Kennedy's
+    iteration, over the states in the order a depth-first walk along the
+    edges backwards, from behind every end of a walk, comes to them."""
+    var n = len(nfa.states)
+    var sp = nfa.states.unsafe_ptr()
+    # Edges by the state they lead to; `n` stands behind every end.
+    var head_l = List[Int](unsafe_uninit_length=n + 1)
+    var next_l = List[Int](unsafe_uninit_length=2 * n + 1)
+    var rank_l = List[Int](unsafe_uninit_length=n + 1)
+    var order_l = List[Int](unsafe_uninit_length=n + 1)
+    var ip = List[Int](unsafe_uninit_length=n + 1)
+    var out_l = List[Int](unsafe_uninit_length=2 * n + 1)
+    var fs_l = List[Int](unsafe_uninit_length=n + 1)
+    var fe_l = List[Int](unsafe_uninit_length=n + 1)
+    var head = head_l.unsafe_ptr()
+    var next = next_l.unsafe_ptr()
+    var out = out_l.unsafe_ptr()
+    var rank = rank_l.unsafe_ptr()  # -1 = not reached
+    var order = order_l.unsafe_ptr()
+    var idom = ip.unsafe_ptr()
+    var fs = fs_l.unsafe_ptr()  # DFS frame: state
+    var fe = fe_l.unsafe_ptr()  # DFS frame: its next edge, or -1
+    for s in range(n + 1):
+        head[unsafe_offset=s] = -1
+        rank[unsafe_offset=s] = -1
+        idom[unsafe_offset=s] = -1
+    for s in range(n):
+        ref st = sp[unsafe_offset=s]
+        var a = st.out1
+        var b = -1
+        match st.kind:
+            case .match | .cut:
+                a = n
+            case .split:
+                b = st.out2
+            case .atomic:
+                a = sp[unsafe_offset=st.sub_start].out1
+            case _:
+                pass
+        if a < 0:
+            a = n
+        out[unsafe_offset=2 * s] = a
+        next[unsafe_offset=2 * s] = head[unsafe_offset=a]
+        head[unsafe_offset=a] = 2 * s
+        out[unsafe_offset=2 * s + 1] = b
+        if b >= 0:
+            next[unsafe_offset=2 * s + 1] = head[unsafe_offset=b]
+            head[unsafe_offset=b] = 2 * s + 1
+    var count = 0
+    rank[unsafe_offset=n] = 0
+    fs[unsafe_offset=0] = n
+    fe[unsafe_offset=0] = head[unsafe_offset=n]
+    var nf = 1
+    while nf > 0:
+        var v = fs[unsafe_offset=nf - 1]
+        var e = fe[unsafe_offset=nf - 1]
+        if e < 0:
+            rank[unsafe_offset=v] = count
+            order[unsafe_offset=count] = v
+            count += 1
+            nf -= 1
+            continue
+        fe[unsafe_offset=nf - 1] = next[unsafe_offset=e]
+        var c = e >> 1
+        if rank[unsafe_offset=c] != -1:
+            continue
+        rank[unsafe_offset=c] = 0
+        fs[unsafe_offset=nf] = c
+        fe[unsafe_offset=nf] = head[unsafe_offset=c]
+        nf += 1
+    # The sink has the highest rank.
+    idom[unsafe_offset=n] = n
+    var changed = True
+    while changed:
+        changed = False
+        for i in range(1, count):
+            var v = order[unsafe_offset=count - 1 - i]
+            var new = -1
+            for k in range(2):
+                var c = out[unsafe_offset=2 * v + k]
+                if c < 0 or idom[unsafe_offset=c] < 0:
+                    continue
+                if new < 0:
+                    new = c
+                    continue
+                var a = new
+                var b = c
+                while a != b:
+                    while rank[unsafe_offset=a] < rank[unsafe_offset=b]:
+                        a = idom[unsafe_offset=a]
+                    while rank[unsafe_offset=b] < rank[unsafe_offset=a]:
+                        b = idom[unsafe_offset=b]
+                new = a
+            if new != idom[unsafe_offset=v]:
+                idom[unsafe_offset=v] = new
+                changed = True
+    for s in range(n):
+        if idom[unsafe_offset=s] >= n:
+            idom[unsafe_offset=s] = -1
+    return ip^
+
+
+def _commit(nfa: NFA, mut ch: SbtChoices):
+    """Sets CH_COMMIT: every state, but those reached after a decision that
+    can be taken back, up to where it cannot be any more."""
+    var n = len(nfa.states)
+    var sp = nfa.states.unsafe_ptr()
+    var fl = ch.flags.unsafe_ptr()
+    var jn = ch.join.unsafe_ptr()
+    var sets = ch.search.unsafe_ptr()
+    var pins = ch.pinned.unsafe_ptr()
+    for s in range(n):
+        match sp[unsafe_offset=s].kind:
+            case .lookahead | .lookbehind | .backref | .atomic:
+                # They read the slots, or walk copies of them.
+                return
+            case _:
+                pass
+    var open_l = List[Bool](length=n + 1, fill=False)
+    var open = open_l.unsafe_ptr()
+    var m = _Marks(n)
+    var seen = m.seen.unsafe_ptr()
+    var stk = m.stack.unsafe_ptr()
+    # The decisions that are open to the end first, all their walks under
+    # one mark; then those whose outcome is settled at some state.
+    m.mark = 1
+    for settled in range(2):
+        for d in range(n):
+            if not _is_choice(nfa, d):
+                continue
+            ref st = sp[unsafe_offset=d]
+            var from_ = st.out1
+            var stop = -1
+            var b = _simple_body(nfa, d)
+            if b >= 0:
+                from_ = st.out2 if st.greedy else st.out1
+                var eats = loop_body_bitmap(nfa, b)
+                if (eats & sets[unsafe_offset=from_]).reduce_or() == 0 or (
+                    st.greedy
+                    and fl[unsafe_offset=from_] & CH_SURE != 0
+                    and (eats & pins[unsafe_offset=from_]).reduce_or() == 0
+                ):
+                    continue
+            elif fl[unsafe_offset=d] & CH_EXCL_SEARCH != 0:
+                continue
+            elif fl[unsafe_offset=d] & CH_LOOP != 0:
+                stop = d
+                if not st.greedy:
+                    from_ = st.out2
+            elif jn[unsafe_offset=d] >= 0:
+                stop = jn[unsafe_offset=d]
+            if (stop >= 0) != (settled == 1):
+                continue
+            if settled == 1:
+                m.mark += 1
+            var mark = m.mark
+            stk[unsafe_offset=0] = from_
+            var top = 1
+            while top > 0:
+                top -= 1
+                var s = stk[unsafe_offset=top]
+                if (
+                    s < 0
+                    or s >= n
+                    or s == stop
+                    or seen[unsafe_offset=s] == mark
+                ):
+                    continue
+                seen[unsafe_offset=s] = mark
+                open[unsafe_offset=s] = True
+                stk[unsafe_offset=top] = sp[unsafe_offset=s].out1
+                stk[unsafe_offset=top + 1] = sp[unsafe_offset=s].out2
+                top += 2
+    for s in range(n):
+        if not open[unsafe_offset=s]:
+            fl[unsafe_offset=s] |= CH_COMMIT
+
+
+def sbt_choices(nfa: NFA, cyclic: List[Bool]) -> SbtChoices:
+    """Comptime, once per pattern: what the next byte decides at each state
+    of `nfa` (see the module comment). `cyclic` is `split_cycle_flags(nfa)`."""
+    var n = len(nfa.states)
+    var sp = nfa.states.unsafe_ptr()
+    var ch = SbtChoices(n)
+    var settled = _fill_sets(nfa, ch)
+    var fu = ch.search.unsafe_ptr()
+    var fp = ch.pinned.unsafe_ptr()
+    var fl = ch.flags.unsafe_ptr()
+    var jn = ch.join.unsafe_ptr()
+    var en = ch.enters.unsafe_ptr()
+    var nn = ch.inner.unsafe_ptr()
+    if not settled:
+        for s in range(n):
+            en[unsafe_offset=s] = -1
+            nn[unsafe_offset=s] = -1
+            fu[unsafe_offset=s] = _Set(0xFF)
+            fp[unsafe_offset=s] = _Set(0xFF)
+            fl[unsafe_offset=s] = CH_AT_END
+            jn[unsafe_offset=s] = -1
+        return ch^
+    for s in range(n):
+        en[unsafe_offset=s] = -1
+        nn[unsafe_offset=s] = -1
+    var general = 0
+    for s in range(n):
+        if not _is_choice(nfa, s) or _simple_body(nfa, s) >= 0:
+            continue
+        general += 1
+        ref st = sp[unsafe_offset=s]
+        if (
+            fl[unsafe_offset=st.out1] & fl[unsafe_offset=st.out2] & CH_AT_END
+            != 0
+        ):
+            continue
+        if (
+            fu[unsafe_offset=st.out1] & fu[unsafe_offset=st.out2]
+        ).reduce_or() == 0:
+            fl[unsafe_offset=s] |= CH_EXCL_SEARCH
+        if (
+            fp[unsafe_offset=st.out1] & fp[unsafe_offset=st.out2]
+        ).reduce_or() == 0:
+            fl[unsafe_offset=s] |= CH_EXCL_PINNED
+    if general > 0:
+        var m = _Marks(n)
+        var cyc = cyclic.unsafe_ptr()
+        var meet = List[Int]()
+        for s in range(n):
+            if not _is_choice(nfa, s) or _simple_body(nfa, s) >= 0:
+                continue
+            ref st = sp[unsafe_offset=s]
+            if fl[unsafe_offset=s] & CH_EXCL_PINNED == 0:
+                continue
+            var both = fl[unsafe_offset=s] & CH_EXCL_SEARCH != 0
+            var left = CH_REGION_MAX
+            if cyc[unsafe_offset=s]:
+                # A loop: its body comes back to it on every way, and takes
+                # a byte before that. A pass through the body then has one
+                # way to go, and the exit cannot begin where the body does.
+                # Or, without a pin, the exit cannot fail, and the first way
+                # through the body is as good as any.
+                var body = st.out1 if st.greedy else st.out2
+                var exit = st.out2 if st.greedy else st.out1
+                var r = _region(nfa, ch, body, s, CH_EXCL_PINNED, m, left)
+                if r & 1 != 0:
+                    var sure = (
+                        st.greedy and fl[unsafe_offset=exit] & CH_SURE != 0
+                    )
+                    if r & 4 == 0:
+                        sure = False
+                    elif not sure and both:
+                        sure = (
+                            _region(nfa, ch, body, s, CH_EXCL_SEARCH, m, left)
+                            & 4
+                            != 0
+                        )
+                    if sure and not _nullable(nfa, body, s, m):
+                        fl[unsafe_offset=s] |= CH_LOOP
+                        if r & 2 != 0:
+                            fl[unsafe_offset=s] |= CH_SAVES
+                        ch.segments = True
+                    continue
+            # An alternation.
+            if len(meet) == 0:
+                meet = _meeting_points(nfa)
+            var j = meet.unsafe_ptr()[unsafe_offset=s]
+            if j < 0 or j == s:
+                continue
+            left = CH_REGION_MAX
+            var r1 = _region(nfa, ch, st.out1, j, CH_EXCL_PINNED, m, left)
+            if r1 & 5 != 5:
+                continue
+            var r2 = _region(nfa, ch, st.out2, j, CH_EXCL_PINNED, m, left)
+            if r2 & 5 != 5:
+                continue
+            if fl[unsafe_offset=j] & CH_SURE == 0 and not (
+                both
+                and _region(nfa, ch, st.out1, j, CH_EXCL_SEARCH, m, left)
+                & _region(nfa, ch, st.out2, j, CH_EXCL_SEARCH, m, left)
+                & 4
+                != 0
+            ):
+                continue
+            jn[unsafe_offset=s] = j
+            if (r1 | r2) & 2 != 0:
+                fl[unsafe_offset=s] |= CH_SAVES
+            ch.segments = True
+        # The loops by their first state, the outermost first: the states of
+        # an inner loop are built before the outer one's SPLIT.
+        for i in range(n):
+            var s = n - 1 - i
+            if fl[unsafe_offset=s] & CH_LOOP == 0:
+                continue
+            ref st = sp[unsafe_offset=s]
+            var b = st.out1 if st.greedy else st.out2
+            var at = en[unsafe_offset=b]
+            if at < 0:
+                en[unsafe_offset=b] = s
+                continue
+            while nn[unsafe_offset=at] >= 0:
+                at = nn[unsafe_offset=at]
+            nn[unsafe_offset=at] = s
+    _commit(nfa, ch)
+    return ch^

@@ -927,7 +927,9 @@ def confirm_span[
             return s
         # The starts that fail within their budget add up, as in `_sbt_run`.
         # Without a recursive or a simple loop they cannot.
-        comptime if fallback != SbtFallback.heap and (plan.needs_guard or ROWS):
+        comptime if fallback != SbtFallback.heap and (
+            plan.general_loop or ROWS
+        ):
             if len(memo) == 0:
                 spent += SBT_BUDGET - budget
                 if spent > SBT_BUDGET + SBT_WALK_STEPS * (s - lo):

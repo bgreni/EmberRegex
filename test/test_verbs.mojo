@@ -533,8 +533,9 @@ def test_is_match_window() raises:
     # An attempt that ran its budget out inside its window (2^16 ways to
     # deal 15 letters out) needed the memo: the rest of the input is then
     # searched like search() does it, one memo for all attempts. (`$\\n`
-    # keeps the pattern off the tables.)
-    comptime W = Regex["(?m)(?:-$\\n)?(?:\\w?){16}\\w{16}(?:,;)*"]
+    # keeps the pattern off the tables, and a loop that the next byte
+    # decides, `(?:,;)*`, needs no memo.)
+    comptime W = Regex["(?m)(?:-$\\n)?(?:\\w?){16}\\w{16}(?:,;|,)*"]
     assert_false(W._use_lf_lane or W._strategy.use_dfa)
     assert_equal(W._im_plan, (True, 35))
     assert_true(comptime (sbt_memo_rows_of(W.nfa)) > 0)

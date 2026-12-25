@@ -1,0 +1,169 @@
+"""Tests for choices.mojo: what the backtracker is told the next byte
+decides. All of it runs on NFAs built at run time; that the walks built on
+it give the right matches is what every backtracker test, and the
+differential oracles, are for.
+"""
+
+from emberregex.choices import (
+    CH_AT_END,
+    CH_COMMIT,
+    CH_LOOP,
+    CH_SURE,
+    sbt_choices,
+)
+from emberregex.backtrack import sbt_depth_plan
+from emberregex.executor import heapbt_match
+from emberregex.nfa import NFA, NFAStateKind, build_nfa, split_cycle_flags
+from emberregex.parser import parse
+from std.collections import Array
+from std.testing import assert_equal, assert_true, TestSuite
+
+
+def _nfa(pattern: String) raises -> NFA:
+    return build_nfa(parse(pattern))
+
+
+def _has(set: SIMD[DType.uint8, 32], b: UInt8) -> Bool:
+    return (set[Int(b) >> 3] >> (b & 7)) & 1 != 0
+
+
+def _main_states(nfa: NFA) -> List[Int]:
+    """The states a walk of the whole pattern goes through, assertions and
+    atomic bodies left out."""
+    var seen = List[Bool](length=len(nfa.states), fill=False)
+    var out = List[Int]()
+    var stack: List[Int] = [nfa.start]
+    while len(stack) > 0:
+        var s = stack.pop()
+        if s < 0 or seen[s]:
+            continue
+        seen[s] = True
+        out.append(s)
+        ref st = nfa.states[s]
+        if st.kind == NFAStateKind.atomic:
+            stack.append(nfa.states[st.sub_start].out1)
+        else:
+            stack.append(st.out1)
+            stack.append(st.out2)
+    return out^
+
+
+def test_sets_admit_every_byte_a_match_goes_on_at() raises:
+    # From every state, at every position of every text of up to three
+    # bytes (two where all five kinds of byte are used): where the heap walk gets to a match, the state's set has the
+    # byte there (or says that it needs none), and a "sure" state always
+    # gets to one.
+    comptime SLOTS = 8
+    var texts: List[String] = [""]
+    var from_ = 0
+    for round in range(3):
+        var upto = len(texts)
+        for i in range(from_, upto):
+            for c in ["a", "b", "1", "-", "\n"]:
+                if round < 2 or c == "a" or c == "b":
+                    texts.append(texts[i] + c)
+        from_ = upto
+    var found = 0
+    for p in [
+        "(a|1)*b",
+        "(?:a-?b)+$",
+        "(?m)^(?:a|b1)*$\\n?",
+        "(a+)(?:-(1+))?",
+        "(?:(?:ab?)*1)*-?",
+        "a*?(?:b|$)",
+        "\\b(?:a|-)+\\b(?!1)",
+        "(?:a(?=b)|b(?!-)|1(?<=1))*",
+        "(?=[ab])[a1]?(?:b|\\n)*",
+        "(a)?(?:\\1|b)-?",
+        "(?>a|ab)(?:b|1)?",
+        "(?>a*?)(?:a|b)",
+        "(?:a?b?){2}1??",
+        "(?mR)a*$",
+        "(?>|b)a?",
+    ]:
+        var nfa = _nfa(p)
+        var ch = sbt_choices(nfa, split_cycle_flags[fast=False](nfa))
+        for s in _main_states(nfa):
+            for text in texts:
+                var t = text.as_bytes()
+                for pos in range(len(t) + 1):
+                    for e in range(-1, len(t) + 1):
+                        if e >= 0 and pos > e:
+                            continue
+                        var slots = Array[Int, SLOTS](fill=-1)
+                        var r = heapbt_match(nfa, t, s, pos, slots, e >= 0, e)
+                        if e < 0 and ch.flags[s] & CH_SURE != 0:
+                            assert_true(r >= 0, p)
+                        if r < 0:
+                            continue
+                        found += 1
+                        if pos == (e if e >= 0 else len(t)):
+                            assert_true(ch.flags[s] & CH_AT_END != 0, p)
+                        else:
+                            assert_true(
+                                _has(
+                                    ch.search[s] if e < 0 else ch.pinned[s],
+                                    t[pos],
+                                ),
+                                p,
+                            )
+    assert_true(found > 10000)
+
+
+def test_which_loops_and_alternations_are_taken_apart() raises:
+    # (pattern, loops walked as loops, alternations walked to where their
+    # arms meet, SAVEs that write for good, does the walk still recurse)
+    for c in [
+        ("(?:([a-z])|(\\d)|;)+", 1, 2, 0, False),
+        ("(?:([a-z])|(\\d)|;)+$", 1, 2, 4, False),
+        ("((\\w+)(-(\\w+))*)@(\\w+)", 1, 0, 10, False),
+        ("(?:,(\\d+))*", 1, 0, 0, False),
+        ("(?:(?:a-)+b)*c", 2, 0, 0, False),
+        ("(?:(?:a-)+)+c", 0, 0, 0, True),
+        # The body, or the exit, leaves the byte open.
+        ("(?:ab|a)*c", 0, 0, 0, True),
+        ("(?:ab)*a", 0, 0, 0, True),
+        ("(?:a*b?)*c", 0, 0, 0, True),
+        ("(?:ab|a)*", 0, 0, 0, True),
+        ("(?:ab|ac)c(d)", 0, 0, 0, False),
+        ("(?:a|bc)(?:d)?(e)", 0, 2, 2, False),
+        # Only what is behind an open decision has to put slots back.
+        ("(a)(?:b|bc)(d)", 0, 0, 2, False),
+        ("(a+)a(b)", 0, 0, 1, False),
+        ("(?=(a))(b)", 0, 0, 0, False),
+        ("(?:a-|b(?!\\d))*(?!\\w)", 1, 1, 0, False),
+        # A chain of ways longer than the rounds the sets settle in.
+        (
+            "(?:a-|b-|c-|d-|e-|f-|g-|h-|i-|j-|k-|l-|m-|n-|o-|p-|q)",
+            0,
+            16,
+            0,
+            False,
+        ),
+    ]:
+        var nfa = _nfa(c[0])
+        var cyc = split_cycle_flags[fast=False](nfa)
+        var ch = sbt_choices(nfa, cyc)
+        var loops = 0
+        var joins = 0
+        var commits = 0
+        for s in range(len(nfa.states)):
+            loops += Int(ch.flags[s] & CH_LOOP != 0)
+            joins += Int(ch.join[s] >= 0)
+            commits += Int(
+                nfa.states[s].kind == NFAStateKind.save
+                and ch.flags[s] & CH_COMMIT != 0
+            )
+        var what = String(c[0])
+        assert_equal(loops, c[1], what)
+        assert_equal(joins, c[2], what)
+        assert_equal(commits, c[3], what)
+        for fast in [False, True]:
+            var plan = sbt_depth_plan[fast=False](
+                nfa, cyc
+            ) if not fast else sbt_depth_plan[fast=True](nfa, cyc)
+            assert_equal(plan.needs_guard, c[4], what)
+
+
+def main() raises:
+    TestSuite.discover_tests[__functions_in_module()]().run()

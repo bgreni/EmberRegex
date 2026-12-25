@@ -53,6 +53,7 @@ from .fallback import EngineGaveUp, MatchLimitExceeded, SbtFallback
 from .flags import RegexFlags
 from .optimize import (
     InnerLiteral,
+    first_byte_bitmap_of,
     extract_alt_prefix,
     extract_filter_prefix,
     extract_inner_literal,
@@ -128,7 +129,6 @@ from .backtrack import (
     SBT_WALK_STEPS_PIKE,
     SbtGiveback,
     _sbt_is_simple_body,
-    _sbt_loop_filter,
     _sbt_first_byte_test,
     _sbt_single_byte,
     _sbt_try_match,
@@ -259,7 +259,7 @@ def _sbt_run[
     # `Regex._cyclic` / `Regex._sbt_plan` filled (see `sbt_depth_plan`).
     comptime cyclic = split_cycle_flags(nfa)
     comptime plan = sbt_depth_plan(nfa, cyclic)
-    comptime memo_rows = sbt_memo_rows(nfa, plan.needs_guard)
+    comptime memo_rows = sbt_memo_rows(nfa, plan.general_loop)
     comptime fallback = sbt_fallback(nfa)
     comptime if memo_rows > 0:
         if len(memo) != 0:
@@ -367,7 +367,7 @@ def _sbt_run[
     # over words. The attempts of one walk that recurse per byte add up
     # what they spend, and past SBT_WALK_STEPS per byte the walk goes on
     # with its memo (or, without one, on the Pike VM).
-    comptime if plan.needs_guard and fallback != SbtFallback.heap:
+    comptime if plan.general_loop and fallback != SbtFallback.heap:
         if result < 0 and loops_addr != 0:
             var spent = Pointer[Int, MutAnyOrigin](
                 unsafe_from_address=loops_addr
@@ -524,7 +524,7 @@ def _sbt_run_memo[
     comptime nfa = _build_static_nfa(pattern)
     comptime cyclic = split_cycle_flags(nfa)
     comptime plan = sbt_depth_plan(nfa, cyclic)
-    comptime memo_rows = sbt_memo_rows(nfa, plan.needs_guard)
+    comptime memo_rows = sbt_memo_rows(nfa, plan.general_loop)
     if memo_rows * (len(input) + 1) > SBT_MEMO_BITS:
         # Wider than the memo cap — hand it to the fallback engine rather
         # than allocate an unbounded bitset.
@@ -570,7 +570,7 @@ def _sbt_run_memoized[
     comptime nfa = _build_static_nfa(pattern)
     comptime cyclic = split_cycle_flags(nfa)
     comptime plan = sbt_depth_plan(nfa, cyclic)
-    comptime memo_rows = sbt_memo_rows(nfa, plan.needs_guard)
+    comptime memo_rows = sbt_memo_rows(nfa, plan.general_loop)
     var budget = sbt_memo_budget(memo_rows, len(input))
     var result = _sbt_try_match[
         pattern=pattern,
@@ -755,7 +755,7 @@ def _attempts_linear(
     its leading run (`Regex._bt_fail_next`)?
 
     One attempt must take each of its simple loops once: the loop is
-    possessive (`_sbt_loop_filter`), or its exit reaches MATCH through
+    possessive (its exit cannot start on a byte it eats), or its exit reaches MATCH through
     SAVEs, or through one byte and SAVEs (`<(.*?)>`: the first position
     that byte is at decides). And no byte may be in the loops of an
     unbounded number of attempts: either a loop's class holds no byte a
@@ -806,7 +806,8 @@ def _attempts_linear(
                     continue
             case _:
                 pass
-        if _sbt_loop_filter(nfa, body, e).mode != SbtGiveback.possessive:
+        var fb = first_byte_bitmap_of(nfa, e)
+        if fb.can_be_empty or (fb.bitmap & c).reduce_or() != 0:
             return False
     return True
 
@@ -3159,7 +3160,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     # whose body is not one ANY/CHAR/CHARSET state): its depth then
     # tracks the input, and so does its cost. Field, not a call: the
     # check walks the NFA, and two fields read it.
-    comptime _sbt_general_loop = Self._sbt_plan.needs_guard
+    comptime _sbt_general_loop = Self._sbt_plan.general_loop
     # match() on a capture pattern whose backtracker recurses per input
     # byte (a general loop: `([a-z]+[0-9]+)+x`): a miss costs the
     # backtracker its whole exploration, which even memoized is many
@@ -3314,7 +3315,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     var _stack_hi: Int
 
     def __init__(out self):
-        comptime if Self._sbt_general_loop:
+        comptime if Self._sbt_plan.needs_guard:
             var bounds = sbt_stack_bounds()
             self._stack_lo = bounds.low
             self._stack_hi = bounds.high
@@ -3713,7 +3714,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             slots,
             budget,
             memo_addr=loops_addr,
-            stack_floor=sbt_stack_floor[Self._sbt_general_loop](
+            stack_floor=sbt_stack_floor[Self._sbt_plan.needs_guard](
                 self._stack_lo, self._stack_hi
             ),
             end_at=-1,
