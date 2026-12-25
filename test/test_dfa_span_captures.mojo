@@ -16,8 +16,11 @@ order (see `Regex._span_fill_slots`).
 """
 
 from emberregex import Regex
+from emberregex.backtrack import SbtLoopMemo
 from emberregex.engine import (
+    NEAR_BYTES,
     _LFWalk,
+    _NearGate,
     _SpanPike,
     _attempts_linear,
     _lead_loop_class,
@@ -303,6 +306,69 @@ def test_anchored_first_attempt_paths() raises:
     assert_equal(tail.byte_length(), 16)
     assert_equal(kv.replace(tail, "<\\2>"), "x <cd> <ghijk>")
     assert_equal(len(kv.findall("abcdefghijklmnop")), 0)
+
+
+def _near[
+    p: StaticString
+](input: String, mut pos: Int, mut speculate: Bool) -> Int:
+    """The start `_near_match` finds from `pos`, or -1."""
+    var re = Regex[p]()
+    var slots = Array[Int, Regex[p]._num_slots](fill=-1)
+    var loops = SbtLoopMemo(Regex[p]._lf_loops)
+    return re._near_match(input.as_bytes(), pos, slots, loops, speculate)[0]
+
+
+def test_near_match() raises:
+    # The verbs try the first NEAR_BYTES positions in place. What it hands
+    # back is a match, or the first position it has not ruled out.
+    comptime R = "(\\w+)@(\\w+)\\.com"
+    comptime Amb = "(a|aa)+c|a+b"
+    assert_true(Regex[R]._near_ok)
+    assert_true(Regex[Amb]._near_ok)
+    var on = True
+    var pos = 0
+    assert_equal(_near[R]("- ab@cd.com", pos, on), 2)
+    # A miss close by, and nothing behind it: no match at all.
+    pos = 0
+    var miss: String = "- a@b -"
+    assert_equal(_near[R](miss, pos, on), -1)
+    assert_true(pos > miss.byte_length())
+    # Past the bound: the lane goes on from where this stopped.
+    pos = 0
+    assert_equal(_near[R]("-" * 40 + "ab@cd.com", pos, on), -1)
+    assert_equal(pos, NEAR_BYTES)
+    # An attempt that spends its budget decides nothing, and is the last.
+    assert_true(on)
+    pos = 0
+    assert_equal(_near[Amb]("a" * 60 + "b", pos, on), -1)
+    assert_equal(pos, 0)
+    assert_false(on)
+    on = True
+    # An attempt that fails outside the leading loop says nothing about the
+    # run behind it.
+    comptime Opt = "([A-Z]*)(cb)"
+    pos = 0
+    assert_equal(_near[Opt]("cZcb", pos, on), 1)
+    # Where matches lie apart, each miss doubles the matches sat out.
+    var gate = _NearGate()
+    var asked = 0
+    for _ in range(100):
+        if gate.asked():
+            asked += 1
+            gate.answer(False)
+    assert_equal(asked, 6)  # 0, 2, 6, 14, 30, 62
+
+
+def test_no_match_has_no_span() raises:
+    # Start and end are -1, also when the attempt at the end of the input is
+    # the one that failed past the pattern's first alternative.
+    var re = Regex["(a|ab)*?\\b"]()
+    assert_true(re._near_ok)
+    for text in ["", "-"]:
+        var none = re.search(text)
+        assert_false(none.matched)
+        assert_equal(none.start, -1)
+        assert_equal(none.end, -1)
 
 
 def _nfa(pattern: String) raises -> NFA:

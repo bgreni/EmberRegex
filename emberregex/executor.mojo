@@ -23,6 +23,7 @@ from .ast import AnchorKind
 from .result import MatchResult
 from std.collections import Array
 from std.memory import unsafe_memset
+from std.memory.alloc import unsafe_alloc
 
 
 # Lookahead tables one `_VMBuffers` builds before it stops (a pattern
@@ -126,6 +127,73 @@ struct _VMBuffers(Copyable):
         self.next_states.clear()
         self.next_slot_data.clear()
         unsafe_memset(self.best_slots.unsafe_ptr(), -1, self.stride)
+
+
+struct _LatePike[num_slots: Int](Movable):
+    """A `PikeVM` with its buffers that is built when it is first needed:
+    an address, 0 until then.
+
+    Two empty `List`s in its place cost every verb call two out-of-line
+    destructor calls (~40 instructions, on calls of 100), and an `Optional`
+    more. Here a call that builds nothing pays one store and one test."""
+
+    var _at: Int
+
+    @always_inline
+    def __init__(out self):
+        self._at = 0
+
+    @always_inline
+    def __deinit__(deinit self):
+        if self._at != 0:
+            _late_pike_free[Self.num_slots](self._at)
+
+    @always_inline
+    def built(self) -> Bool:
+        return self._at != 0
+
+    def build(mut self, var nfa: NFA, keep_look: Bool):
+        """Builds the VM (once). `keep_look`: all its runs are over one
+        input, so the lookahead tables last (`_LookMemo.keep`)."""
+        assert self._at == 0, "the Pike VM is already built"
+        var bufs = _VMBuffers(len(nfa.states), Self.num_slots)
+        bufs.look.keep = keep_look
+        var p = unsafe_alloc[_PikeStore[Self.num_slots]](1)
+        p.unsafe_write(
+            _PikeStore[Self.num_slots](PikeVM[Self.num_slots](nfa^), bufs^)
+        )
+        self._at = Int(p)
+
+    def run(
+        mut self,
+        input: Span[Byte, _],
+        pos: Int,
+        end_at: Int = -1,
+        unanchored: Bool = False,
+    ) -> MatchResult[Self.num_slots]:
+        """`PikeVM._execute_with_bufs` on the built VM."""
+        assert self._at != 0, "the Pike VM is not built"
+        ref store = Pointer[_PikeStore[Self.num_slots], MutAnyOrigin](
+            unsafe_from_address=self._at
+        )[]
+        return store.vm._execute_with_bufs(
+            input, pos, store.bufs, end_at=end_at, unanchored=unanchored
+        )
+
+
+@fieldwise_init
+struct _PikeStore[num_slots: Int](Movable):
+    """What `_LatePike` points at."""
+
+    var vm: PikeVM[Self.num_slots]
+    var bufs: _VMBuffers
+
+
+@no_inline
+def _late_pike_free[num_slots: Int](at: Int):
+    var p = Pointer[_PikeStore[num_slots], MutAnyOrigin](unsafe_from_address=at)
+    p.unsafe_deinit_pointee()
+    p.unsafe_free()
 
 
 struct PikeVM[num_slots: Int](Copyable):

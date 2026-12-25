@@ -129,6 +129,8 @@ from .backtrack import (
     SbtGiveback,
     _sbt_is_simple_body,
     _sbt_loop_filter,
+    _sbt_first_byte_test,
+    _sbt_single_byte,
     _sbt_try_match,
     _SbtSt,
     SbtLoopMemo,
@@ -192,6 +194,7 @@ from .simd_kernels import (
 )
 from .executor import (
     PikeVM,
+    _LatePike,
     _VMBuffers,
     hbt_memo_words,
     heapbt_match,
@@ -1520,6 +1523,14 @@ comptime LF_FAIL_ALLOWANCE_SPAN = 64
 comptime LF_FAIL_CHARGE = 16
 comptime LF_FAIL_CHARGE_RESCAN = 48
 comptime LF_FAIL_DENSE = 8
+# Start positions a verb tries in its own code before it enters the
+# leftmost-first lane (`Regex._near_match`).
+comptime NEAR_BYTES = 32
+# The steps its failed attempts may take together, and what each is charged on
+# top: past that the candidates here are bad ones, and the lane's scan, which
+# passes any number of them in one walk, is the better bet.
+comptime NEAR_WORK = 32
+comptime NEAR_CHARGE = 4
 # The capture-free lane's attempts at short tokens (see
 # Regex._lf_classic_attempts): the longest one, in bytes, and the bytes the
 # failed ones of one call may walk, each counted with
@@ -2180,13 +2191,13 @@ struct _SpanPike[num_slots: Int, span: Bool](Movable):
 
     `sbt_ok` — the backtracker has not yet given up on a span confirm in
     this walk; once it has, every later span of the walk goes straight
-    to the Pike VM (`_span_fill_slots`) in `vm` / `bufs`, built once on
-    that first give-up and reused. Without the latch a pattern whose
+    to the Pike VM (`_span_fill_slots`) in `vm`, built once on that
+    first give-up and reused. Without the latch a pattern whose
     confirm always exhausts the budget (`(a*)*b`) paid SBT_BUDGET per
     match (measured 64x the whole-input Pike on a 900-byte findall); with
     it the loss on a later, non-pathological span is one Pike pass over
-    that span. The capture-free instantiation has two `NoneType` fields
-    in their place.
+    that span. The capture-free instantiation has a `NoneType` field in
+    its place.
 
     `loops` — what the walk's anchored attempts found out about the
     pattern's loops (`SbtLoopMemo`). Set up only when there are such
@@ -2202,8 +2213,7 @@ struct _SpanPike[num_slots: Int, span: Bool](Movable):
     # cost every match of every pattern 60 instructions.
     var gap: GapAt
     var loops: SbtLoopMemo
-    var vm: List[PikeVM[Self.num_slots]] if Self.span else NoneType
-    var bufs: List[_VMBuffers] if Self.span else NoneType
+    var vm: _LatePike[Self.num_slots] if Self.span else NoneType
 
     @always_inline
     def __init__(
@@ -2213,15 +2223,41 @@ struct _SpanPike[num_slots: Int, span: Bool](Movable):
         self.gap = GapAt(tracks, later)
         self.loops = SbtLoopMemo(loops)
         comptime if Self.span:
-            # Empty Lists: no allocation until the first give-up (an
-            # `Optional` of either type measured 86 ns per verb call in
-            # construction + destruction alone, on calls that never
-            # build anything).
-            self.vm = List[PikeVM[Self.num_slots]]()
-            self.bufs = List[_VMBuffers]()
+            self.vm = _LatePike[Self.num_slots]()
         else:
             self.vm = None
-            self.bufs = None
+
+
+struct _NearGate(Copyable):
+    """Whether a list verb still tries the candidates close by in place
+    (`Regex._near_match`). Where matches lie far apart that is a scan of
+    NEAR_BYTES for nothing in front of every match, so each one that finds
+    none doubles the number of matches it then sits out, and each one that
+    finds one halves it."""
+
+    var skip: Int
+    var backoff: Int
+
+    @always_inline
+    def __init__(out self):
+        self.skip = 0
+        self.backoff = 0
+
+    @always_inline
+    def asked(mut self) -> Bool:
+        """Is it this match's turn?"""
+        if self.skip == 0:
+            return True
+        self.skip -= 1
+        return False
+
+    @always_inline
+    def answer(mut self, found: Bool):
+        if found:
+            self.backoff >>= 1
+        else:
+            self.backoff = min(2 * self.backoff + 1, 63)
+            self.skip = self.backoff
 
 
 struct _LFWalk[num_slots: Int, span: Bool, origin: MutOrigin](
@@ -2241,8 +2277,8 @@ struct _LFWalk[num_slots: Int, span: Bool, origin: MutOrigin](
     every match is an attempt-success that never builds a VM, a pointee
     with `Optional[PikeVM]` / `Optional[_VMBuffers]` fields cost 86 ns
     per verb call in construction + destruction — 2x the row — as soon
-    as any use of the walk kept it live; empty `List`s cost ~1 ns (see
-    `_SpanPike`). Same family as C4's `memo_addr` finding in
+    as any use of the walk kept it live; `_LatePike` is one word (see
+    there). Same family as C4's `memo_addr` finding in
     `_sbt_try_match`: whatever lives in a verb's frame or crosses a call
     must be trivial on the fast path. The pointer carries `origin`, so
     the verb's `_SpanPike` outlives the walk.
@@ -2313,14 +2349,14 @@ struct MatchIter[
     """`Regex._bt_candidate`'s, from match to match."""
     # `_far_each`'s second attempt has been made.
     var _retried: Bool
+    var _near: _NearGate
     var _accel: Bool
     var _pike: _SpanPike[Self._R._num_slots, Self._R._span_lane]
     var _memo: List[UInt64]
     var _loops: SbtLoopMemo
     # The Pike VM the rest of the input is left to once an engine has
     # given up (see `_each_match`); empty until then.
-    var _vm: List[PikeVM[Self._R._num_slots]]
-    var _bufs: List[_VMBuffers]
+    var _vm: _LatePike[Self._R._num_slots]
     # Where the last match ended, -1 before the first (`_each_match`'s
     # `behind`); kept up only for a pattern that can match empty.
     var _behind: Int
@@ -2343,6 +2379,7 @@ struct MatchIter[
         self._credit = LF_TRY_CREDIT
         self._far_at = 0
         self._retried = False
+        self._near = _NearGate()
         self._accel = True
         self._pike = _SpanPike[Self._R._num_slots, Self._R._span_lane](
             Self._R._lf_loops,
@@ -2350,9 +2387,8 @@ struct MatchIter[
             Self._R._use_plan,
         )
         self._memo = List[UInt64]()
-        self._loops = SbtLoopMemo()
-        self._vm = List[PikeVM[Self._R._num_slots]]()
-        self._bufs = List[_VMBuffers]()
+        self._loops = SbtLoopMemo(Self._R._bt_loops)
+        self._vm = _LatePike[Self._R._num_slots]()
         self._behind = -1
         self._first = pos
         self._run = RunCursor()
@@ -2375,7 +2411,7 @@ struct MatchIter[
             return Self.Element.no_match()
         while True:
             var m: Self.Element
-            if len(self._vm) > 0:
+            if self._vm.built():
                 m = self._pike_step()
             else:
                 m = self._step()
@@ -2424,10 +2460,30 @@ struct MatchIter[
             walk.credit = self._credit
             walk.accel = self._accel
             var slots = materialize[ALL_NEG_ONES[Self._R._num_slots]]()
+            comptime if Self._R._near_ok:
+                if self._speculate and self._near.asked():
+                    var rng = re._near_match(
+                        input,
+                        self._pos,
+                        slots,
+                        self._pike.loops,
+                        self._speculate,
+                    )
+                    self._near.answer(rng[0] >= 0)
+                    if rng[0] >= 0 or self._pos > len(input):
+                        return Self.Element(
+                            matched=rng[0] >= 0,
+                            start=rng[0],
+                            end=rng[1],
+                            slots=slots^,
+                        )
+                    walk.speculate = self._speculate and rng[1] != -2
+            var latch = walk.speculate == self._speculate
             var rng = re._lf_next_match(
                 input, self._pos, walk, slots, fill=True
             )
-            self._speculate = walk.speculate
+            if latch:
+                self._speculate = walk.speculate
             self._credit = walk.credit
             self._accel = walk.accel
             return Self.Element(
@@ -2508,21 +2564,15 @@ struct MatchIter[
 
     def _hand_over(mut self) -> Self.Element:
         """Leaves the rest of the input to the Pike VM."""
-        var nfa = materialize[Self._R.nfa]()
-        var bufs = _VMBuffers(len(nfa.states), Self._R._num_slots)
         # One input for the whole walk: lookahead tables last it.
-        bufs.look.keep = True
-        self._vm.append(PikeVM[Self._R._num_slots](nfa^))
-        self._bufs.append(bufs^)
+        self._vm.build(materialize[Self._R.nfa](), keep_look=True)
         return self._pike_step()
 
     def _pike_step(mut self) -> Self.Element:
         comptime if Self._R._has_backref:
             return Self.Element.no_match()
         else:
-            return self._vm[0]._execute_with_bufs(
-                self._input, self._pos, self._bufs[0], unanchored=True
-            )
+            return self._vm.run(self._input, self._pos, unanchored=True)
 
 
 struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
@@ -3147,6 +3197,26 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     comptime _lf_loops = (
         _SbtSt[Self._pat, Self._start].info.loop_rows > 0
     ) if Self._lf_anchored_sbt or Self._lf_sbt_first else False
+    # Does the backtracker lane's walk look at its `SbtLoopMemo` (see
+    # `_bt`)? False, and nothing elaborated, on the other lanes.
+    comptime _bt_loops = False if (
+        Self._strategy.use_simd_literal
+        or Self._strategy.use_dfa
+        or Self._use_lf_lane
+    ) else (
+        _SbtSt[Self._pat, Self._start].info.loop_rows > 0
+        or Self._sbt_general_loop
+    )
+    # The verbs try the candidates close to where they start in place,
+    # before the lane is entered (`_near_match`).
+    comptime _near_ok = (
+        not Self._use_runs
+        and Self._use_lf_lane
+        and not Self._use_lazy_lf
+        and Self._lf_anchored_sbt
+        and not Self._refuses
+        and not (Self._is_unicode and Self._can_be_empty)
+    )
     # The run a failed attempt rules out (see `_bt_fail_next`). UTF-8
     # mode: only for an ASCII class, whose run ends between characters.
     comptime _lead_class = _lead_loop_class(Self.nfa)
@@ -3652,6 +3722,95 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         if budget < 0:
             return -2
         return end
+
+    @always_inline
+    def _near_match[
+        origin: Origin, //
+    ](
+        self,
+        input: Span[Byte, origin],
+        mut pos: Int,
+        mut slots: Array[Int, Self._num_slots],
+        mut loops: SbtLoopMemo,
+        mut speculate: Bool,
+    ) -> Tuple[Int, Int]:
+        """The leftmost-first match that starts within NEAR_BYTES of
+        `pos`, as (start, end) with its `slots`, or (-1, -1) with `pos` at
+        the first position not ruled out; past the input when there is no
+        match at all. (-1, -2): an attempt went far and failed, so the lane
+        is not to make another one in this call.
+
+        These are `_lf_next_match`'s attempts, for candidates found a byte
+        at a time and made in the verb's own code. On a short input, or
+        where a match begins at or right behind `pos`, what the lane sets
+        up before its first attempt is most of the call: a literal scan, a
+        reverse walk to the match's start, a dozen arguments. The lane is
+        still what an input needs that has no match close by, so the loop
+        is bounded: NEAR_BYTES positions, NEAR_WORK steps in failed
+        attempts, and attempts that went past the pattern's first loop only
+        as long as they are linear together (`_attempts_linear`; one
+        otherwise)."""
+        var n = len(input)
+        comptime if Self._strategy.start_anchor == AnchorKind.bol:
+            if pos > 0:
+                pos = n + 1
+                return (-1, -1)
+        comptime FB = Self._first_byte_bitmap
+        comptime FB1 = _sbt_single_byte(FB)
+        var p = pos
+        var stop = min(n, p + NEAR_BYTES)
+        var work = NEAR_WORK
+        while True:
+            comptime if Self._can_be_empty:
+                if p > n:
+                    break
+            else:
+                if p >= n:
+                    p = n + 1
+                    break
+            if p >= stop and p < n:
+                break
+            var hit = True
+            comptime if not Self._can_be_empty:
+                hit = _sbt_first_byte_test[FB, FB1](input.unsafe_get(p))
+            if hit:
+                var budget = LF_SBT_ATTEMPT_BUDGET
+                var end = self._sbt_match_at(input, p, slots, budget, loops)
+                if end >= 0:
+                    return (p, end)
+                if end == -2:
+                    speculate = False
+                    break
+                comptime if Self._strategy.start_anchor != AnchorKind.bol:
+                    var steps = LF_SBT_ATTEMPT_BUDGET - budget
+                    if steps > Self._steps_to_split:
+                        comptime if Self._attempts_linear:
+                            comptime if Self._lead_loop[0]:
+                                # The rest of the run fails too, if the
+                                # attempt was in one: `[A-Z]*cb` can start
+                                # at a `c`.
+                                comptime C = Self._lead_loop[1]
+                                comptime C1 = _sbt_single_byte(C)
+                                if _sbt_first_byte_test[C, C1](
+                                    input.unsafe_get(p)
+                                ):
+                                    while p + 1 < stop and _sbt_first_byte_test[
+                                        C, C1
+                                    ](input.unsafe_get(p + 1)):
+                                        p += 1
+                        else:
+                            pos = p + 1
+                            return (-1, -2 if p < n else -1)
+                    work -= steps + NEAR_CHARGE
+                    if work < 0:
+                        p += 1
+                        break
+            comptime if Self._strategy.start_anchor == AnchorKind.bol:
+                p = n + 1
+                break
+            p += 1
+        pos = p
+        return (-1, -1)
 
     @no_inline
     def _lf_next_line[
@@ -5389,20 +5548,13 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         VM and its buffers are built on the walk's first call and reused
         by every later span of the same walk."""
         comptime if Self._use_dfa_span:
-            ref store = pike[]
-            # `store.vm` / `.bufs` are Lists here: `_use_dfa_span` carries
-            # `_group_count > 0` — `_span_lane`, the condition in both
-            # field types — as a conjunct, so this branch refines them.
-            ref vm_slot = store.vm
-            ref bufs_slot = store.bufs
-            if len(vm_slot) == 0:
-                var nfa = materialize[Self.nfa]()
-                var num_states = len(nfa.states)
-                vm_slot.append(PikeVM[Self._num_slots](nfa^))
-                bufs_slot.append(_VMBuffers(num_states, Self._num_slots))
-            var result = vm_slot[0]._execute_with_bufs(
-                input, start, bufs_slot[0], end_at=end
-            )
+            # `vm` is a `_LatePike` here: `_use_dfa_span` carries
+            # `_group_count > 0` — `_span_lane`, the condition in the
+            # field's type — as a conjunct, so this branch refines it.
+            ref vm = pike[].vm
+            if not vm.built():
+                vm.build(materialize[Self.nfa](), keep_look=False)
+            var result = vm.run(input, start, end_at=end)
             assert (
                 result.matched and result.end == end
             ), "Pike VM disagrees with the DFA span"
@@ -5854,9 +6006,6 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             if start_pos > w[1]:
                 return MatchResult[Self._num_slots].no_match()
             input = whole[: w[1]]
-        comptime if not Self._use_runs:
-            if self._verb_absent(input, start_pos):
-                return MatchResult[Self._num_slots].no_match()
         comptime if Self._use_runs:
             var cur = RunCursor()
             Self._run_start(input, start_pos, cur)
@@ -5866,7 +6015,44 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             return MatchResult[Self._num_slots](
                 matched=rng[0] >= 0, start=rng[0], end=rng[1], slots=slots^
             )
-        elif Self._strategy.use_simd_literal:
+        elif Self._near_ok:
+            var slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
+            var loops = SbtLoopMemo(Self._lf_loops)
+            var speculate = True
+            var rng = self._near_match(
+                input, start_pos, slots, loops, speculate
+            )
+            if rng[0] < 0 and start_pos <= len(input):
+                return self._search_far(
+                    input, start_pos, speculate and rng[1] != -2
+                )
+            # A miss has left every slot at -1: `no_match()`.
+            return MatchResult[Self._num_slots](
+                matched=rng[0] >= 0, start=rng[0], end=rng[1], slots=slots^
+            )
+        else:
+            return self._search_lane(input, start_pos, True)
+
+    @no_inline
+    def _search_far[
+        origin: Origin, //
+    ](
+        mut self, input: Span[Byte, origin], start_pos: Int, speculate: Bool
+    ) -> MatchResult[Self._num_slots]:
+        """`_search_lane` out of line, for what `_near_match` left."""
+        return self._search_lane(input, start_pos, speculate)
+
+    @always_inline
+    def _search_lane[
+        origin: Origin, //
+    ](
+        mut self, input: Span[Byte, origin], start_pos: Int, speculate: Bool
+    ) -> MatchResult[Self._num_slots]:
+        """search() from `start_pos` on the pattern's engine. `speculate`:
+        `_LFWalk`'s flag."""
+        if self._verb_absent(input, start_pos):
+            return MatchResult[Self._num_slots].no_match()
+        comptime if Self._strategy.use_simd_literal:
             var lit = self._simd_lit
             var at = self._lit_find(input, lit, start_pos)
             if at < 0:
@@ -5909,6 +6095,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 Self._use_plan,
             )
             var walk = _LFWalk(Pointer(to=pike))
+            walk.speculate = speculate
             var slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
             var rng = self._lf_next_match(
                 input,
@@ -6282,11 +6469,37 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             var walk = _LFWalk(Pointer(to=pike))
             comptime if ends_only and not Self._can_be_empty:
                 walk.starts = False
+            var near = _NearGate()
             while pos <= input_len:
                 var slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
-                var rng = self._lf_next_match(
-                    input, pos, walk, slots, fill=fill
-                )
+                var rng = (-1, -1)
+                comptime if Self._near_ok:
+                    # As in `_lf_next_match`: without slots to fill, only
+                    # attempts that are a cheap bet.
+                    if (
+                        walk.speculate
+                        and (
+                            fill
+                            or Self._attempts_linear
+                            or not Self._use_dfa_span
+                        )
+                        and near.asked()
+                    ):
+                        rng = self._near_match(
+                            input, pos, slots, pike.loops, walk.speculate
+                        )
+                        near.answer(rng[0] >= 0)
+                        if pos > input_len:
+                            return
+                if rng[0] < 0:
+                    var failed = rng[1] == -2
+                    if failed:
+                        walk.speculate = False
+                    rng = self._lf_next_match(
+                        input, pos, walk, slots, fill=fill
+                    )
+                    if failed:
+                        walk.speculate = True
                 if rng[0] < 0:
                     return
                 if Self._skip_empty(
