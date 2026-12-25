@@ -1414,7 +1414,7 @@ At compile time, EmberRegex selects the fastest engine for the pattern:
 
 | Condition | Engine |
 | --- | --- |
-| pattern is one repeated class (`\w+`, `[^,]{2,}`, `(\S+)`, `\b\d{4}\b`, `(?u)\p{L}`, `(?m)[ \t]+$`), a class and a literal inside it (`\w+ing`, `\b[a-z]+ed\b`), or a class between two bytes it lacks (`<[^>]*>`, `"([^"]*)"`, `<.*?>`) | class runs: 64 bytes at a time become a bit mask, and the matches are read out of it (search verbs) |
+| pattern is one repeated class (`\w+`, `[^,]{2,}`, `(\S+)`, `\b\d{4}\b`, `(?u)\p{L}`, `(?m)[ \t]+$`), a class and a literal inside it (`\w+ing`, `\b[a-z]+ed\b`), or a class between two bytes it lacks (`<[^>]*>`, `"([^"]*)"`, `<.*?>`, with escapes `"(?:[^"\\]\|\\.)*"`) | class runs: 64 bytes at a time become a bit mask, and the matches are read out of it (search verbs) |
 | pattern is a literal string whose length is a power of two, up to twice the SIMD width | SIMD literal scan |
 | `prefix + .* + suffix` under `(?s)`, `match()` | sandwich (startswith/endswith) |
 | alternation of literals | Teddy nibble shuffles |

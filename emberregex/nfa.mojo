@@ -380,8 +380,9 @@ struct ClassRunShape(Copyable, Movable, TrivialRegisterPassable):
 @fieldwise_init
 struct BoxShape(Copyable, Movable, TrivialRegisterPassable):
     """The pattern read as one byte, any number of a class, one byte:
-    `<[^>]*>`, `"([^"]*)"`, `\\[.*?\\]`. For class_runs.mojo, like
-    `ClassRunShape`; the three leaves are given as that one's class is."""
+    `<[^>]*>`, `"([^"]*)"`, `\\[.*?\\]`; or as the same with an escape among
+    the class bytes, `"(?:[^"\\\\]|\\\\.)*"`. For class_runs.mojo, like
+    `ClassRunShape`; the leaves are given as that one's class is."""
 
     var valid: Bool
     var lo: Int
@@ -389,9 +390,11 @@ struct BoxShape(Copyable, Movable, TrivialRegisterPassable):
     var lazy: Bool
     var inner: Int
     """Bit g - 1: group g holds the class bytes, not the whole match."""
+    var esc: Int
+    """The byte that escapes the next one, or -1."""
     var flags: Int
-    var charsets: SIMD[DType.int, 4]
-    var literals: SIMD[DType.int, 4]
+    var charsets: SIMD[DType.int, 8]
+    var literals: SIMD[DType.int, 8]
 
     @staticmethod
     def none() -> Self:
@@ -400,13 +403,16 @@ struct BoxShape(Copyable, Movable, TrivialRegisterPassable):
             0,
             False,
             0,
+            -1,
             0,
-            SIMD[DType.int, 4](-1),
-            SIMD[DType.int, 4](-1),
+            SIMD[DType.int, 8](-1),
+            SIMD[DType.int, 8](-1),
         )
 
     def code_points(self, nfa: NFA, leaf: Int) -> List[Int]:
-        """Comptime: leaf 0, 1 or 2 as `_leaf_points` gives it."""
+        """Comptime: leaf 0 (the first byte), 1 (the class), 2 (the last
+        byte), 3 (what can be escaped) or 4 (the class again, behind the
+        escape) as `_leaf_points` gives it."""
         return _leaf_points(
             nfa, Int(self.charsets[leaf]), Int(self.literals[leaf]), self.flags
         )
@@ -741,10 +747,57 @@ def _class_run_shape(ast: AST, var flags: RegexFlags) -> ClassRunShape:
     return out
 
 
+def _bare(ast: AST, n: Int) -> Int:
+    """`n` without the groups around it that capture nothing."""
+    var nodes = ast.nodes.unsafe_ptr()
+    var m = n
+    while True:
+        ref nd = nodes[unsafe_offset=m]
+        match nd.kind:
+            case .group if nd.group_index < 0:
+                pass
+            case .concat if len(nd.children) == 1:
+                pass
+            case _:
+                return m
+        m = nd.children[0]
+
+
+def _endless(ast: AST, n: Int, lo: Int) -> Int:
+    """What `n` repeats at least `lo` times, without an upper bound; -1 when
+    it is no such loop. Possessive or not."""
+    ref nd = ast.nodes.unsafe_ptr()[unsafe_offset=n]
+    if nd.kind == ASTNodeKind.atomic:
+        return _endless(ast, _bare(ast, nd.children[0]), lo)
+    if (
+        nd.kind != ASTNodeKind.quantifier
+        or nd.quantifier_max >= 0
+        or nd.quantifier_min != lo
+    ):
+        return -1
+    return _bare(ast, nd.children[0])
+
+
+def _escape(ast: AST, n: Int, parts: Int) -> Int:
+    """The ASCII character, no letter, that leads the `parts` parts of `n`, or
+    -1."""
+    var nodes = ast.nodes.unsafe_ptr()
+    ref nd = nodes[unsafe_offset=n]
+    if nd.kind != ASTNodeKind.concat or len(nd.children) != parts:
+        return -1
+    ref e = nodes[unsafe_offset=nd.children[0]]
+    if e.kind != ASTNodeKind.literal or Int(e.char_value) > 0x7F:
+        return -1
+    # A letter may stand for two under (?i).
+    var c = e.char_value
+    return Int(c) if ascii_to_lower(c) == _to_upper(c) else -1
+
+
 def _box_shape(ast: AST, var flags: RegexFlags) -> BoxShape:
     """The pattern as a byte, `C*` or `C{lo,}`, and a byte, with captures
-    around all of it or around the class bytes. Not `valid` for anything
-    else."""
+    around all of it or around the class bytes; for `C*` and `C+` also
+    `(?:C|eD)*`, `(?:C+|eD)+` (e a character, D a class, in either order) and
+    `C*(?:eDC*)*`. Not `valid` for anything else."""
     var out = BoxShape.none()
     if ast.root < 0:
         return out
@@ -801,9 +854,31 @@ def _box_shape(ast: AST, var flags: RegexFlags) -> BoxShape:
                 return False
         return True
 
-    if len(parts) != 3 or not leaf(parts[0], 0) or not leaf(parts[2], 2):
+    var last = len(parts) - 1
+    if last < 2 or not leaf(parts[0], 0) or not leaf(parts[last], 2):
         return out
     n = parts[1]
+    if last == 3:
+        # `C*(?:eDC*)*`.
+        var c = _endless(ast, n, 0)
+        var more = _endless(ast, parts[2], 0)
+        if c < 0 or more < 0 or groups != ast.group_count:
+            return out
+        out.esc = _escape(ast, more, 3)
+        if out.esc < 0:
+            return out
+        ref tail = nodes[unsafe_offset=more].children
+        var again = _endless(ast, tail[2], 0)
+        out.valid = (
+            leaf(c, 1)
+            and leaf(_bare(ast, tail[1]), 3)
+            and again >= 0
+            and leaf(again, 4)
+        )
+        out.flags = flags.value
+        return out
+    if last != 2:
+        return out
     var counted = False
     var atomic = False
     while True:
@@ -831,6 +906,22 @@ def _box_shape(ast: AST, var flags: RegexFlags) -> BoxShape:
                 counted = True
                 out.lo = nd.quantifier_min
                 out.lazy = not nd.greedy
+            case .alternation if counted and out.lo <= 1:
+                if len(nd.children) != 2:
+                    return out
+                var one = _bare(ast, nd.children[0])
+                var two = _bare(ast, nd.children[1])
+                if nodes[unsafe_offset=one].kind == ASTNodeKind.concat:
+                    swap(one, two)
+                n = _endless(ast, one, 1)
+                if n < 0:
+                    n = one
+                out.esc = _escape(ast, two, 2)
+                if out.esc < 0 or not leaf(
+                    _bare(ast, nodes[unsafe_offset=two].children[1]), 3
+                ):
+                    return out
+                break
             case _:
                 break
         n = nd.children[0]

@@ -1347,6 +1347,21 @@ def t_run(ctx):
         lo = rng.choice([0, 0, 0, 0, 1, 1, 2, 66])
         body = Node("rep", Node("set", cls), lo, None, not lazy)
         if rng.random() < 0.4:
+            # `"(?:[^"\\\\]|\\\\.)*"`, with a digit for the escape.
+            end = rng.choice(["b", "b", "[bc]", ",", "1"])
+            cls = rng.choice(["[^b2]", "[^bc2]", "[^,b2\\n1]", "[^b]", "[^1-2b]"])
+            pair = lambda: [Node("lit", "2"), Node("set", rng.choice([".", ".", "[ab]", "[^\\W]", "2"]))]
+            one = Node("set", cls)
+            if rng.random() < 0.3:
+                one = Node("rep", one, 1, None, False)
+            arms = [one, Node("cat", pair())]
+            if rng.random() < 0.3:
+                arms.reverse()
+            body = Node("rep", Node("grp", Node("alt", arms), "non"), rng.choice([0, 0, 1]), None, rng.random() < 0.2)
+            if rng.random() < 0.35:
+                more = Node("cat", pair() + [Node("rep", Node("set", cls), 0, None, False)])
+                body = Node("cat", [Node("rep", Node("set", cls), 0, None, False), Node("rep", Node("grp", more, "non"), 0, None, False)])
+        if rng.random() < 0.4:
             body = _cap(ctx, lambda b=body: b)
         ends = [Node("set", e) if e.startswith("[") else Node("lit", e) for e in (rng.choice(["a", "a", "b", "[ab]", "1"]), end)]
         node = Node("cat", [ends[0], body, ends[1]])

@@ -165,6 +165,13 @@ def test_a_class_between_two_bytes() raises:
         assert_equal(cur.until, -1)
 
 
+def test_escapes_between_two_bytes() raises:
+    var pieces: List[String] = ['"', "\\", "\\", "a", "bcd", "\n", ">", "<"]
+    _against_pike['"(?:[^"\\\\]|\\\\.)*"'](pieces)
+    _against_pike["<(?:\\\\[<>\\\\]|[^>\\\\]+)+>"](pieces)
+    _against_pike["(?s)<[^>\\\\\n]*(?:\\\\.[^>\\\\\n]*)*>"](pieces)
+
+
 def test_utf8_kernels_agree_with_pike() raises:
     # Two, three and four bytes; leads whose characters are all in the class,
     # none, and some; an unassigned one; neighbours of the surrogates.
@@ -208,7 +215,9 @@ def test_shapes() raises:
         if not plan.valid:
             return "no"
         if plan.boxed:
-            return String(t"box {plan.lo} {plan.close.n} {plan.inner}")
+            return String(t"box {plan.lo} {plan.close.n} {plan.inner}") + (
+                String(" ", plan.esc) if plan.esc >= 0 else ""
+            )
         return String(
             t"{plan.left} {plan.lo},{plan.hi} {plan.right} {plan.whole_word}"
         ) + (String(" ", plan.tail_n) if plan.tail_n > 0 else "")
@@ -243,6 +252,8 @@ def test_shapes() raises:
         assert_equal(shape("<(.*?)>"), "box 0 1 1")
         assert_equal(shape("([\"'](?:([^\"']++))[\"'])"), "box 1 2 2")
         assert_equal(shape("(?u)<[a-z]*>"), "box 0 1 0")
+        assert_equal(shape("'((?:[^'^]|(?:\\^.))+?)'"), "box 1 1 1 94")
+        assert_equal(shape('(?>"[^"\\\\]*+(?:\\\\.[^\\\\"]*)*+")'), "no")
     for p in [
         "é",
         "xy",
@@ -271,6 +282,13 @@ def test_shapes() raises:
         # A class between two bytes, but it takes the second one as well, or
         # one of three is not a byte, or the loop has an upper bound.
         "<.*>",
+        # The class takes the escape too, or what is behind an escape is
+        # another class, or the escape may be the other case of a letter.
+        "<(?:[^>]|\\\\.)*>",
+        "<[^>\\\\]*(?:\\\\.[^>\\\\\n]*)*>",
+        "(?i)<(?:[^>x]|x.)*>",
+        "<(?:[^>\\\\]|(\\\\.))*>",
+        "<(?:[^>\\\\]*|\\\\.)*>",
         "<.+?>",
         "<(?>.*?)>",
         "<[^>]{0,9}>",

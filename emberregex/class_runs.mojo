@@ -185,6 +185,10 @@ struct RunPlan(Copyable, Movable):
     var close: ByteSet
     var inner: Int
     """`BoxShape.inner`."""
+    var esc: Int
+    """A byte outside the class that takes the next one with it, or -1."""
+    var escaped: SIMD[DType.uint64, 4]
+    """The bytes it can stand in front of, as a bitmap."""
 
     @always_inline
     def closed(self, edge: RunEdge) -> Bool:
@@ -450,6 +454,8 @@ struct ClassRuns(Movable):
             boxed=False,
             close=none.copy(),
             inner=0,
+            esc=-1,
+            escaped=SIMD[DType.uint64, 4](0),
         )
         self.tables = String()
         if nfa.box.valid and HAS_FAST_BYTE_SHUFFLE:
@@ -539,12 +545,16 @@ struct ClassRuns(Movable):
 def _box_plan(mut plan: RunPlan, nfa: NFA):
     """Comptime: `ClassRuns` for a class between two bytes."""
     var top = 0x7F if RegexFlags(nfa.box.flags).unicode() else 0xFF
+    var esc = nfa.box.esc
     # A row of 256 per leaf.
-    var room = List[UInt8](unsafe_uninit_length=3 * 256)
+    var room = List[UInt8](unsafe_uninit_length=5 * 256)
     var sets = room.unsafe_ptr()
-    for leaf in range(3):
+    for leaf in range(5 if esc >= 0 else 3):
         var row = sets.unsafe_offset(leaf * 256)
         row.unsafe_store(SIMD[DType.uint8, 256](0))
+        if leaf == 4 and nfa.box.charsets[4] < 0 and nfa.box.literals[4] < 0:
+            # `(?:C|eD)*`: there is no second class.
+            break
         var ranges = nfa.box.code_points(nfa, leaf)
         var rp = ranges.unsafe_ptr()
         for r in range(0, len(ranges), 2):
@@ -572,6 +582,27 @@ def _box_plan(mut plan: RunPlan, nfa: NFA):
             stops.append(b)
     if len(opens) == 0 or len(closes) == 0 or len(closes) > 3:
         return
+    if esc >= 0:
+        # Every start inside a match has to read the same escapes, and the
+        # class and the last byte none.
+        for leaf in range(3):
+            if sets[unsafe_offset=leaf * 256 + esc] != 0:
+                return
+        var same = nfa.box.charsets[4] < 0 and nfa.box.literals[4] < 0
+        for b in range(256):
+            if sets[unsafe_offset=768 + b] != 0:
+                plan.escaped[b >> 6] |= UInt64(1) << UInt64(b & 63)
+            if (
+                not same
+                and sets[unsafe_offset=1024 + b] != sets[unsafe_offset=256 + b]
+            ):
+                return
+            if (
+                sets[unsafe_offset=256 + b] != 0
+                and sets[unsafe_offset=512 + b] != 0
+            ):
+                return
+    plan.esc = esc
     plan.first = ByteSet(opens, 255)
     plan.rest = ByteSet(stops, 255)
     plan.close = ByteSet(closes, 0)
@@ -1283,18 +1314,32 @@ def _box_next[
         var at = cur.base + Int(i)
         var stops = cur.bits & ~((UInt64(2) << i) - 1)
         idle = 0
-        while stops == 0:
-            var base = cur.base + 64
-            if idle >= 2:
-                base = _run_goes_on[P](input, base)
-            idle += 1
-            if base >= len(input):
-                cur.base = base
-                cur.marks = 0
-                return (-1, -1)
-            cur._load_box[P](input, base)
-            stops = cur.bits
-        var s = count_trailing_zeros(stops)
+        var s: UInt64
+        # Bit 0 of the next block is escaped.
+        var over = UInt64(0)
+        while True:
+            while stops == 0:
+                var base = cur.base + 64
+                if idle >= 2:
+                    base = _run_goes_on[P](input, base)
+                idle += 1
+                if base >= len(input):
+                    cur.base = base
+                    cur.marks = 0
+                    return (-1, -1)
+                cur._load_box[P](input, base)
+                stops = cur.bits & ~over
+                over = 0
+            s = count_trailing_zeros(stops)
+            comptime if P.esc >= 0:
+                if input.unsafe_get(cur.base + Int(s)) == UInt8(
+                    P.esc
+                ) and _escapes[P](input, cur.base + Int(s) + 1):
+                    stops &= ~(UInt64(3) << s)
+                    over = UInt64(s == 63)
+                    idle = 0
+                    continue
+            break
         var stop = cur.base + Int(s)
         # The byte that ends the class may itself open the next match.
         cur.marks &= ~UInt64(0) << s
@@ -1314,6 +1359,19 @@ def _box_next[
             stops & (~stops + 1)
         ) != 0 else ~UInt64(0)
         return (at, stop + 1)
+
+
+@always_inline
+def _escapes[P: RunPlan](input: Span[Byte, _], at: Int) -> Bool:
+    """Is there a byte at `at` that can be escaped?"""
+    if at >= len(input):
+        return False
+    var b = UInt64(input.unsafe_get(at))
+    var word = P.escaped[0]
+    comptime for w in range(1, 4):
+        if b >> 6 == UInt64(w):
+            word = P.escaped[w]
+    return (word >> (b & 63)) & 1 != 0
 
 
 @always_inline

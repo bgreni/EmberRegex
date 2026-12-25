@@ -121,7 +121,7 @@ Selected fastest-first at compile time:
 
 | Condition | Engine | File |
 | --- | --- | --- |
-| pattern is one repeated class, alone or between `\b` / `(?m)` line anchors, such a class and a literal of its bytes (`\w+ing`), or a class between two bytes (`<[^>]*>`, `<.*?>`), search-family verbs | class runs (`_use_runs`) | `class_runs.mojo` |
+| pattern is one repeated class, alone or between `\b` / `(?m)` line anchors, such a class and a literal of its bytes (`\w+ing`), or a class between two bytes (`<[^>]*>`, `<.*?>`, with escapes `"(?:[^"\\]\|\\.)*"`), search-family verbs | class runs (`_use_runs`) | `class_runs.mojo` |
 | pattern is a literal string, its length a power of two up to twice the SIMD width | SIMD literal scan | `simd_scan.mojo` |
 | `prefix + .* + suffix` under `(?s)`, `match()` | sandwich (startswith/endswith) | `optimize.mojo` |
 | alternation of literals | Teddy nibble shuffles | `teddy.mojo` |
@@ -598,6 +598,10 @@ first ending one, and if that is not the closing byte, no opening byte before
 it matches either, so the scan goes on there (`_box_next`). A capture may hold
 the whole match or what is between the two bytes. After `_BOX_FAILS` such
 failures in a row the input is asked whether a closing byte is left at all.
+Escapes among the class bytes (`"(?:[^"\\]|\\.)*"`, `"[^"\\]*(?:\\.[^"\\]*)*"`,
+JSON's `\\["\\/bfnrtu]`; `RunPlan.esc`) are the same scan, which takes the escape
+and the byte behind it out of the mask; the escape must be outside of the class
+and of both ends, so that a string can be read in one way only.
 Not taken: more than three closing bytes, bytes above ASCII in UTF-8 mode, an
 upper bound on the loop, anything before or behind.
 
