@@ -791,9 +791,9 @@ participate. For groups by name see Named Groups above.
 | `\R` | One line break (PCRE): `\r\n`, or one of `\n` `\x0b` `\f` `\r` — plus U+0085, U+2028 and U+2029 under `(?u)`. Not atomic, see below |
 | `\Q...\E` | Literal text: nothing between the two is special, in a class too. An unterminated `\Q` runs to the end of the pattern; a quantifier after `\E` repeats the last character (`\Qab\E+` is `ab+`) |
 | `[\b]` | Backspace (`\x08`) **inside a class** — outside, `\b` is a word boundary |
-| `\xHH`, `\x{...}` | Hex escape: exactly two digits, or PCRE's braced form (`\x{2603}` needs `(?u)` above U+00FF) |
-| `\uHHHH`, `\UHHHHHHHH`, `\u{...}` | Code point escape (above U+00FF needs `(?u)`); `\u{...}` is `\x{...}` in JavaScript's and Rust's spelling |
-| `\o{...}` | Code point in octal, braced (PCRE) |
+| `\xHH` | Hex escape, exactly two digits: a byte, or under `(?u)` the code point |
+| `\x{...}`, `\u{...}`, `\uHHHH`, `\UHHHHHHHH` | The character with that code point, with or without `(?u)`: `\x{e9}` is `é`, where `\xe9` alone is the byte E9. In a class, one above U+007F needs `(?u)` |
+| `\o{...}` | The same in octal (PCRE) |
 | `\0oo`, `\ooo` | Octal escape: `\0` plus up to two octal digits, or exactly three (`\101` = `A`); inside a class all numeric escapes are octal |
 | `\cX` | Control character (PCRE formula: uppercase X, then XOR `0x40`) |
 | `\h`, `\H` | Horizontal whitespace `[ \t]` / negation |
@@ -1152,7 +1152,7 @@ named.
 | --- | --- |
 | Matching is over bytes unless the pattern says `(?u)`, and under it `\d`, `\w`, `\s` and `\b` stay ASCII unless it also says `(*UCP)` | Unicode is the default for all of it |
 | Unicode 17.0 | Unicode 16.0 |
-| Without `(?u)`, `\x{e9}`, `\u{e9}`, `\u00e9` and `\U000000e9` are the byte E9, as `\xe9` is, and such an escape above U+00FF is an error | with `unicode(false)` they are the character, in UTF-8, and `\xe9` is the byte; `fancy-regex` takes `\x{e9}` for the byte too |
+| Without `(?u)`, `\x{e9}`, `\u{e9}`, `\u00e9` and `\U000000e9` are the character `é`, and an error in a class | the same in `regex` with `unicode(false)`; `fancy-regex` takes them for the byte E9 |
 | Without `(?u)`, `[é]` is the class of its two bytes | an error with `unicode(false)` |
 | Without `(?u)`, a lookbehind and a backreference work on bytes: `(?<=é)x` matches in `éx`, `(?i)(éi)\1` matches `éIéi` | `fancy-regex` goes back one byte for a character, tries a lookbehind that can match empty between characters only, and ignores case only where the captured text is ASCII: it finds neither. It also takes `é` and `.` for equally long arms of an alternation and does not go back into one |
 | Under `(*UCP)` the POSIX classes have their Unicode sets: `[[:alpha:]]` matches `é` | always the ASCII ones |

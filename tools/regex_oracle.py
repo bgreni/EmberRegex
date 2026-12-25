@@ -525,7 +525,7 @@ def multibyte(n, rng, p=0.45):
     for some of the sets a quantifier repeats. `b` is another spelling."""
     if n.k == "lit" and rng.random() < p:
         ch = rng.choice(CHARS)
-        return Node("lit", ch, rng.choice([None] * 7 + ["\\" + ch, "\\Q%s\\E" % ch, ch + "(?#c)"]))
+        return Node("lit", ch, rng.choice([None] * 7 + ["\\" + ch, "\\Q%s\\E" % ch, ch + "(?#c)", "\\x{%x}" % ord(ch), "\\u%04x" % ord(ch)]))
     if n.k == "rep" and n.a.k in ("lit", "set") and rng.random() < p:
         return Node("rep", multibyte(Node("lit", "a"), rng, 1), n.b, n.c, n.d)
     if n.k in ("alt", "cat"):

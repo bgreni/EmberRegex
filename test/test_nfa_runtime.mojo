@@ -977,6 +977,11 @@ def test_quantifier_repeats_a_whole_character_in_byte_mode() raises:
         ("a(?u:é+)é+", "a(?u:é+)(?:é)+"),
         # Bytes written as escapes are atoms of one byte.
         ("\\xc3\\xa9+", "\\xc3(?:\\xa9)+"),
+        # An escape that names a code point is that character.
+        ("a\\x{e9}b", "aéb"),
+        ("\\u00e9+\\u{65e5}", "é+日"),
+        ("\\U0001F600{2}|\\o{351}?", "😀{2}|é?"),
+        ("(?u)(?-u:\\x{e9}+.)", "(?u)(?-u:é+.)"),
     ]:
         assert_true(nfa_pack(_nfa(pair[0])) == nfa_pack(_nfa(pair[1])), pair[0])
 
@@ -998,7 +1003,7 @@ def test_quantifier_repeats_a_whole_character_in_byte_mode() raises:
         var escaped = String()
         for b in bad:
             raw.append(UInt8(b))
-            escaped += "\\o{" + oct(b, prefix="") + "}"
+            escaped += "\\" + oct(b, prefix="")
         raw.append(UInt8(ord("+")))
         var p = Parser(Span(raw))
         var ast = p.parse()

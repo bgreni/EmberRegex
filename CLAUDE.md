@@ -466,7 +466,9 @@ pattern (`a(?i)b`); `\b{start}`, `\b{end}`, their `-half` forms, `\<` and
 `\>`; Rust's sets for `\w` and `\s` under `(*UCP)`, for `\p{Alpha}` and for
 `(?iu)` case folding; `\v` is `\x0b`; `\V` is an error; a quantifier behind
 a multi-byte character repeats the whole character in byte mode too (`é+`);
-`(?-u)` half way through a UTF-8 pattern. These stay as they are:
+`(?-u)` half way through a UTF-8 pattern; without `(?u)`, `\x{e9}`,
+`\u00e9` and the other braced and `\u` forms are the character `é`
+(`\xe9` is the byte), and an error in a class. These stay as they are:
 `(?(n)...)` asks for the group named `n`, `findall` returns group 1, class
 set syntax needs `(?V1)`, Unicode is opt-in, and the POSIX classes have their
 Unicode sets under `(*UCP)`. Any other difference the README documents stays

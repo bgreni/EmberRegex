@@ -88,6 +88,7 @@ from .utf8 import (
     ranges_combine,
     ucp_word_ranges,
     unicode_property,
+    utf8_encode,
 )
 from .flags import RegexFlags
 
@@ -761,9 +762,7 @@ struct Parser[origin: Origin](Movable):
     def _parse_brace_hex(mut self, esc: String = "\\x{...}") raises -> UInt32:
         """PCRE's \\x{...} and the \\u{...} of JavaScript and Rust (`esc`
         names the one being read, for the messages): one to six hex
-        digits between braces. The caller has consumed the '{'. Values >
-        0xFF need UTF-8 mode, checked at the call sites (same gate as
-        \\uHHHH)."""
+        digits between braces. The caller has consumed the '{'."""
         var value: UInt32 = 0
         var ndig = 0
         while not self._at_end() and self._peek() != CHAR_RBRACE:
@@ -788,8 +787,7 @@ struct Parser[origin: Origin](Movable):
 
     def _parse_brace_octal(mut self) raises -> UInt32:
         """PCRE's \\o{...}: octal digits between braces, any number of
-        them. The caller has consumed the '{'. Values > 0xFF need UTF-8
-        mode, checked at the call sites."""
+        them. The caller has consumed the '{'."""
         var value: UInt32 = 0
         var ndig = 0
         while not self._at_end() and self._peek() != CHAR_RBRACE:
@@ -809,17 +807,40 @@ struct Parser[origin: Origin](Movable):
         self._expect(CHAR_RBRACE)
         return value
 
-    def _check_needs_unicode(mut self, cp: UInt32, at: Int) raises:
-        """Codepoints above U+00FF only have a byte-level meaning in
-        UTF-8 mode — shared gate for \\u, \\U and \\x{...}."""
-        if cp > 255 and not self.inline_flags.unicode():
+    def _check_scalar(self, cp: UInt32, at: Int) raises:
+        """A surrogate or a value above U+10FFFF is no character: Rust's
+        rule. `at` is where the escape begins."""
+        if cp > 0x10FFFF or (cp >= 0xD800 and cp <= 0xDFFF):
+            raise _regex_error("Escape is not a Unicode scalar value", at)
+
+    def _code_point(mut self, cp: UInt32, at: Int) raises -> Int:
+        """The atom of `\\x{...}`, `\\uHHHH`, `\\UHHHHHHHH` or `\\o{...}`:
+        that character in both modes, as if it had been written as itself
+        (`_literal_char`). In byte mode only `\\xHH` and `\\ooo` are bytes."""
+        self._check_scalar(cp, at)
+        if cp < 0x80 or self.inline_flags.unicode():
+            return self.ast.add_node(ASTNode.literal(cp))
+        var bytes = utf8_encode(Int(cp))
+        var first = self.ast.add_node(ASTNode.literal(UInt32(bytes[0])))
+        self.char_tail = len(bytes) - 1
+        for i in range(1, len(bytes)):
+            _ = self.ast.add_node(ASTNode.literal(UInt32(bytes[i])))
+        return first
+
+    def _class_code_point(self, cp: UInt32, at: Int) raises -> UInt32:
+        """The same escapes as a class member. A byte-mode class holds
+        bytes, so a character above U+007F has no place in one."""
+        self._check_scalar(cp, at)
+        if cp >= 0x80 and not self.inline_flags.unicode():
             raise _regex_error(
                 (
-                    "Unicode code point > U+00FF needs UTF-8 mode"
-                    " — prefix the pattern with (?u) or (*UTF8)"
+                    "Code point > U+007F in a class needs UTF-8 mode —"
+                    " prefix the pattern with (?u) or (*UTF8), or write a"
+                    " byte as \\xHH"
                 ),
                 at,
             )
+        return cp
 
     def _utf8_tail(mut self, lead: Byte) -> UInt32:
         """Codepoint of the UTF-8 sequence whose lead byte (>= 0xC0) was
@@ -1755,10 +1776,9 @@ struct Parser[origin: Origin](Movable):
 
         # \o{...}: a code point in octal (PCRE, Perl).
         if ch == CHAR_O_LOWER:
+            var at = self.pos - 2
             self._expect(CHAR_LBRACE)
-            var ocp = self._parse_brace_octal()
-            self._check_needs_unicode(ocp, self.pos - 1)
-            return self.ast.add_node(ASTNode.literal(ocp))
+            return self._code_point(self._parse_brace_octal(), at)
 
         # Octal escapes: \0 plus up to two octal digits (Python's
         # reading: \0 = NUL, \07 = BEL, \012 = LF). A non-octal digit
@@ -1842,31 +1862,27 @@ struct Parser[origin: Origin](Movable):
                 "Expected '<', a quote or '{' after \\k", self.pos
             )
 
-        # Hex escapes: \xHH, or PCRE's \x{...}
+        # Hex escapes: \xHH is a byte in byte mode, PCRE's \x{...} is a
+        # code point in both modes.
         if ch == CHAR_X_LOWER:
+            var at = self.pos - 2
             if not self._at_end() and self._peek() == CHAR_LBRACE:
                 self.pos += 1  # consume '{'
-                var bcp = self._parse_brace_hex()
-                self._check_needs_unicode(bcp, self.pos - 1)
-                return self.ast.add_node(ASTNode.literal(bcp))
+                return self._code_point(self._parse_brace_hex(), at)
             var cp = self._parse_hex_digits(2)
             return self.ast.add_node(ASTNode.literal(cp))
 
         # Unicode escapes: \uHHHH, \u{...} (JavaScript, Rust — the same
         # value as \x{...}) and \UHHHHHHHH
         if ch == CHAR_U_LOWER:
+            var at = self.pos - 2
             if not self._at_end() and self._peek() == CHAR_LBRACE:
                 self.pos += 1  # consume '{'
-                var ucp = self._parse_brace_hex("\\u{...}")
-                self._check_needs_unicode(ucp, self.pos - 1)
-                return self.ast.add_node(ASTNode.literal(ucp))
-            var cp = self._parse_hex_digits(4)
-            self._check_needs_unicode(cp, self.pos - 5)
-            return self.ast.add_node(ASTNode.literal(cp))
+                return self._code_point(self._parse_brace_hex("\\u{...}"), at)
+            return self._code_point(self._parse_hex_digits(4), at)
         if ch == CHAR_U_UPPER:
-            var cp = self._parse_hex_digits(8)
-            self._check_needs_unicode(cp, self.pos - 9)
-            return self.ast.add_node(ASTNode.literal(cp))
+            var at = self.pos - 2
+            return self._code_point(self._parse_hex_digits(8), at)
 
         # Control character: \cX
         if ch == CHAR_C_LOWER:
@@ -2241,9 +2257,8 @@ struct Parser[origin: Origin](Movable):
             return UInt32(CHAR_ESC)
         elif esc == CHAR_O_LOWER:
             self._expect(CHAR_LBRACE)
-            var bocp = self._parse_brace_octal()
-            self._check_needs_unicode(bocp, self.pos - 1)
-            return bocp
+            var at = self.pos - 3
+            return self._class_code_point(self._parse_brace_octal(), at)
         # Python's in-class rule: ALL numeric escapes are octal
         # characters ([\101] is 'A', [\40] is ' ', [\012] is LF); \8
         # and \9 fall through to the bad-escape rejection below. This
@@ -2267,25 +2282,22 @@ struct Parser[origin: Origin](Movable):
                 )
             return ocp
         elif esc == CHAR_X_LOWER:
+            var at = self.pos - 2
             if not self._at_end() and self._peek() == CHAR_LBRACE:
                 self.pos += 1  # consume '{'
-                var bcp = self._parse_brace_hex()
-                self._check_needs_unicode(bcp, self.pos - 1)
-                return bcp
+                return self._class_code_point(self._parse_brace_hex(), at)
             return self._parse_hex_digits(2)
         elif esc == CHAR_U_LOWER:
+            var at = self.pos - 2
             if not self._at_end() and self._peek() == CHAR_LBRACE:
                 self.pos += 1  # consume '{'
-                var ucp = self._parse_brace_hex("\\u{...}")
-                self._check_needs_unicode(ucp, self.pos - 1)
-                return ucp
-            var cp = self._parse_hex_digits(4)
-            self._check_needs_unicode(cp, self.pos - 5)
-            return cp
+                return self._class_code_point(
+                    self._parse_brace_hex("\\u{...}"), at
+                )
+            return self._class_code_point(self._parse_hex_digits(4), at)
         elif esc == CHAR_U_UPPER:
-            var cp = self._parse_hex_digits(8)
-            self._check_needs_unicode(cp, self.pos - 9)
-            return cp
+            var at = self.pos - 2
+            return self._class_code_point(self._parse_hex_digits(8), at)
         elif esc == CHAR_C_LOWER:
             return self._parse_control()
         elif esc == CHAR_V_UPPER:

@@ -264,8 +264,9 @@ def test_parse_hex_escapes() raises:
     assert_equal(_lit(parse("\\x41"), 0), 0x41)
     assert_equal(_lit(parse("\\x4F"), 0), 0x4F)  # uppercase digit
     assert_equal(_lit(parse("\\x{41}"), 0), 0x41)
-    assert_equal(_lit(parse("\\x{aB}"), 0), 0xAB)  # both cases in braces
-    assert_equal(_lit(parse("\\x{ff}"), 0), 0xFF)  # top of byte mode
+    assert_equal(_lit(parse("\\x{4a}\\x{4A}"), 0), 0x4A)  # both cases
+    assert_equal(_lit(parse("\\x{7f}"), 0), 0x7F)
+    assert_equal(_lit(parse("\\xe9"), 0), 0xE9)  # two digits: a byte
     var u = parse("(?u)\\x{3b1}")
     assert_equal(_lit(u, _after_flags(u)), 0x3B1)
     var c = parse("[\\x41\\x{42}]")
@@ -296,19 +297,8 @@ def test_parse_hex_escape_errors() raises:
         "RegexError at position 9: \\x{...} value above U+10FFFF",
     )
     assert_equal(
-        _err("\\x{100}"),
-        (
-            "RegexError at position 6: Unicode code point > U+00FF needs"
-            " UTF-8 mode — prefix the pattern with (?u) or (*UTF8)"
-        ),
-    )
-    # The same gate inside a class, and the brace forms' shared helpers.
-    assert_equal(
-        _err("[\\x{100}]"),
-        (
-            "RegexError at position 7: Unicode code point > U+00FF needs"
-            " UTF-8 mode — prefix the pattern with (?u) or (*UTF8)"
-        ),
+        _err("(?u)a\\x{d800}"),
+        "RegexError at position 5: Escape is not a Unicode scalar value",
     )
     assert_equal(
         _err("[\\x4]"), "RegexError at position 4: Invalid hex digit ']'"
@@ -316,13 +306,8 @@ def test_parse_hex_escape_errors() raises:
 
 
 def test_parse_unicode_escapes() raises:
-    var NEEDS_UTF8 = String(
-        "Unicode code point > U+00FF needs UTF-8 mode — prefix the pattern"
-        " with (?u) or (*UTF8)"
-    )
     assert_equal(_lit(parse("\\u0041"), 0), 0x41)
     assert_equal(_lit(parse("\\U00000041"), 0), 0x41)
-    assert_equal(_lit(parse("\\u00e9"), 0), 0xE9)  # <= U+00FF: byte mode ok
     var u = parse("(?u)\\u0100")
     assert_equal(_lit(u, _after_flags(u)), 0x100)
     var big = parse("(?u)\\U0001F600")
@@ -331,12 +316,28 @@ def test_parse_unicode_escapes() raises:
     _assert_class(c, c.root, [0x41, 0x42], [0x43])
     var uc = parse("(?u)[\\u0100\\U0001F600]")
     _assert_class(uc, _after_flags(uc), [0x100, 0x1F600], [0x101, 0x1F601])
-    assert_equal(_err("\\u0100"), "RegexError at position 1: " + NEEDS_UTF8)
-    assert_equal(_err("\\U00000100"), "RegexError at position 1: " + NEEDS_UTF8)
-    assert_equal(_err("[\\u0100]"), "RegexError at position 2: " + NEEDS_UTF8)
-    assert_equal(
-        _err("[\\U00000100]"), "RegexError at position 2: " + NEEDS_UTF8
-    )
+    # A byte-mode class has no room for a character of several bytes
+    # (outside a class it is one: test_nfa_runtime). `\\xe9` is a byte.
+    for p in [
+        "a[b\\u0080]",
+        "a[b\\U00000100]",
+        "a[b\\x{e9}]",
+        "a[b\\u{e9}]",
+        "a[b\\o{351}]",
+        "a[b-\\x{e9}]",
+    ]:
+        assert_equal(
+            _err(p),
+            (
+                "RegexError at position "
+                + String(4 if "-" in p else 3)
+                + ": Code point > U+007F in a class needs UTF-8 mode —"
+                " prefix the pattern with (?u) or (*UTF8), or write a byte"
+                " as \\xHH"
+            ),
+        )
+    for p in ["\\ud800", "[\\udfff]", "\\U00110000", "(?u)[\\U00110000]"]:
+        assert_true("Escape is not a Unicode scalar value" in _err(p), p)
     assert_equal(_err("\\u004"), "RegexError at position 5: Expected hex digit")
 
 
@@ -772,13 +773,6 @@ def test_parse_pcre_escapes() raises:
     assert_equal(
         _err("\\o{7777777}"),
         "RegexError at position 9: \\o{...} value above U+10FFFF",
-    )
-    assert_equal(
-        _err("\\o{400}"),
-        (
-            "RegexError at position 6: Unicode code point > U+00FF needs"
-            " UTF-8 mode — prefix the pattern with (?u) or (*UTF8)"
-        ),
     )
     assert_equal(
         _err("\\u{}"), "RegexError at position 3: Empty \\u{...} escape"

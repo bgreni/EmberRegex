@@ -96,6 +96,11 @@ def byte_member(c, uni, rules):
     return "".join("\\x%02x" % b for b in c.encode())
 
 
+def scalar(cp):
+    """The character `cp` above U+007F, or None."""
+    return chr(cp) if 0x80 <= cp < 0xD800 or 0xDFFF < cp < 0x110000 else None
+
+
 def byte_groups(text, rules):
     """`text` of a lookbehind without (?u) for fancy-regex, which steps one
     byte back for a character: each spelled as its bytes."""
@@ -123,7 +128,8 @@ def _escape(pat, i, incls, uni, rules, seen=()):
     m = re.match(r"o\{([0-7]+)\}", rest)
     if m:
         rules.add("\\o{...}")
-        return i + 1 + m.end(), "\\x{%x}" % int(m[1], 8), True
+        wide = None if uni or incls else scalar(int(m[1], 8))
+        return i + 1 + m.end(), wide or "\\x{%x}" % int(m[1], 8), True
     if c == "Q":
         end = pat.find("\\E", i)
         end = len(pat) if end < 0 else end
@@ -134,10 +140,11 @@ def _escape(pat, i, incls, uni, rules, seen=()):
     if c > "\x7f":
         rules.add("an escaped \\é")
         return i + 2, byte_member(c, uni, rules) if incls else c, True
-    m = re.match(r"[xu]\{0*([89a-fA-F][0-9a-fA-F])\}|(?:u00|U0{6})([89a-fA-F][0-9a-fA-F])", rest)
-    if m and not uni:
-        rules.add("\\x{e9} and \\u00e9 as a byte")
-        return i + 1 + m.end(), "\\x" + (m[1] or m[2]), True
+    m = re.match(r"[xu]\{([0-9a-fA-F]+)\}|u([0-9a-fA-F]{4})|U([0-9a-fA-F]{8})", rest)
+    if m and not uni and not incls and (wide := scalar(int(m[1] or m[2] or m[3], 16))):
+        # `regex` agrees; the character itself is what fancy-regex reads so.
+        rules.add("\\x{e9} and \\u00e9 in fancy-regex")
+        return i + 1 + m.end(), wide, True
     if incls and c == "b":
         rules.add("[\\b]")
         return i + 2, "\\x08", True
@@ -399,7 +406,7 @@ WE_REFUSE = [
     (r"Invalid escape sequence '\\O'", r"\\O", "\\O, and letters fancy-regex takes in a class"),
     ("Invalid escape sequence .*in character class", r"\[.*\\[ABGKORXYZzgkyNQE]", "\\O, and letters fancy-regex takes in a class"),
     ("DEFINE", r"DEFINE", "(?(DEFINE)...)"),
-    (r"> U\+00FF needs UTF-8 mode", r"\\[xuU]", "\\u263a without (?u)"),
+    (r"> U\+007F in a class needs UTF-8 mode", r"\[.*\\[xuUo]", "[\\x{e9}] without (?u), in fancy-regex"),
 ]
 RUST_REFUSES = [
     ("Changing Unicode mode inline", "(?-u) in fancy-regex"),
@@ -715,7 +722,7 @@ TOKENS = (
     + ["\\x61", "\\x{61}", "\\u0061", "\\u{61}", "\\101", "\\cA", "\\o{101}", "\\Qa.\\E", "\\b{start}", "\\b{end}", "\\b{start-half}", "\\b{end-half}", "\\b{foo}", "\\b{ end }", "\\B{end}"]
     + ["a-c", "&&", "--", "~~", "[:alpha:]", "[:^alpha:]", "[:foo:]", "[a-c]", "[^b]", "[b-c]", "[\\d-", "[]a]", "[a&&b]"]
     + ["(?i)", "(?-i)", "(?x)", "(?-x)", "(?s)", "(?m)", "(?U)", "(?R)", "(?mR)", "(?u)", "(?-u)", "(?i-)", "(?ii)", "(?)", "(?i:", "(?-i:", "(?-)", "(?-:", "(?x:", "(?#a)", "(?=", "(?!", "(?<=", "(?<!", "(?>"]
-    + ["é", "é", "日", "é+", "é{2}", "é*?", "é++", "日?", "\\é", "\\Qaé\\E", "(?-u:é+)", "[é]", "[^é]", "\\x{e9}", "\\u00e9", "\\u{e9}", "\\xe9", "\\xc3\\xa9", "\\u263a"]
+    + ["é", "é", "日", "é+", "é{2}", "é*?", "é++", "日?", "\\é", "\\Qaé\\E", "(?-u:é+)", "[é]", "[^é]", "\\x{e9}", "\\u00e9", "\\u{e9}", "\\xe9", "\\xc3\\xa9", "\\u263a", "\\x{e9}+", "\\u{65e5}?", "\\o{351}", "[\\x{e9}]", "[a-\\u00e9]", "\\ud800"]
     + ["(?P<n>", "(?<n>", "(?'n'", "(?P=n)", "\\k<n>", "\\k{n}", "\\k'n'", "\\1", "\\2", "\\g1", "\\g{1}", "\\g<1>", "\\g{-1}"]
     + ["(?(1)", "(?(1)a|b)", "(?|", "(?1)", "(?R)", "(?~", "(*FAIL)"]
 )
