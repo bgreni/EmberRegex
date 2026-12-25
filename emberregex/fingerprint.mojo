@@ -45,8 +45,6 @@ from .simd_kernels import (
     nibble_lookup,
 )
 from .simd_scan import (
-    NARROW_MIN,
-    NARROW_STEPS,
     any_zero_lane,
     clear_first_lane,
     first_lane_index,
@@ -73,6 +71,12 @@ comptime _FP_CELLS = FP_MAX_OFFSETS + FP_MORE_OFFSETS
 comptime FP_BUCKETS = 8
 # Offsets one block of the candidate check covers.
 comptime FP_VERIFY = 32
+# Vector widths below the native one (halves of it, down to 16 lanes) for an
+# input without a native chunk of starts (`_fp_find_narrow`). On a target of 16
+# lanes there are none.
+comptime NARROW_STEPS = 2 if simd_width_of[DType.uint8]() == 64 else (
+    1 if simd_width_of[DType.uint8]() == 32 else 0
+)
 # Failed candidates before the scan asks whether they come too often.
 comptime FP_PROBATION = 8
 # ...and with nothing left to add, before it asks whether it is a scan at

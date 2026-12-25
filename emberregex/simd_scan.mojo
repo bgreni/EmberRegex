@@ -32,30 +32,76 @@ comptime _NIBBLE_MASK = (
 )
 comptime LANE_BIT_SHIFT = 2 if _NIBBLE_MASK else 0
 
-# Vector widths BELOW the native one that the scans use for an input
-# shorter than one native chunk: W >> 1, W >> 2, ... down to NARROW_MIN
-# lanes. x86 with 32- or 64-byte vectors only — there a 40-byte line
-# (most lines of source code or of a log) is shorter than a chunk, and
-# every scan of it was a byte loop: "needle" missed in 40 bytes cost 15 ns
-# against 5 ns for 100 bytes. A 16-lane target (NEON) has no width in
-# between and keeps its byte loop, as does any input under NARROW_MIN
-# bytes (8 lanes lost to the byte loop on 10-byte inputs).
-#
-# Each scan hands such an input to its own out-of-line `*_narrow`
-# function: written into the scan itself, the narrow code cost the LONG
-# path 0.5-1.8 ns per call (LLVM hoists the setup of every width to the
-# function's entry). And it does so FIRST, as an arm that returns before
-# any chunk code. Tested last (after the chunk loops and the tail), the
-# call sat on a path the long scan reaches: the chunk constants a caller
-# hoists were set up before the call and again after it on a short
-# input, and the long scan's loop index became a phi (see
-# `simd_find_byte`).
 comptime _NATIVE_W = simd_width_of[DType.uint8]()
-comptime NARROW_MIN = 16
-# Bytes `find_in_class` still tests one at a time on such an input before
-# it goes to the narrower vectors.
+
+# Is what is left of an input that is shorter than a chunk read as two loads
+# (`load_short`)? x86 with 32- or 64-byte vectors: most lines of source code
+# or of a log are shorter than a chunk there, and a byte loop over 40 bytes
+# took three times as long as a scan of 100. A 16-lane target (NEON) keeps its
+# byte loop for the 15 bytes at most that it would save, not measured.
+#
+# Below SHORT_MIN bytes the byte loop is faster on x86 too: with two loads of
+# 4 bytes `needle` in a 12-byte String took 7.5 ns instead of 6.3, `ab` in one
+# of 6 bytes 5.1 instead of 3.6.
+#
+# Each scan asks for a short input FIRST, in an arm that returns before any
+# chunk code. Tested last, after the chunk loops and the tail, the arm sat on a
+# path the long scan reaches, and the long scan's loop index became a phi (see
+# `simd_find_byte`).
+comptime SHORT_PAIR = _NATIVE_W > 16
+comptime SHORT_MIN = 8
+# Bytes `find_in_class` still tests one at a time on such an input before it
+# asks for a vector.
 comptime NARROW_NEAR = 8
-comptime NARROW_STEPS = 2 if _NATIVE_W == 64 else (1 if _NATIVE_W == 32 else 0)
+
+
+@always_inline
+def load_short[
+    o: Origin, //
+](p: Pointer[UInt8, o], n: Int) -> Tuple[SIMD[DType.uint8, _NATIVE_W], Int]:
+    """The `n` bytes at `p`, SHORT_MIN <= n < a native chunk, as two loads of
+    the widest H with H <= n: the first H bytes in the lanes [0, H), the last
+    H in [H, 2 * H), and copies of these in the lanes behind. Returns (chunk,
+    H); `short_bits` turns lanes into positions.
+
+    No byte outside the `n` is read, and none beside them waited for: a load
+    waits for every store in flight that it overlaps, and a short String lies
+    inline between its caller's locals. One masked load of a whole chunk made
+    a search in such a String 2-4 times slower than the byte loop. The two
+    loads are also how such a String was written, if it was copied just now.
+    """
+    comptime W = _NATIVE_W
+    comptime assert SHORT_PAIR, "short inputs are walked on this target"
+    assert SHORT_MIN <= n < W, "not a short input"
+    comptime if W == 64:
+        if n >= 32:
+            var a = p.unsafe_load[width=32]()
+            var b = p.unsafe_offset(n - 32).unsafe_load[width=32]()
+            return (rebind[SIMD[DType.uint8, W]](a.join(b)), 32)
+    if n >= 16:
+        var a = p.unsafe_load[width=16]()
+        var b = p.unsafe_offset(n - 16).unsafe_load[width=16]()
+        return (_repeated[32](a.join(b)), 16)
+    var a = p.unsafe_load[width=8]()
+    var b = p.unsafe_offset(n - 8).unsafe_load[width=8]()
+    return (_repeated[16](a.join(b)), 8)
+
+
+@always_inline
+def _repeated[V: Int](v: SIMD[DType.uint8, V]) -> SIMD[DType.uint8, _NATIVE_W]:
+    """`v` over and over."""
+    comptime if V == _NATIVE_W:
+        return rebind[SIMD[DType.uint8, _NATIVE_W]](v)
+    else:
+        return _repeated[2 * V](v.join(v))
+
+
+@always_inline
+def short_bits(bits: UInt64, n: Int, h: Int) -> UInt64:
+    """`lane_bits` of a chunk that `load_short` made of `n` bytes, one bit
+    per byte."""
+    var low = (UInt64(1) << UInt64(h)) - 1
+    return (bits & low) | (((bits >> UInt64(h)) & low) << UInt64(n - h))
 
 
 @always_inline
@@ -149,17 +195,13 @@ def any_nonzero_lane[W: Int, //](v: SIMD[DType.uint8, W]) -> Bool:
 
 
 def simd_find_byte[
-    origin: Origin, //, narrow: Bool = True
-](input: Span[Byte, origin], byte_val: UInt8, start: Int,) -> Int:
+    origin: Origin, //
+](input: Span[Byte, origin], byte_val: UInt8, start: Int) -> Int:
     """Find the first occurrence of byte_val in input starting from start.
 
     Uses SIMD to scan simd_width_of[DType.uint8]() bytes at a time; the
     tail is one more chunk overlapping the last. An input shorter than a
-    chunk is scanned with narrower vectors where the target has them
-    (NARROW_STEPS), byte by byte below NARROW_MIN bytes — or always,
-    with `narrow=False`: the narrow scan is a call, and one more call is
-    what stops a caller as small as the pure-literal `search` from being
-    inlined into ITS caller's loop (see `simd_find_literal`).
+    chunk is read as two loads (`load_short`), or byte by byte.
     """
     comptime W = simd_width_of[DType.uint8]()
     var length = len(input)
@@ -170,16 +212,20 @@ def simd_find_byte[
 
     # An input shorter than a chunk leaves first, before any chunk code:
     # at the end of the scan instead (first chunk, loops, tail, then
-    # this), the narrow scan's call was on a path the long scan reaches,
+    # this), the short scan was on a path the long scan reaches,
     # and `i` entered the loops as a phi the optimizer computes as
     # `(length >= W) << 6` — every load address of a long scan then
     # waited on that flag and, through `setge`, on whatever last wrote
     # the flag's register: in a loop of searches, the previous search's
     # result (13.3 -> 16.3 ns to find the '-' of a date in 410 bytes).
     if length < W:
-        comptime if NARROW_STEPS > 0 and narrow:
-            if length >= NARROW_MIN:
-                return _find_byte_narrow(input, byte_val, i)
+        comptime if SHORT_PAIR:
+            if length - i >= SHORT_MIN:
+                var c = load_short(ptr.unsafe_offset(i), length - i)
+                var bits = lane_bits(c[0].eq(target))
+                if bits == 0:
+                    return -1
+                return i + first_lane_index(short_bits(bits, length - i, c[1]))
         while i < length:
             if UInt8(ptr[unsafe_offset=i]) == byte_val:
                 return i
@@ -227,42 +273,6 @@ def simd_find_byte[
     ]().ge(UInt8(i - base))
     var bits = lane_bits(m)
     return base + first_lane_index(bits) if bits != 0 else -1
-
-
-@no_inline
-def _find_byte_narrow[
-    origin: Origin, //
-](input: Span[Byte, origin], byte_val: UInt8, start: Int) -> Int:
-    """`simd_find_byte` for NARROW_MIN <= len(input) < the native chunk:
-    the widest narrower vector that fits (NARROW_STEPS), at most one
-    whole chunk and one overlapping the input's end."""
-    comptime W = simd_width_of[DType.uint8]()
-    var length = len(input)
-    assert length >= NARROW_MIN, "too short for the narrowest vector"
-    var i = start
-    var ptr = Pointer(input.unsafe_ptr())
-    if i >= length:
-        return -1
-    comptime for k in range(NARROW_STEPS):
-        comptime V = W >> (k + 1)
-        if length >= V:
-            var tv = SIMD[DType.uint8, V](byte_val)
-            if i + V <= length:
-                var bits = lane_bits(
-                    ptr.unsafe_offset(i).unsafe_load[width=V]().eq(tv)
-                )
-                if bits != 0:
-                    return i + first_lane_index(bits)
-                i += V
-                if i >= length:
-                    return -1
-            var base = length - V
-            var bits = lane_bits(
-                ptr.unsafe_offset(base).unsafe_load[width=V]().eq(tv)
-                & iota[DType.uint8, V]().ge(UInt8(i - base))
-            )
-            return base + first_lane_index(bits) if bits != 0 else -1
-    return -1  # not reached: the last step takes NARROW_MIN bytes
 
 
 def simd_find_then[
@@ -331,8 +341,8 @@ def simd_find_any[
 ](input: Span[Byte, origin], start: Int) -> Int:
     """First position >= `start` whose byte is one of the first `n` (1-4)
     `targets`, or -1: memchr2/3-style, four vectors per iteration with one
-    combined miss test; narrower vectors for an input shorter than a
-    chunk (see `simd_find_byte`)."""
+    combined miss test; an input shorter than a chunk as in
+    `simd_find_byte`."""
     comptime W = simd_width_of[DType.uint8]()
     comptime V = SIMD[DType.uint8, W]
     var length = len(input)
@@ -348,9 +358,13 @@ def simd_find_any[
 
     if length < W:
         # Shorter than a chunk (see `simd_find_byte`).
-        comptime if NARROW_STEPS > 0:
-            if length >= NARROW_MIN:
-                return _find_any_narrow[n=n, targets=targets](input, i)
+        comptime if SHORT_PAIR:
+            if length - i >= SHORT_MIN:
+                var c = load_short(ptr.unsafe_offset(i), length - i)
+                var bits = lane_bits(hits(c[0]))
+                if bits == 0:
+                    return -1
+                return i + first_lane_index(short_bits(bits, length - i, c[1]))
         while i < length:
             var c = UInt8(ptr[unsafe_offset=i])
             comptime for k in range(n):
@@ -392,55 +406,6 @@ def simd_find_any[
     ]().ge(UInt8(i - base))
     var ba = lane_bits(a)
     return base + first_lane_index(ba) if ba != 0 else -1
-
-
-@always_inline
-def _any_hits[
-    V: Int, //, n: Int, targets: SIMD[DType.uint8, 4]
-](c: SIMD[DType.uint8, V]) -> SIMD[DType.bool, V]:
-    """Lanes of `c` equal to one of the first `n` `targets`."""
-    var m = c.eq(SIMD[DType.uint8, V](targets[0]))
-    comptime for k in range(1, n):
-        m = m | c.eq(SIMD[DType.uint8, V](targets[k]))
-    return m
-
-
-@no_inline
-def _find_any_narrow[
-    origin: Origin, //, n: Int, targets: SIMD[DType.uint8, 4]
-](input: Span[Byte, origin], start: Int) -> Int:
-    """`simd_find_any` for NARROW_MIN <= len(input) < the native chunk
-    (see `_find_byte_narrow`)."""
-    comptime W = simd_width_of[DType.uint8]()
-    var length = len(input)
-    assert length >= NARROW_MIN, "too short for the narrowest vector"
-    var i = start
-    var ptr = Pointer(input.unsafe_ptr())
-    if i >= length:
-        return -1
-    comptime for s in range(NARROW_STEPS):
-        comptime V = W >> (s + 1)
-        if length >= V:
-            if i + V <= length:
-                var bits = lane_bits(
-                    _any_hits[n=n, targets=targets](
-                        ptr.unsafe_offset(i).unsafe_load[width=V]()
-                    )
-                )
-                if bits != 0:
-                    return i + first_lane_index(bits)
-                i += V
-                if i >= length:
-                    return -1
-            var base = length - V
-            var bits = lane_bits(
-                _any_hits[n=n, targets=targets](
-                    ptr.unsafe_offset(base).unsafe_load[width=V]()
-                )
-                & iota[DType.uint8, V]().ge(UInt8(i - base))
-            )
-            return base + first_lane_index(bits) if bits != 0 else -1
-    return -1  # not reached (see `_find_byte_narrow`)
 
 
 @always_inline
@@ -820,16 +785,31 @@ def _rare_scan[
     var input_len = len(input)
     var ptr = Pointer(input.unsafe_ptr())
     var pos = start
-    comptime if NARROW_STEPS > 0:
+    comptime if SHORT_PAIR:
         # Shorter than a native chunk of candidates: leave before any
-        # chunk code (see `simd_find_byte`), for a narrower vector when
-        # the input holds one.
+        # chunk code (see `simd_find_byte`).
         if input_len < W + last_off:
-            if input_len >= NARROW_MIN + last_off:
-                return _rare_scan_narrow[
-                    lit=lit, cl=cl, off_a=off_a, off_b=off_b
-                ](input, pos)
-            return _rare_scan_hop[lit=lit, cl=cl](input, pos)
+            var left = input_len - last_off - pos
+            if left < SHORT_MIN:
+                return _rare_scan_hop[lit=lit, cl=cl](input, pos)
+            var at = ptr.unsafe_offset(pos)
+            var va = load_short(at.unsafe_offset(off_a), left)
+            var vb = load_short(at.unsafe_offset(off_b), left)
+            var bits = lane_bits(
+                probe_eq[caseless=ca, target=byte_a](va[0])
+                & probe_eq[caseless=cb, target=byte_b](vb[0])
+            )
+            if bits == 0:
+                return -1
+            bits = short_bits(bits, left, va[1])
+            while bits != 0:
+                var j = pos + first_lane_index(bits)
+                if _lit_verify_rest[lit=lit, cl=cl, off_a=off_a, off_b=off_b](
+                    input, j
+                ):
+                    return j
+                bits = clear_first_lane(bits)
+            return -1
     # A gate byte that misses costs a second load; a joint hit that fails,
     # and the scan that learns from it, are dear only where most blocks have
     # one.
@@ -994,81 +974,21 @@ def _rare_scan_hop[
     per-position verify measured 1.9x slower on 100B-input searches,
     where the tail dominates); a caseless first byte falls back to the
     per-position verify."""
-    var input_len = len(input)
+    var last = len(input) - n
     var pos = start
     comptime c0 = cl[0]
     # An exact first byte is already verified by the hop.
     comptime j0 = -1 if c0 else 0
-    while True:
+    while pos <= last:
         comptime if not c0:
             comptime fb = lit[0]
-            var candidate = simd_find_byte(input, fb, pos)
-            if candidate < 0:
+            pos = simd_find_byte(input[: last + 1], fb, pos)
+            if pos < 0:
                 return -1
-            pos = candidate
-        if pos + n > input_len:
-            return -1
         if _lit_verify_rest[lit=lit, cl=cl, off_a=j0, off_b=-1](input, pos):
             return pos
         pos += 1
-
-
-@no_inline
-def _rare_scan_narrow[
-    origin: Origin,
-    n: Int,
-    //,
-    lit: Array[UInt8, n],
-    cl: Array[Bool, n],
-    off_a: Int,
-    off_b: Int,
-](input: Span[Byte, origin], start: Int) -> Int:
-    """`_rare_scan` for an input shorter than a native chunk of
-    candidates (W + n - 1 bytes) but not than a NARROW_MIN one: the same
-    two-probe filter on the widest narrower vector that fits
-    (NARROW_STEPS) — whole chunks, then the masked overlapping tail."""
-    comptime W = simd_width_of[DType.uint8]()
-    comptime byte_a = lit[off_a]
-    comptime byte_b = lit[off_b]
-    comptime ca = cl[off_a]
-    comptime cb = cl[off_b]
-    comptime last_off = n - 1
-    var input_len = len(input)
-    assert input_len >= NARROW_MIN + last_off, "too short for a vector"
-    var ptr = Pointer(input.unsafe_ptr())
-    var pos = start
-    comptime for s in range(NARROW_STEPS):
-        comptime V = W >> (s + 1)
-        if input_len >= V + last_off:
-            while pos + V + last_off <= input_len:
-                var na = ptr.unsafe_offset(pos + off_a).unsafe_load[width=V]()
-                var nb = ptr.unsafe_offset(pos + off_b).unsafe_load[width=V]()
-                var nm = probe_eq[caseless=ca, target=byte_a](na) & probe_eq[
-                    caseless=cb, target=byte_b
-                ](nb)
-                if nm.reduce_or():
-                    var r = _lit_first_verified_lane[
-                        lit=lit, cl=cl, off_a=off_a, off_b=off_b
-                    ](input, pos, nm)
-                    if r >= 0:
-                        return r
-                pos += V
-            if pos + last_off >= input_len:
-                return -1
-            var base = input_len - last_off - V
-            var na = ptr.unsafe_offset(base + off_a).unsafe_load[width=V]()
-            var nb = ptr.unsafe_offset(base + off_b).unsafe_load[width=V]()
-            var nm = (
-                probe_eq[caseless=ca, target=byte_a](na)
-                & probe_eq[caseless=cb, target=byte_b](nb)
-                & iota[DType.uint8, V]().ge(UInt8(pos - base))
-            )
-            if not nm.reduce_or():
-                return -1
-            return _lit_first_verified_lane[
-                lit=lit, cl=cl, off_a=off_a, off_b=off_b
-            ](input, base, nm)
-    return -1  # not reached (see `_find_byte_narrow`)
+    return -1
 
 
 def simd_find_literal[
@@ -1088,11 +1008,7 @@ def simd_find_literal[
     var first_byte = lit[0].cast[DType.uint8]()
 
     while pos <= last_start:
-        # `narrow=False`: this is the whole of a pure-literal `search`,
-        # which the optimizer inlines into a caller's loop as long as it
-        # holds no call. With the narrow scan's call in it, a one-byte
-        # literal's search over 100 bytes went from 2.5 to 4.4 ns.
-        var candidate = simd_find_byte[narrow=False](input, first_byte, pos)
+        var candidate = simd_find_byte(input, first_byte, pos)
         if candidate < 0 or candidate > last_start:
             return -1
         var chunk = ptr.unsafe_offset(candidate).unsafe_load[width=lit.length]()

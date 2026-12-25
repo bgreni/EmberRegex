@@ -238,11 +238,10 @@ def test_exit2_scans_match_scalar() raises:
 
 
 def test_byte_scans_match_scalar() raises:
-    """`simd_find_byte` (with and without the narrow-vector path) and
-    `simd_find_any` against a byte loop for every length up to two chunks
-    + 5 and every start: inputs under NARROW_MIN bytes (byte loop), under
-    one native chunk (the narrower vectors, where the target has them),
-    and the native loops with their overlapping tail."""
+    """`simd_find_byte` and `simd_find_any` against a byte loop for every
+    length up to two chunks + 5 and every start: less than SHORT_MIN bytes
+    (byte loop), less than a native chunk (`load_short`, where the target
+    uses it), and the native loops with their overlapping tail."""
     comptime W = simd_width_of[DType.uint8]()
     comptime T3 = SIMD[DType.uint8, 4](
         UInt8(ord("x")), UInt8(ord("y")), UInt8(ord("\n")), 0
@@ -262,19 +261,17 @@ def test_byte_scans_match_scalar() raises:
                 ):
                     any3 = i
             var g1 = simd_find_byte(sp, UInt8(ord("x")), start)
-            var g2 = simd_find_byte[narrow=False](sp, UInt8(ord("x")), start)
             var g3 = simd_find_any[n=3, targets=T3](sp, start)
-            if g1 != one or g2 != one or g3 != any3:
+            if g1 != one or g3 != any3:
                 assert_equal(g1, one, String("byte len ", length, " @", start))
-                assert_equal(g2, one, String("wide len ", length, " @", start))
                 assert_equal(g3, any3, String("any len ", length, " @", start))
 
 
 def test_class_scans_match_scalar() raises:
     """`find_in_class`, `rfind_in_class` and `find_word_start` against
     byte loops, same sweep as the exit-byte scans: the tails that are one
-    masked chunk overlapping the last, and `find_in_class`'s narrower
-    vectors for inputs shorter than a native chunk."""
+    masked chunk overlapping the last, and `find_in_class`'s two loads for
+    inputs shorter than a native chunk."""
     comptime W = simd_width_of[DType.uint8]()
     comptime stops = _digit_dot_stops()
     comptime km = build_class_masks(stops)

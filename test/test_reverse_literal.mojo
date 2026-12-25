@@ -320,9 +320,9 @@ def test_memmem_across_simd_boundaries() raises:
 
 def test_memmem_short_inputs_match_scalar() raises:
     # Every length up to two chunks + 8 and every start, against a byte
-    # loop: the first-byte hop (inputs under NARROW_MIN + 3 bytes), the
-    # narrower-vector two-probe filter where the target has one (under a
-    # native chunk + 3), the native loop and its tail. The text is dense
+    # loop: the first-byte hop (less than SHORT_MIN candidates), the filter
+    # on two loads (`load_short`, under a native chunk + 3 where the target
+    # uses it), the native loop and its tail. The text is dense
     # in probe-pair near misses (".tx.", ".qxt").
     comptime W = simd_width_of[DType.uint8]()
     var alphabet = ".txq".as_bytes()
