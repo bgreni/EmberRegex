@@ -10,7 +10,11 @@ including bytes >= 0x80.
 """
 
 from emberregex import Regex
-from emberregex.backtrack import _sbt_eat_run, _sbt_exit_before
+from emberregex.backtrack import (
+    _sbt_eat_run,
+    _sbt_exit_before,
+    _sbt_lanes_differ,
+)
 from emberregex.simd_kernels import (
     AccelKind,
     AccelSet,
@@ -32,6 +36,7 @@ from emberregex.simd_kernels import (
     table_lookup_64,
 )
 from emberregex.simd_scan import simd_find_any, simd_find_byte, simd_find_then
+from emberregex.static_bytes import filled_string, static_bytes
 from emberregex.static_dfa import _find_exit2
 from emberregex.static_rdfa import _rfind_exit2
 from std.sys import simd_width_of
@@ -602,6 +607,78 @@ def test_repeated_byte_scan_matches_scalar() raises:
             check[2](buf)
             check[3](buf)
             check[4](buf)
+
+
+def _run_sets(n: Int) -> List[SIMD[DType.uint8, 32]]:
+    """Hex digits, word bytes, any byte but a newline and one byte, in
+    turns of different lengths."""
+    var hexa = SIMD[DType.uint8, 32](0)
+    var word = SIMD[DType.uint8, 32](0)
+    var dot = ~SIMD[DType.uint8, 32](0)
+    dot[10 >> 3] = ~(UInt8(1) << (10 & 7))
+    var dash = SIMD[DType.uint8, 32](0)
+    dash[ord("-") >> 3] = UInt8(1) << UInt8(ord("-") & 7)
+    for b in range(256):
+        if _is_word(b):
+            word[b >> 3] |= UInt8(1) << UInt8(b & 7)
+            if b <= ord("9") or (b >= ord("a") and b <= ord("f")):
+                hexa[b >> 3] |= UInt8(1) << UInt8(b & 7)
+    var out = List[SIMD[DType.uint8, 32]]()
+    for i in range(n):
+        if i % 9 == 8:
+            out.append(dash)
+        elif i % 25 < 11:
+            out.append(hexa)
+        elif i % 7 < 5:
+            out.append(word)
+        else:
+            out.append(dot)
+    return out^
+
+
+def _run_sets_str(n: Int) -> String:
+    var sets = _run_sets(n)
+    var out = filled_string(32 * n, 0)
+    var p = out.unsafe_ptr_mut()
+    for i in range(n):
+        Pointer(to=p[unsafe_offset=32 * i]).unsafe_store(sets[i])
+    return out^
+
+
+def _check_lanes[count: Int]() raises:
+    comptime runs = static_bytes[_run_sets_str(count + 3)]()
+    var sets = _run_sets(count + 3)
+    # Fits: a dash is in the word-or-dot turns only where the set is a
+    # dash, `a` everywhere else.
+    for pos in [0, 1, 7]:
+        var buf = List[Byte](fill=Byte(ord("a")), length=pos + count)
+        for i in range(count):
+            if sets[3 + i][ord("a") >> 3] == 0:
+                buf[pos + i] = Byte(ord("-"))
+        assert_false(
+            _sbt_lanes_differ[runs, 96, count](Span(buf), pos), String(count)
+        )
+        # And every byte at every place of it.
+        for i in range(count):
+            var was = buf[pos + i]
+            for b in range(256):
+                buf[pos + i] = Byte(b)
+                var fits = (sets[3 + i][b >> 3] >> UInt8(b & 7)) & 1 != 0
+                if _sbt_lanes_differ[runs, 96, count](Span(buf), pos) == fits:
+                    assert_equal(b, -1, String(count, " at ", i))
+            buf[pos + i] = was
+
+
+def test_run_of_sets_in_vector_lanes() raises:
+    # `_sbt_lanes_differ` against set membership: one vector, a narrower
+    # one, two that overlap, several; three classes, with and without a
+    # one-byte lane between them.
+    comptime if HAS_FAST_BYTE_SHUFFLE:
+        _check_lanes[16]()
+        _check_lanes[17]()
+        _check_lanes[36]()
+        _check_lanes[64]()
+        _check_lanes[101]()
 
 
 def test_find_then() raises:

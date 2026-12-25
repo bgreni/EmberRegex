@@ -29,6 +29,7 @@ that.
 from emberregex import Regex
 from emberregex.backtrack import (
     SBT_BUDGET,
+    SBT_RUN_LANES,
     SBT_RUN_LITERAL,
     SBT_RUN_UNIFORM,
     _SP_STRIDE,
@@ -40,6 +41,7 @@ from emberregex.backtrack import (
     sbt_state_plan,
 )
 from emberregex.engine import _sbt_run
+from emberregex.simd_kernels import HAS_FAST_BYTE_SHUFFLE
 from emberregex.nfa import NFA
 from std.collections import Array
 from std.testing import assert_true, assert_false, assert_equal, TestSuite
@@ -127,7 +129,11 @@ def test_long_fixed_runs_are_one_loop() raises:
     comptime LIT = "(\\w+) the quick brown fox (\\d+)"
     comptime CLS = "(x)[0-9a-f]{32}(y)"
     assert_equal(_runs_str[LIT](), String("21:") + String(SBT_RUN_LITERAL))
-    assert_equal(_runs_str[CLS](), String("32:") + String(SBT_RUN_UNIFORM))
+    # `x`, the class, `y`: with a byte shuffle all of it, a vector at a time.
+    comptime if HAS_FAST_BYTE_SHUFFLE:
+        assert_equal(_runs_str[CLS](), String("32:") + String(SBT_RUN_LANES))
+    else:
+        assert_equal(_runs_str[CLS](), String("32:") + String(SBT_RUN_UNIFORM))
     assert_equal(_runs_str["(x)a{4}b"](), "")
     assert_equal(_runs_str["([a-z]{3,7})\\d"](), "")
     assert_false(Regex[LIT]._strategy.use_dfa)

@@ -85,6 +85,7 @@ from .optimize import (
 )
 from .nfa_light import _anchor_of_code, _kind_of_code, nfa_pack, nfa_unpack
 from .simd_scan import (
+    any_nonzero_lane,
     LANE_BIT_SHIFT,
     first_lane_index,
     lane_bits,
@@ -1994,6 +1995,11 @@ comptime SBT_RUN_MIN_SETS = 32
 comptime SBT_RUN_UNIFORM = 1
 comptime SBT_RUN_LITERAL = 2
 comptime SBT_RUN_SETS = 3
+# A run of SBT_RUN_MIN or more states of which some are classes, but not
+# many different ones, tested a vector at a time (`_sbt_lanes_differ`): the
+# run table of SETS.
+comptime SBT_RUN_LANES = 4
+comptime SBT_LANES_MAX_SETS = 3
 
 comptime _SPF_GREEDY = 1 << 0
 comptime _SPF_NEGATED = 1 << 1
@@ -2730,6 +2736,10 @@ def sbt_state_plan(nfa: NFA, cyclic: List[Bool], needs_guard: Bool) -> String:
         if f < SBT_RUN_MIN:
             t0 += 1
             continue
+        # From which state on the rest of the run has few enough classes.
+        var lanes_from = f
+        comptime if HAS_FAST_BYTE_SHUFFLE:
+            lanes_from = _sbt_lanes_from(nfa, t0, f)
         # `nb`: the states before the trailing CHAR stretch.
         var nb = f
         while nb > 0:
@@ -2750,6 +2760,13 @@ def sbt_state_plan(nfa: NFA, cyclic: List[Bool], needs_guard: Bool) -> String:
             var ft = f - i
             if ft < SBT_RUN_MIN:
                 break
+            if i < nb and i >= lanes_from:
+                if sets_at < 0:
+                    sets_at = tables
+                    tables += 32 * f
+                rkind[unsafe_offset=t] = SBT_RUN_LANES
+                roff[unsafe_offset=t] = sets_at + 32 * i
+                continue
             if i < nb and ft < SBT_RUN_MIN_SETS:
                 continue
             _sbt_required_run(nfa, t, run_n, run_end)
@@ -2795,20 +2812,9 @@ def sbt_state_plan(nfa: NFA, cyclic: List[Bool], needs_guard: Bool) -> String:
         if sets_at >= 0:
             var at = n * _SP_STRIDE + sets_at
             for i in range(f):
-                ref st = sp[unsafe_offset=r0 + i]
-                # The bytes the state accepts (`_state_bytes`).
-                var acc = SIMD[DType.uint8, 32](0)
-                match st.kind:
-                    case .char:
-                        var ch = Int(st.char_value)
-                        if ch < 256:
-                            acc[ch >> 3] = UInt8(1) << UInt8(ch & 7)
-                    case .any:
-                        acc = _any_byte_bitmap()
-                    case _:
-                        ref cs = cp[unsafe_offset=st.charset_index]
-                        acc = ~cs.bitmap if cs.negated else cs.bitmap
-                Pointer(to=p[unsafe_offset=at + 32 * i]).unsafe_store(acc)
+                Pointer(to=p[unsafe_offset=at + 32 * i]).unsafe_store(
+                    loop_body_bitmap(nfa, r0 + i)
+                )
 
     # How the SAVE states write (`SbtInfo.save_in`, `commits`).
     var all_flags = 0
@@ -3677,6 +3683,134 @@ def _sbt_general_loop[
     return r
 
 
+def _sbt_lanes_from(nfa: NFA, first: Int, count: Int) -> Int:
+    """Comptime: the first `i` such that the states `first + i` up to the
+    end of the run (`count` states) accept no more than SBT_LANES_MAX_SETS
+    different sets of two bytes or more."""
+    var sets = List[SIMD[DType.uint8, BITMAP_WIDTH]]()
+    var at = List[Int]()
+    var last = -1
+    var i = count
+    while i > 0:
+        i -= 1
+        ref st = nfa.states.unsafe_ptr()[unsafe_offset=first + i]
+        var id = -2
+        match st.kind:
+            case .char:
+                continue
+            case .charset:
+                id = st.charset_index
+            case _:
+                pass
+        if last >= 0 and at.unsafe_ptr()[unsafe_offset=last] == id:
+            continue
+        last = -1
+        for k in range(len(at)):
+            if at.unsafe_ptr()[unsafe_offset=k] == id:
+                last = k
+        if last >= 0:
+            continue
+        var b = loop_body_bitmap(nfa, first + i)
+        for k in range(len(sets)):
+            if not sets.unsafe_ptr()[unsafe_offset=k].ne(b).reduce_or():
+                last = k
+        if last < 0:
+            if len(sets) == SBT_LANES_MAX_SETS:
+                return i + 1
+            sets.append(b)
+            at.append(id)
+            last = len(sets) - 1
+    return 0
+
+
+struct _SbtLanes(Copyable, Movable):
+    """What `_sbt_lanes_differ` compares one vector of a run with."""
+
+    var want: SIMD[DType.uint8, 64]
+    """The byte of a lane that accepts one byte only."""
+    var exact: SIMD[DType.uint8, 64]
+    """0xFF in those lanes."""
+    var used: Int
+    """How many classes the other lanes have."""
+    var kind: Array[AccelKind, SBT_LANES_MAX_SETS]
+    var t0: Array[_NibbleTable, SBT_LANES_MAX_SETS]
+    var t1: Array[_NibbleTable, SBT_LANES_MAX_SETS]
+    var lanes: Array[SIMD[DType.uint8, 64], SBT_LANES_MAX_SETS]
+    """0xFF in the lanes of each class."""
+
+    def __init__(out self, sets: Pointer[Byte, _], width: Int):
+        """Of the `width` sets, 32 bytes each, at `sets`."""
+        self.want = SIMD[DType.uint8, 64](0)
+        self.exact = SIMD[DType.uint8, 64](0)
+        self.used = 0
+        self.kind = Array[AccelKind, SBT_LANES_MAX_SETS](fill=AccelKind.shufti)
+        self.t0 = Array[_NibbleTable, SBT_LANES_MAX_SETS](fill=_NibbleTable(0))
+        self.t1 = Array[_NibbleTable, SBT_LANES_MAX_SETS](fill=_NibbleTable(0))
+        self.lanes = Array[SIMD[DType.uint8, 64], SBT_LANES_MAX_SETS](
+            fill=SIMD[DType.uint8, 64](0)
+        )
+        var known = List[SIMD[DType.uint8, 32]]()
+        for i in range(width):
+            var b = sets.unsafe_offset(32 * i).unsafe_load[width=32]()
+            var one = _sbt_single_byte(b)
+            if one >= 0:
+                self.want[i] = UInt8(one)
+                self.exact[i] = 0xFF
+                continue
+            var at = -1
+            for k in range(len(known)):
+                if not known[k].ne(b).reduce_or():
+                    at = k
+            if at < 0:
+                at = len(known)
+                known.append(b)
+                var m = build_class_masks(stops_from_bitmap(b))
+                self.kind[at] = m[0]
+                self.t0[at] = m[1]
+                self.t1[at] = m[2]
+            self.lanes[at][i] = 0xFF
+        self.used = len(known)
+
+
+def _sbt_lanes_at(runs: StringLiteral, off: Int, width: Int) -> _SbtLanes:
+    """Comptime: `_SbtLanes` of the sets at `off` in the run tables."""
+    return _SbtLanes(runs.ptr().unsafe_offset(off), width)
+
+
+@always_inline
+def _sbt_lanes_differ[
+    origin: Origin,
+    //,
+    runs: StringLiteral,
+    off: Int,
+    count: Int,
+](input: Span[Byte, origin], pos: Int) -> Bool:
+    """Is one of the `count` bytes at `pos`, all inside the input, not in
+    its set? The sets are the 32-byte bitmaps at `off` in `runs`: vectors
+    of the native width or less, the last one overlapping the one before
+    it, each lane against its one byte or its class."""
+    comptime NATIVE = simd_width_of[DType.uint8]()
+    comptime V = NATIVE if count >= NATIVE else (32 if count >= 32 else 16)
+    comptime CHUNKS = (count + V - 1) // V
+    comptime for c in range(CHUNKS):
+        comptime at = min(c * V, count - V)
+        comptime L = _sbt_lanes_at(runs, off + 32 * at, V)
+        comptime want = L.want.slice[V]()
+        comptime exact = L.exact.slice[V]()
+        var v = (
+            input.unsafe_ptr().unsafe_offset(pos + at).unsafe_load[width=V]()
+        )
+        var bad = (v ^ want) & exact
+        comptime for k in range(L.used):
+            comptime lanes = L.lanes[k].slice[V]()
+            bad |= _class_hit[kind=L.kind[k], t0=L.t0[k], t1=L.t1[k]](v).select(
+                SIMD[DType.uint8, V](0), lanes
+            )
+        if any_nonzero_lane(bad):
+            return True
+    return False
+
+
 @always_inline
 def _sbt_try_match[
     origin: Origin,
@@ -4037,6 +4171,32 @@ def _sbt_walk[
     # the calls it replaces. The budget is charged what
     # the chain charged — one unit per state entered — and tested where
     # the chain could have conceded, so a walk gives up at the same point.
+    comptime guard state.run_kind != SBT_RUN_LANES else:
+        comptime RL = state.run_len
+        if len(input) - pos < RL:
+            return -1
+        budget -= RL - 1
+        if budget < 0 or _sbt_lanes_differ[
+            _SbtPlanOf[pattern].runs, state.run_off, RL
+        ](input, pos):
+            return -1
+        return _sbt_walk[
+            pattern=pattern,
+            state_idx=state.run_exit,
+            num_slots=num_slots,
+            anchored_end=anchored_end,
+            memo_on=memo_on,
+            stop=stop,
+        ](
+            input,
+            pos + RL,
+            slots_addr,
+            budget,
+            memo_addr,
+            stack_floor,
+            end_at,
+        )
+
     comptime guard state.run_kind == 0 else:
         comptime RL = state.run_len
         comptime RKIND = state.run_kind

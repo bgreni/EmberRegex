@@ -18,6 +18,8 @@ from emberregex.ast import AST, ASTNode, AnchorKind
 from emberregex.choices import sbt_choices
 from emberregex.backtrack import (
     SBT_LAST_BYTES_MAX_STATES,
+    SBT_LANES_MAX_SETS,
+    SBT_RUN_LANES,
     SBT_RUN_LITERAL,
     SBT_RUN_MIN,
     SBT_RUN_MIN_SETS,
@@ -72,6 +74,7 @@ from emberregex.set_literal import LiteralSet, litset_pack, litset_unpack_from
 from emberregex.simd_kernels import (
     AccelKind,
     AccelSet,
+    HAS_FAST_BYTE_SHUFFLE,
     accel_pack,
     accel_unpack_from,
 )
@@ -1824,15 +1827,29 @@ def _check_run(
     if info.run_len < SBT_RUN_MIN:
         assert_equal(info.run_kind, 0, what)
         return 0
-    # A run of CHAR states is a loop from `SBT_RUN_MIN` states on, any
-    # other from `SBT_RUN_MIN_SETS`.
+    # A run of CHAR states is a loop from `SBT_RUN_MIN` states on, one of
+    # few classes too where a vector tells them apart, any other from
+    # `SBT_RUN_MIN_SETS`.
     var bytes_only = True
+    var sets = List[SIMD[DType.uint8, 32]]()
     for i in range(info.run_len):
         if nfa.states[s + i].kind != NFAStateKind.char:
             bytes_only = False
+            var b = _state_bytes(nfa, s + i)
+            var known = False
+            for k in range(len(sets)):
+                known = known or _same_set(sets[k], b)
+            if not known:
+                sets.append(b)
+    var lanes = (
+        HAS_FAST_BYTE_SHUFFLE
+        and not bytes_only
+        and len(sets) <= SBT_LANES_MAX_SETS
+    )
+    assert_equal(info.run_kind == SBT_RUN_LANES, lanes, what)
     assert_equal(
         info.run_kind != 0,
-        bytes_only or info.run_len >= SBT_RUN_MIN_SETS,
+        bytes_only or lanes or info.run_len >= SBT_RUN_MIN_SETS,
         what,
     )
     var table = plan.unsafe_ptr().unsafe_offset(n * _SP_STRIDE + info.run_off)
@@ -1850,7 +1867,10 @@ def _check_run(
                 what,
             )
         else:
-            assert_equal(info.run_kind, SBT_RUN_SETS, what)
+            assert_true(
+                info.run_kind == SBT_RUN_SETS or info.run_kind == SBT_RUN_LANES,
+                what,
+            )
             assert_true(
                 _same_set(
                     want, table.unsafe_offset(32 * i).unsafe_load[width=32]()
@@ -1866,7 +1886,7 @@ def _check_state_plan(
     """Every record of `sbt_state_plan` against the helper it stands in
     for. Returns how many states carry a recognised counted shape, then
     how many start a run the walker matches with one loop, by kind
-    (uniform, literal, sets)."""
+    (uniform, literal, sets, lanes)."""
     var n = len(nfa.states)
     var cyc = split_cycle_flags[fast=False](nfa)
     var plan = sbt_state_plan(nfa, cyc, needs_guard)
@@ -1875,7 +1895,7 @@ def _check_state_plan(
     var lb = sbt_last_bytes(nfa)
     assert_true(plan.byte_length() >= n * _SP_STRIDE, what)
     var counted = 0
-    var runs: List[Int] = [0, 0, 0, 0]
+    var runs: List[Int] = [0, 0, 0, 0, 0]
     for s in range(n):
         runs[_check_run(nfa, plan, s, needs_guard, what)] += 1
         var info = sbt_info_at(plan.unsafe_ptr().unsafe_offset(s * _SP_STRIDE))
@@ -1943,6 +1963,7 @@ def _check_state_plan(
         runs[SBT_RUN_UNIFORM],
         runs[SBT_RUN_LITERAL],
         runs[SBT_RUN_SETS],
+        runs[SBT_RUN_LANES],
     ]
 
 
@@ -1953,50 +1974,57 @@ def test_state_plan_records_match_the_reference_helpers() raises:
     # generated code with nothing else to notice. One pattern per record
     # family; the count is how many chain heads the plan recognised.
     # (pattern, counted chain heads the plan recognises, then states
-    # starting a run the walker loops over: uniform, literal, sets)
-    var cases: List[Tuple[String, Int, Int, Int, Int]] = [
-        ("a{3}b", 0, 0, 0, 0),  # fixed chain: every copy asked, none counted
-        ("a{2,5}b", 1, 0, 0, 0),
-        ("a{2,}?b", 1, 0, 0, 0),
-        ("x[a-c]?[a-c]?[a-c]?y", 1, 0, 0, 0),  # a written `?` ladder
-        ("(?:a?){5}c", 1, 0, 0, 0),
-        ("(a?){5}c", 0, 0, 0, 0),  # captured bodies keep the general path
-        ("a{0,3}?a{0,3}", 2, 0, 0, 0),  # mixed greediness: two runs
-        ("(?m)^(\\w+)\\s*=\\s*(.*?)$", 0, 0, 0, 0),  # simple loops, EOL exit
-        ("(foo|bar|ba[rz])+(?=x)\\1(?<!y)", 0, 0, 0, 0),  # arm filters, backref
+    # starting a run the walker loops over: uniform, literal, sets, lanes)
+    var cases: List[Tuple[String, Int, Int, Int, Int, Int]] = [
+        ("a{3}b", 0, 0, 0, 0, 0),  # fixed chain: every copy asked, none counted
+        ("a{2,5}b", 1, 0, 0, 0, 0),
+        ("a{2,}?b", 1, 0, 0, 0, 0),
+        ("x[a-c]?[a-c]?[a-c]?y", 1, 0, 0, 0, 0),  # a written `?` ladder
+        ("(?:a?){5}c", 1, 0, 0, 0, 0),
+        ("(a?){5}c", 0, 0, 0, 0, 0),  # captured bodies keep the general path
+        ("a{0,3}?a{0,3}", 2, 0, 0, 0, 0),  # mixed greediness: two runs
+        ("(?m)^(\\w+)\\s*=\\s*(.*?)$", 0, 0, 0, 0, 0),  # simple loops, EOL exit
+        (
+            "(foo|bar|ba[rz])+(?=x)\\1(?<!y)",
+            0,
+            0,
+            0,
+            0,
+            0,
+        ),  # arm filters, backref
         # A recursive loop anywhere puts the NFA under the depth guard, and
         # the counted form is refused for all of it,
-        ("(?:a|a{2,3})+b", 0, 0, 0, 0),
+        ("(?:a|a{2,3})+b", 0, 0, 0, 0, 0),
         # ... unless the loop is walked as one, which needs no guard.
-        ("(?i)k{2,4}(?:ab|cd)*z", 1, 0, 0, 0),
-        # Fixed runs. 36 copies of one class: the first 5 start a run of
-        # 32 or more (31 copies: none does). 21 literal bytes: the first
-        # 6 start a run of 16 or more. `x`, 36 hex digits, `y`: 7, and
-        # the table holds sets because the bodies differ.
-        ("[a-c]{36}(?:x|y)", 0, 5, 0, 0),
-        ("[a-c]{31}(?:x|y)", 0, 0, 0, 0),
-        ("(\\w+) the quick brown fox (\\d+)", 0, 0, 6, 0),
-        ("x[0-9a-f]{36}y", 0, 0, 0, 7),
+        ("(?i)k{2,4}(?:ab|cd)*z", 1, 0, 0, 0, 0),
+        # Fixed runs. 36 copies of one class: the first 21 start a run of
+        # 16 or more. 21 literal bytes: the first 6. `x`, 36 hex digits,
+        # `y`: 23. Four classes in turn: too many for the vectors, so 32
+        # states are asked for, and 5 of 36 start that many.
+        ("[a-c]{36}(?:x|y)", 0, 0, 0, 0, 21),
+        ("(?:[ab][cd][ef][gh]){9}(?:x|y)", 0, 0, 0, 5, 0),
+        ("(\\w+) the quick brown fox (\\d+)", 0, 0, 6, 0, 0),
+        ("x[0-9a-f]{36}y", 0, 0, 0, 0, 23),
         # A run stops where a counted chain starts: 16 `x`, then `a{2,5}`.
         # And a stretch of one byte inside a longer mixed run is still
         # compared as bytes: `[xy]`, then 20 `a`.
-        ("x{16}a{2,5}b", 1, 1, 0, 0),
-        ("[xy]a{20}(?:b|c)", 0, 5, 0, 0),
+        ("x{16}a{2,5}b", 1, 1, 0, 0, 0),
+        ("[xy]a{20}(?:b|c)", 0, 5, 0, 0, 1),
         # 34 states, `.` and a byte in turn.
-        ("(?:a.){17}(?:b|c)", 0, 0, 0, 3),
+        ("(?:a.){17}(?:b|c)", 0, 0, 0, 0, 19),
         # Not one loop: the greediness changes on the way; the two classes
         # share a bitmap, one of them negated; an inner arm goes on to `d`,
         # or a skip to `c`, where the other copies do not.
-        ("a?a?a??b", 1, 0, 0, 0),
-        ("x[^ab]?[ab]?[ab]?y", 1, 0, 0, 0),
-        ("(?:a(?:a|c))?d", 0, 0, 0, 0),
-        ("(?:aa?c)?d", 0, 0, 0, 0),
-        ("(?:aa?)?d", 1, 0, 0, 0),
+        ("a?a?a??b", 1, 0, 0, 0, 0),
+        ("x[^ab]?[ab]?[ab]?y", 1, 0, 0, 0, 0),
+        ("(?:a(?:a|c))?d", 0, 0, 0, 0, 0),
+        ("(?:aa?c)?d", 0, 0, 0, 0, 0),
+        ("(?:aa?)?d", 1, 0, 0, 0, 0),
         # Exits a loop's giveback can use, or not: a negated class, a byte
         # the body eats too, two ways to one state.
-        ("(x)a*[^b]", 0, 0, 0, 0),
-        ("(x)[a-c]*b", 0, 0, 0, 0),
-        ("(x)a*(?:|\\b)b", 0, 0, 0, 0),
+        ("(x)a*[^b]", 0, 0, 0, 0, 0),
+        ("(x)[a-c]*b", 0, 0, 0, 0, 0),
+        ("(x)a*(?:|\\b)b", 0, 0, 0, 0, 0),
     ]
     var total = 0
     for i in range(len(cases)):
@@ -2005,9 +2033,12 @@ def test_state_plan_records_match_the_reference_helpers() raises:
         var guarded = sbt_depth_plan[fast=False](nfa, cyc).needs_guard
         var got = _check_state_plan(nfa, guarded, cases[i][0])
         assert_equal(got[0], cases[i][1], cases[i][0])
-        assert_equal(got[1], cases[i][2], cases[i][0])
+        comptime if HAS_FAST_BYTE_SHUFFLE:
+            assert_equal(got[1], cases[i][2], cases[i][0])
         assert_equal(got[2], cases[i][3], cases[i][0])
-        assert_equal(got[3], cases[i][4], cases[i][0])
+        comptime if HAS_FAST_BYTE_SHUFFLE:
+            assert_equal(got[3], cases[i][4], cases[i][0])
+            assert_equal(got[4], cases[i][5], cases[i][0])
         total += _check_state_plan(nfa, False, cases[i][0])[0]
     # With the guard lifted the guarded pattern shows its chain too.
     assert_equal(total, 12)
