@@ -68,6 +68,7 @@ from .optimize import (
     is_pure_literal,
     literal_alt_pack,
     literal_alt_unpack,
+    leading_repeat,
     loop_body_bitmap,
     prefix_nfa,
     rev_inner_safe,
@@ -189,6 +190,7 @@ from .simd_kernels import (
     _class_contains,
     build_class_masks,
     find_in_class,
+    find_repeated_byte,
     find_word_start,
     stops_from_bitmap,
 )
@@ -2115,6 +2117,8 @@ def _start_plans[pattern: String, flags: RegexFlags]() -> StartPlans:
         R.nfa,
         R._use_word_start,
         ok
+        # (It sees two classes where the scan for `(\\w)\\1` sees a pair.)
+        and R._leading_repeat == 0
         and R._strategy.start_anchor != AnchorKind.bol_multiline
         and not R._strategy.use_teddy_prefix
         and R._strategy.fprefix_len < 2,
@@ -3111,6 +3115,10 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             or not Self._strategy.first_byte_useful
         )
     )
+    # `(.)\\1`: a match starts where so many bytes in a row are equal.
+    comptime _leading_repeat = leading_repeat(
+        Self.nfa
+    ) if Self._has_backref else 0
     # The backtracker's search loops go from line start to line start
     # (`_bt_next_bol`) instead of trying every candidate `_bt_candidate`
     # names. Not under CRLF with a literal prefix to scan for: there the
@@ -8512,15 +8520,28 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         mut far_at: Int,
     ) -> Int:
         """The backtracker search loops' next start candidate >= `pos`, or
-        -1 when none remains: the filter-prefix / Teddy scanner, else the
-        required-literal window (`_use_bt_window`), else the first-byte
-        class (which answers `input_len` rather than -1, so the end
-        position is still attempted), else `pos` itself.
+        -1 when none remains: where a byte repeats (`_leading_repeat`),
+        else the filter-prefix / Teddy scanner, else the required-literal
+        window (`_use_bt_window`), else the first-byte class (this and the
+        first answer `input_len` rather than -1, so the end position is
+        still attempted), else `pos` itself.
 
         `far_at` belongs to one walk through `input`, 0 at its start. For
         `_use_bt_far` it goes down by one with every failed attempt
         (`_bt_failed`)."""
-        comptime if Self._use_scan_filter:
+        comptime if Self._leading_repeat > 0:
+            comptime K = Self._leading_repeat
+            var c = find_repeated_byte[count=K](input, pos)
+            comptime if Self._strategy.first_byte_useful:
+                # Runs of a byte no match starts with (the blanks between
+                # words, for `(\\w)\\1`) are stepped over whole.
+                while c < input_len and not self._first_byte_hit(
+                    input.unsafe_get(c)
+                ):
+                    c = self._next_candidate_pos(input, input_len, c)
+                    c = find_repeated_byte[count=K](input, c)
+            return c
+        elif Self._use_scan_filter:
             return self._scan_candidate(input, input_len, pos)
         elif Self._use_bt_window:
             var from_ = pos + Self._bt_lit.min_offset
@@ -9057,6 +9078,8 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 prefilter.append("line starts")
                 comptime if Self._use_scan_filter:
                     prefilter.append(prefix_scan)
+            elif Self._leading_repeat > 0:
+                prefilter.append("repeated byte")
             elif Self._use_scan_filter:
                 prefilter.append(prefix_scan)
             elif Self._use_bt_window:

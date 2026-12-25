@@ -737,7 +737,7 @@ print(Regex["(\\d+)-(\\d+)"].explain())
 | `match engine` | what `match()` runs: `literal sandwich`, `SIMD literal`, `Teddy`, `Sheng DFA (N lanes)`, `eager DFA`, `lazy DFA`, `one-pass DFA`, `backtracker` |
 | `search engine` | what `search` / `finditer` / `findall` / `spans` / `replace` / `split` run: `class runs`, `SIMD literal`, `leftmost-first DFA`, `leftmost-first DFA + one-pass captures`, `leftmost-first DFA + backtracker captures`, `lazy leftmost-first DFA` (each of these four may end ` (Sheng, N lanes)`), `Teddy`, `lazy DFA`, `backtracker` |
 | `match fallback`, `search fallback` | the engine a verb continues on when the first gives up: `Pike VM`, `heap-stack backtracker` (patterns with a backreference or an atomic group), or `none` |
-| `prefilter` | how the search verbs find candidate starts, comma-separated: `literal prefix ".."`, `Teddy prefix`, `inner literal ".."`, `reverse-inner literal ".."`, `pivot byte`, `line starts`, `literal window ".."`, `word starts`, `first-byte set`, `fingerprint`, `gap before a rare part`, `from the end`, or `none` |
+| `prefilter` | how the search verbs find candidate starts, comma-separated: `literal prefix ".."`, `Teddy prefix`, `inner literal ".."`, `reverse-inner literal ".."`, `pivot byte`, `line starts`, `literal window ".."`, `repeated byte`, `word starts`, `first-byte set`, `fingerprint`, `gap before a rare part`, `from the end`, or `none` |
 | `required byte` | a byte every match contains (an input without it fails at once), or `none` |
 | `start anchor` | `^`, `(?m)^`, `(?mR)^` or `none` |
 | `dfa states` | sizes of the classic, leftmost-first and reverse tables; `-` for one the pattern does not build |

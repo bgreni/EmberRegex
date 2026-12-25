@@ -162,6 +162,7 @@ def test_backref_basic() raises:
 
 def test_backref_single_char() raises:
     var re = Regex["(.)\\1"]()
+    assert_equal(re._leading_repeat, 2)
     assert_true(re.match("aa").matched)
     assert_true(re.match("bb").matched)
     assert_false(re.match("ab").matched)

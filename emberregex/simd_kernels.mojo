@@ -611,6 +611,57 @@ def find_in_class[
     return input_len
 
 
+@always_inline
+def _repeats[
+    W: Int, count: Int, origin: Origin
+](p: Pointer[Byte, origin]) -> SIMD[DType.bool, W]:
+    """The lanes k with `count` equal bytes from `p + k` on. Reads
+    `W + count - 1` bytes."""
+    var v = p.unsafe_load[width=W]()
+    var bad = v ^ p.unsafe_offset(1).unsafe_load[width=W]()
+    comptime for k in range(2, count):
+        bad |= v ^ p.unsafe_offset(k).unsafe_load[width=W]()
+    return bad.eq(0)
+
+
+@always_inline
+def find_repeated_byte[
+    origin: Origin, //, count: Int
+](input: Span[Byte, origin], start: Int) -> Int:
+    """First position >= start with `count` (2 or more) equal bytes in a
+    row, else len(input)."""
+    comptime W = simd_width_of[DType.uint8]()
+    var ptr = Pointer(input.unsafe_ptr())
+    var n = len(input)
+    # The positions with room for `count` bytes.
+    var stop = n - count + 1
+    var pos = start
+
+    # In dense text the next one is right here.
+    var near = min(pos + NARROW_NEAR, stop) if stop >= W else stop
+    while pos < near:
+        var same = True
+        comptime for k in range(1, count):
+            same = same and ptr[unsafe_offset=pos] == ptr[unsafe_offset=pos + k]
+        if same:
+            return pos
+        pos += 1
+    while pos + W <= stop:
+        var bits = lane_bits(_repeats[W, count](ptr.unsafe_offset(pos)))
+        if bits != 0:
+            return pos + first_lane_index(bits)
+        pos += W
+    if pos >= stop:
+        return n
+    # The tail as one chunk that overlaps the last.
+    var base = stop - W
+    var bits = lane_bits(
+        _repeats[W, count](ptr.unsafe_offset(base))
+        & iota[DType.uint8, W]().ge(UInt8(pos - base))
+    )
+    return base + first_lane_index(bits) if bits != 0 else n
+
+
 @no_inline
 def _find_in_class_narrow[
     origin: Origin, //, kind: AccelKind, t0: _NibbleTable, t1: _NibbleTable

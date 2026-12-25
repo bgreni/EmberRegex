@@ -62,6 +62,7 @@ from emberregex.optimize import (
     extract_required_byte,
     extract_required_literals,
     extract_required_next,
+    leading_repeat,
     literal_alt_pack,
     literal_alt_unpack_from,
     loop_body_bitmap,
@@ -1533,6 +1534,26 @@ def test_first_bytes_of_a_pattern() raises:
             assert_equal((got[b >> 3] >> UInt8(b & 7)) & 1 == 1, listed, c[0])
     # A state that consumes nothing is no loop body.
     assert_equal(loop_body_bitmap(_nfa("\\b"), 0).reduce_or(), 0)
+
+
+def test_equal_bytes_a_match_starts_with() raises:
+    for c in [
+        ("(.)\\1", 2),
+        ("(\\w)\\1{3,}", 4),
+        ("(a)\\1{9}", 4),
+        ("(?m)^((.))\\b\\2(\\1)", 3),
+        ("(.)\\1?", 0),
+        ("(?i)(.)\\1", 0),
+        ("(.)a\\1", 0),
+        ("(ab)\\1", 0),
+        ("(a)(b)\\1", 0),
+        ("((.)\\2)\\1", 2),  # the second reference is to two bytes
+        ("(.|)\\1", 0),
+        ("(?:(a|b\\1)c)+", 0),
+        ("(?u)(.)\\1", 0),  # a character of one to four bytes
+        ("(?u)([a-z])\\1", 2),
+    ]:
+        assert_equal(leading_repeat(_nfa(c[0])), c[1], c[0])
 
 
 def test_bytes_an_arm_goes_on_at() raises:

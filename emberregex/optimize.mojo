@@ -2077,6 +2077,48 @@ def first_byte_bitmap_of(nfa: NFA, state_idx: Int) -> FirstByteSet:
     return FirstByteSet(bitmap, False)
 
 
+# `leading_repeat` counts no further: the copies behind the fourth rule out
+# little that the first four leave.
+comptime LEADING_REPEAT_MAX = 4
+
+
+def leading_repeat(nfa: NFA) -> Int:
+    """Comptime: how many equal bytes in a row every match starts with,
+    because it starts with a group of one byte and backreferences to it
+    (`(.)\\1{3,}`: 4), or 0. Whatever takes no byte may come before the group
+    or lie between."""
+    var opened = List[Int]()
+    var closed = List[Int]()
+    var count = 0
+    var s = nfa.start
+    while s >= 0 and count < LEADING_REPEAT_MAX:
+        ref st = nfa.states[s]
+        match st.kind:
+            case .save:
+                if count == 0:
+                    opened.append(st.save_slot)
+                elif count == 1:
+                    closed.append(st.save_slot)
+            case .char | .charset | .any:
+                if count > 0:
+                    break
+                count = 1
+            case .backref:
+                var slot = 2 * st.backref_group - 2
+                if st.icase or slot not in opened or slot + 1 not in closed:
+                    break
+                count += 1
+            case .anchor:
+                pass
+            case .split if st.out2 < 0:
+                # No choice: an empty group.
+                pass
+            case _:
+                break
+        s = st.out1
+    return count if count > 1 else 0
+
+
 def loop_body_bitmap(
     nfa: NFA, state_idx: Int
 ) -> SIMD[DType.uint8, BITMAP_WIDTH]:

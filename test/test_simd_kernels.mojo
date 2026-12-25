@@ -23,6 +23,7 @@ from emberregex.simd_kernels import (
     _class_contains,
     build_class_masks,
     find_in_class,
+    find_repeated_byte,
     find_word_start,
     nibble_table_from,
     rfind_in_class,
@@ -579,6 +580,31 @@ def test_add_lanes_builds_what_add_builds_from_the_byte_list() raises:
             if k == AccelKind.shufti:
                 n_shufti += 1
         assert_equal(n_shufti, 4)
+
+
+def test_repeated_byte_scan_matches_scalar() raises:
+    # Every length up to two chunks and every start, few repeats and many.
+    comptime W = simd_width_of[DType.uint8]()
+
+    def check[count: Int](buf: List[Byte]) raises:
+        var n = len(buf)
+        var expect = n
+        for start in range(n, -1, -1):
+            var same = start + count <= n
+            for k in range(1, count):
+                same = same and buf[start + k] == buf[start]
+            if same:
+                expect = start
+            var got = find_repeated_byte[count=count](Span(buf), start)
+            if got != expect:
+                assert_equal(got, expect, String(count, "x ", n, " @", start))
+
+    for length in range(2 * W + 8):
+        for alphabet in ["ab", "abcdefghijklmnopqrstuvwxyz0123456789"]:
+            var buf = _lcg_text(length, 13 * length + 7, alphabet)
+            check[2](buf)
+            check[3](buf)
+            check[4](buf)
 
 
 def test_find_then() raises:
