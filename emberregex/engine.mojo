@@ -3107,6 +3107,8 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 not Self._bt_lit.caseless[0]
                 and Int(PROBE_RANKS[Int(Self._bt_lit.bytes[0])]) <= 170
             )
+            # Any byte is a better question than none (`.y`).
+            or not Self._strategy.first_byte_useful
         )
     )
     # The backtracker's search loops go from line start to line start

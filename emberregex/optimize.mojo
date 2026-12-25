@@ -1877,8 +1877,19 @@ def extract_first_byte_bitmap(nfa: NFA) -> SIMD[DType.uint8, BITMAP_WIDTH]:
     byte values that consuming states can accept. Used for fast search
     skip-ahead when no literal prefix is available.
 
-    Returns all-ones if the pattern can match any first byte.
+    Returns all-ones if the pattern can match any first byte, or empty:
+    unless a lookahead then asks for a byte, which is the byte at the
+    match's start as much as one it takes (`(?<=\\d)(?=[A-Z])`).
     """
+    return _first_bytes_from(nfa, nfa.start, True)
+
+
+def _first_bytes_from(
+    nfa: NFA, start: Int, look: Bool
+) -> SIMD[DType.uint8, BITMAP_WIDTH]:
+    """`extract_first_byte_bitmap` from any state. `look` False: no
+    lookahead is asked, so this goes one call deep (a loop can lead back to
+    a lookahead without a byte, `(?:(?=a)|b)*`)."""
     var sp = nfa.states.unsafe_ptr()
     var bitmap = SIMD[DType.uint8, BITMAP_WIDTH](0)
     var n = len(nfa.states)
@@ -1889,7 +1900,7 @@ def extract_first_byte_bitmap(nfa: NFA) -> SIMD[DType.uint8, BITMAP_WIDTH]:
     # A state is expanded once and pushes at most two.
     var stack_l = List[Int](unsafe_uninit_length=2 * n + 2)
     var stack = stack_l.unsafe_ptr()
-    stack[unsafe_offset=0] = nfa.start
+    stack[unsafe_offset=0] = start
     var top = 1
 
     while top > 0:
@@ -1912,6 +1923,11 @@ def extract_first_byte_bitmap(nfa: NFA) -> SIMD[DType.uint8, BITMAP_WIDTH]:
             case .anchor:
                 stack[unsafe_offset=top] = sp[unsafe_offset=s].out1
                 top += 1
+            case .lookahead if look and not sp[unsafe_offset=s].negated:
+                # Both what it looks at and what follows it.
+                bitmap |= _first_bytes_from(
+                    nfa, sp[unsafe_offset=s].sub_start, False
+                ) & _first_bytes_from(nfa, sp[unsafe_offset=s].out1, False)
             case .lookahead | .lookbehind | .atomic | .cut:
                 # (Through a CUT to what follows: a superset.)
                 stack[unsafe_offset=top] = sp[unsafe_offset=s].out1

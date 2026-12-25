@@ -1514,7 +1514,12 @@ def test_first_bytes_of_a_pattern() raises:
     # at. Zero-width states are looked through; a reference and an empty
     # match leave nothing to skip by.
     for c in [
-        ("(?=a)[ab]", "ab"),
+        ("(?=a)[ab]", "a"),
+        ("(?=(?=c)[b-d])[a-c]", "bc"),  # one lookahead deep
+        ("(?=a|)[ab]", "ab"),
+        ("(?!a)[ab]", "ab"),
+        ("(?<=b)(?=[ab])", "ab"),
+        ("(?:(?=a)|b)*c", "bc"),  # a loop back to the lookahead
         ("(?<!x)a", "a"),
         ("(?>b|bc)d", "b"),
         ("(?>b?)[^\\x00-w]", "bxyz{|}~\x7f"),
