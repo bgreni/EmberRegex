@@ -200,6 +200,10 @@ def test_caseless_prefix_search() raises:
     # (?i) literals form a caseless filter prefix (rare-byte probes with
     # the |0x20 fold). Expected values are CPython outputs.
     var re = Regex["(?i)error"]()
+    # The scan reads the whole pattern, so what it finds is the match; not
+    # where it knows only the first byte.
+    assert_true(re._scan_is_match)
+    assert_false(Regex["(?i)x(?-i:[a-z])"]._scan_is_match)
     var r = re.search("no issues found... an ERRor was logged")
     assert_equal(r.start, 22)
     assert_equal(r.end, 27)

@@ -181,6 +181,27 @@ def is_pure_literal(nfa: NFA) -> Bool:
     return False
 
 
+def is_byte_chain(nfa: NFA, n: Int) -> Bool:
+    """Comptime: is a match `n` bytes, one state after the other, and nothing
+    else? With `extract_filter_prefix` of that length what the filter admits
+    is a match (`(?i)hello`; its positions are exactly the states' bytes)."""
+    var sp = nfa.states.unsafe_ptr()
+    var s = nfa.start
+    var left = n
+    while True:
+        ref st = sp[unsafe_offset=s]
+        match st.kind:
+            case .char | .charset:
+                left -= 1
+                s = st.out1
+            case .split if st.out2 == -1:
+                s = st.out1
+            case .match:
+                return left == 0
+            case _:
+                return False
+
+
 # Teddy verifies every literal at each candidate position, and the masks
 # carry one bucket bit per literal — 8 bits bounds the set.
 comptime TEDDY_MAX_LITERALS = 8

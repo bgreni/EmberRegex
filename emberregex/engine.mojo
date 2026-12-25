@@ -65,6 +65,7 @@ from .optimize import (
     extract_required_literals,
     extract_required_next,
     extract_match_sandwich,
+    is_byte_chain,
     is_pure_literal,
     literal_alt_pack,
     literal_alt_unpack,
@@ -2567,7 +2568,7 @@ struct MatchIter[
                         )
                         if pos < 0:
                             break
-                        var end = re._bt(
+                        var end = re._bt_at(
                             input, pos, slots, self._memo, self._loops
                         )
                         if end >= 0:
@@ -2978,6 +2979,13 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     # _scan_candidate and verify with the selected engine.
     comptime _use_scan_filter = (
         Self._strategy.fprefix_len > 0 or Self._strategy.use_teddy_prefix
+    )
+    # The filter prefix is the pattern: what `_bt_candidate` finds is a
+    # match, which the backtracker need not read again.
+    comptime _scan_is_match = (
+        Self._strategy.fprefix_len > 0
+        and Self._group_count == 0
+        and is_byte_chain(Self.nfa, Self._strategy.fprefix_len)
     )
     # The filter prefix as kernel comptime parameters, for
     # _find_prefix_candidate's delegation to simd_find_literal_rare
@@ -3677,6 +3685,27 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             )
             loops.alive()
             return end
+
+    @always_inline
+    def _bt_at[
+        origin: Origin, //, limited: Bool = False
+    ](
+        self,
+        input: Span[Byte, origin],
+        pos: Int,
+        mut slots: Array[Int, Self._num_slots],
+        mut memo: List[UInt64],
+        mut loops: SbtLoopMemo,
+        steps_addr: Int = 0,
+    ) raises EngineGaveUp -> Int:
+        """`_bt` at a position that `_bt_candidate` found. A `try_` verb
+        still walks, and counts."""
+        comptime if Self._scan_is_match and not limited:
+            return pos + Self._strategy.fprefix_len
+        else:
+            return self._bt[limited=limited](
+                input, pos, slots, memo, loops, steps_addr=steps_addr
+            )
 
     def _bt_limited[
         origin: Origin,
@@ -6574,7 +6603,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             if pos < 0:
                 return MatchResult[Self._num_slots].no_match()
             var slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
-            var end = self._bt(input, pos, slots, sbt_memo, sbt_loops)
+            var end = self._bt_at(input, pos, slots, sbt_memo, sbt_loops)
             comptime if Self._refuses:
                 if end == pos and Self._refused(input, pos, start_pos):
                     pos += 1
@@ -6967,7 +6996,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                         pos = self._bt_next(input, input_len, pos, gap, far_at)
                         if pos < 0:
                             return
-                        end = self._bt[limited=limited](
+                        end = self._bt_at[limited=limited](
                             input,
                             pos,
                             slots,
@@ -7273,6 +7302,8 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             var far_at = 0
             while pos <= n:
                 pos = self._bt_next(input, n, pos, gap, far_at)
+                comptime if Self._scan_is_match:
+                    return pos >= 0
                 if pos < 0:
                     return False
                 # Not a slice: its bounds check costs a store and a load.
