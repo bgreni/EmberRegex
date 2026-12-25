@@ -2480,7 +2480,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     # an automaton. It comes first in each of their chains; the flags of
     # the lanes behind it are not read then, so no search table is built.
     comptime _runs = ClassRuns(Self.nfa)
-    comptime _use_runs = Self.nfa.run.valid and Self._runs.plan.valid
+    comptime _use_runs = (
+        Self.nfa.run.valid or Self.nfa.box.valid
+    ) and Self._runs.plan.valid
     comptime _RUN_PLAN = Self._runs.plan
     comptime _RUN_TABLES = static_bytes[Self._runs.tables]()
     # The `span` type parameter of the lane's per-walk state (`_SpanPike`
@@ -5260,10 +5262,16 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     def _run_slots(
         rng: Tuple[Int, Int], mut slots: Array[Int, Self._num_slots]
     ):
-        """The groups of a class-run pattern all hold the whole match."""
+        """The groups of a class-run pattern hold the whole match, or what
+        lies between its first and its last byte."""
         comptime for g in range(Self._group_count):
+            comptime INNER = (Self._RUN_PLAN.inner >> g) & 1
             slots.unsafe_get(2 * g) = rng[0]
             slots.unsafe_get(2 * g + 1) = rng[1]
+            comptime if INNER == 1:
+                if rng[0] >= 0:
+                    slots.unsafe_get(2 * g) = rng[0] + 1
+                    slots.unsafe_get(2 * g + 1) = rng[1] - 1
 
     @staticmethod
     @always_inline

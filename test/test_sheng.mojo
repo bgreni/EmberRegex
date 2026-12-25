@@ -144,7 +144,9 @@ def test_sheng_findall_and_split() raises:
 def test_sheng_dotstar_suffix_with_accel() raises:
     # `.*x` is a 2-state DFA with an accelerated state: the Sheng walk
     # must interleave correctly with the accel skip.
-    comptime S = Regex[".*x"]
+    # (Without the {1} the class-run lane takes the search.)
+    comptime S = Regex[".*x{1}"]
+    assert_false(S._use_runs)
     comptime if HAS_FAST_BYTE_SHUFFLE:
         assert_true(S._strategy.use_sheng)
     var re = S()

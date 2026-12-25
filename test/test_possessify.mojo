@@ -245,7 +245,9 @@ def test_exit_can_be_empty_disables_filter() raises:
 
 
 def test_lazy_loop_skip() raises:
-    comptime S = Regex["<.*?>"]
+    # (Without the {1} the class-run lane takes it.)
+    comptime S = Regex["<.*?>{1}"]
+    assert_false(S._use_runs)
     assert_true(S._strategy.use_dfa)
     var re = S()
     var r = re.search("xx<abc>yy<d>")
@@ -295,9 +297,10 @@ def test_exit_can_be_empty_disables_filter_backtracker() raises:
 
 
 def test_lazy_loop_skip_backtracker() raises:
-    comptime S = Regex["(<.*?>)"]
+    comptime S = Regex["(<.*?>{1})"]
     assert_false(S._strategy.use_dfa)
-    var re = Regex["(<.*?>)"]()
+    assert_false(S._use_runs)
+    var re = S()
     var r = re.search("xx<abc>yy<d>")
     assert_equal(r.start, 2)
     assert_equal(r.end, 7)
@@ -352,7 +355,7 @@ def test_anchored_match_paths_unchanged() raises:
     var re = Regex["([a-z]+)(\\d+)"]()
     assert_true(re.match("abc123").matched)
     assert_false(re.match("abc123x").matched)
-    var lazy = Regex["(<.*?>)"]()
+    var lazy = Regex["(<.*?>{1})"]()
     assert_true(lazy.match("<ab>").matched)
     assert_false(lazy.match("<ab>c").matched)
 
@@ -451,7 +454,7 @@ def test_possessify_against_pike() raises:
     _sweep["(\\w+)=(\\S+)"](
         alpha, "key-value", ["host=localhost port=5432", "=x", "a="]
     )
-    _sweep["(<.*?>)"](
+    _sweep["(<.*?>{1})"](
         alpha, "lazy-any", ["xx<abc>yy<d>", "<>", "<a><b>", "no tags"]
     )
     _sweep["(a.*?\\d)"](

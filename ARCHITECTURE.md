@@ -121,7 +121,7 @@ Selected fastest-first at compile time:
 
 | Condition | Engine | File |
 | --- | --- | --- |
-| pattern is one repeated class, alone or between `\b` / `(?m)` line anchors, or such a class and a literal of its bytes (`\w+ing`), search-family verbs | class runs (`_use_runs`) | `class_runs.mojo` |
+| pattern is one repeated class, alone or between `\b` / `(?m)` line anchors, such a class and a literal of its bytes (`\w+ing`), or a class between two bytes (`<[^>]*>`, `<.*?>`), search-family verbs | class runs (`_use_runs`) | `class_runs.mojo` |
 | pattern is a literal string, its length a power of two up to twice the SIMD width | SIMD literal scan | `simd_scan.mojo` |
 | `prefix + .* + suffix` under `(?s)`, `match()` | sandwich (startswith/endswith) | `optimize.mojo` |
 | alternation of literals | Teddy nibble shuffles | `teddy.mojo` |
@@ -589,6 +589,17 @@ looked at, outwards from it (`_tail_next`). What is known of a run is kept
 (`open`, `until`), so a run full of literals is read once. Lazy, possessive
 and bounded loops, a class above ASCII and a capture around the class alone
 stay with the automata.
+
+A class between two bytes that are not in it (`<[^>]*>`, `"([^"]*)"`,
+`\[[^\]]+\]`, and `<.*?>`, where the loop stops at the byte although the class
+holds it; `_box_shape`, `RunPlan.boxed`) needs two masks: the bytes that open
+and the bytes that end the class. From an opening byte the match goes to the
+first ending one, and if that is not the closing byte, no opening byte before
+it matches either, so the scan goes on there (`_box_next`). A capture may hold
+the whole match or what is between the two bytes. After `_BOX_FAILS` such
+failures in a row the input is asked whether a closing byte is left at all.
+Not taken: more than three closing bytes, bytes above ASCII in UTF-8 mode, an
+upper bound on the loop, anything before or behind.
 
 In UTF-8 mode the mask marks the bytes of whole, well-formed characters. A
 lead byte decides by itself for most of the code space (all of its characters

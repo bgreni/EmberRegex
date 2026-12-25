@@ -179,6 +179,12 @@ struct RunPlan(Copyable, Movable):
     of them in the class; 0 for the class alone."""
     var tail: SIMD[DType.uint8, RUN_TAIL_MAX]
     var tail_alt: SIMD[DType.uint8, RUN_TAIL_MAX]
+    var boxed: Bool
+    """A byte of `first`, `lo` or more bytes of the class, and a byte of
+    `close`. `rest` has the bytes that end the class."""
+    var close: ByteSet
+    var inner: Int
+    """`BoxShape.inner`."""
 
     @always_inline
     def closed(self, edge: RunEdge) -> Bool:
@@ -194,7 +200,7 @@ struct RunPlan(Copyable, Movable):
     @always_inline
     def single(self) -> Bool:
         """One character, no conditions: a match per member."""
-        return self.tail_n == 0 and (
+        return not (self.tail_n > 0 or self.boxed) and (
             self.lo == 1
             and self.hi == 1
             and self.left == RunEdge.free
@@ -441,8 +447,14 @@ struct ClassRuns(Movable):
             tail_n=nfa.run.tail_n,
             tail=nfa.run.tail,
             tail_alt=nfa.run.tail_alt,
+            boxed=False,
+            close=none.copy(),
+            inner=0,
         )
         self.tables = String()
+        if nfa.box.valid and HAS_FAST_BYTE_SHUFFLE:
+            _box_plan(self.plan, nfa)
+            return
         if not nfa.run.valid or not HAS_FAST_BYTE_SHUFFLE:
             return
         var flags = RegexFlags(nfa.run.flags)
@@ -522,6 +534,52 @@ struct ClassRuns(Movable):
         self.plan.first = ByteSet(low, 255)
         self.plan.leaves_at = sets.tables.byte_length() - 8 * len(blocks.leaves)
         self.tables = sets.tables
+
+
+def _box_plan(mut plan: RunPlan, nfa: NFA):
+    """Comptime: `ClassRuns` for a class between two bytes."""
+    var top = 0x7F if RegexFlags(nfa.box.flags).unicode() else 0xFF
+    # A row of 256 per leaf.
+    var room = List[UInt8](unsafe_uninit_length=3 * 256)
+    var sets = room.unsafe_ptr()
+    for leaf in range(3):
+        var row = sets.unsafe_offset(leaf * 256)
+        row.unsafe_store(SIMD[DType.uint8, 256](0))
+        var ranges = nfa.box.code_points(nfa, leaf)
+        var rp = ranges.unsafe_ptr()
+        for r in range(0, len(ranges), 2):
+            var hi = rp[unsafe_offset=r + 1]
+            if hi > top:
+                return
+            for b in range(rp[unsafe_offset=r], hi + 1):
+                row[unsafe_offset=b] = 1
+    var opens = List[Int]()
+    var closes = List[Int]()
+    var stops = List[Int]()
+    for b in range(256):
+        if sets[unsafe_offset=b] != 0:
+            opens.append(b)
+        if sets[unsafe_offset=512 + b] != 0:
+            closes.append(b)
+            # The class takes such a byte itself. A lazy loop does not, if it
+            # may stop at the first byte.
+            if sets[unsafe_offset=256 + b] != 0 and (
+                not nfa.box.lazy or nfa.box.lo > 0
+            ):
+                return
+            stops.append(b)
+        elif sets[unsafe_offset=256 + b] == 0:
+            stops.append(b)
+    if len(opens) == 0 or len(closes) == 0 or len(closes) > 3:
+        return
+    plan.first = ByteSet(opens, 255)
+    plan.rest = ByteSet(stops, 255)
+    plan.close = ByteSet(closes, 0)
+    plan.lo = nfa.box.lo
+    plan.hi = -1
+    plan.inner = nfa.box.inner
+    plan.boxed = True
+    plan.valid = True
 
 
 def _edge_set(edge: RunEdge) -> ByteSet:
@@ -1181,6 +1239,92 @@ def _tail_next[
         return (start, at + P.tail_n)
 
 
+# --- A class between two bytes -----------------------------------------------
+
+
+comptime _BOX_FAILS = 8
+"""After so many starts that did not close in one call, is there anything left
+that closes? Asked again only behind the byte found."""
+
+
+@no_inline
+def _next_in[S: ByteSet](input: Span[Byte, _], start: Int) -> Int:
+    """The first byte of the set from `start` on, or -1."""
+    var at = start
+    while at < len(input):
+        var bits = _block_bits[S](input, at)[0]
+        if bits != 0:
+            return at + Int(count_trailing_zeros(bits))
+        at = _skip_blocks[S](input, at + 64)
+    return -1
+
+
+@always_inline
+def _box_next[
+    P: RunPlan
+](input: Span[Byte, _], mut cur: RunCursor) -> Tuple[Int, Int]:
+    """`run_next` for `<[^>]*>`, `"([^"]*)"`, `\\[.*?\\]`: from a byte that
+    opens to the first one that is not in the class. If that one does not
+    close, or comes too early, no other start in front of it does better: they
+    all run into the same byte."""
+    var fails = 0
+    while True:
+        var idle = 0
+        while cur.marks == 0:
+            var base = cur.base + 64
+            if idle >= _IDLE and base + 256 <= len(input):
+                base = _skip_blocks[P.first](input, base)
+            idle += 1
+            if base >= len(input):
+                cur.base = base
+                return (-1, -1)
+            cur._load_box[P](input, base)
+        var i = count_trailing_zeros(cur.marks)
+        var at = cur.base + Int(i)
+        var stops = cur.bits & ~((UInt64(2) << i) - 1)
+        idle = 0
+        while stops == 0:
+            var base = cur.base + 64
+            if idle >= 2:
+                base = _run_goes_on[P](input, base)
+            idle += 1
+            if base >= len(input):
+                cur.base = base
+                cur.marks = 0
+                return (-1, -1)
+            cur._load_box[P](input, base)
+            stops = cur.bits
+        var s = count_trailing_zeros(stops)
+        var stop = cur.base + Int(s)
+        # The byte that ends the class may itself open the next match.
+        cur.marks &= ~UInt64(0) << s
+        if not _closes[P](input.unsafe_get(stop)):
+            fails += 1
+            if fails >= _BOX_FAILS and stop >= cur.until:
+                cur.until = _next_in[P.close](input, stop)
+                if cur.until < 0:
+                    cur.base = len(input)
+                    cur.marks = 0
+                    return (-1, -1)
+            continue
+        comptime if P.lo > 0:
+            if stop - at <= P.lo:
+                continue
+        cur.marks &= cur.marks - 1 if cur.marks & (
+            stops & (~stops + 1)
+        ) != 0 else ~UInt64(0)
+        return (at, stop + 1)
+
+
+@always_inline
+def _closes[P: RunPlan](b: UInt8) -> Bool:
+    """Is `b` in `close`? A set of one to three bytes, all named."""
+    var yes = b == P.close.few[0]
+    comptime for k in range(1, P.close.n):
+        yes = yes or b == P.close.few[k]
+    return yes
+
+
 # --- From masks to matches ---------------------------------------------------
 
 
@@ -1249,6 +1393,9 @@ struct RunCursor(ImplicitlyCopyable, Movable, TrivialRegisterPassable):
             # Also a window that ends before it starts.
             self.base = at
             return
+        comptime if P.boxed:
+            self._load_box[P](input, at)
+            return
         comptime if P.tail_n > 0:
             self.base = at
             self.until = at
@@ -1262,6 +1409,15 @@ struct RunCursor(ImplicitlyCopyable, Movable, TrivialRegisterPassable):
         comptime if _by_starts[P]():
             self.left_ok = UInt64(_edge_open[P.left, False](input, at))
         self.load[P](input, tables, at)
+
+    @always_inline
+    def _load_box[P: RunPlan](mut self, input: Span[Byte, _], base: Int):
+        """The block at `base` < len(input) of a `boxed` plan: `marks` has the
+        bytes a match can start with, `bits` those that end the class."""
+        self.base = base
+        var r = _block_bits[P.first, P.rest](input, base)
+        self.marks = r[0]
+        self.bits = r[1]
 
     @always_inline
     def load[
@@ -1572,6 +1728,8 @@ def run_next[
     """The next match, as (start, end), or (-1, -1). `pos` is where `cur`
     was started or the end of the match before. With `start_only` the caller
     asks whether there is one: `end` may be too early."""
+    comptime if P.boxed:
+        return _box_next[P](input, cur)
     comptime if P.tail_n > 0:
         return _tail_next[P, start_only](input, cur)
     comptime CUT = P.hi >= 0 and P.right == RunEdge.free and not P.single()
@@ -1653,6 +1811,7 @@ def run_at_once[P: RunPlan](input: Span[Byte, _], at: Int) -> Bool:
     loads, before a block is looked at; False says nothing."""
     comptime if (
         P.tail_n > 0
+        or P.boxed
         or P.left != RunEdge.free
         or P.right != RunEdge.free
         or P.lo > 4
@@ -1707,6 +1866,7 @@ def count_runs[
     """The number of matches from `start` on."""
     comptime EVERY = P.single() or (
         P.tail_n == 0
+        and not P.boxed
         and P.lo == 1
         and P.hi < 0
         and P.closed(P.left)

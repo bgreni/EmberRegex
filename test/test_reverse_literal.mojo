@@ -201,8 +201,8 @@ def test_strategy_off_when_a_scanner_exists() raises:
 
 def test_strategy_off_without_a_literal_or_off_lane() raises:
     # LF lane, but no inner literal of length >= 2.
-    comptime S = Regex["<.*?>"]
-    assert_true(S._use_lf_dfa)
+    comptime S = Regex["<.*?>{1}"]
+    assert_true(S._use_lf_lane)
     assert_false(S._use_rev_literal)
     # Backtracker lane (never reads the literal).
     comptime T = Regex["\\b\\w+\\b"]
@@ -839,7 +839,7 @@ def _url_alphabet() -> List[String]:
 def test_differential_suffix_literal() raises:
     _differential["\\w+\\.txt"](_txt_alphabet(), "\\w+\\.txt")
     _differential["\\d+\\.txt"](_txt_alphabet(), "\\d+\\.txt")
-    _differential[".+\\.txt"](_txt_alphabet(), ".+\\.txt")
+    _differential[".+\\.txt{1}"](_txt_alphabet(), ".+\\.txt")
     _differential["[ab]+z\\.txt"](
         ["a", "b", "z", ".", " ", "\n", "z.txt", "bz.txt", ".txt", "é"],
         "[ab]+z\\.txt",

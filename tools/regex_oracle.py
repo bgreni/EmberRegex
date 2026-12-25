@@ -1339,6 +1339,18 @@ def t_run(ctx):
     line anchor, in or around a group: the class-run lane, and what is one
     step from it."""
     rng = ctx.rng
+    if rng.random() < 0.3:
+        # `<[^>]*>`, `"([^"]*)"`: a class between two bytes.
+        end = rng.choice(["b", "b", "c", "[bc]", ",", "1"])
+        lazy = rng.random() < 0.4
+        cls = rng.choice([".", "\\w", "[a-c]"]) if lazy and rng.random() < 0.8 else rng.choice(["[^b]", "[^bc]", "[^,b]", "[^b\\n]", "\\d", "[^\\W\\db-c]"])
+        lo = rng.choice([0, 0, 0, 0, 1, 1, 2, 66])
+        body = Node("rep", Node("set", cls), lo, None, not lazy)
+        if rng.random() < 0.4:
+            body = _cap(ctx, lambda b=body: b)
+        ends = [Node("set", e) if e.startswith("[") else Node("lit", e) for e in (rng.choice(["a", "a", "b", "[ab]", "1"]), end)]
+        node = Node("cat", [ends[0], body, ends[1]])
+        return _cap(ctx, lambda: node) if rng.random() < 0.15 else node
     cls = rng.choice(["\\w", "\\w", "\\d", "\\s", "\\S", ".", "[ab]", "[a-z]", "[a-c]", "[ \\t]", "[^,]", "[^\\n#]", "[a-z0-9_]", "[^a-c]", "[aeiou]"])
     body = Node("set", cls)
     lo, hi = rng.choice([(1, None)] * 5 + [(1, 1)] * 4 + [(2, None), (3, 3), (2, 5), (1, 3), (4, 9), (0, None), (0, 2), (70, None), (20, 90)])

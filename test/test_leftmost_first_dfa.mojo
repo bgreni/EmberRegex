@@ -44,7 +44,10 @@ from std.time import perf_counter_ns
 
 
 def test_lazy_patterns_ride_the_lf_lane() raises:
-    comptime S = Regex["<.*?>"]
+    comptime S = Regex["<.*?>{1}"]
+    # `<.*?>` as such is the class-run lane's; {1} says the same and is not
+    # read as that shape.
+    assert_false(S._use_runs)
     assert_true(S._strategy.use_dfa)
     assert_true(S._strategy.use_eager_dfa)
     assert_true(S._use_lf_dfa)
@@ -235,7 +238,7 @@ def test_two_loops_leftmost_first_end() raises:
 
 
 def test_lazy_stops_at_first_close() raises:
-    comptime S = Regex["<.*?>"]
+    comptime S = Regex["<.*?>{1}"]
     var re = S()
     var r = re.search("x<a>b>c>")
     assert_equal(r.start, 1)
@@ -253,7 +256,7 @@ def test_lazy_scan_does_not_walk_the_line() raises:
     # 64 KB line with the first `>` at offset 3: a walk to end of line
     # would cost ~1000x a 64 B one. Min of several timings each, ratio
     # bounded loosely so a shared machine cannot flip it.
-    comptime S = Regex["<.*?>"]
+    comptime S = Regex["<.*?>{1}"]
     assert_true(S._use_lf_dfa)
     var re = S()
     var big = "<ab>" + "x" * (64 * 1024)
@@ -286,7 +289,7 @@ def test_tiny_tables_materialize_as_shared_data() raises:
     # which was 60% of the per-match cost of `<.*?>` findall). The
     # materialized arrays are padded to that size, so the constant is a
     # shared global and a short walk costs per-byte work only.
-    comptime S = Regex["<.*?>"]
+    comptime S = Regex["<.*?>{1}"]
     comptime assert S._lfdfa.num_states * 256 < EDFA_TABLE_MIN_BYTES
     comptime assert S._LFDFA_TN >= EDFA_TABLE_MIN_BYTES
     comptime assert S._RDFA_TN >= EDFA_TABLE_MIN_BYTES
@@ -359,7 +362,7 @@ def test_anchored_first_attempt_on_classic_table() raises:
     assert_false(t_re.search("aaa@").matched)
     # A lazy shape keeps the pure lane (leftmost-first genuinely prefers
     # the shorter end, so the classic longest end is wrong).
-    comptime U = Regex["<.*?>"]
+    comptime U = Regex["<.*?>{1}"]
     assert_false(U._lf_anchored_classic)
     # The bench shapes ride it.
     assert_true(Regex["[a-z]+x"]._lf_anchored_classic)
@@ -448,7 +451,7 @@ def test_anchored_first_attempt_on_backtracker() raises:
     # success needs no reverse walk. This is what puts `<.*?>` findall
     # at the backtracker's per-match cost on short tags while keeping
     # the lane's linear scan for the misses.
-    comptime S = Regex["<.*?>"]
+    comptime S = Regex["<.*?>{1}"]
     assert_true(S._use_lf_dfa)
     assert_true(S._lf_anchored_sbt)
     assert_false(S._lf_anchored_classic)
@@ -738,7 +741,7 @@ def test_findall_alternation_prefix_order() raises:
 def test_class_run_search_is_linear() raises:
     # `[a-z]+x` on a 20 KB run of `a`: quadratic per-position attempts
     # would cost ~100x the linear scan on a 2 KB run.
-    comptime S = Regex["[a-z]+x"]
+    comptime S = Regex["[a-z]+x{1}"]
     assert_true(S._use_lf_dfa)
     var re = S()
     var big = "a" * (20 * 1024) + "x"
@@ -970,10 +973,10 @@ def test_differential_two_loops() raises:
 
 
 def test_differential_lazy() raises:
-    _differential["<.*?>"](_ALPHA, "<.*?>")
+    _differential["<.*?>{1}"](_ALPHA, "<.*?>")
     _differential["x*?y"](_ALPHA, "x*?y")
     _differential[".*?foo"](_ALPHA_WORDS, ".*?foo")
-    _differential["<[^>]*?>"](_ALPHA, "<[^>]*?>")
+    _differential["<[^>]*?>{1}"](_ALPHA, "<[^>]*?>")
 
 
 def test_differential_anchors() raises:
@@ -986,8 +989,8 @@ def test_differential_anchors() raises:
 
 
 def test_differential_class_runs_and_dotstar() raises:
-    _differential["[a-z]+x"](_ALPHA, "[a-z]+x")
-    _differential[".*x"](_ALPHA, ".*x")
+    _differential["[a-z]+x{1}"](_ALPHA, "[a-z]+x")
+    _differential[".*x{1}"](_ALPHA, ".*x")
     _differential["foo|foobar"](_ALPHA_WORDS, "foo|foobar")
     _differential["(?:foo|bar|ba+r)+"](_ALPHA_WORDS, "(?:foo|bar|ba+r)+")
 

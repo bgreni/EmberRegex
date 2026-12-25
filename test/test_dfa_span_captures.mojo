@@ -480,8 +480,10 @@ def test_reverse_inner_start_is_the_attempt_candidate() raises:
 
 
 def test_lazy_group() raises:
-    comptime S_re = Regex["<(.*?)>"]
+    # (Without the {1} the class-run lane takes it.)
+    comptime S_re = Regex["<(.*?)>{1}"]
     assert_true(S_re._use_dfa_span)
+    assert_false(S_re._use_runs)
     var re = S_re()
     var input = "x<a><bb> <c\n<dd>"
     var all = re.findall(input)
@@ -728,8 +730,8 @@ def test_differential_anchors() raises:
 
 
 def test_differential_lazy() raises:
-    _differential["<(.*?)>"](_alpha_tags(), "<(.*?)>")
-    _differential["<([^>]*?)>"](_alpha_tags(), "<([^>]*?)>")
+    _differential["<(.*?)>{1}"](_alpha_tags(), "<(.*?)>")
+    _differential["<([^>]*?)>{1}"](_alpha_tags(), "<([^>]*?)>")
 
 
 def main() raises:

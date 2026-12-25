@@ -419,7 +419,9 @@ def test_nibble_accel_high_bytes() raises:
 
 def test_dotstar_suffix_still_accelerated() raises:
     # `.*x` keeps its 2-exit-byte compare path alongside nibble accel.
-    comptime E = Regex[".*x"]
+    # (Without the {1} the class-run lane takes the search.)
+    comptime E = Regex[".*x{1}"]
+    assert_false(E._use_runs)
     comptime n_exit2 = len(E._edfa.accel.states)
     assert_true(n_exit2 >= 1)
     var re = E()

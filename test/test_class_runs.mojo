@@ -143,6 +143,28 @@ def test_a_class_and_a_literal() raises:
     _against_pike["(*UCP)(?u)\\b[a-z]+n\\b"](pieces)
 
 
+def test_a_class_between_two_bytes() raises:
+    var pieces: List[String] = ["<", ">", "a", "bc", "\n", '"', "]", "é"]
+    _against_pike["<.*?>"](pieces)
+    _against_pike["<[^>]+>"](pieces)
+    _against_pike['"[^"\\n]*"'](pieces)
+    _against_pike['"[^"\\n]{2,}"'](pieces)
+    _against_pike['(?i)[<"][^>"<b]*[>B]'](pieces)
+    _against_pike["(?s)a.*?\\]"](pieces)
+    # Mostly starts that do not close.
+    _against_pike["<[a-c]*>"](["<a", "<", "\n", "<b>", ">"])
+    # Starts that do not close and have too little behind them as well: after
+    # a few, one look for a closing byte answers for the rest.
+    comptime if HAS_FAST_BYTE_SHUFFLE:
+        comptime PLAN = ClassRuns(_build_static_nfa("\\((\\w+)\\)")).plan
+        var open = String("(") * 4096
+        var none = static_bytes[""]().ptr()
+        var cur = RunCursor()
+        cur.start[PLAN](open.as_bytes(), none, 0)
+        assert_equal(run_next[PLAN](open.as_bytes(), none, 0, cur)[0], -1)
+        assert_equal(cur.until, -1)
+
+
 def test_utf8_kernels_agree_with_pike() raises:
     # Two, three and four bytes; leads whose characters are all in the class,
     # none, and some; an unassigned one; neighbours of the surrogates.
@@ -185,6 +207,8 @@ def test_shapes() raises:
         ref plan = runs.plan
         if not plan.valid:
             return "no"
+        if plan.boxed:
+            return String(t"box {plan.lo} {plan.close.n} {plan.inner}")
         return String(
             t"{plan.left} {plan.lo},{plan.hi} {plan.right} {plan.whole_word}"
         ) + (String(" ", plan.tail_n) if plan.tail_n > 0 else "")
@@ -216,6 +240,9 @@ def test_shapes() raises:
         assert_equal(
             shape("(?i)[a-z]*xy"), "RunEdge.free 0,-1 RunEdge.free False 2"
         )
+        assert_equal(shape("<(.*?)>"), "box 0 1 1")
+        assert_equal(shape("([\"'](?:([^\"']++))[\"'])"), "box 1 2 2")
+        assert_equal(shape("(?u)<[a-z]*>"), "box 0 1 0")
     for p in [
         "é",
         "xy",
@@ -241,6 +268,17 @@ def test_shapes() raises:
         "\\w{2,4}+\\b",
         "(?>\\w{2,4})\\b",
         "\\w+(?=x)",
+        # A class between two bytes, but it takes the second one as well, or
+        # one of three is not a byte, or the loop has an upper bound.
+        "<.*>",
+        "<.+?>",
+        "<(?>.*?)>",
+        "<[^>]{0,9}>",
+        "<([^>])*>",
+        "(<)[^>]*>",
+        "(?u)<[^>]*>",
+        "(?u)«[a-z]*>",
+        "<[^>]*>+",
         # A literal with a byte outside the class, or behind one that is
         # captured, bounded, lazy or possessive; one that is too long.
         "[a-z]+ing ",
@@ -282,6 +320,18 @@ def test_verbs_on_the_lane() raises:
     assert_equal(ends, [2, 7])
     comptime if HAS_FAST_BYTE_SHUFFLE:
         assert_true("class runs" in re.explain())
+
+
+def test_groups_between_two_bytes() raises:
+    comptime R = Regex['("([^"]*)")']
+    comptime assert R._use_runs == HAS_FAST_BYTE_SHUFFLE
+    var re = R()
+    var m = re.search('say "yes" or ""')
+    assert_equal(m.group_span(1)[0], 4)
+    assert_equal(m.group_span(2)[0], 5)
+    assert_equal(m.group_span(2)[1], 8)
+    assert_equal(re.replace('say "yes" or ""!', "<\\2>"), "say <yes> or <>!")
+    assert_false(re.search('say "yes').matched)
 
 
 def main() raises:

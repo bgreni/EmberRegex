@@ -199,7 +199,9 @@ def test_lf_end_skip_guard() raises:
     # from its table (static_lfdfa.mojo) — no backtracker re-run and no
     # shape-based skip of one. `.*x`: single greedy loop, branch-free
     # suffix, the longest end is also the leftmost-first one.
-    comptime S1 = Regex[".*x"]
+    # (`.*x` without the {1} is the class-run lane's.)
+    comptime S1 = Regex[".*x{1}"]
+    assert_false(S1._use_runs)
     assert_true(S1._strategy.use_eager_dfa)
     assert_true(S1._use_lf_dfa)
     var re1 = S1()
@@ -283,7 +285,7 @@ def test_accel_trailing_dotstar() raises:
 def test_accel_dotstar_with_newline_retry() raises:
     # The accelerated .* run dies at '\n'; the search must retry on the
     # next line and find the match there.
-    var re = Regex[".*x"]()
+    var re = Regex[".*x{1}"]()
     var r = re.search("aaa\nbbxb")
     assert_true(r.matched)
     assert_equal(r.start, 4)
@@ -295,7 +297,7 @@ def test_exit_skip_runs_inside_the_last_chunk() raises:
     # needs an input that holds one vector chunk and ACCEL_MIN_LEFT bytes
     # still to walk — not a whole chunk ahead, which left the last 63
     # bytes of every input to the table on 64-byte vectors.
-    comptime S = Regex[".*x"]
+    comptime S = Regex[".*x{1}"]
     comptime W = simd_width_of[DType.uint8]()
     comptime n_exit = len(S._edfa.accel.states)
     assert_true(n_exit > 0)
@@ -324,7 +326,7 @@ def test_exit_skip_runs_inside_the_last_chunk() raises:
 
 
 def test_accel_fullmatch_dotstar() raises:
-    var re = Regex[".*x"]()
+    var re = Regex[".*x{1}"]()
     assert_true(re.match("aaax").matched)
     assert_false(re.match("aaay").matched)
 
@@ -345,7 +347,7 @@ def test_eol_nl_state_not_accelerated() raises:
 
 
 def test_eager_dotstar_suffix() raises:
-    var re = Regex[".*x"]()
+    var re = Regex[".*x{1}"]()
     var r = re.search("aaaaxbbbx")
     assert_true(r.matched)
     assert_equal(r.start, 0)
@@ -624,7 +626,7 @@ def test_differential_quantifiers() raises:
 
 
 def test_differential_classes_and_dots() raises:
-    _differential[".*x"](_ALPHA_LINES, "p11")
+    _differential[".*x{1}"](_ALPHA_LINES, "p11")
     _differential["[abc]+[def]+"](_ALPHA_WORDS, "p12")
     _differential["[0-9a-f]{2,4}z"](_ALPHA_WORDS, "p13")
     _differential["\\d{1,3}\\.\\d{1,3}"](_ALPHA_WORDS, "p14")

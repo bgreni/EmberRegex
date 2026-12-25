@@ -373,35 +373,92 @@ struct ClassRunShape(Copyable, Movable, TrivialRegisterPassable):
         return True
 
     def code_points(self, nfa: NFA) -> List[Int]:
-        """Comptime: the class as sorted, disjoint (lo, hi) pairs, of code
-        points in UTF-8 mode and of bytes otherwise."""
-        var flags = RegexFlags(self.flags)
-        var cs = CharSet()
-        if self.literal >= 0:
-            cs.add_range(UInt32(self.literal), UInt32(self.literal))
-        elif self.charset >= 0:
-            cs = nfa.charsets[self.charset].copy()
-        elif flags.dotall():
-            cs.add_range(0, 0x10FFFF)
-        else:
-            cs.add_range(UInt32(CHAR_NEWLINE), UInt32(CHAR_NEWLINE))
-            if flags.crlf():
-                cs.add_range(UInt32(CHAR_CR), UInt32(CHAR_CR))
-            cs.negate()
-        if flags.unicode():
-            return normalize_ranges(_class_codepoints(cs, flags))
-        if flags.ignorecase():
-            _add_case_folding(cs)
-        cs.build_bitmap()
-        var out = List[Int]()
-        for b in range(256):
-            if cs.contains(UInt32(b)):
-                if len(out) > 0 and out[len(out) - 1] == b - 1:
-                    out[len(out) - 1] = b
-                else:
-                    out.append(b)
-                    out.append(b)
-        return out^
+        """Comptime: the class, as `_leaf_points` gives it."""
+        return _leaf_points(nfa, self.charset, self.literal, self.flags)
+
+
+@fieldwise_init
+struct BoxShape(Copyable, Movable, TrivialRegisterPassable):
+    """The pattern read as one byte, any number of a class, one byte:
+    `<[^>]*>`, `"([^"]*)"`, `\\[.*?\\]`. For class_runs.mojo, like
+    `ClassRunShape`; the three leaves are given as that one's class is."""
+
+    var valid: Bool
+    var lo: Int
+    """The least number of class bytes."""
+    var lazy: Bool
+    var inner: Int
+    """Bit g - 1: group g holds the class bytes, not the whole match."""
+    var flags: Int
+    var charsets: SIMD[DType.int, 4]
+    var literals: SIMD[DType.int, 4]
+
+    @staticmethod
+    def none() -> Self:
+        return Self(
+            False,
+            0,
+            False,
+            0,
+            0,
+            SIMD[DType.int, 4](-1),
+            SIMD[DType.int, 4](-1),
+        )
+
+    def code_points(self, nfa: NFA, leaf: Int) -> List[Int]:
+        """Comptime: leaf 0, 1 or 2 as `_leaf_points` gives it."""
+        return _leaf_points(
+            nfa, Int(self.charsets[leaf]), Int(self.literals[leaf]), self.flags
+        )
+
+
+def _leaf_points(
+    nfa: NFA, charset: Int, literal: Int, flags_value: Int
+) -> List[Int]:
+    """Comptime: a class (`charset` as the parser left it), a character
+    (`literal`) or, both -1, a dot as sorted, disjoint (lo, hi) pairs, of code
+    points in UTF-8 mode and of bytes otherwise."""
+    var flags = RegexFlags(flags_value)
+    if literal >= 0 and not flags.ignorecase():
+        return [literal, literal]
+    var cs = CharSet()
+    if literal >= 0:
+        cs.add_range(UInt32(literal), UInt32(literal))
+    elif charset >= 0:
+        cs = nfa.charsets[charset].copy()
+    elif flags.dotall():
+        cs.add_range(0, 0x10FFFF)
+    else:
+        cs.add_range(UInt32(CHAR_NEWLINE), UInt32(CHAR_NEWLINE))
+        if flags.crlf():
+            cs.add_range(UInt32(CHAR_CR), UInt32(CHAR_CR))
+        cs.negate()
+    if flags.unicode():
+        return normalize_ranges(_class_codepoints(cs, flags))
+    if flags.ignorecase():
+        _add_case_folding(cs)
+    cs.build_bitmap()
+    var out = List[Int]()
+    var first = -1
+    # Most bytes of the bitmap are eight members, or none.
+    for i in range(BITMAP_WIDTH):
+        var bits = Int(cs.bitmap[i])
+        if cs.negated:
+            bits ^= 0xFF
+        if bits == (0 if first < 0 else 0xFF):
+            continue
+        for b in range(8 * i, 8 * i + 8):
+            if ((bits >> (b & 7)) & 1) != 0:
+                if first < 0:
+                    first = b
+            elif first >= 0:
+                out.append(first)
+                out.append(b - 1)
+                first = -1
+    if first >= 0:
+        out.append(first)
+        out.append(0xFF)
+    return out^
 
 
 struct NFA(Copyable):
@@ -472,6 +529,8 @@ struct NFA(Copyable):
     (their verbs use the codepoint-aware scan bump instead)."""
     var run: ClassRunShape
     """The pattern as one repeated class (`_class_run_shape`)."""
+    var box: BoxShape
+    """The pattern as a class between two bytes (`_box_shape`)."""
 
     def __init__(out self):
         self.states = List[NFAState]()
@@ -490,6 +549,7 @@ struct NFA(Copyable):
         self.hidden_slots = 0
         self.pattern_unicode = List[Bool]()
         self.run = ClassRunShape.none()
+        self.box = BoxShape.none()
 
     def add_state(mut self, var state: NFAState) -> Int:
         var idx = len(self.states)
@@ -532,6 +592,8 @@ def build_nfa(
     nfa.hidden_slots = len(ast.open_refs)
     nfa.is_unicode = flags.unicode()
     nfa.run = _class_run_shape(ast, flags)
+    if not nfa.run.valid:
+        nfa.box = _box_shape(ast, flags)
     # Growing moves every state: room for the usual one or two per node.
     nfa.states.reserve(2 * len(ast.nodes) + 2)
 
@@ -674,6 +736,108 @@ def _class_run_shape(ast: AST, var flags: RegexFlags) -> ClassRunShape:
             return out
     elif not greedy:
         out.hi = out.lo
+    out.flags = flags.value
+    out.valid = True
+    return out
+
+
+def _box_shape(ast: AST, var flags: RegexFlags) -> BoxShape:
+    """The pattern as a byte, `C*` or `C{lo,}`, and a byte, with captures
+    around all of it or around the class bytes. Not `valid` for anything
+    else."""
+    var out = BoxShape.none()
+    if ast.root < 0:
+        return out
+    var nodes = ast.nodes.unsafe_ptr()
+    var n = ast.root
+    var groups = 0
+    # The parts of the concatenation looked at last, without the empty ones
+    # that `(?s)` leaves.
+    var parts = List[Int]()
+
+    def split(n: Int) {mut parts, imm nodes}:
+        parts.clear()
+        for c in nodes[unsafe_offset=n].children:
+            ref part = nodes[unsafe_offset=c]
+            if part.kind != ASTNodeKind.concat or len(part.children) > 0:
+                parts.append(c)
+
+    while True:
+        ref nd = nodes[unsafe_offset=n]
+        match nd.kind:
+            case .concat:
+                split(n)
+                if len(parts) != 1:
+                    break
+                n = parts[0]
+                continue
+            case .group:
+                if nd.group_index >= 0:
+                    groups += 1
+            case .scoped_flags:
+                var was = flags.unicode()
+                flags = RegexFlags(
+                    (flags.value | nd.flags_val) & ~nd.charset_index
+                )
+                if flags.unicode() != was:
+                    return out
+            case _:
+                return out
+        n = nd.children[0]
+
+    def leaf(n: Int, i: Int) {mut out, imm nodes} -> Bool:
+        ref nd = nodes[unsafe_offset=n]
+        match nd.kind:
+            case .char_class:
+                out.charsets[i] = nd.charset_index
+            case .literal:
+                var ch = Int(nd.char_value)
+                if ch > 0xFF:
+                    return False
+                out.literals[i] = ch
+            case .dot:
+                pass
+            case _:
+                return False
+        return True
+
+    if len(parts) != 3 or not leaf(parts[0], 0) or not leaf(parts[2], 2):
+        return out
+    n = parts[1]
+    var counted = False
+    var atomic = False
+    while True:
+        ref nd = nodes[unsafe_offset=n]
+        match nd.kind:
+            case .group:
+                if nd.group_index >= 0:
+                    if counted or nd.group_index > 60:
+                        return out
+                    groups += 1
+                    out.inner |= 1 << (nd.group_index - 1)
+            case .concat:
+                split(n)
+                if len(parts) != 1:
+                    return out
+                n = parts[0]
+                continue
+            case .atomic:
+                if counted:
+                    return out
+                atomic = True
+            case .quantifier:
+                if counted or nd.quantifier_max >= 0:
+                    return out
+                counted = True
+                out.lo = nd.quantifier_min
+                out.lazy = not nd.greedy
+            case _:
+                break
+        n = nd.children[0]
+    if not counted or not leaf(n, 1):
+        return out
+    if groups != ast.group_count or (atomic and out.lazy):
+        return out
     out.flags = flags.value
     out.valid = True
     return out
