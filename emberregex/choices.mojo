@@ -75,6 +75,12 @@ struct SbtChoices(Movable):
     """A CH_LOOP's SPLIT: the next one inside it with the same first state."""
     var segments: Bool
     """Some state has CH_LOOP or a `join`."""
+    var one_way: Bool
+    """In a walk pinned to an end at most one way on can lead to a match, at
+    every state and position: it goes over the input once."""
+    var one_loop: Bool
+    """The same but for one counted single-byte repetition
+    (`\\d{1,3}\\d{3}`): no more ways than it has counts."""
 
     def __init__(out self, n: Int):
         self.search = List[_Set](unsafe_uninit_length=n + 1)
@@ -84,6 +90,8 @@ struct SbtChoices(Movable):
         self.enters = List[Int](unsafe_uninit_length=n + 1)
         self.inner = List[Int](unsafe_uninit_length=n + 1)
         self.segments = False
+        self.one_way = False
+        self.one_loop = False
 
 
 @always_inline
@@ -683,4 +691,215 @@ def sbt_choices(nfa: NFA, cyclic: List[Bool]) -> SbtChoices:
                 at = nn[unsafe_offset=at]
             nn[unsafe_offset=at] = s
     _commit(nfa, ch)
+    var open = _open_ways(nfa, cyclic, ch)
+    ch.one_way = open == 0
+    ch.one_loop = open == 1
     return ch^
+
+
+# Arms an alternation may test one after the other in a walk that is to
+# stand in for a table's one step.
+comptime _ONE_WAY_ARMS = 4
+
+
+def _open_ways(nfa: NFA, cyclic: List[Bool], ch: SbtChoices) -> Int:
+    """0 for `SbtChoices.one_way`, 1 for `one_loop`, else 2: for an
+    alternation of more than `_ONE_WAY_ARMS` arms too, and for what is no
+    plain step (assertions, backreferences, atomic groups)."""
+    var open_exit = -1
+    var n = len(nfa.states)
+    var sp = nfa.states.unsafe_ptr()
+    var fl = ch.flags.unsafe_ptr()
+    for s in range(n):
+        match sp[unsafe_offset=s].kind:
+            case .lookahead | .lookbehind | .backref | .atomic:
+                return 2
+            case .split:
+                if not _is_choice(nfa, s):
+                    continue
+                ref st = sp[unsafe_offset=s]
+                var b = _simple_body(nfa, s)
+                if b >= 0:
+                    var exit = st.out2 if st.greedy else st.out1
+                    if (
+                        loop_body_bitmap(nfa, b)
+                        & ch.pinned.unsafe_ptr()[unsafe_offset=exit]
+                    ).reduce_or() != 0:
+                        return 2
+                    continue
+                if fl[unsafe_offset=s] & CH_EXCL_PINNED == 0:
+                    # Every SPLIT of `x{n,m}` steps over one byte or goes
+                    # to the one exit.
+                    if (
+                        not st.greedy
+                        or cyclic.unsafe_ptr()[unsafe_offset=s]
+                        or not sp[unsafe_offset=st.out1].kind.is_consuming()
+                        or (open_exit >= 0 and open_exit != st.out2)
+                    ):
+                        return 2
+                    open_exit = st.out2
+                    continue
+                var arms = 2
+                var t = st.out2
+                while (
+                    _is_choice(nfa, t)
+                    and _simple_body(nfa, t) < 0
+                    and not cyclic.unsafe_ptr()[unsafe_offset=t]
+                    and sp[unsafe_offset=t].out2 != sp[unsafe_offset=s].out2
+                ):
+                    arms += 1
+                    if arms > _ONE_WAY_ARMS:
+                        return 2
+                    t = sp[unsafe_offset=t].out2
+            case _:
+                pass
+    return 0 if open_exit < 0 else 1
+
+
+# `match_lengths` counts no further.
+comptime MATCH_LEN_MAX = 64
+
+
+def match_lengths(nfa: NFA, cyclic: List[Bool]) -> Tuple[Int, Int]:
+    """Comptime: (a match takes at least so many bytes, at most so many).
+    The first is no more than MATCH_LEN_MAX, the second -1 when there is no
+    bound or none is known. An `nfa` without a match says (0, -1)."""
+    var n = len(nfa.states)
+    var sp = nfa.states.unsafe_ptr()
+    # The fewest: breadth first, a layer per byte.
+    var low = 0
+    var seen_l = List[Int](unsafe_uninit_length=n + 1)
+    var a_l = List[Int](unsafe_uninit_length=2 * n + 2)
+    var b_l = List[Int](unsafe_uninit_length=2 * n + 2)
+    var seen = seen_l.unsafe_ptr()
+    var now = a_l.unsafe_ptr()
+    var next = b_l.unsafe_ptr()
+    for i in range(n):
+        seen[unsafe_offset=i] = 0
+    now[unsafe_offset=0] = nfa.start
+    var top = 1
+    var bounded = True
+    var cyc = cyclic.unsafe_ptr()
+    var done = False
+    while top > 0 and not done:
+        var nt = 0
+        while top > 0:
+            top -= 1
+            var s = now[unsafe_offset=top]
+            if s < 0 or s >= n or seen[unsafe_offset=s] != 0:
+                continue
+            seen[unsafe_offset=s] = 1
+            if cyc[unsafe_offset=s]:
+                bounded = False
+            ref st = sp[unsafe_offset=s]
+            match st.kind:
+                case .match:
+                    done = True
+                case .split:
+                    now[unsafe_offset=top] = st.out1
+                    now[unsafe_offset=top + 1] = st.out2
+                    top += 2
+                case .char | .charset | .any:
+                    next[unsafe_offset=nt] = st.out1
+                    nt += 1
+                case .backref:
+                    bounded = False
+                    now[unsafe_offset=top] = st.out1
+                    top += 1
+                case _:
+                    now[unsafe_offset=top] = st.out1
+                    top += 1
+        if done:
+            break
+        if low == MATCH_LEN_MAX:
+            break
+        low += 1
+        for i in range(nt):
+            now[unsafe_offset=i] = next[unsafe_offset=i]
+        top = nt
+    if not done and low < MATCH_LEN_MAX:
+        return (0, -1)
+    if not bounded:
+        return (low, -1)
+    # The most: the longest way to a MATCH, from the back, in depth-first
+    # postorder. `seen`: 2 = on the stack, 3 = `most` is final.
+    var most_l = List[Int](unsafe_uninit_length=n + 1)
+    var most = most_l.unsafe_ptr()
+    top = 1
+    now[unsafe_offset=0] = nfa.start
+    while top > 0:
+        var s = now[unsafe_offset=top - 1]
+        ref st = sp[unsafe_offset=s]
+        var o1 = st.out1
+        var o2 = -1
+        match st.kind:
+            case .match:
+                o1 = -1
+            case .split:
+                o2 = st.out2
+            case _:
+                pass
+        if seen[unsafe_offset=s] < 2:
+            seen[unsafe_offset=s] = 2
+            if cyc[unsafe_offset=s]:
+                return (low, -1)
+            match st.kind:
+                case .backref:
+                    return (low, -1)
+                case _:
+                    pass
+            if o1 >= 0 and seen[unsafe_offset=o1] < 2:
+                now[unsafe_offset=top] = o1
+                top += 1
+                continue
+        if o2 >= 0 and seen[unsafe_offset=o2] < 2:
+            now[unsafe_offset=top] = o2
+            top += 1
+            continue
+        top -= 1
+        if seen[unsafe_offset=s] == 3:
+            continue
+        seen[unsafe_offset=s] = 3
+        var len = -1
+        if o1 >= 0:
+            len = most[unsafe_offset=o1]
+        if o2 >= 0:
+            len = max(len, most[unsafe_offset=o2])
+        match st.kind:
+            case .match:
+                len = 0
+            case .char | .charset | .any:
+                if len >= 0:
+                    len += 1
+            case _:
+                pass
+        most[unsafe_offset=s] = len
+    return (low, most[unsafe_offset=nfa.start])
+
+
+def ends_with_input(nfa: NFA) -> Bool:
+    """Comptime: does every match end where the input does? True when no way
+    to MATCH avoids a `$` that holds nowhere else."""
+    var n = len(nfa.states)
+    var sp = nfa.states.unsafe_ptr()
+    var seen = List[Bool](length=n + 1, fill=False)
+    var stack: List[Int] = [nfa.start]
+    while len(stack) > 0:
+        var s = stack.pop()
+        if s < 0 or s >= n or seen[s]:
+            continue
+        seen[s] = True
+        ref st = sp[unsafe_offset=s]
+        match st.kind:
+            case .match:
+                return False
+            case .split:
+                stack.append(st.out1)
+                stack.append(st.out2)
+            case .anchor:
+                if st.anchor_type == AnchorKind.eol:
+                    continue
+                stack.append(st.out1)
+            case _:
+                stack.append(st.out1)
+    return True

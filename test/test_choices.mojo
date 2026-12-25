@@ -9,6 +9,9 @@ from emberregex.choices import (
     CH_COMMIT,
     CH_LOOP,
     CH_SURE,
+    MATCH_LEN_MAX,
+    ends_with_input,
+    match_lengths,
     sbt_choices,
 )
 from emberregex.backtrack import sbt_depth_plan
@@ -163,6 +166,47 @@ def test_which_loops_and_alternations_are_taken_apart() raises:
                 nfa, cyc
             ) if not fast else sbt_depth_plan[fast=True](nfa, cyc)
             assert_equal(plan.needs_guard, c[4], what)
+
+
+def _nfa_with_flags(pattern: String) raises -> NFA:
+    var ast = parse(pattern)
+    var flags = ast.flags
+    return build_nfa(ast^, flags)
+
+
+def test_how_long_a_match_can_be() raises:
+    # (pattern, the fewest bytes, the most or -1, does it end where the
+    # input does, ways to go that stay open: 0, 1 for one counted loop, 2)
+    for c in [
+        ("abc", 3, 3, False, 0),
+        ("^\\d{3}-\\d{4}$", 8, 8, True, 0),
+        ("a?b{2,4}(?:c|de)", 3, 7, False, 0),
+        ("a+b", 2, -1, False, 0),
+        ("a*$", 0, -1, True, 0),
+        ("(?:ab$|cd)$", 2, 2, True, 0),
+        ("ab$|cd", 2, 2, False, 0),
+        ("(?m)ab$", 2, 2, False, 0),
+        ("(?:|a|bcd)", 0, 3, False, 0),
+        ("(?=abc)a", 1, 1, False, 2),
+        ("(a|bc)\\1", 1, -1, False, 2),
+        ("\\d{1,3}\\d{3}", 4, 6, False, 1),
+        ("\\d{1,3}\\d{3}[a-z]{2,4}[a-f]", 7, 11, False, 2),
+        ("(?:a|b|c|d)x", 2, 2, False, 0),
+        ("(?:a|b|c|d|e)x", 2, 2, False, 2),
+        ("a*a", 1, -1, False, 2),
+        ("x{70}", MATCH_LEN_MAX, 70, False, 0),
+        ("x{70,}", MATCH_LEN_MAX, -1, False, 0),
+    ]:
+        var nfa = _nfa_with_flags(c[0])
+        var cyc = split_cycle_flags[fast=False](nfa)
+        var got = match_lengths(nfa, cyc)
+        var what = String(c[0])
+        assert_equal(got[0], c[1], what)
+        assert_equal(got[1], c[2], what)
+        assert_equal(ends_with_input(nfa), c[3], what)
+        var ch = sbt_choices(nfa, cyc)
+        assert_equal(ch.one_way, c[4] == 0, what)
+        assert_equal(ch.one_loop, c[4] == 1, what)
 
 
 def main() raises:

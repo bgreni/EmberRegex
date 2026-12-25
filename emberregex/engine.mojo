@@ -111,6 +111,7 @@ from .fingerprint import (
 )
 from std.sys import simd_width_of
 from .charset import BITMAP_WIDTH
+from .choices import MATCH_LEN_MAX, ends_with_input, match_lengths
 from .class_runs import (
     ClassRuns,
     RunCursor,
@@ -132,6 +133,7 @@ from .backtrack import (
     _sbt_is_simple_body,
     _sbt_first_byte_test,
     _sbt_single_byte,
+    _sbt_arm_admits,
     _sbt_try_match,
     _SbtSt,
     SbtLoopMemo,
@@ -1526,9 +1528,12 @@ comptime LF_FAIL_ALLOWANCE_SPAN = 64
 comptime LF_FAIL_CHARGE = 16
 comptime LF_FAIL_CHARGE_RESCAN = 48
 comptime LF_FAIL_DENSE = 8
-# Start positions a verb tries in its own code before it enters the
-# leftmost-first lane (`Regex._near_match`).
+# The list verbs try the first candidates in their own code
+# (`Regex._near_match`) as long as the matches are this close together.
 comptime NEAR_BYTES = 32
+# How many bytes `_near_match` looks at one by one in a single search before
+# it scans for a candidate.
+comptime NEAR_CLOSE = 8
 # The list verbs' results grow from this many entries, not from one: up to
 # here a call allocates once.
 comptime FIRST_CAPACITY = 8
@@ -1546,11 +1551,31 @@ def _first_reserve[T: Copyable](mut list: List[T]):
         list.reserve(FIRST_CAPACITY)
 
 
-# The steps its failed attempts may take together, and what each is charged on
-# top: past that the candidates here are bad ones, and the lane's scan, which
-# passes any number of them in one walk, is the better bet.
-comptime NEAR_WORK = 32
+# match() on the backtracker's code instead of the DFA's table
+# (`Regex._short_walk`): the biggest pattern, in NFA states, and the longest
+# input, in bytes, for a pattern that sets no bound itself.
+comptime SHORT_WALK_STATES = 128
+comptime SHORT_WALK_BYTES = 256
+# The steps such a walk may take where the next byte leaves it more than one
+# way (`Regex._short_walk`), before the table is asked after all.
+comptime SHORT_WALK_BUDGET = 64
+# The steps that the failed attempts of `Regex._near_match` may take together,
+# each with NEAR_CHARGE more: past that the candidates here are bad ones, and
+# the lane's scan, which passes any number of them in one walk, is the better
+# bet. An attempt that got into a loop may have gone over more bytes than it
+# took steps, and is charged NEAR_CHARGE_RESCAN more where the next can go
+# over them again. NEAR_WORK_SCAN: where the candidates come from a literal
+# scan, as the lane's do.
+comptime NEAR_WORK = 24
+comptime NEAR_WORK_SCAN = 32
 comptime NEAR_CHARGE = 4
+comptime NEAR_CHARGE_RESCAN = 24
+# A literal that every match contains, this far behind the first position or
+# further, is where the lane starts: no more attempts in front of it.
+comptime NEAR_LITERAL = 24
+# In a longer input than this the first attempt waits for the answer to
+# whether what every match contains is there: it may walk a long run.
+comptime NEAR_ASK_FIRST = 64
 # The capture-free lane's attempts at short tokens (see
 # Regex._lf_classic_attempts): the longest one, in bytes, and the bytes the
 # failed ones of one call may walk, each counted with
@@ -2462,6 +2487,10 @@ struct MatchIter[
             return Self.Element(
                 matched=rng[0] >= 0, start=rng[0], end=rng[1], slots=slots^
             )
+        elif Self._R._one_match:
+            if self._pos > 0:
+                return Self.Element.no_match()
+            return re._search_in[False](input, 0, Int.max)
         elif Self._R._strategy.use_simd_literal:
             var at = re._lit_find(input, re._simd_lit, self._pos)
             if at < 0:
@@ -2473,7 +2502,7 @@ struct MatchIter[
             walk.credit = self._credit
             walk.accel = self._accel
             var slots = materialize[ALL_NEG_ONES[Self._R._num_slots]]()
-            comptime if Self._R._near_ok:
+            comptime if Self._R._near_list:
                 if self._speculate and self._near.asked():
                     var rng = re._near_match(
                         input,
@@ -2490,13 +2519,11 @@ struct MatchIter[
                             end=rng[1],
                             slots=slots^,
                         )
-                    walk.speculate = self._speculate and rng[1] != -2
-            var latch = walk.speculate == self._speculate
+                    walk.speculate = self._speculate
             var rng = re._lf_next_match(
                 input, self._pos, walk, slots, fill=True
             )
-            if latch:
-                self._speculate = walk.speculate
+            self._speculate = walk.speculate
             self._credit = walk.credit
             self._accel = walk.accel
             return Self.Element(
@@ -2641,6 +2668,18 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     # The searches try every byte, and a match may be empty: the ones inside
     # a character have to be refused (`_refused`).
     comptime _refuses = Self.nfa.byte_part and Self._can_be_empty
+    # The fewest and (or -1) the most bytes a match takes: what is asked of
+    # the input before anything else.
+    comptime _lengths = match_lengths(Self.nfa, Self._cyclic)
+    # `^...$`: a match is the whole input, and search() is match() — where
+    # match() is no slower than the search verbs' own attempt.
+    comptime _whole_input = (
+        Self.nfa.start_anchor == AnchorKind.bol
+        and not Self._refuses
+        and not Self._match_dfa_precheck
+        and (not Self._use_onepass or Self._short_walk)
+        and ends_with_input(Self.nfa)
+    )
     comptime _scan_step = ScanStep.byte if (
         not Self._is_unicode or Self.nfa.byte_part
     ) else (ScanStep.character if Self._can_be_empty else ScanStep.lead_byte)
@@ -3193,6 +3232,31 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         and Self._sbt_general_loop
         and Self._dfa_shape_ok
         and Self._edfa.valid
+        # One way to go at every byte is one pass as well.
+        and not _SbtSt[Self._pat, Self._start].info.one_way
+    )
+    # A pattern of a table lane, small enough and with one way to go at
+    # every byte, or one short repetition open (then the walk is given a
+    # budget and the table has the last word): on a short text the
+    # backtracker's code for it beats a table walk, whose every step waits
+    # for the last one's load. Without captures general loops stay on the
+    # table: their arms are taken in the text's order, which a branch
+    # predictor cannot learn, and a missed branch costs more than the DFA's
+    # step (not more than the one-pass walk's, which writes the slots).
+    comptime _short_walk = (
+        (
+            Self._use_onepass
+            or Self._group_count == 0
+            and Self._strategy.use_eager_dfa
+            and not Self._sbt_general_loop
+        )
+        and len(Self.nfa.states) <= SHORT_WALK_STATES
+        and (
+            _SbtSt[Self._pat, Self._start].info.one_way
+            or Self._group_count == 0
+            and 0 <= Self._lengths[1] <= MATCH_LEN_MAX
+            and _SbtSt[Self._pat, Self._start].info.one_loop
+        )
     )
     comptime _lf_anchored_sbt = Self._use_dfa_span or (
         Self.nfa.has_lazy and not Self._sbt_general_loop
@@ -3205,6 +3269,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         and Self._lf_anchored_classic
         and len(Self.nfa.states) <= LF_TRY_MAX_STATES
         and not Self._sbt_general_loop
+        and not Self._near_list
         # `[a-z]+ing` walks a run and then all the ways back; behind `^` it
         # does so once a line.
         and (
@@ -3215,7 +3280,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     # Do the attempts that share a walk's memo read or write it?
     comptime _lf_loops = (
         _SbtSt[Self._pat, Self._start].info.loop_rows > 0
-    ) if Self._lf_anchored_sbt or Self._lf_sbt_first else False
+    ) if (
+        Self._lf_anchored_sbt or Self._lf_sbt_first or Self._near_ok
+    ) else False
     # Does the backtracker lane's walk look at its `SbtLoopMemo` (see
     # `_bt`)? False, and nothing elaborated, on the other lanes.
     comptime _bt_loops = False if (
@@ -3226,15 +3293,47 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         _SbtSt[Self._pat, Self._start].info.loop_rows > 0
         or Self._sbt_general_loop
     )
+    # `^` holds at the input's start only: the list verbs have one match at
+    # most, and are a search.
+    comptime _one_match = (
+        Self.nfa.start_anchor == AnchorKind.bol and not Self._refuses
+    )
     # The verbs try the candidates close to where they start in place,
     # before the lane is entered (`_near_match`).
     comptime _near_ok = (
         not Self._use_runs
         and Self._use_lf_lane
         and not Self._use_lazy_lf
-        and Self._lf_anchored_sbt
+        and (Self._lf_anchored_sbt or Self._short_walk)
         and not Self._refuses
         and not (Self._is_unicode and Self._can_be_empty)
+    )
+    # Every match begins at a run that leads to the pivot byte: from an
+    # attempt that failed, `_near_match` goes to the next such run.
+    comptime _near_hop = (
+        Self._near_ok
+        and Self._lf_pivot[0] >= 0
+        and Self._strategy.start_anchor == AnchorKind.none
+        and not Self._use_scan_filter
+    )
+    # `_near_match` takes its candidates from the literal every match starts
+    # with, however far that is: it is what the lane would do.
+    comptime _near_scan = (
+        Self._near_ok
+        and Self._strategy.fprefix_len > 0
+        and Self._strategy.start_anchor == AnchorKind.none
+    )
+    # The list verbs do it too, unless the lane is as good at it. Where a
+    # match has captures its first attempt is the same one, and behind a
+    # literal prefix or at a line start it knows the candidates as well: a
+    # second copy of the attempt only takes the first out of line. Without
+    # captures its attempts are table walks, which lose to the backtracker's
+    # code over the lines of a `(?m)^` pattern only.
+    comptime _near_list = (
+        Self._near_ok
+        and Self._strategy.fprefix_len == 0
+        and Self._use_dfa_span
+        == (Self._strategy.start_anchor != AnchorKind.bol_multiline)
     )
     # The run a failed attempt rules out (see `_bt_fail_next`). UTF-8
     # mode: only for an ASCII class, whose run ends between characters.
@@ -3752,54 +3851,125 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         mut slots: Array[Int, Self._num_slots],
         mut loops: SbtLoopMemo,
         mut speculate: Bool,
+        first: Bool = False,
     ) -> Tuple[Int, Int]:
-        """The leftmost-first match that starts within NEAR_BYTES of
-        `pos`, as (start, end) with its `slots`, or (-1, -1) with `pos` at
-        the first position not ruled out; past the input when there is no
-        match at all. (-1, -2): an attempt went far and failed, so the lane
-        is not to make another one in this call.
+        """The leftmost-first match at one of the first candidates from
+        `pos` on, as (start, end) with its `slots`, or (-1, -1) with `pos`
+        at the first position not ruled out; past the input when there is
+        no match at all. An attempt that spends its budget clears
+        `speculate`: the lane is not to make another one.
 
-        These are `_lf_next_match`'s attempts, for candidates found a byte
-        at a time and made in the verb's own code. On a short input, or
-        where a match begins at or right behind `pos`, what the lane sets
-        up before its first attempt is most of the call: a literal scan, a
-        reverse walk to the match's start, a dozen arguments. The lane is
-        still what an input needs that has no match close by, so the loop
-        is bounded: NEAR_BYTES positions, NEAR_WORK steps in failed
-        attempts, and attempts that went past the pattern's first loop only
-        as long as they are linear together (`_attempts_linear`; one
-        otherwise)."""
+        These are `_lf_next_match`'s attempts, made in the verb's own code.
+        On a short input, or where a match begins at or right behind `pos`,
+        what the lane sets up before its first attempt is most of the call:
+        a literal scan, a reverse walk to the match's start, a dozen
+        arguments. So the candidates are found a byte at a time. The lane is
+        still what an input needs that has many of them and no match: the
+        failed attempts share NEAR_WORK steps, and those that went past the
+        pattern's first loop are made only as long as they are linear
+        together (`_attempts_linear`; one otherwise).
+
+        `first`: this is the verb's only call, and nobody has looked for the
+        required byte yet. In a short text that comes behind the first
+        position, where the match often starts, and the search then goes on
+        behind NEAR_CLOSE bytes without a candidate, from one that the
+        lane's scan finds. A required literal NEAR_LITERAL bytes on or
+        further leaves the rest to the lane, which goes from one to the
+        next faster than any candidate scan. With a pivot byte (`\\w+=`)
+        the next candidate is the run that leads to one. The list verbs
+        stop behind NEAR_BYTES: `_NearGate` is to hear that nothing is
+        near. Where a start plan answers without looking for what every
+        match contains (`_plan_first`), or the pattern is tried from the
+        end, there is one attempt or none."""
         var n = len(input)
         comptime if Self._strategy.start_anchor == AnchorKind.bol:
             if pos > 0:
                 pos = n + 1
                 return (-1, -1)
+        comptime if Self._use_end:
+            if n - pos >= Self._end_min_rest:
+                return (-1, -1)
+        var ask = first
+        var work = NEAR_WORK_SCAN if Self._near_scan else NEAR_WORK
+        if first and self._plan_first(input, pos):
+            ask = False
+            work = 0
         comptime FB = Self._first_byte_bitmap
         comptime FB1 = _sbt_single_byte(FB)
+        comptime BY_LINE = (
+            Self._strategy.start_anchor == AnchorKind.bol_multiline
+        )
+        comptime HOP = Self._near_hop
+        comptime SCAN = Self._near_scan
         var p = pos
-        var stop = min(n, p + NEAR_BYTES)
-        var work = NEAR_WORK
+        # The last position with room for a match, which with a prefix takes
+        # a byte whatever `_lengths` knows.
+        comptime LOW = max(Self._lengths[0], 1) if SCAN else Self._lengths[0]
+        var last = n - LOW
+        var stop = p + (NEAR_CLOSE if first else NEAR_BYTES)
+        comptime if Self._lf_pivot_direct:
+            # The lane goes from run to run itself, and as fast.
+            if ask:
+                work = 0
+        var asked = not ask
+        if ask and n - p > NEAR_ASK_FIRST:
+            asked = True
+            if self._near_absent(input, p, work):
+                pos = n + 1
+                return (-1, -1)
+            comptime if Self._use_rev_literal and not BY_LINE:
+                if work < 0:
+                    # Not one look at what lies in front of the literal. (The
+                    # line that begins here is worth an attempt.)
+                    return (-1, -1)
+            comptime if HOP:
+                p = self._near_pivot(input, p, False)
+                if p < 0:
+                    pos = n + 1
+                    return (-1, -1)
+        comptime if BY_LINE:
+            # From line start to line start, however far: what is skipped
+            # is never looked at again.
+            stop = n + 1
+        elif HOP:
+            if ask:
+                stop = n + 1
+        comptime if BY_LINE:
+            if p > 0 and p <= n and input.unsafe_get(p - 1) != CHAR_NEWLINE:
+                p = _line_start_after[crlf=False](input, p)
+                if p < 0:
+                    pos = n + 1
+                    return (-1, -1)
         while True:
-            comptime if Self._can_be_empty:
-                if p > n:
-                    break
-            else:
-                if p >= n:
-                    p = n + 1
-                    break
-            if p >= stop and p < n:
+            if p > last:
+                p = n + 1
                 break
+            comptime if SCAN:
+                if not _sbt_first_byte_test[FB, FB1](input.unsafe_get(p)):
+                    p = self._find_prefix_candidate(input, n, p)
+                    if p < 0 or p > last:
+                        p = n + 1
+                        break
             var hit = True
-            comptime if not Self._can_be_empty:
-                hit = _sbt_first_byte_test[FB, FB1](input.unsafe_get(p))
-                comptime if Self._use_word_start:
-                    comptime wm = build_class_masks(_word_bytes())
-                    hit = hit and not (
-                        p > 0
-                        and _class_contains[wm[0], wm[1], wm[2]](
-                            input.unsafe_get(p - 1)
+            comptime if not SCAN:
+                if p >= stop:
+                    if not ask:
+                        break
+                    p = self._near_candidate(input, p)
+                    if p < 0 or p > last:
+                        p = n + 1
+                        break
+                    stop = p + NEAR_CLOSE
+                comptime if not Self._can_be_empty:
+                    hit = _sbt_first_byte_test[FB, FB1](input.unsafe_get(p))
+                    comptime if Self._use_word_start:
+                        comptime wm = build_class_masks(_word_bytes())
+                        hit = hit and not (
+                            p > 0
+                            and _class_contains[wm[0], wm[1], wm[2]](
+                                input.unsafe_get(p - 1)
+                            )
                         )
-                    )
             if hit:
                 var budget = LF_SBT_ATTEMPT_BUDGET
                 var end = self._sbt_match_at(input, p, slots, budget, loops)
@@ -3808,36 +3978,139 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 if end == -2:
                     speculate = False
                     break
-                comptime if Self._strategy.start_anchor != AnchorKind.bol:
+                comptime if not Self._line_attempts:
                     var steps = LF_SBT_ATTEMPT_BUDGET - budget
-                    if steps > Self._steps_to_split:
-                        comptime if Self._attempts_linear:
-                            comptime if Self._lead_loop[0]:
-                                # The rest of the run fails too, if the
-                                # attempt was in one: `[A-Z]*cb` can start
-                                # at a `c`.
-                                comptime C = Self._lead_loop[1]
-                                comptime C1 = _sbt_single_byte(C)
-                                if _sbt_first_byte_test[C, C1](
-                                    input.unsafe_get(p)
-                                ):
-                                    while p + 1 < stop and _sbt_first_byte_test[
-                                        C, C1
-                                    ](input.unsafe_get(p + 1)):
-                                        p += 1
-                        else:
-                            pos = p + 1
-                            return (-1, -2 if p < n else -1)
+                    comptime if (
+                        not Self._attempts_linear and Self._lengths[1] < 0
+                    ):
+                        # Steps say nothing of the bytes a loop went over (a
+                        # pattern without one is charged for all of them).
+                        if steps > Self._steps_to_split:
+                            work -= NEAR_CHARGE_RESCAN
                     work -= steps + NEAR_CHARGE
-                    if work < 0:
-                        p += 1
-                        break
             comptime if Self._strategy.start_anchor == AnchorKind.bol:
                 p = n + 1
                 break
-            p += 1
+            else:
+                if not asked:
+                    asked = True
+                    if self._near_absent(input, p, work):
+                        p = n + 1
+                        break
+                comptime if BY_LINE:
+                    p = _line_start_after[crlf=False](input, p)
+                    if p < 0:
+                        p = n + 1
+                        break
+                    comptime if not Self._line_attempts:
+                        work -= 1
+                else:
+                    comptime if HOP:
+                        if ask and work >= 0:
+                            p = self._near_pivot(
+                                input, p if hit else p + 1, hit
+                            )
+                            if p < 0:
+                                p = n + 1
+                                break
+                            continue
+                    comptime if Self._lead_loop[0] and SCAN:
+                        p = self._lf_retry_candidate(input, p)
+                        if p < 0:
+                            p = n + 1
+                            break
+                        if work < 0:
+                            break
+                        continue
+                    comptime if Self._lead_loop[0] and not SCAN:
+                        # The rest of the run fails too, if the attempt
+                        # was in one: `[A-Z]*cb` can start at a `c`.
+                        comptime C = Self._lead_loop[1]
+                        comptime C1 = _sbt_single_byte(C)
+                        if hit and _sbt_first_byte_test[C, C1](
+                            input.unsafe_get(p)
+                        ):
+                            while (
+                                p + 1 < n
+                                and p + 1 < stop
+                                and _sbt_first_byte_test[C, C1](
+                                    input.unsafe_get(p + 1)
+                                )
+                            ):
+                                p += 1
+                            if p + 1 == stop:
+                                if not ask:
+                                    p += 1
+                                    break
+                                p = self._lf_retry_candidate(input, p)
+                                if p < 0:
+                                    p = n + 1
+                                    break
+                                stop = p + NEAR_CLOSE
+                                p -= 1
+                    p += 1
+                if work < 0:
+                    break
         pos = p
         return (-1, -1)
+
+    @always_inline
+    def _near_absent[
+        origin: Origin, //
+    ](self, input: Span[Byte, origin], pos: Int, mut work: Int) -> Bool:
+        """Is what every match contains missing from `pos` on? A required
+        literal some way off leaves no `work`: the lane looks for it, and
+        this does not read what the lane will read again."""
+        comptime if Self._use_rev_literal:
+            comptime AHEAD = NEAR_LITERAL + len(Self._inner_lit.bytes)
+            var upto = pos + AHEAD
+            if self._near_literal(input[: min(len(input), upto)], pos) >= 0:
+                return False
+            work = -1
+            return upto >= len(input)
+        else:
+            return self._required_byte_absent(input, pos)
+
+    @no_inline
+    def _near_literal[
+        origin: Origin, //
+    ](self, input: Span[Byte, origin], pos: Int) -> Int:
+        """The required literal's first occurrence from `pos` on, or -1."""
+        return simd_find_literal_rare[
+            lit=Self._IL_LIT,
+            cl=Self._IL_CL,
+            off_a=Self._IL_PROBES[0],
+            off_b=Self._IL_PROBES[1],
+            alt=Self._IL_PROBES[2],
+        ](input, pos)
+
+    @no_inline
+    def _near_pivot[
+        origin: Origin, //
+    ](self, input: Span[Byte, origin], pos: Int, failed: Bool) -> Int:
+        """The next run that leads to the pivot byte, from `pos` on, or
+        behind the attempt that `failed` there. -1: none."""
+        var p = pos
+        if failed:
+            p = self._bt_fail_next(input, p)
+        return pivot_first_candidate[d=Self._edfa](input, p)
+
+    @no_inline
+    def _near_candidate[
+        origin: Origin, //
+    ](self, input: Span[Byte, origin], pos: Int) -> Int:
+        """`_lf_candidate` out of line, for `_near_match`. Where the lane
+        leaves the search for a candidate to its table, the next byte that a
+        match can begin with."""
+        comptime if (
+            Self._use_scan_filter
+            or Self._strategy.start_anchor == AnchorKind.bol_multiline
+            or Self._lf_pivot[0] >= 0
+            or not Self._strategy.first_byte_useful
+        ):
+            return self._lf_candidate(input, len(input), pos)
+        else:
+            return self._bt_first_byte(input, len(input), pos)
 
     @no_inline
     def _lf_next_line[
@@ -5638,6 +5911,53 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         return self._match_in[ranged=True](input[: w[1]], w[0])
 
     @always_inline
+    def _match_fits[
+        origin: Origin, //
+    ](self, input: Span[Byte, origin], start: Int) -> Bool:
+        """Can `[start, len(input))` be a match, by its length and its last
+        bytes? Asked before anything is walked."""
+        # Suffix fast-fail: match() must consume the entire input, so when
+        # the pattern has a guaranteed literal suffix the input must end
+        # with it — an O(suffix) check that short-circuits misses that
+        # would otherwise walk the whole input (e.g. `.*x` on a 5K input
+        # with no `x`).
+        comptime suffix_n = len(Self._match_suffix)
+        comptime LOW = Self._lengths[0]
+        comptime HIGH = Self._lengths[1]
+        comptime if Self._strategy.use_teddy:
+            # One load compares the input with every literal.
+            pass
+        elif LOW == HIGH:
+            # The walk then knows how long the input is.
+            if len(input) - start != LOW:
+                return False
+        else:
+            comptime if LOW > 0:
+                if len(input) - start < LOW:
+                    return False
+            comptime if HIGH >= 0:
+                if len(input) - start > HIGH:
+                    return False
+        comptime if suffix_n > 0:
+            var suffix_input_len = len(input)
+            if suffix_input_len - start < suffix_n:
+                return False
+            comptime for i in range(suffix_n):
+                comptime sb = Self._match_suffix[i]
+                if input.unsafe_get(suffix_input_len - suffix_n + i) != sb:
+                    return False
+        elif HIGH < 0 and (Self._group_count > 0 or Self._short_walk):
+            # The same with a set for the last byte: `(?:(\\w+)=(\\d+);)*`
+            # ends in a `;`.
+            comptime first = _SbtSt[Self._pat, Self._start].info
+            comptime if first.lb_prunable:
+                if not _sbt_arm_admits[ne=first.lb_ne, ep=first.lb_ep](
+                    input, len(input), start
+                ):
+                    return False
+        return True
+
+    @always_inline
     def _match_in[
         origin: Origin, //, ranged: Bool, limited: Bool = False
     ](
@@ -5646,20 +5966,8 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         """Does a match span exactly `[start, len(input))`? `ranged` is
         False when `start` is the constant 0, which some lanes have a
         shorter answer for. `limited`: see `_try_steps`."""
-        # Suffix fast-fail: match() must consume the entire input, so when
-        # the pattern has a guaranteed literal suffix the input must end
-        # with it — an O(suffix) check that short-circuits misses that
-        # would otherwise walk the whole input (e.g. `.*x` on a 5K input
-        # with no `x`).
-        comptime suffix_n = len(Self._match_suffix)
-        comptime if suffix_n > 0:
-            var suffix_input_len = len(input)
-            if suffix_input_len - start < suffix_n:
-                return MatchResult[Self._num_slots].no_match()
-            comptime for i in range(suffix_n):
-                comptime sb = Self._match_suffix[i]
-                if input.unsafe_get(suffix_input_len - suffix_n + i) != sb:
-                    return MatchResult[Self._num_slots].no_match()
+        if not self._match_fits(input, start):
+            return MatchResult[Self._num_slots].no_match()
         comptime if ranged and Self._strategy.use_sandwich_match:
             # The two end checks imply a leading `^` only from offset 0.
             if start == 0:
@@ -5691,7 +5999,22 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 if chunk == lit:
                     return Self._span_result(start, len(input))
             return MatchResult[Self._num_slots].no_match()
+        elif (
+            Self._short_walk
+            and Self._lengths[1] >= 0
+            and _SbtSt[Self._pat, Self._start].info.one_way
+        ):
+            var budget = Int.max
+            return self._match_short(input, start, budget)
         elif Self._strategy.use_dfa:
+            comptime if Self._short_walk:
+                if len(input) - start <= SHORT_WALK_BYTES:
+                    var budget = SHORT_WALK_BUDGET
+                    comptime if _SbtSt[Self._pat, Self._start].info.one_way:
+                        budget = Int.max
+                    var r = self._match_short(input, start, budget)
+                    if budget >= 0:
+                        return r^
             try:
                 var full: Bool
                 comptime if not ranged:
@@ -5728,6 +6051,10 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                     assert False, "eager DFA walker raised"
                     return MatchResult[Self._num_slots].no_match()
         elif Self._use_onepass:
+            comptime if Self._short_walk:
+                if len(input) - start <= SHORT_WALK_BYTES:
+                    var budget = Int.max
+                    return self._match_short(input, start, budget)
             # One-pass capture pattern: one forward table walk writes the
             # slots; a dead walk is a definitive no-match (no budget, no
             # fallback engine).
@@ -5831,6 +6158,28 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                     return MatchResult[Self._num_slots].no_match()
                 else:
                     return self._pike_match(input, start)
+
+    @always_inline
+    def _match_short[
+        origin: Origin, //
+    ](
+        self, input: Span[Byte, origin], start: Int, mut budget: Int
+    ) -> MatchResult[Self._num_slots]:
+        """`_match_in` for a `_short_walk` pattern: one walk, short enough
+        to need no stack guard. A miss with `budget` below 0 says nothing.
+        """
+        var slots = Array[Int, Self._num_slots](fill=-1)
+        var end = _sbt_try_match[
+            pattern=Self._pat,
+            state_idx=Self._start,
+            num_slots=Self._num_slots,
+            anchored_end=True,
+        ](input, start, slots, budget, 0, 0, -1)
+        if end < 0:
+            return MatchResult[Self._num_slots].no_match()
+        return MatchResult[Self._num_slots](
+            matched=True, start=start, end=len(input), slots=slots^
+        )
 
     def match_prefix(
         mut self, input: String, pos: Int = 0
@@ -6045,22 +6394,27 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             return MatchResult[Self._num_slots](
                 matched=rng[0] >= 0, start=rng[0], end=rng[1], slots=slots^
             )
+        elif Self._whole_input:
+            if start_pos > 0:
+                return MatchResult[Self._num_slots].no_match()
+            return self._match_in[ranged=False](input, 0)
         elif Self._near_ok:
             var slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
             var loops = SbtLoopMemo(Self._lf_loops)
             var speculate = True
             var rng = self._near_match(
-                input, start_pos, slots, loops, speculate
+                input, start_pos, slots, loops, speculate, True
             )
             if rng[0] < 0 and start_pos <= len(input):
-                return self._search_far(
-                    input, start_pos, speculate and rng[1] != -2
-                )
+                return self._search_far(input, start_pos, speculate)
             # A miss has left every slot at -1: `no_match()`.
             return MatchResult[Self._num_slots](
                 matched=rng[0] >= 0, start=rng[0], end=rng[1], slots=slots^
             )
         else:
+            comptime if Self._lengths[0] > 0:
+                if len(input) - start_pos < Self._lengths[0]:
+                    return MatchResult[Self._num_slots].no_match()
             return self._search_lane(input, start_pos, True)
 
     @no_inline
@@ -6459,11 +6813,30 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
 
         `limited` and `steps_addr`: see `_try_steps`."""
         var input_len = len(input)
+        comptime if Self._lengths[0] > 0:
+            if input_len - start < Self._lengths[0]:
+                return
         comptime if Self._use_runs:
             if start > input_len:
                 return
         else:
             if start > input_len or self._verb_absent(input, start):
+                return
+        comptime if Self._near_hop and Self._strategy.required_byte < 0:
+            # The same for the pivot byte: the first attempt may walk a long
+            # run for nothing.
+            if (
+                input_len - start > NEAR_ASK_FIRST
+                and not self._plan_first(input, start)
+                and self._near_pivot(input, start, False) < 0
+            ):
+                return
+        comptime if Self._one_match and not limited:
+            if fill or Self._group_count == 0 or Self._whole_input:
+                if start == 0:
+                    var m = self._search_in[False](input, 0, Int.max)
+                    if m.matched:
+                        _ = f(m.start, m.end, m.slots.copy())
                 return
         var pos = start
         var behind = -1
@@ -6479,6 +6852,13 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 Self._run_slots(rng, slots)
                 if not f(rng[0], rng[1], slots^):
                     return
+        elif Self._whole_input:
+            if start == 0:
+                var m = self._match_in[ranged=False, limited=limited](
+                    input, 0, steps_addr
+                )
+                if m.matched:
+                    _ = f(0, m.end, m.slots.copy())
         elif Self._strategy.use_simd_literal:
             var lit = self._simd_lit
             while True:
@@ -6503,16 +6883,12 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             while pos <= input_len:
                 var slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
                 var rng = (-1, -1)
-                comptime if Self._near_ok:
+                comptime if Self._near_list:
                     # As in `_lf_next_match`: without slots to fill, only
                     # attempts that are a cheap bet.
                     if (
                         walk.speculate
-                        and (
-                            fill
-                            or Self._attempts_linear
-                            or not Self._use_dfa_span
-                        )
+                        and (fill or Self._attempts_linear)
                         and near.asked()
                     ):
                         rng = self._near_match(
@@ -6522,14 +6898,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                         if pos > input_len:
                             return
                 if rng[0] < 0:
-                    var failed = rng[1] == -2
-                    if failed:
-                        walk.speculate = False
                     rng = self._lf_next_match(
                         input, pos, walk, slots, fill=fill
                     )
-                    if failed:
-                        walk.speculate = True
                 if rng[0] < 0:
                     return
                 if Self._skip_empty(
@@ -6781,15 +7152,55 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             if start > w[1]:
                 return False
             input = whole[: w[1]]
+        comptime if Self._lengths[0] > 0:
+            if len(input) - start < Self._lengths[0]:
+                return False
         comptime if Self._use_runs:
             if run_at_once[Self._RUN_PLAN](input, start):
                 return True
             var cur = RunCursor()
             Self._run_start(input, start, cur)
             return Self._run_step[start_only=True](input, start, cur)[0] >= 0
+        elif Self._whole_input:
+            if start > 0:
+                return False
+            comptime if (
+                Self._use_dfa_span
+                and not _SbtSt[Self._pat, Self._start].info.one_way
+            ):
+                # Where the backtracker has choices to come back to, the
+                # table walk without slots is the shorter one.
+                return self._match_fits(input, 0) and self._lf_is_match(
+                    input, 0
+                )
+            else:
+                return self._match_in[ranged=False](input, 0).matched
         elif Self._strategy.use_simd_literal:
             return self._lit_find(input, self._simd_lit, start) >= 0
         elif Self._use_lf_lane:
+            # Not where a match may end in a loop: the attempt would walk it.
+            # Nor for the one attempt of a `^` pattern that has choices to
+            # come back to, which is no shorter than the table walk.
+            comptime if (
+                Self._near_ok
+                and not Self._im_plan[0]
+                and (
+                    Self._strategy.start_anchor != AnchorKind.bol
+                    or _SbtSt[Self._pat, Self._start].info.one_way
+                )
+            ):
+                var slots = Array[Int, Self._num_slots](fill=-1)
+                var loops = SbtLoopMemo(Self._lf_loops)
+                var speculate = True
+                if (
+                    self._near_match(
+                        input, start, slots, loops, speculate, True
+                    )[0]
+                    >= 0
+                ):
+                    return True
+                if start > len(input):
+                    return False
             if self._verb_absent(input, start):
                 return False
             return self._lf_is_match(input, start)

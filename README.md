@@ -742,6 +742,10 @@ print(Regex["(\\d+)-(\\d+)"].explain())
 | `start anchor` | `^`, `(?m)^`, `(?mR)^` or `none` |
 | `dfa states` | sizes of the classic, leftmost-first and reverse tables; `-` for one the pattern does not build |
 
+A short input can take a shorter way than the line says: up to 256 bytes,
+`match()` of a small pattern that the next byte always decides (`\d{4}-\d\d`,
+`(?:([a-z])|(\d))+`) runs on the backtracker's code, not on its table.
+
 The keys, their order and the value names are stable, so a test can pin a
 lane with one line — `"match engine: one-pass DFA\n" in R.explain()`.
 The values are whatever this build makes of the pattern: Sheng and Teddy
@@ -1437,7 +1441,8 @@ Additional search accelerations applied regardless of engine:
 - **Fingerprint** — for a pattern whose first positions are fixed classes (`\d{4}-\d\d-\d\dT`, `agg[act]taaa|ttta[agt]cct`), the most telling two to four positions are tested together, a vector at a time. Used where 100 to 250 bytes or more are left to search; where candidates come too often on some text, the search goes on without it.
 - **Gap before a rare part** — for a pattern that begins with something common (`(?<!-)\w+\s+Holmes`, `(?m)^[ \t]*#.*coding`), the rarest part that every match runs through is looked for, and the start is taken from the bytes that cannot stand before it. Without such a part in the rest of the input nothing matches there, which also ends a `/\*.*?\*/` that is never closed.
 - **From the end** — a pattern that can only match at `$` (`(\w+) *$`) is tried from the end of the input, or of each line under `(?m)`, once 64 bytes or more are left to search (1 KB for a pattern with a rare byte to look for).
-- **First-byte bitmap** — 256-bit SIMD bitmap rejects positions where the first byte can't match; a pattern led by `\b` or `\<` and a word character only tries word starts.
+- **Length and anchors first** — an input with fewer bytes than the shortest match, or for `match()` more than the longest, fails before anything runs; `^` means one attempt, `^...$` that a search is a `match()`.
+- **First-byte bitmap** — 256-bit SIMD bitmap rejects positions where the first byte can't match, with what a lookahead asks for (`(?=[A-Z])`) taken into account; a pattern led by `\b` or `\<` and a word character only tries word starts, and one led by a repeated character (`(.)\1`, `(\w)\1{3,}`) only positions where so many bytes in a row are equal.
 - **Position-skip optimization** — when the DFA dies at position P after starting at S, skips directly to P rather than trying every position in between. The backtracker does the same for a pattern led by a greedy class loop: a failed attempt rules out every later start in the same run.
 - **DFA acceleration** — states that loop on a byte class, and bounded counting runs like `[^"]{0,30}`, are skipped with a SIMD scan instead of stepped byte by byte. Each walk drops a kind of skip that stops paying.
 - **BOL/MULTILINE position skip** — patterns anchored at `^` with MULTILINE only try positions after each `\n`, reducing O(n) to O(lines).

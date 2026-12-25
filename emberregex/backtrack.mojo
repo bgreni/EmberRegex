@@ -2021,6 +2021,8 @@ comptime _SPF_LOOP_ROUND = 1 << 18
 comptime _SPF_SAVE_IN = 1 << 19
 comptime _SPF_COMMITS = 1 << 20
 comptime _SPF_CYCLIC = 1 << 21
+comptime _SPF_ONE_WAY = 1 << 22
+comptime _SPF_ONE_LOOP = 1 << 23
 
 # Byte offsets of the sets within a record.
 comptime _SPS_CHARSET = 4 * _SP_CELLS
@@ -2090,6 +2092,10 @@ struct SbtInfo(Copyable, Movable):
     var commits: Bool
     """Some SAVE writes its slot for good (CH_COMMIT), so a failed attempt
     leaves the slots written: the same in every record."""
+    var one_way: Bool
+    """`SbtChoices.one_way`: the same in every record."""
+    var one_loop: Bool
+    """`SbtChoices.one_loop`, likewise."""
     var on_cycle: Bool
     """`split_cycle_flags`."""
     var body_saves: Bool
@@ -2820,6 +2826,9 @@ def sbt_state_plan(nfa: NFA, cyclic: List[Bool], needs_guard: Bool) -> String:
     var all_flags = 0
     if ch.segments or sbt_saves_eagerly(nfa):
         all_flags = _SPF_SAVE_IN
+    var one_way = _SPF_ONE_WAY if ch.one_way else 0
+    if ch.one_loop:
+        one_way = _SPF_ONE_LOOP
     for s in range(n):
         var f = ch.flags.unsafe_ptr()[unsafe_offset=s]
         if f & CH_COMMIT == 0:
@@ -2844,7 +2853,7 @@ def sbt_state_plan(nfa: NFA, cyclic: List[Bool], needs_guard: Bool) -> String:
         ref st = sp[unsafe_offset=s]
         var base = s * _SP_STRIDE
         var c0 = s * (_SP_STRIDE // 4)
-        var flags = all_flags
+        var flags = all_flags | one_way
         cells[unsafe_offset=c0 + _SPC_VALID] = 1
         cells[unsafe_offset=c0 + _SPC_KIND] = Int32(st.kind.code())
         cells[unsafe_offset=c0 + _SPC_CHAR] = Int32(Int(st.char_value))
@@ -3093,6 +3102,8 @@ def sbt_info_at[origin: Origin, //](p: Pointer[Byte, origin]) -> SbtInfo:
         lb_ne=p.unsafe_offset(_SPS_LB_NE).unsafe_load[width=32](),
         save_in=(flags & _SPF_SAVE_IN) != 0,
         commits=(flags & _SPF_COMMITS) != 0,
+        one_way=(flags & _SPF_ONE_WAY) != 0,
+        one_loop=(flags & _SPF_ONE_LOOP) != 0,
         on_cycle=(flags & _SPF_CYCLIC) != 0,
         body_saves=(flags & _SPF_BODY_SAVES) != 0,
         run_len=Int(cells[unsafe_offset=_SPC_RUN_LEN]),

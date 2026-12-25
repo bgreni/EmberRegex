@@ -36,7 +36,7 @@ from emberregex.onepass import (
     onepass_table_str,
     onepass_table_len,
 )
-from emberregex.engine import _build_static_nfa
+from emberregex.engine import SHORT_WALK_BYTES, _build_static_nfa
 from emberregex.executor import PikeVM, _VMBuffers
 from emberregex.result import MatchResult
 from std.testing import assert_true, assert_false, assert_equal, TestSuite
@@ -398,11 +398,26 @@ def test_match_nested_groups() raises:
 def test_match_anchors() raises:
     comptime S_re = Regex["^(\\w+)$"]
     assert_false(S_re._use_onepass)
+    # A match is the whole input: search() is match().
+    assert_true(S_re._whole_input)
     var re = S_re()
     _assert_groups(re.match("hello"), re._pike_match("hello"), "bol eol")
+    var found = re.search("hello")
+    assert_equal(found.group_span(1), (0, 5))
+    assert_false(re.search("hello", 1).matched)
+    assert_equal(re.search("hello", 0, 4).group_span(1), (0, 4))
+    assert_false(re.search("hel lo").matched or re.is_match("hel lo"))
+    assert_equal(len(re.spans("hello")), 1)
+    assert_equal(len(re.spans("hello", 1)), 0)
+    assert_equal(re.replace("hello", "<\\1>"), "<hello>")
+    var times = 0
+    for m in re.iter("hello"):
+        assert_equal(m.group_span(1), (0, 5))
+        times += 1
+    assert_equal(times, 1)
     assert_false(re.match("hel lo").matched)
     comptime S_rm = Regex["(?m)^(\\w+)$"]
-    assert_false(S_rm._use_onepass)
+    assert_false(S_rm._use_onepass or S_rm._whole_input or S_rm._one_match)
     var rm = S_rm()
     _assert_groups(rm.match("hello"), rm._pike_match("hello"), "ml")
     assert_false(rm.match("hello\n").matched)
@@ -460,6 +475,15 @@ def test_match_no_backtracker_budget() raises:
     assert_equal(r.end, 200_000)
     assert_equal(r.slots[0], 199_998)
     assert_equal(r.slots[1], 199_999)
+    # Up to SHORT_WALK_BYTES the backtracker's code stands in for the table
+    # (one way to go at every byte): the same answers on both sides.
+    assert_true(re._short_walk)
+    for n in range(SHORT_WALK_BYTES - 2, SHORT_WALK_BYTES + 4):
+        for tail in ["yyyy", "yyyx", "yyxz", "xyyy"]:
+            var text = String("y") * (n - 4) + tail
+            _assert_groups(
+                re.match(text), re._pike_match(text), String(n, " ", tail)
+            )
 
 
 def test_search_uses_span_confirm() raises:

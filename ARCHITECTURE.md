@@ -386,8 +386,10 @@ and only the conditions on the byte after the end remain as per-state
 match flags checked once against the whole input.
 
 The one-pass walk replaces the backtracker in exactly two places, both
-gated on `_use_onepass`: `match()` (the whole input), and the capture
-lane's span confirm (`_span_fill_slots`, over a span the forward/reverse
+gated on `_use_onepass`: `match()` (the whole input; while that has at
+most `SHORT_WALK_BYTES` and the next byte always decides, the backtracker's
+code is as fast or faster and runs instead, `Regex._short_walk`), and the
+capture lane's span confirm (`_span_fill_slots`, over a span the forward/reverse
 DFAs already found — exact and O(span), so a one-pass pattern's search
 verbs never fall to the Pike VM on a pathological confirm). Selection is
 by SHAPE, not validity alone (`onepass_shape`): the walk costs ~1.8 ns

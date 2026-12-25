@@ -310,12 +310,14 @@ def test_anchored_first_attempt_paths() raises:
 
 def _near[
     p: StaticString
-](input: String, mut pos: Int, mut speculate: Bool) -> Int:
+](input: String, mut pos: Int, mut speculate: Bool, ask: Bool = False) -> Int:
     """The start `_near_match` finds from `pos`, or -1."""
     var re = Regex[p]()
     var slots = Array[Int, Regex[p]._num_slots](fill=-1)
     var loops = SbtLoopMemo(Regex[p]._lf_loops)
-    return re._near_match(input.as_bytes(), pos, slots, loops, speculate)[0]
+    return re._near_match(input.as_bytes(), pos, slots, loops, speculate, ask)[
+        0
+    ]
 
 
 def test_near_match() raises:
@@ -337,17 +339,53 @@ def test_near_match() raises:
     pos = 0
     assert_equal(_near[R]("-" * 40 + "ab@cd.com", pos, on), -1)
     assert_equal(pos, NEAR_BYTES)
+    # search() has one call to make, but where a literal that every match
+    # contains is some way off, the lane starts from that.
+    pos = 0
+    assert_equal(_near[R]("-" * 40 + "ab@cd.com", pos, on, True), -1)
+    assert_true(pos <= 40)
+    # search() and is_match() look for the required literal behind the first
+    # attempt that fails, but no further than the lane would start from it:
+    # a short text without one has no match, a longer one is the lane's.
+    pos = 0
+    var words = "no at sign in it "
+    assert_equal(_near[R](words, pos, on, True), -1)
+    assert_true(pos > words.byte_length())
+    words = words * 5
+    for first in [False, True]:
+        pos = 0
+        assert_equal(_near[R](words, pos, on, first), -1)
+        assert_true(pos <= NEAR_BYTES)
     # An attempt that spends its budget decides nothing, and is the last.
     assert_true(on)
     pos = 0
     assert_equal(_near[Amb]("a" * 60 + "b", pos, on), -1)
     assert_equal(pos, 0)
     assert_false(on)
+    # `(?m)^`: from line start to line start, however far they are.
+    comptime Line = "(?m)^[^#=\\n]+=.*$"
+    assert_true(Regex[Line]._near_ok and Regex[Line]._short_walk)
+    # The list verbs do it as well, but not where captures make the lane's
+    # attempts the same ones.
+    assert_true(Regex[R]._near_list and Regex[Line]._near_list)
+    assert_false(Regex["(?m)^(\\w+) (\\w+)"]._near_list)
+    on = True
+    pos = 0
+    var ini = String("# a=") + "-" * 60 + "\n\n#ope\nk = v\nx=1"
+    assert_equal(_near[Line](ini, pos, on), 71)
+    pos = 72
+    assert_equal(_near[Line](ini, pos, on), 77)
+    pos = 78
+    assert_equal(_near[Line](ini, pos, on), -1)
+    assert_true(pos > ini.byte_length())
     # A leading `\\b`: at the starts of words only.
     comptime Word = "\\b(?:(\\w{6})|(\\w{5}))\\b"
     assert_true(Regex[Word]._near_ok and Regex[Word]._use_word_start)
     pos = 0
     assert_equal(_near[Word]("a apple", pos, on), 2)
+    # Without such a literal search() hops to a candidate far away.
+    pos = 0
+    assert_equal(_near[Word]("-" * 40 + "apple", pos, on, True), 40)
     var six = Regex[Word]()
     assert_equal(len(six.spans("sherlock holmes, " * 9 + "watson")), 10)
     # An attempt that fails outside the leading loop says nothing about the
@@ -355,6 +393,8 @@ def test_near_match() raises:
     comptime Opt = "([A-Z]*)(cb)"
     pos = 0
     assert_equal(_near[Opt]("cZcb", pos, on), 1)
+    pos = 0
+    assert_equal(_near[Opt]("cZcb", pos, on, True), 1)
     # Where matches lie apart, each miss doubles the matches sat out.
     var gate = _NearGate()
     var asked = 0
