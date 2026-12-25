@@ -131,6 +131,7 @@ Selected fastest-first at compile time:
 | `_dfa_candidate`, CLASSIC table over `EDFA_STATE_CAP` (or the attempt past `EDFA_WORK_BUDGET` member-class visits) | lazy DFA for `match()`; its search verbs on the lazy leftmost-first DFA + lazy reverse DFA when the pattern has no anchors or lookaround | `dfa.mojo`, `lazy_lf.mojo` |
 | captures, one-pass NFA with an alternation loop | one-pass DFA: `match()`, and the span confirm of the lane below (`_use_onepass`) | `onepass.mojo` |
 | captures, same shape, search-family verbs | DFA-bounded span + backtracker on the span (`_use_dfa_span`) | `engine.mojo` |
+| captures, CLASSIC table over the cap, no anchors, search-family verbs | specialized backtracker, and the lazy leftmost-first DFA for the next start once attempts keep failing or give up (`_use_bt_far`) | `engine.mojo`, `lazy_lf.mojo` |
 | shapes `_dfa_candidate` refuses; captures in `match()`, not one-pass; also a greedy pattern whose classic table fits but whose leftmost-first table overflowed | specialized backtracker | `backtrack.mojo` |
 | backtracker budget exhausted | Pike VM | `executor.mojo` |
 | backreference pattern (unbudgeted) whose walk exhausts the stack bound | heap-stack backtracker (`heapbt_match`) — the Pike VM has no BACKREF arm | `executor.mojo` |
@@ -444,6 +445,17 @@ byte that kills the oldest live thread kills them all and the oldest one's
 match truncates the rest — the match starts where the walk last left the
 bare restart state. A cache that stops paying raises, and the call re-runs
 on the Pike VM.
+
+A capture pattern of that size stays on the backtracker, which fills the slots
+in the pass that finds the match, and is ahead where attempts succeed or fail
+soon. Where they do not, it asks the same automaton (`Regex._bt_far`): after
+`FAR_FAILS_COLD` failed attempts, counted over all searches, since the first
+states cost as much as they do, and after `FAR_FAILS` once it is warm, or as
+soon as an attempt runs out of budget. The answer is the start of the next
+match, or that there is none, and the backtracker goes on from there. A start
+close by sends the search back to attempts; a walk that reads far more than it
+skips is the last of its search, so that the whole stays linear. Nothing is
+allocated before the first such question.
 
 The **specialized backtracker** is comptime-specialized per NFA state: each
 `_sbt_walk[pattern, state_idx]` instantiation (the NFA is re-derived

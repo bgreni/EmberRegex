@@ -74,6 +74,46 @@ def test_count_walks_no_match_backwards() raises:
     assert_true(rebind[LazyLF](re._llf).rev.bytes > 0)
 
 
+def test_capture_patterns_ask_it_after_failures() raises:
+    # The tables of this one overflow, so its search verbs run on the
+    # backtracker, and on the lazy DFA's word for the next start once the
+    # attempts have failed often enough, or one of them gave up.
+    comptime R = Regex["(a|b)*a(a|b){12}(c)"]
+    comptime assert R._use_bt_far and not R._use_lf_lane
+    var hit = "ab" * 6 + "a" + "b" * 12 + "c"
+    # Python: re.finditer(..., text) -> [(400, 426), (430, 456)], groups
+    # ((411, 412), (424, 425), (425, 426)) and 30 further on.
+    var text = "ab. " * 100 + hit + ". ." + " " + hit + " ba" * 700
+    var re = R()
+    assert_equal(re.count(text, 0, 300), 0)
+    assert_equal(len(rebind[NFA](re._dfa_nfa).states), 0)
+    for _ in range(3):
+        var ms = re.finditer(text)
+        assert_equal(len(ms), 2)
+        assert_equal(ms[0].span(), (400, 426))
+        assert_equal((ms[0].slots[0], ms[0].slots[1]), (411, 412))
+        assert_equal(ms[1].span(), (430, 456))
+        assert_equal((ms[1].slots[2], ms[1].slots[3]), (454, 455))
+        assert_equal((ms[1].slots[4], ms[1].slots[5]), (455, 456))
+    assert_true(len(rebind[NFA](re._dfa_nfa).states) > 0)
+    # One run that spends the backtracker's budget; the match is behind it.
+    var run = "ab" * 3000 + "."
+    for verb in range(4):
+        var cold = R()
+        var at = -1
+        if verb == 0:
+            at = cold.search(run + hit).start
+        elif verb == 1:
+            at = cold.spans(run + hit)[0][0]
+        elif verb == 2:
+            for m in cold.iter(run + hit):
+                at = m.start
+        elif cold.is_match(run + hit) and not cold.is_match(run):
+            at = 6001
+        assert_equal(at, 6001)
+        assert_true(len(rebind[NFA](cold._dfa_nfa).states) > 0)
+
+
 def test_prefilter_jumps_between_candidates() raises:
     # Python: [m.span() for m in re.finditer(PREFIX, s)] -> [(3, 33),
     # (40, 58)]: the `hellx` near-miss is skipped by the scanner, and the

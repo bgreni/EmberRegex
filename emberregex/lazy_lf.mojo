@@ -268,6 +268,8 @@ struct LazyLF(Copyable, Movable):
     """Forward leftmost-first and reverse set caches for one NFA."""
 
     var ready: Bool
+    var asked: Int
+    """`Regex._bt_far`: how often it was called without being used yet."""
     # Byte class of each byte, and the class count.
     var cls: List[UInt8]
     var ncls: Int
@@ -312,6 +314,7 @@ struct LazyLF(Copyable, Movable):
         self.track_fresh = track_fresh
         self.mid_char = List[Bool]()
         self.ready = False
+        self.asked = 0
         self.cls = List[UInt8]()
         self.ncls = 1
         self.mark = List[Int]()
