@@ -706,8 +706,17 @@ def case_orbit(cp: Int) -> List[Int]:
 def normalize_ranges(ranges: List[Int]) -> List[Int]:
     """Flat (lo, hi) pairs sorted by `lo`, overlapping and adjacent pairs
     merged. Already-sorted input (every property table) costs one element
-    access per pair on the sort."""
+    access per pair on the sort, and a list that is normal already (those
+    tables are) only a look at it."""
     var n = len(ranges) // 2
+    var rp = ranges.unsafe_ptr()
+    var normal = True
+    for i in range(2, 2 * n, 2):
+        if rp[unsafe_offset=i] <= rp[unsafe_offset=i - 1] + 1:
+            normal = False
+            break
+    if normal:
+        return ranges.copy()
     var los = List[Int]()
     var his = List[Int]()
     for i in range(n):

@@ -294,6 +294,76 @@ struct NFAFragment(Movable):
         self.out_slots.append(slot)
 
 
+enum RunEdge(Writable):
+    """What a pattern that is one repeated class asks of the text beside its
+    match (`ClassRunShape`)."""
+
+    case free
+    """Nothing."""
+    case word
+    """No ASCII word byte: `\\b`, where the class has word bytes only."""
+    case word_u
+    """No word character of UCP."""
+    case line
+    """A newline, or the end of the input: `(?m)^`, `(?m)$`."""
+
+
+@fieldwise_init
+struct ClassRunShape(Copyable, Movable, TrivialRegisterPassable):
+    """The pattern read as `C{lo,hi}` between two conditions, for the search
+    verbs of class_runs.mojo. Numbers only: the NFA is copied and packed all
+    over, and most patterns are not this."""
+
+    var valid: Bool
+    var lo: Int
+    var hi: Int
+    """-1: no upper bound."""
+    var left: RunEdge
+    var right: RunEdge
+    var charset: Int
+    """The class as the parser left it in `NFA.charsets`, before negation
+    and case folding; -1 for a dot."""
+    var literal: Int
+    """The character repeated, when it is not a class; or -1."""
+    var flags: Int
+    """`RegexFlags` in force at the class."""
+
+    @staticmethod
+    def none() -> Self:
+        return Self(False, 0, 0, RunEdge.free, RunEdge.free, -1, -1, 0)
+
+    def code_points(self, nfa: NFA) -> List[Int]:
+        """Comptime: the class as sorted, disjoint (lo, hi) pairs, of code
+        points in UTF-8 mode and of bytes otherwise."""
+        var flags = RegexFlags(self.flags)
+        var cs = CharSet()
+        if self.literal >= 0:
+            cs.add_range(UInt32(self.literal), UInt32(self.literal))
+        elif self.charset >= 0:
+            cs = nfa.charsets[self.charset].copy()
+        elif flags.dotall():
+            cs.add_range(0, 0x10FFFF)
+        else:
+            cs.add_range(UInt32(CHAR_NEWLINE), UInt32(CHAR_NEWLINE))
+            if flags.crlf():
+                cs.add_range(UInt32(CHAR_CR), UInt32(CHAR_CR))
+            cs.negate()
+        if flags.unicode():
+            return normalize_ranges(_class_codepoints(cs, flags))
+        if flags.ignorecase():
+            _add_case_folding(cs)
+        cs.build_bitmap()
+        var out = List[Int]()
+        for b in range(256):
+            if cs.contains(UInt32(b)):
+                if len(out) > 0 and out[len(out) - 1] == b - 1:
+                    out[len(out) - 1] = b
+                else:
+                    out.append(b)
+                    out.append(b)
+        return out^
+
+
 struct NFA(Copyable):
     """A complete NFA for a regex pattern.
 
@@ -360,6 +430,8 @@ struct NFA(Copyable):
     part (`byte_part`), whose other matches may end there (set_nfa.mojo,
     `_open_byte_part`). Empty for single-pattern NFAs
     (their verbs use the codepoint-aware scan bump instead)."""
+    var run: ClassRunShape
+    """The pattern as one repeated class (`_class_run_shape`)."""
 
     def __init__(out self):
         self.states = List[NFAState]()
@@ -377,6 +449,7 @@ struct NFA(Copyable):
         self.confirm_ids = List[Int]()
         self.hidden_slots = 0
         self.pattern_unicode = List[Bool]()
+        self.run = ClassRunShape.none()
 
     def add_state(mut self, var state: NFAState) -> Int:
         var idx = len(self.states)
@@ -418,6 +491,7 @@ def build_nfa(
     nfa.group_count = ast.group_count
     nfa.hidden_slots = len(ast.open_refs)
     nfa.is_unicode = flags.unicode()
+    nfa.run = _class_run_shape(ast, flags)
     # Growing moves every state: room for the usual one or two per node.
     nfa.states.reserve(2 * len(ast.nodes) + 2)
 
@@ -447,6 +521,127 @@ def build_nfa(
 
     # Detect start anchor by walking epsilon transitions from start
     _detect_start_anchor(nfa)
+
+
+def _class_run_shape(ast: AST, var flags: RegexFlags) -> ClassRunShape:
+    """The pattern as `C{lo,hi}` with a condition on either side: one class,
+    `.` or character under at most one quantifier, in groups that hold all of
+    the match, behind and in front of `\\b` or a line anchor of (?m). Not
+    `valid` for anything else; that costs a node or two."""
+    var out = ClassRunShape.none()
+    if ast.root < 0:
+        return out
+    var nodes = ast.nodes.unsafe_ptr()
+    var n = ast.root
+    var groups = 0
+    var counted = False
+    var greedy = True
+    var atomic = False
+    out.lo = 1
+    out.hi = 1
+    while True:
+        ref nd = nodes[unsafe_offset=n]
+        match nd.kind:
+            case .group:
+                if nd.group_index >= 0:
+                    if counted:
+                        # Its capture is the last round only.
+                        return out
+                    groups += 1
+                n = nd.children[0]
+            case .scoped_flags:
+                var was = flags.unicode()
+                flags = RegexFlags(
+                    (flags.value | nd.flags_val) & ~nd.charset_index
+                )
+                if flags.unicode() != was:
+                    return out
+                n = nd.children[0]
+            case .atomic:
+                if counted:
+                    return out
+                atomic = True
+                n = nd.children[0]
+            case .quantifier:
+                if counted or nd.quantifier_min < 1:
+                    return out
+                counted = True
+                out.lo = nd.quantifier_min
+                out.hi = nd.quantifier_max
+                greedy = nd.greedy
+                n = nd.children[0]
+            case .concat:
+                var body = -1
+                for i in range(len(nd.children)):
+                    var c = nd.children[i]
+                    ref part = nodes[unsafe_offset=c]
+                    if part.kind == ASTNodeKind.anchor:
+                        var edge = _run_edge(part.anchor_type, flags, body < 0)
+                        if edge == RunEdge.free or counted:
+                            return out
+                        if body < 0 and out.left == RunEdge.free:
+                            out.left = edge
+                        elif body >= 0 and out.right == RunEdge.free:
+                            out.right = edge
+                        else:
+                            return out
+                    elif (
+                        part.kind != ASTNodeKind.concat
+                        or len(part.children) > 0
+                    ):
+                        if body >= 0:
+                            return out
+                        body = c
+                if body < 0:
+                    return out
+                # An anchor in a group with the body, one outside it: both
+                # fine. A condition inside the capture is outside the bytes.
+                n = body
+            case .literal | .dot | .char_class:
+                if nd.kind == ASTNodeKind.char_class:
+                    out.charset = nd.charset_index
+                elif nd.kind == ASTNodeKind.literal:
+                    if (
+                        not counted
+                        and not flags.ignorecase()
+                        and nd.char_value > 0x7F
+                    ):
+                        # More than one byte: the literal scan's.
+                        return out
+                    out.literal = Int(nd.char_value)
+                break
+            case _:
+                return out
+    if groups != ast.group_count:
+        return out
+    if out.right != RunEdge.free:
+        if atomic and out.hi >= 0:
+            # Gives nothing back to end where the condition holds.
+            return out
+    elif not greedy:
+        out.hi = out.lo
+    out.flags = flags.value
+    out.valid = True
+    return out
+
+
+def _run_edge(anchor: AstAnchor, flags: RegexFlags, left: Bool) -> RunEdge:
+    """The condition `anchor` puts on the text on one side of a class run
+    whose members are all on its good side (`ClassRuns` checks that), or
+    `.free` when it is another one."""
+    match anchor:
+        case .bol if left and flags.multiline() and not flags.crlf():
+            return RunEdge.line
+        case .eol if not left and flags.multiline() and not flags.crlf():
+            return RunEdge.line
+        case .word_boundary:
+            return RunEdge.word_u if flags.ucp() else RunEdge.word
+        case .word_start if left:
+            return RunEdge.word_u if flags.ucp() else RunEdge.word
+        case .word_end if not left:
+            return RunEdge.word_u if flags.ucp() else RunEdge.word
+        case _:
+            return RunEdge.free
 
 
 def _drop_hidden_slots(mut nfa: NFA, groups: List[Int]):

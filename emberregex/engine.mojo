@@ -89,6 +89,13 @@ from .simd_scan import (
 from std.math import exp
 from std.sys import simd_width_of
 from .charset import BITMAP_WIDTH
+from .class_runs import (
+    ClassRuns,
+    RunCursor,
+    count_runs,
+    run_at_once,
+    run_next,
+)
 from .backtrack import (
     sbt_depth_plan,
     sbt_stack_bounds,
@@ -2005,6 +2012,15 @@ struct _LFWalk[num_slots: Int, span: Bool, origin: MutOrigin](
         self.accel = True
 
 
+@always_inline
+def _room_for_first[T: Copyable](mut out: List[T]):
+    """Room for a few elements when `out` takes its first one: a list that
+    grows from nothing moves at 1, 2 and 4, three allocations for a verb
+    that found five matches."""
+    if len(out) == 0:
+        out.reserve(8)
+
+
 struct MatchIter[
     pattern: String, flags: RegexFlags, re_origin: MutOrigin, io: ImmOrigin
 ](Iterator, Movable):
@@ -2043,6 +2059,8 @@ struct MatchIter[
     # The caller's start, where an empty match is one even inside a
     # character (`Regex._refused`).
     var _first: Int
+    # The block of text the class-run lane is in (class_runs.mojo).
+    var _run: RunCursor
 
     def __init__(
         out self,
@@ -2064,6 +2082,9 @@ struct MatchIter[
         self._bufs = List[_VMBuffers]()
         self._behind = -1
         self._first = pos
+        self._run = RunCursor()
+        comptime if Self._R._use_runs:
+            Self._R._run_start(input, pos, self._run)
 
     def __iter__(var self) -> Self:
         return self^
@@ -2112,7 +2133,14 @@ struct MatchIter[
         """One turn of `_each_match`'s loop on the pattern's lane."""
         ref re = self._re[]
         var input = self._input
-        comptime if Self._R._strategy.use_simd_literal:
+        comptime if Self._R._use_runs:
+            var rng = Self._R._run_step(input, self._pos, self._run)
+            var slots = materialize[ALL_NEG_ONES[Self._R._num_slots]]()
+            Self._R._run_slots(rng, slots)
+            return Self.Element(
+                matched=rng[0] >= 0, start=rng[0], end=rng[1], slots=slots^
+            )
+        elif Self._R._strategy.use_simd_literal:
             var at = re._lit_find(input, re._simd_lit, self._pos)
             if at < 0:
                 return Self.Element.no_match()
@@ -2386,7 +2414,11 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     # built at runtime — no anchored walk per start position and no
     # backtracker re-run per match (`_lf_end_at`). They ride the
     # leftmost-first lane's verb loops; `_lf_next_match` dispatches.
-    comptime _use_lazy_lf = Self._use_lazy_dfa and lazy_lf_eligible(Self.nfa)
+    # Not where the class-run lane serves them, so that a `Regex` carries no
+    # engine that nothing asks.
+    comptime _use_lazy_lf = (
+        Self._use_lazy_dfa and not Self._use_runs and lazy_lf_eligible(Self.nfa)
+    )
     # ...and for a single-class repeat (`single_class_repeat`) the forward
     # walk reports the start too, so no reverse walk runs: on
     # `(?u)\\p{L}{8,13}` over Russian prose that walk was a fifth of the
@@ -2421,9 +2453,16 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             -1
         )
     )
-    comptime _use_lf_lane = (
+    comptime _use_lf_lane = not Self._use_runs and (
         Self._use_lf_dfa or Self._use_dfa_span or Self._use_lazy_lf
     )
+    # One repeated class (class_runs.mojo) serves the search verbs without
+    # an automaton. It comes first in each of their chains; the flags of
+    # the lanes behind it are not read then, so no search table is built.
+    comptime _runs = ClassRuns(Self.nfa)
+    comptime _use_runs = Self.nfa.run.valid and Self._runs.plan.valid
+    comptime _RUN_PLAN = Self._runs.plan
+    comptime _RUN_TABLES = static_bytes[Self._runs.tables]()
     # The `span` type parameter of the lane's per-walk state (`_SpanPike`
     # / `_LFWalk`): on the lane, "fills slots" is exactly "has captures"
     # (the two lanes are mutually exclusive on `_group_count`), and this
@@ -4552,7 +4591,10 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             var end = self._dfa_match_at(input, start)
             if end < 0:
                 return -1
-            comptime if Self._use_lazy_lf and not Self._lf_end_is_dfa_end:
+            comptime if Self._use_runs:
+                # A greedy loop over one class.
+                return end
+            elif Self._use_lazy_lf and not Self._lf_end_is_dfa_end:
                 return self._llf_find_end(input, start)[0]
             else:
                 return self._lf_end_at(input, start, end)
@@ -4613,9 +4655,19 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             if start_pos > w[1]:
                 return MatchResult[Self._num_slots].no_match()
             input = whole[: w[1]]
-        if self._required_byte_absent(input, start_pos):
-            return MatchResult[Self._num_slots].no_match()
-        comptime if Self._strategy.use_simd_literal:
+        comptime if not Self._use_runs:
+            if self._required_byte_absent(input, start_pos):
+                return MatchResult[Self._num_slots].no_match()
+        comptime if Self._use_runs:
+            var cur = RunCursor()
+            Self._run_start(input, start_pos, cur)
+            var rng = Self._run_step(input, start_pos, cur)
+            var slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
+            Self._run_slots(rng, slots)
+            return MatchResult[Self._num_slots](
+                matched=rng[0] >= 0, start=rng[0], end=rng[1], slots=slots^
+            )
+        elif Self._strategy.use_simd_literal:
             var lit = self._simd_lit
             var at = self._lit_find(input, lit, start_pos)
             if at < 0:
@@ -4969,11 +5021,27 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
 
         `limited` and `steps_addr`: see `_try_steps`."""
         var input_len = len(input)
-        if start > input_len or self._required_byte_absent(input, start):
-            return
+        comptime if Self._use_runs:
+            if start > input_len:
+                return
+        else:
+            if start > input_len or self._required_byte_absent(input, start):
+                return
         var pos = start
         var behind = -1
-        comptime if Self._strategy.use_simd_literal:
+        comptime if Self._use_runs:
+            var cur = RunCursor()
+            Self._run_start(input, start, cur)
+            while True:
+                var rng = Self._run_step(input, pos, cur)
+                if rng[0] < 0:
+                    return
+                pos = rng[1]
+                var slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
+                Self._run_slots(rng, slots)
+                if not f(rng[0], rng[1], slots^):
+                    return
+        elif Self._strategy.use_simd_literal:
             var lit = self._simd_lit
             while True:
                 pos = self._lit_find(input, lit, pos)
@@ -5089,6 +5157,32 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
 
     @staticmethod
     @always_inline
+    def _run_start(input: Span[Byte, _], start: Int, mut cur: RunCursor):
+        """Puts `cur` where a search of the class-run lane starts."""
+        cur.start[Self._RUN_PLAN](input, Self._RUN_TABLES.ptr(), start)
+
+    @staticmethod
+    @always_inline
+    def _run_step[
+        start_only: Bool = False
+    ](input: Span[Byte, _], pos: Int, mut cur: RunCursor) -> Tuple[Int, Int]:
+        """The next match of the class-run lane, or (-1, -1)."""
+        return run_next[Self._RUN_PLAN, start_only](
+            input, Self._RUN_TABLES.ptr(), pos, cur
+        )
+
+    @staticmethod
+    @always_inline
+    def _run_slots(
+        rng: Tuple[Int, Int], mut slots: Array[Int, Self._num_slots]
+    ):
+        """The groups of a class-run pattern all hold the whole match."""
+        comptime for g in range(Self._group_count):
+            slots.unsafe_get(2 * g) = rng[0]
+            slots.unsafe_get(2 * g + 1) = rng[1]
+
+    @staticmethod
+    @always_inline
     def _skip_empty[
         origin: Origin, //
     ](
@@ -5173,7 +5267,13 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             if start > w[1]:
                 return False
             input = whole[: w[1]]
-        comptime if Self._strategy.use_simd_literal:
+        comptime if Self._use_runs:
+            if run_at_once[Self._RUN_PLAN](input, start):
+                return True
+            var cur = RunCursor()
+            Self._run_start(input, start, cur)
+            return Self._run_step[start_only=True](input, start, cur)[0] >= 0
+        elif Self._strategy.use_simd_literal:
             return self._lit_find(input, self._simd_lit, start) >= 0
         elif Self._use_lf_lane:
             if self._required_byte_absent(input, start):
@@ -5483,6 +5583,13 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     def _count_in[
         origin: Origin, //
     ](mut self, input: Span[Byte, origin], pos: Int, endpos: Int) -> Int:
+        comptime if Self._use_runs:
+            var w = _window(len(input), pos, endpos)
+            if w[0] > w[1]:
+                return 0
+            return count_runs[Self._RUN_PLAN](
+                input[: w[1]], Self._RUN_TABLES.ptr(), w[0]
+            )
         var n = 0
 
         @always_inline
@@ -5833,6 +5940,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         def add(
             start: Int, end: Int, var slots: Array[Int, Self._num_slots]
         ) {mut out} -> Bool:
+            _room_for_first(out)
             out.append((start, end))
             return True
 
@@ -5893,6 +6001,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         def add(
             start: Int, end: Int, var slots: Array[Int, Self._num_slots]
         ) {mut results, var input} -> Bool:
+            _room_for_first(results)
             Self._findall_append(results, input, start, end, slots)
             return True
 
@@ -6601,6 +6710,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             var input,
             var keep_groups,
         } -> Bool:
+            _room_for_first(parts)
             parts.append(text_of(input[prev_end:start]))
             comptime if Self._group_count > 0:
                 if keep_groups:
@@ -7151,7 +7261,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         # The search-family verbs: the chain of `search()`.
         var search_engine = String("backtracker")
         var search_fallback = String("none")
-        comptime if Self._strategy.use_simd_literal:
+        comptime if Self._use_runs:
+            search_engine = "class runs"
+        elif Self._strategy.use_simd_literal:
             search_engine = "SIMD literal"
         elif Self._use_lf_lane:
             comptime if Self._use_lazy_lf:
@@ -7191,7 +7303,8 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 materialize[Self._fpre.caseless](),
             )
         comptime if (
-            Self._strategy.use_simd_literal
+            Self._use_runs
+            or Self._strategy.use_simd_literal
             or Self._strategy.start_anchor == AnchorKind.bol
         ):
             # The literal scan is the engine; a `^` pattern is tried at

@@ -121,6 +121,7 @@ Selected fastest-first at compile time:
 
 | Condition | Engine | File |
 | --- | --- | --- |
+| pattern is one repeated class, alone or between `\b` / `(?m)` line anchors, search-family verbs | class runs (`_use_runs`) | `class_runs.mojo` |
 | pattern is a literal string, its length a power of two up to twice the SIMD width | SIMD literal scan | `simd_scan.mojo` |
 | `prefix + .* + suffix` under `(?s)`, `match()` | sandwich (startswith/endswith) | `optimize.mojo` |
 | alternation of literals | Teddy nibble shuffles | `teddy.mojo` |
@@ -552,6 +553,31 @@ the leftmost-first lane (`\b\w{12,}\b`: the backtracker re-checked up to
 stays put. And an unanchored loop whose exit reaches `$` / `(?m)$`
 counts as having a suffix: `(?m)\w+$` fails for every word that does not
 end a line, which the table decides in one pass.
+
+### Class runs (`class_runs.mojo`)
+
+A pattern that is one class under at most one quantifier (`\w+`, `[^,]{2,}`,
+`.`, `(\S+)`), alone or between conditions that no two members of the class
+satisfy (`\b\d{4}\b`, `(?m)[ \t]+$`), needs no automaton. `_class_run_shape`
+(`nfa.mojo`) reads the shape off the AST, and the search verbs (`_use_runs`,
+the first arm of each of their chains) classify 64 bytes at once into a 64-bit
+mask. Matches are runs of set bits, so a match costs two bit scans and the
+mask stays in a register between them (`RunCursor`); `count` is a population
+count where every run, or every member, is a match. Some
+blocks without a member switch the scan to four blocks at a time, and so does a
+run that fills a block. A run is read to its end only where the end matters
+(`_enough`): `is_match` stops at the bytes that make a match (and looks at the
+first one to four of them one by one, `run_at_once`, before it loads a block),
+a match cut off by an upper bound at that bound. Behind `(?m)^` the scan goes from newline to
+newline and looks at the class only there.
+
+In UTF-8 mode the mask marks the bytes of whole, well-formed characters. A
+lead byte decides by itself for most of the code space (all of its characters
+are in the class, or none); for the other leads the block is asked once per
+distinct lead byte, with a 16-byte row over the second byte, and only what
+that leaves open (`\p{L}` inside U+2000..2FFF) goes through a bitmap, one
+character at a time. Not used without a fast byte shuffle. `match()` is not
+affected.
 
 ### Streaming (`RegexStream`)
 

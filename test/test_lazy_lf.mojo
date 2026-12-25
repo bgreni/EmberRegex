@@ -115,10 +115,12 @@ def test_single_class_repeat_takes_its_start_from_the_walk() raises:
     # where the forward walk last left its bare restart state
     # (`single_class_repeat`) and no reverse walk runs. PRIO, an
     # alternation, keeps the reverse walk. Python spans below; the
-    # 160-byte run splits at 150.
+    # 160-byte run splits at 150. With a fast byte shuffle the class-run
+    # lane has the search verbs, and there is no lazy search DFA to ask.
     comptime R = Regex["[a-z]{2,150}"]
-    assert_true(R._use_lazy_lf)
-    assert_true(R._llf_start_from_walk)
+    assert_true(R._use_lazy_dfa)
+    assert_equal(R._use_lazy_lf, not R._use_runs)
+    assert_equal(R._llf_start_from_walk, not R._use_runs)
     assert_false(Regex[PRIO]._llf_start_from_walk)
     var re = R()
     var s = String("a bc ") + String("x") * 160 + " d efg1hij"
@@ -145,9 +147,10 @@ def test_single_class_repeat_takes_its_start_from_the_walk() raises:
     assert_false(re.is_match(s, 164, 168))
     # A verdict stops at the first end: 2 bytes of the 160 the run has, and
     # the cache is told of 2.
-    var one = R()
-    assert_true(one.is_match(s, 5))
-    assert_equal(rebind[LazyLF](one._llf).fwd.bytes, 2)
+    comptime if R._use_lazy_lf:
+        var one = R()
+        assert_true(one.is_match(s, 5))
+        assert_equal(rebind[LazyLF](one._llf).fwd.bytes, 2)
 
 
 def test_start_from_the_walk_skips_a_truncated_sequence() raises:
@@ -159,8 +162,8 @@ def test_start_from_the_walk_skips_a_truncated_sequence() raises:
     # at the truncated bytes — a `(?u)` match that began mid-garbage.
     # Bytes: "β", a lone 0xCE, "γδ".
     comptime G = Regex["(?u)[α-ω]{2,150}"]
-    assert_true(G._use_lazy_lf)
-    assert_true(G._llf_start_from_walk)
+    assert_true(G._use_lazy_dfa)
+    assert_equal(G._llf_start_from_walk, not G._use_runs)
     var re = G()
     var raw: List[Byte] = [0xCE, 0xB2, 0xCE, 0xCE, 0xB3, 0xCE, 0xB4]
     var input = String(StringSpan(unsafe_from_utf8=Span(raw)))

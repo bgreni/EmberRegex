@@ -40,7 +40,7 @@ quantified in every spelling; the other grammar profiles have a few; best
 with `--allbytes`), `nl` / `nlc` / `nlmix` (nullable loop bodies), `cata` / `cata2`
 / `lookcata` (budget and stack exhaustion, Pike fallback), `real` /
 `idiom` / `idiomcap` (real-world shapes), `lanes2` / `sandwich` /
-`shortlit` / `longlit` / `wbm` / `capbt` / `bigalt` / `look` (one lane or
+`run` / `shortlit` / `longlit` / `wbm` / `capbt` / `bigalt` / `look` (one lane or
 one hazard each), `parts` ((?u) patterns with parts in byte mode, over
 whole, truncated and stray sequences; Python gets the pattern spelled out
 in bytes, and its matches go through the rule of tools/byte_parts.py), and the hand-written tables `misc` / `edge` / `bytes`
@@ -1334,6 +1334,41 @@ def t_longlit(ctx):
     return Node("cat", [_cap(ctx, lambda: cls_loop(ctx)), lit, _cap(ctx, lambda: cls_loop(ctx))])
 
 
+def t_run(ctx):
+    """One repeated class, alone or behind and in front of `\\b` or a (?m)
+    line anchor, in or around a group: the class-run lane, and what is one
+    step from it."""
+    rng = ctx.rng
+    cls = rng.choice(["\\w", "\\w", "\\d", "\\s", "\\S", ".", "[ab]", "[a-z]", "[a-c]", "[ \\t]", "[^,]", "[^\\n#]", "[a-z0-9_]", "[^a-c]", "[aeiou]"])
+    body = Node("set", cls)
+    lo, hi = rng.choice([(1, None)] * 5 + [(1, 1)] * 4 + [(2, None), (3, 3), (2, 5), (1, 3), (4, 9), (0, None), (0, 2), (70, None), (20, 90)])
+    if (lo, hi) != (1, 1):
+        body = Node("rep", body, lo, hi, rng.random() < 0.15)
+    r = rng.random()
+    if r < 0.3:
+        body = _cap(ctx, lambda b=body: b)
+    left = right = None
+    if rng.random() < 0.5:
+        if rng.random() < 0.35:
+            ctx.prof["_force_m"] = True
+            left, right = "^", "$"
+        else:
+            left, right = "\\b", "\\b"
+        if rng.random() < 0.1:
+            left, right = right, left
+    parts = []
+    if left and rng.random() < 0.75:
+        parts.append(Node("anc", left))
+    parts.append(body)
+    if right and rng.random() < 0.75:
+        parts.append(Node("anc", right))
+    if rng.random() < 0.08:
+        parts.append(mk_lit(ctx, 1))
+    if len(parts) > 1 and rng.random() < 0.15:
+        return _cap(ctx, lambda: Node("cat", parts))
+    return Node("cat", parts) if len(parts) > 1 else parts[0]
+
+
 def t_wbm(ctx):
     """`\\b` / `(?m)^` led patterns: the walk's restart stops are split by
     look-behind context."""
@@ -1651,6 +1686,7 @@ TEMPLATES = {
     "cata": t_raw_from(CATA),
     "real": t_raw_from(REAL),
     "nl": t_nl,
+    "run": t_run,
     "pure": t_pure_literal,
     "prefix": t_prefix,
     "inner": t_inner,
@@ -1682,6 +1718,7 @@ PROFILES = {
     "nlmix": dict(tw=dict(nlmix=1), p_i=0.0, p_s=0.0, p_m=0.15),
     "cata2": dict(tw=dict(cata2=1), p_i=0.0, p_s=0.0, p_m=0.0, raw_gen=True),
     "shortlit": dict(tw=dict(inner=10, pivot=6, sandwich=4, prefix=4, idiom=6), p_i=0.1, p_s=0.05, p_m=0.08, short=True),
+    "run": dict(tw=dict(run=1), p_i=0.1, p_s=0.1, p_m=0.05),
     "sandwich": dict(tw=dict(sandwich=1), p_i=0.1, p_s=0.0, p_m=0.1),
     "lanes2": dict(
         tw=dict(sandwich=10, pivot=12, teddy=10, onepass=10, overflow=10, inner=12, pure=5, backref=5, anchor=4, ladder=4),

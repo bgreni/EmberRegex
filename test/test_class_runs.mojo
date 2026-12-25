@@ -1,0 +1,260 @@
+"""Tests for the class-run lane (class_runs.mojo): the patterns that are one
+repeated class, whose matches are read out of a 64-bit mask per 64 bytes."""
+
+from emberregex import Regex
+from emberregex.class_runs import ClassRuns, RunCursor, count_runs, run_next
+from emberregex.executor import PikeVM, _VMBuffers
+from emberregex.nfa import _build_static_nfa
+from emberregex.simd_kernels import HAS_FAST_BYTE_SHUFFLE
+from emberregex.static_bytes import static_bytes
+from std.testing import assert_equal, assert_false, assert_true, TestSuite
+
+
+def _text(mut x: Int, pieces: List[String], n: Int, dense: Int) -> List[UInt8]:
+    """`n` bytes: pieces, some of them many times over, the last one cut off,
+    and in every third text a byte changed to any other."""
+
+    def draw(k: Int) {mut x} -> Int:
+        x = (x * 1103515245 + 12345) & 0x7FFFFFFF
+        return (x >> 12) % k
+
+    var out = List[UInt8]()
+    while len(out) < n:
+        var p = draw(len(pieces))
+        for _ in range(1 if draw(3) else 1 + draw(dense)):
+            for b in pieces[p].as_bytes():
+                out.append(b)
+    out.resize(n, 0)
+    if n > 0 and draw(3) == 0:
+        out[draw(n)] = UInt8(draw(256))
+    return out^
+
+
+def _against_pike[p: String](pieces: List[String]) raises:
+    """The kernels alone, without a `Regex`, against the Pike VM: every length
+    around the block size, and starts inside the text and its characters."""
+    comptime runs = ClassRuns(_build_static_nfa(p))
+    comptime assert runs.plan.valid == HAS_FAST_BYTE_SHUFFLE
+    comptime if runs.plan.valid:
+        comptime PLAN = runs.plan
+        var tables = static_bytes[runs.tables]().ptr()
+        var nfa = _build_static_nfa(p)
+        var bufs = _VMBuffers(len(nfa.states), 0)
+        # Only the groups' slots are missing here.
+        var vm = PikeVM[0](nfa^)
+        var x = 77
+        for n in range(420):
+            var text = _text(x, pieces, n if n < 140 else n * 5 - 560, 90)
+            var bytes = Span(text)
+            var start = 0 if n % 2 == 0 else (x >> 7) % (len(text) + 1)
+            var cur = RunCursor()
+            cur.start[PLAN](bytes, tables, start)
+            var at = start
+            var found = 0
+            while True:
+                var want = vm._execute_with_bufs(
+                    bytes, at, bufs, unanchored=True
+                )
+                # Asked anew at each place, only whether there is one.
+                var ask = RunCursor()
+                ask.start[PLAN](bytes, tables, at)
+                var any = run_next[PLAN, True](bytes, tables, at, ask)[0] >= 0
+                assert_equal(any, want.matched, p)
+                var got = run_next[PLAN](bytes, tables, at, cur)
+                if got[0] != want.start or got[1] != want.end:
+                    raise Error(
+                        t"{p} n={n} from {start}: {got[0]}, {got[1]} for"
+                        t" {want.start}, {want.end}"
+                    )
+                if not want.matched:
+                    break
+                found += 1
+                at = want.end
+            assert_equal(count_runs[PLAN](bytes, tables, start), found, p)
+        # A window that ends before it starts.
+        var cur = RunCursor()
+        var none = Span(List[UInt8]())
+        cur.start[PLAN](none, tables, 1)
+        assert_equal(run_next[PLAN](none, tables, 1, cur)[0], -1)
+        assert_equal(count_runs[PLAN](none, tables, 1), 0)
+
+
+def test_byte_kernels_agree_with_pike() raises:
+    var pieces: List[String] = ["a", "Z", "_", "9", " ", "\t", "\n", ",", "ab-"]
+    _against_pike["\\w+"](pieces)
+    _against_pike["[^,\\n]{2,}"](pieces)
+    _against_pike["\\d"](pieces)
+    _against_pike["\\w{2,5}"](pieces)
+    _against_pike["\\b\\w{2,5}\\b"](pieces)
+    _against_pike["\\b\\d+\\b"](pieces)
+    _against_pike["\\b\\d+"](pieces)
+    _against_pike["[a-z]{2,4}\\b"](pieces)
+    _against_pike["(?m)[ \\t]+$"](pieces)
+    _against_pike["(?m)^[ \\t]+"](pieces)
+    _against_pike["(?m)^[^\\n]{3}$"](pieces)
+    _against_pike["(?s).+"](pieces)
+    # Lines of many blocks, which a search passes without a look at the class.
+    var lines: List[String] = ["a", "a ", " ", "\n", "\nab"]
+    _against_pike["(?m)^\\w+"](lines)
+    _against_pike["(?m)^.{2,70}"](lines)
+
+
+def _reads[p: String](text: String) raises -> Int:
+    """The start of the last block that `is_match` looks at."""
+    comptime runs = ClassRuns(_build_static_nfa(p))
+    comptime PLAN = runs.plan
+    var tables = static_bytes[runs.tables]().ptr()
+    var cur = RunCursor()
+    cur.start[PLAN](text.as_bytes(), tables, 1)
+    var m = run_next[PLAN, True](text.as_bytes(), tables, 1, cur)
+    assert_equal(m[0], 1, p)
+    return cur.base
+
+
+def test_a_settled_match_does_not_read_the_run() raises:
+    """A verdict, and a match that an upper bound cuts off, cost the same at
+    the start of a long run as at that of a short one."""
+    comptime if HAS_FAST_BYTE_SHUFFLE:
+        var run = String("a") * 9000
+        assert_equal(_reads["\\w+"](run), 1)
+        assert_equal(_reads["(?m).{100,}"](run), 65)
+        assert_equal(_reads["(?u)[^,]{2,5}"](run), 1)
+        # So does the match itself, asked for from place to place.
+        comptime PLAN = ClassRuns(_build_static_nfa("\\w{2,80}")).plan
+        var cur = RunCursor()
+        var none = static_bytes[""]().ptr()
+        cur.start[PLAN](run.as_bytes(), none, 0)
+        assert_equal(run_next[PLAN](run.as_bytes(), none, 0, cur)[1], 80)
+        assert_equal(cur.base, 64)
+        # And the next one reads no further than twice as far.
+        assert_equal(run_next[PLAN](run.as_bytes(), none, 80, cur)[1], 160)
+        assert_true(cur.base <= 192)
+
+
+def test_utf8_kernels_agree_with_pike() raises:
+    # Two, three and four bytes; leads whose characters are all in the class,
+    # none, and some; an unassigned one; neighbours of the surrogates.
+    var pieces: List[String] = [
+        "a",
+        "Z",
+        " ",
+        "\n",
+        "9",
+        "é",
+        "×",
+        "мир",
+        "Ж",
+        "中文",
+        "。",
+        "々",
+        "ๆ",
+        "ᾳ",
+        "Ⴧ",
+        "😀",
+        "𠀀",
+        "𝒳",
+        "\uD7FF",
+        "\uFFFF",
+        "\u0301",
+    ]
+    _against_pike["(?u)\\p{L}+"](pieces)
+    _against_pike["(?u)\\p{Lu}"](pieces)
+    _against_pike["(?u)[^a ]{2,4}"](pieces)
+    _against_pike["(?u)[а-я]+"](pieces)
+    _against_pike["(*UTF8)(*UCP)\\b\\w{3,6}\\b"](pieces)
+    _against_pike["(*UTF8)(*UCP)\\b\\p{L}+"](pieces)
+
+
+def test_shapes() raises:
+    """What is one repeated class, and what only looks like it."""
+
+    def shape(p: String) raises -> String:
+        var runs = ClassRuns(_build_static_nfa(p))
+        ref plan = runs.plan
+        if not plan.valid:
+            return "no"
+        return String(
+            t"{plan.left} {plan.lo},{plan.hi} {plan.right} {plan.whole_word}"
+        )
+
+    comptime if HAS_FAST_BYTE_SHUFFLE:
+        assert_equal(shape("\\w+"), "RunEdge.free 1,-1 RunEdge.free False")
+        assert_equal(
+            shape("((\\d{2,4}))"), "RunEdge.free 2,4 RunEdge.free False"
+        )
+        assert_equal(shape("\\d{2,4}?"), "RunEdge.free 2,2 RunEdge.free False")
+        assert_equal(
+            shape("\\b(\\w+?)\\b"), "RunEdge.word 1,-1 RunEdge.word True"
+        )
+        assert_equal(
+            shape("\\<\\d{2,4}?\\>"), "RunEdge.word 2,4 RunEdge.word False"
+        )
+        assert_equal(
+            shape("(?m)^[^\\n]+$"), "RunEdge.line 1,-1 RunEdge.line False"
+        )
+        assert_equal(shape("x{3}"), "RunEdge.free 3,3 RunEdge.free False")
+        assert_equal(shape("(?i)x"), "RunEdge.free 1,1 RunEdge.free False")
+        assert_equal(
+            shape("(*UTF8)(*UCP)\\b\\w+\\b"),
+            "RunEdge.word_u 1,-1 RunEdge.word_u True",
+        )
+    for p in [
+        "é",
+        "xy",
+        "\\w*",
+        "\\w?",
+        "(\\w)+",
+        "\\w+\\d",
+        "\\w+ ",
+        "(\\w+)|\\d",
+        "()\\w+",
+        # The condition can hold inside a run.
+        "\\b\\S+\\b",
+        "(?m)^\\s+",
+        "(*UTF8)(*UCP)\\b[\\w-]+\\b",
+        "(?u)\\b\\p{L}+\\b",
+        # Conditions the lane does not know.
+        "^\\w+",
+        "\\w+$",
+        "\\B\\w+",
+        "(?m)$\\w+",
+        "(?mR)^\\w+",
+        # Gives nothing back to the condition behind it.
+        "\\w{2,4}+\\b",
+        "(?>\\w{2,4})\\b",
+        "\\w+(?=x)",
+    ]:
+        assert_equal(shape(p), "no", p)
+
+
+def test_verbs_on_the_lane() raises:
+    comptime R = Regex["(\\w{2,})"]
+    comptime assert R._use_runs == HAS_FAST_BYTE_SHUFFLE
+    comptime assert R._use_lf_lane != HAS_FAST_BYTE_SHUFFLE
+    # One byte is a set too; a longer character is the literal scan's.
+    comptime assert Regex["x"]._use_runs == HAS_FAST_BYTE_SHUFFLE
+    comptime assert not Regex["(?u)é"]._use_runs
+    var re = R()
+    var text = String("ab c_1 d ") + "e" * 200 + " " * 300 + "fg"
+    assert_equal(re.count(text), 4)
+    assert_equal(len(re.findall(text)), 4)
+    var last = re.search(text, 212)
+    assert_true(last.matched)
+    assert_equal(last.start, 509)
+    assert_equal(String(last.group_str(text, 1)), "fg")
+    # A window: the word that it cuts is a match in it.
+    assert_equal(re.count(text, 1, 5), 1)
+    assert_equal(re.spans(text, 1, 5)[0][0], 3)
+    assert_equal(re.replace("ab c de", "<\\1>"), "<ab> c <de>")
+    assert_equal(len(re.split("ab c de", keep_groups=True)), 5)
+    assert_false(re.is_match("a b c"))
+    var ends = List[Int]()
+    for m in re.iter("ab c de"):
+        ends.append(m.group_span(1)[1])
+    assert_equal(ends, [2, 7])
+    comptime if HAS_FAST_BYTE_SHUFFLE:
+        assert_true("class runs" in re.explain())
+
+
+def main() raises:
+    TestSuite.discover_tests[__functions_in_module()]().run()
