@@ -1529,6 +1529,23 @@ comptime LF_FAIL_DENSE = 8
 # Start positions a verb tries in its own code before it enters the
 # leftmost-first lane (`Regex._near_match`).
 comptime NEAR_BYTES = 32
+# The list verbs' results grow from this many entries, not from one: up to
+# here a call allocates once.
+comptime FIRST_CAPACITY = 8
+# replace() starts with room for its input and this much more, unless the
+# input is so short that the result may well fit a String without a buffer
+# of its own (23 bytes).
+comptime REPLACE_ROOM = 32
+comptime REPLACE_INLINE = 32
+
+
+@always_inline
+def _first_reserve[T: Copyable](mut list: List[T]):
+    """Room for FIRST_CAPACITY entries in a list that has none yet."""
+    if list.capacity() == 0:
+        list.reserve(FIRST_CAPACITY)
+
+
 # The steps its failed attempts may take together, and what each is charged on
 # top: past that the candidates here are bad ones, and the lane's scan, which
 # passes any number of them in one walk, is the better bet.
@@ -2314,15 +2331,6 @@ struct _LFWalk[num_slots: Int, span: Bool, origin: MutOrigin](
         self.pike = pike
         self.accel = True
         self.starts = True
-
-
-@always_inline
-def _room_for_first[T: Copyable](mut out: List[T]):
-    """Room for a few elements when `out` takes its first one: a list that
-    grows from nothing moves at 1, 2 and 4, three allocations for a verb
-    that found five matches."""
-    if len(out) == 0:
-        out.reserve(8)
 
 
 struct MatchIter[
@@ -7459,7 +7467,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         def add(
             start: Int, end: Int, var slots: Array[Int, Self._num_slots]
         ) {mut out} -> Bool:
-            _room_for_first(out)
+            _first_reserve(out)
             out.append((start, end))
             return True
 
@@ -7520,7 +7528,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         def add(
             start: Int, end: Int, var slots: Array[Int, Self._num_slots]
         ) {mut results, var input} -> Bool:
-            _room_for_first(results)
+            _first_reserve(results)
             Self._findall_append(results, input, start, end, slots)
             return True
 
@@ -8085,6 +8093,14 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         def add(
             start: Int, end: Int, var slots: Array[Int, Self._num_slots]
         ) {mut output, mut prev_end, mut left, var input, imm emit} -> Bool:
+            # (At the first match only: replaced by nothing, one leaves the
+            # output empty.)
+            if (
+                prev_end == 0
+                and output.byte_length() == 0
+                and len(input) > REPLACE_INLINE
+            ):
+                output = String(capacity_bytes=len(input) + REPLACE_ROOM)
             if start > prev_end:
                 output += StringSpan(unsafe_from_utf8=input[prev_end:start])
             emit(output, start, end, slots)
@@ -8229,7 +8245,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             var input,
             var keep_groups,
         } -> Bool:
-            _room_for_first(parts)
+            _first_reserve(parts)
             parts.append(text_of(input[prev_end:start]))
             comptime if Self._group_count > 0:
                 if keep_groups:
