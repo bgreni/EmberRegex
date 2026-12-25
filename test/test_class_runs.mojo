@@ -131,6 +131,18 @@ def test_a_settled_match_does_not_read_the_run() raises:
         assert_true(cur.base <= 192)
 
 
+def test_a_class_and_a_literal() raises:
+    """`C{lo,}` and a literal of bytes in C, against the Pike VM."""
+    var pieces: List[String] = ["a", "n", "ng", "ing", "INg", " ", "\n", "é"]
+    _against_pike["\\w+ing"](pieces)
+    _against_pike["\\b\\w+n\\b"](pieces)
+    _against_pike["\\b[a-z]{3,}ng\\b"](pieces)
+    _against_pike["(?i)[a-z]*ing"](pieces)
+    _against_pike["(?m)^[^\\n]{70,}n$"](pieces)
+    _against_pike[".+n"](pieces)
+    _against_pike["(*UCP)(?u)\\b[a-z]+n\\b"](pieces)
+
+
 def test_utf8_kernels_agree_with_pike() raises:
     # Two, three and four bytes; leads whose characters are all in the class,
     # none, and some; an unassigned one; neighbours of the surrogates.
@@ -175,7 +187,7 @@ def test_shapes() raises:
             return "no"
         return String(
             t"{plan.left} {plan.lo},{plan.hi} {plan.right} {plan.whole_word}"
-        )
+        ) + (String(" ", plan.tail_n) if plan.tail_n > 0 else "")
 
     comptime if HAS_FAST_BYTE_SHUFFLE:
         assert_equal(shape("\\w+"), "RunEdge.free 1,-1 RunEdge.free False")
@@ -197,6 +209,12 @@ def test_shapes() raises:
         assert_equal(
             shape("(*UTF8)(*UCP)\\b\\w+\\b"),
             "RunEdge.word_u 1,-1 RunEdge.word_u True",
+        )
+        assert_equal(
+            shape("(\\b\\w+ing\\b)"), "RunEdge.word 1,-1 RunEdge.word True 3"
+        )
+        assert_equal(
+            shape("(?i)[a-z]*xy"), "RunEdge.free 0,-1 RunEdge.free False 2"
         )
     for p in [
         "é",
@@ -223,6 +241,16 @@ def test_shapes() raises:
         "\\w{2,4}+\\b",
         "(?>\\w{2,4})\\b",
         "\\w+(?=x)",
+        # A literal with a byte outside the class, or behind one that is
+        # captured, bounded, lazy or possessive; one that is too long.
+        "[a-z]+ing ",
+        "(\\w+)ing",
+        "\\w{1,9}ing",
+        "\\w+?ing",
+        "\\w++ing",
+        "\\w+abcdefghi",
+        "(?iu)\\w+ks",
+        "(?u)\\p{L}+ing",
     ]:
         assert_equal(shape(p), "no", p)
 

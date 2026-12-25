@@ -308,6 +308,11 @@ enum RunEdge(Writable):
     """A newline, or the end of the input: `(?m)^`, `(?m)$`."""
 
 
+# The longest literal behind the class: longer ones are rare enough to look for
+# first (`_use_rev_literal`).
+comptime RUN_TAIL_MAX = 8
+
+
 @fieldwise_init
 struct ClassRunShape(Copyable, Movable, TrivialRegisterPassable):
     """The pattern read as `C{lo,hi}` between two conditions, for the search
@@ -327,10 +332,45 @@ struct ClassRunShape(Copyable, Movable, TrivialRegisterPassable):
     """The character repeated, when it is not a class; or -1."""
     var flags: Int
     """`RegexFlags` in force at the class."""
+    var tail_n: Int
+    """`C{lo,}` is followed by this many ASCII characters (`\\w+ing`); 0 for
+    a pattern that is the class alone."""
+    var tail: SIMD[DType.uint8, RUN_TAIL_MAX]
+    """They, and as `tail_alt` each in its other case under (?i)."""
+    var tail_alt: SIMD[DType.uint8, RUN_TAIL_MAX]
 
     @staticmethod
     def none() -> Self:
-        return Self(False, 0, 0, RunEdge.free, RunEdge.free, -1, -1, 0)
+        return Self(
+            False,
+            0,
+            0,
+            RunEdge.free,
+            RunEdge.free,
+            -1,
+            -1,
+            0,
+            0,
+            SIMD[DType.uint8, RUN_TAIL_MAX](0),
+            SIMD[DType.uint8, RUN_TAIL_MAX](0),
+        )
+
+    def add_tail(mut self, ch: Int, flags: RegexFlags) -> Bool:
+        """One more character behind the class; False when it is not one the
+        lane compares."""
+        if ch < 0 or ch > 0x7F or self.tail_n == RUN_TAIL_MAX:
+            return False
+        var alt = ch
+        if flags.ignorecase():
+            if flags.unicode():
+                # `s` and `k` have a case above U+007F.
+                return False
+            if CHAR_A_LOWER <= UInt8(ch | 0x20) <= CHAR_Z_LOWER:
+                alt = ch ^ 0x20
+        self.tail[self.tail_n] = UInt8(ch)
+        self.tail_alt[self.tail_n] = UInt8(alt)
+        self.tail_n += 1
+        return True
 
     def code_points(self, nfa: NFA) -> List[Int]:
         """Comptime: the class as sorted, disjoint (lo, hi) pairs, of code
@@ -526,8 +566,9 @@ def build_nfa(
 def _class_run_shape(ast: AST, var flags: RegexFlags) -> ClassRunShape:
     """The pattern as `C{lo,hi}` with a condition on either side: one class,
     `.` or character under at most one quantifier, in groups that hold all of
-    the match, behind and in front of `\\b` or a line anchor of (?m). Not
-    `valid` for anything else; that costs a node or two."""
+    the match, behind and in front of `\\b` or a line anchor of (?m); or as
+    `C{lo,}` and a literal between such conditions. Not `valid` for anything
+    else; that costs a node or two."""
     var out = ClassRunShape.none()
     if ast.root < 0:
         return out
@@ -537,6 +578,7 @@ def _class_run_shape(ast: AST, var flags: RegexFlags) -> ClassRunShape:
     var counted = False
     var greedy = True
     var atomic = False
+    var tailed = False
     out.lo = 1
     out.hi = 1
     while True:
@@ -544,8 +586,9 @@ def _class_run_shape(ast: AST, var flags: RegexFlags) -> ClassRunShape:
         match nd.kind:
             case .group:
                 if nd.group_index >= 0:
-                    if counted:
-                        # Its capture is the last round only.
+                    if counted or out.tail_n > 0:
+                        # Its capture is the last round only, or not all
+                        # of the match.
                         return out
                     groups += 1
                 n = nd.children[0]
@@ -563,7 +606,7 @@ def _class_run_shape(ast: AST, var flags: RegexFlags) -> ClassRunShape:
                 atomic = True
                 n = nd.children[0]
             case .quantifier:
-                if counted or nd.quantifier_min < 1:
+                if counted or (nd.quantifier_min < 1 and out.tail_n == 0):
                     return out
                 counted = True
                 out.lo = nd.quantifier_min
@@ -577,7 +620,7 @@ def _class_run_shape(ast: AST, var flags: RegexFlags) -> ClassRunShape:
                     ref part = nodes[unsafe_offset=c]
                     if part.kind == ASTNodeKind.anchor:
                         var edge = _run_edge(part.anchor_type, flags, body < 0)
-                        if edge == RunEdge.free or counted:
+                        if edge == RunEdge.free or counted or tailed:
                             return out
                         if body < 0 and out.left == RunEdge.free:
                             out.left = edge
@@ -590,10 +633,19 @@ def _class_run_shape(ast: AST, var flags: RegexFlags) -> ClassRunShape:
                         or len(part.children) > 0
                     ):
                         if body >= 0:
-                            return out
-                        body = c
+                            if (
+                                part.kind != ASTNodeKind.literal
+                                or counted
+                                or tailed
+                                or out.right != RunEdge.free
+                                or not out.add_tail(Int(part.char_value), flags)
+                            ):
+                                return out
+                        else:
+                            body = c
                 if body < 0:
                     return out
+                tailed = out.tail_n > 0
                 # An anchor in a group with the body, one outside it: both
                 # fine. A condition inside the capture is outside the bytes.
                 n = body
@@ -613,6 +665,8 @@ def _class_run_shape(ast: AST, var flags: RegexFlags) -> ClassRunShape:
             case _:
                 return out
     if groups != ast.group_count:
+        return out
+    if out.tail_n > 0 and (out.hi >= 0 or not greedy or atomic):
         return out
     if out.right != RunEdge.free:
         if atomic and out.hi >= 0:

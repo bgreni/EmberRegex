@@ -1344,7 +1344,13 @@ def t_run(ctx):
     lo, hi = rng.choice([(1, None)] * 5 + [(1, 1)] * 4 + [(2, None), (3, 3), (2, 5), (1, 3), (4, 9), (0, None), (0, 2), (70, None), (20, 90)])
     if (lo, hi) != (1, 1):
         body = Node("rep", body, lo, hi, rng.random() < 0.15)
-    r = rng.random()
+    tail = 0
+    if cls in ("\\w", "[a-z]", "[ab]", "[a-c]", ".", "\\S", "[^,]", "[a-z0-9_]") and rng.random() < 0.5:
+        # `\\w+ing`: a literal inside the class.
+        tail = rng.choice([1, 2, 2, 3])
+        if rng.random() < 0.8:
+            body = Node("rep", Node("set", cls), rng.choice([0, 1, 1, 1, 2, 5, 66]), None, False)
+    r = 1.0 if tail and rng.random() < 0.8 else rng.random()
     if r < 0.3:
         body = _cap(ctx, lambda b=body: b)
     left = right = None
@@ -1360,6 +1366,8 @@ def t_run(ctx):
     if left and rng.random() < 0.75:
         parts.append(Node("anc", left))
     parts.append(body)
+    letters = {"\\w": "ab1", "[a-z]": "abc", "[ab]": "ab", "[a-c]": "abc", ".": "ab ", "\\S": "a,b", "[^,]": "a b", "[a-z0-9_]": "a1b"}.get(cls)
+    parts.extend(Node("lit", rng.choice(letters)) for _ in range(tail))
     if right and rng.random() < 0.75:
         parts.append(Node("anc", right))
     if rng.random() < 0.08:

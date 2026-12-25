@@ -121,7 +121,7 @@ Selected fastest-first at compile time:
 
 | Condition | Engine | File |
 | --- | --- | --- |
-| pattern is one repeated class, alone or between `\b` / `(?m)` line anchors, search-family verbs | class runs (`_use_runs`) | `class_runs.mojo` |
+| pattern is one repeated class, alone or between `\b` / `(?m)` line anchors, or such a class and a literal of its bytes (`\w+ing`), search-family verbs | class runs (`_use_runs`) | `class_runs.mojo` |
 | pattern is a literal string, its length a power of two up to twice the SIMD width | SIMD literal scan | `simd_scan.mojo` |
 | `prefix + .* + suffix` under `(?s)`, `match()` | sandwich (startswith/endswith) | `optimize.mojo` |
 | alternation of literals | Teddy nibble shuffles | `teddy.mojo` |
@@ -579,6 +579,16 @@ run that fills a block. A run is read to its end only where the end matters
 first one to four of them one by one, `run_at_once`, before it loads a block),
 a match cut off by an upper bound at that bound. Behind `(?m)^` the scan goes from newline to
 newline and looks at the class only there.
+
+`C{lo,}` and a literal of up to `RUN_TAIL_MAX` (8) bytes that are all in C
+(`\w+ing`, `\b[a-z]+ed\b`; `RunPlan.tail_n`) is the same lane read from the
+other side: a greedy match is a maximal run up to the last place in it where
+the literal ends. The mask then has a bit where the literal starts (with the
+condition behind it already tested), and only the runs that have one are
+looked at, outwards from it (`_tail_next`). What is known of a run is kept
+(`open`, `until`), so a run full of literals is read once. Lazy, possessive
+and bounded loops, a class above ASCII and a capture around the class alone
+stay with the automata.
 
 In UTF-8 mode the mask marks the bytes of whole, well-formed characters. A
 lead byte decides by itself for most of the code space (all of its characters
