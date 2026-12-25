@@ -2016,6 +2016,11 @@ struct _LFWalk[num_slots: Int, span: Bool, origin: MutOrigin](
     # (`edfa_match_at_adaptive`), so a findall over prose stops re-probing
     # its skip states at every match.
     var accel: Bool
+    # False: the verb reads the ends of the matches and nothing else, so the
+    # scan leaves out the reverse walk and the slots, and what comes back as
+    # a start is only some position in front of the end. For patterns that
+    # cannot match empty (`_each_match`'s `ends_only`).
+    var starts: Bool
 
     @always_inline
     def __init__(
@@ -2026,6 +2031,7 @@ struct _LFWalk[num_slots: Int, span: Bool, origin: MutOrigin](
         self.credit = LF_TRY_CREDIT
         self.pike = pike
         self.accel = True
+        self.starts = True
 
 
 @always_inline
@@ -3428,7 +3434,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         as above.
         """
         comptime if Self._use_lazy_lf:
-            return self._llf_next_match(input, pos)
+            return self._llf_next_match(input, pos, walk.starts)
         elif Self._strategy.start_anchor == AnchorKind.bol:
             if pos > 0:
                 return (-1, -1)
@@ -3710,7 +3716,13 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                             s0 = nxt
                         break
             return self._lf_scan_match(
-                input, s0, walk.pike, slots, fill, walk.accel, s0
+                input,
+                s0,
+                walk.pike,
+                slots,
+                fill,
+                walk.accel,
+                s0 if walk.starts else -1,
             )
 
     @always_inline
@@ -3769,7 +3781,13 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             if end == EDFA_UNDECIDED:
                 break
         return self._lf_scan_match(
-            input, c[1] - 1, walk.pike, slots, False, walk.accel, c[0]
+            input,
+            c[1] - 1,
+            walk.pike,
+            slots,
+            False,
+            walk.accel,
+            c[0] if walk.starts else -1,
         )
 
     @always_inline
@@ -3853,7 +3871,13 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             s0 = self._bt_fail_next(input, s0)
         walk.speculate = False
         return self._lf_scan_match(
-            input, s0, walk.pike, slots, False, walk.accel, s0
+            input,
+            s0,
+            walk.pike,
+            slots,
+            False,
+            walk.accel,
+            s0 if walk.starts else -1,
         )
 
     @no_inline
@@ -3901,7 +3925,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     @no_inline
     def _llf_next_match[
         origin: Origin, //
-    ](mut self, input: Span[Byte, origin], pos: Int) -> Tuple[Int, Int]:
+    ](mut self, input: Span[Byte, origin], pos: Int, starts: Bool) -> Tuple[
+        Int, Int
+    ]:
         """`_lf_next_match` on the lazy leftmost-first engine
         (`_use_lazy_lf`): the forward walk from the first candidate for
         the end, the reverse walk back to `pos` for the start. A cache
@@ -3918,6 +3944,8 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 return (-1, -1)
             comptime if Self._llf_start_from_walk:
                 return (fe[1], end)
+            if not starts:
+                return (p, end)
             ref nfa = rebind[NFA](self._dfa_nfa)
             ref llf = rebind[LazyLF](self._llf)
             var start = llf.rev_find_start(nfa, input, end, p)
@@ -4084,13 +4112,16 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         floor: Int,
     ) -> Tuple[Int, Int]:
         """The unanchored scan from `s0` for the end, the reverse walk, not
-        below `floor`, for the start, and (capture lane, `fill`) the span confirm — the tail
-        of `_lf_next_match` after its anchored-first attempt. Out of line
+        below `floor`, for the start, and (capture lane, `fill`) the span
+        confirm; with a `floor` of -1 the end alone (`_LFWalk.starts`). The
+        tail of `_lf_next_match` after its anchored-first attempt. Out of line
         so the walkers' bodies stay out of the verbs' loops, and handed
         the `_SpanPike` pointer by value (see `_LFWalk`)."""
         var end = self._lf_find_end(input, s0, accel)
         if end < 0:
             return (-1, -1)
+        if floor < 0:
+            return (s0, end)
         var start = rdfa_find_start[
             d=Self._rdfa,
             table=Self._RDFA_TABLE,
@@ -5074,6 +5105,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         //,
         F: def(Int, Int, var Array[Int, Self._num_slots]) -> Bool,
         limited: Bool = False,
+        ends_only: Bool = False,
     ](
         mut self,
         input: Span[Byte, origin],
@@ -5104,6 +5136,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         Both are Rust's rules. An engine that gives up half-way hands
         `pos` and `behind` to the Pike VM, with everything `f` has seen so
         far still standing.
+
+        With `ends_only` `f` reads neither its start nor its slots, and
+        gets no true ones where they cost a walk of their own.
 
         `limited` and `steps_addr`: see `_try_steps`."""
         var input_len = len(input)
@@ -5143,6 +5178,8 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 Self._lf_loops
             )
             var walk = _LFWalk(Pointer(to=pike))
+            comptime if ends_only and not Self._can_be_empty:
+                walk.starts = False
             while pos <= input_len:
                 var slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
                 var rng = self._lf_next_match(
@@ -5694,7 +5731,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         # The slots are asked for although nobody reads them: they are
         # what lets the capture lane try its anchored attempt, without
         # which short dense matches take twice the time of finditer().
-        self._each_in[True](input, pos, endpos, True, add)
+        self._each_in[True, ends_only=True](input, pos, endpos, True, add)
         return n
 
     @always_inline
@@ -5703,6 +5740,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         //,
         windowed: Bool,
         F: def(Int, Int, var Array[Int, Self._num_slots]) -> Bool,
+        ends_only: Bool = False,
     ](
         mut self,
         input: Span[Byte, origin],
@@ -5715,9 +5753,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         whole input when not `windowed`."""
         comptime if windowed:
             var w = _window(len(input), pos, endpos)
-            self._each_match(input[: w[1]], w[0], fill, f)
+            self._each_match[ends_only=ends_only](input[: w[1]], w[0], fill, f)
         else:
-            self._each_match(input, 0, fill, f)
+            self._each_match[ends_only=ends_only](input, 0, fill, f)
 
     def finditer(mut self, input: String) -> List[MatchResult[Self._num_slots]]:
         """All non-overlapping matches as MatchResults (spans plus capture

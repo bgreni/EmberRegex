@@ -212,7 +212,8 @@ the first-byte set, so the acceleration scan is the candidate prefilter.
 Where the match *starts* is then recovered by a **reverse DFA** — the
 single-pattern form of the set lane's start-of-match automaton — walking
 leftward from the end, never below the previous match end. Two walks per
-match, both linear.
+match, both linear. `count()` leaves out the second one, and the captures,
+where no match can be empty: it needs the ends only (`_LFWalk.starts`).
 
 The reverse walk is a second pass over every match, and on a short match
 it is most of the per-match cost, so the lane tries the first prefilter

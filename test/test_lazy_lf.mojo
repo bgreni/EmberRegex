@@ -64,6 +64,16 @@ def test_leftmost_first_priority_and_start() raises:
         assert_equal(re.search("ab" * 6 + "x").span(), (12, 13))
 
 
+def test_count_walks_no_match_backwards() raises:
+    var re = Regex[PRIO]()
+    var text = "cxyz ab" + "ab" * 6 + "a" + "b" * 12 + "z x"
+    assert_equal(re.count(text), 3)
+    ref llf = rebind[LazyLF](re._llf)
+    assert_equal(llf.rev.bytes, 0)
+    assert_equal(len(re.spans(text)), 3)
+    assert_true(rebind[LazyLF](re._llf).rev.bytes > 0)
+
+
 def test_prefilter_jumps_between_candidates() raises:
     # Python: [m.span() for m in re.finditer(PREFIX, s)] -> [(3, 33),
     # (40, 58)]: the `hellx` near-miss is skipped by the scanner, and the
