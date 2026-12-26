@@ -23,3 +23,14 @@ struct Raw[T: AnyType, o: Origin](TrivialRegisterPassable):
 
     def unsafe_offset(self, by: Int) -> Self:
         return Self(self.p.unsafe_offset(by))
+
+
+def filled(n: Int, v: Int) -> List[Int]:
+    """At least `n` cells of `v`, by vector stores: `fill=` costs the comptime
+    interpreter ~5 us a cell."""
+    var out = List[Int](unsafe_uninit_length=(n + 255) & ~255)
+    var p = out.unsafe_ptr().unsafe_bitcast[Int64]()
+    var vs = SIMD[DType.int64, 256](v)
+    for i in range(0, n, 256):
+        p.unsafe_offset(i).unsafe_store(vs)
+    return out^

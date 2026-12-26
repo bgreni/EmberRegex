@@ -43,6 +43,7 @@ from std.memory import pack_bits
 from std.sys import simd_width_of
 from std.sys.intrinsics import unlikely
 
+from .raw import filled
 from .ast import AnchorKind
 from .nfa import NFA, NFAStateKind
 from .set_index import BYTE_FREQ, _get, _put
@@ -489,17 +490,6 @@ struct SetDFA(Movable):
         self.blob = String()
 
 
-def _filled(n: Int, v: Int) -> List[Int]:
-    """At least `n` cells of `v`, by vector stores: `fill=` costs the comptime
-    interpreter ~5 us a cell."""
-    var out = List[Int](unsafe_uninit_length=(n + 255) & ~255)
-    var p = out.unsafe_ptr().unsafe_bitcast[Int64]()
-    var vs = SIMD[DType.int64, 256](v)
-    for i in range(0, n, 256):
-        p.unsafe_offset(i).unsafe_store(vs)
-    return out^
-
-
 def build_set_dfa(
     nfa: NFA,
     sel: List[Int],
@@ -515,9 +505,9 @@ def build_set_dfa(
     var result = SetDFA()
     var n_states = len(nfa.states)
     var states = nfa.states.unsafe_ptr()
-    var seen_l = _filled(n_states, 0)
+    var seen_l = filled(n_states, 0)
     var seen = seen_l.unsafe_ptr()
-    var pos_l = _filled(n_states, -1)
+    var pos_l = filled(n_states, -1)
     var pos_of = pos_l.unsafe_ptr()
     var stack_l = List[Int](unsafe_uninit_length=2 * n_states + 2)
     var stack = stack_l.unsafe_ptr()
@@ -625,7 +615,7 @@ def build_set_dfa(
         sets.append(_Bytes(1 << 10, 0, 0, 0))
     # The set a kind of state had last time.
     var n_known = 257 + len(nfa.charsets)
-    var known_l = _filled(n_known, -1)
+    var known_l = filled(n_known, -1)
     var known = known_l.unsafe_ptr()
     for k in range(n):
         ref st = states[unsafe_offset=at[unsafe_offset=k]]
@@ -699,7 +689,7 @@ def build_set_dfa(
     # Positions whose bytes go on to the same NFA state share them.
     var fol_l = List[Int](unsafe_uninit_length=n + 1)
     var fol = fol_l.unsafe_ptr()
-    var block_l = _filled(n_states, -1)
+    var block_l = filled(n_states, -1)
     var block = block_l.unsafe_ptr()
     var stamp = 1
     var blocks = 0
@@ -806,7 +796,7 @@ def build_set_dfa(
     var tag_keys = tag_keys_l.unsafe_ptr()
     var tag_to_l = List[Int](unsafe_uninit_length=most_tags)
     var tag_to = tag_to_l.unsafe_ptr()  # its state, or -1
-    var moved_l = _filled(2 * most_tags, -1)
+    var moved_l = filled(2 * most_tags, -1)
     var moved = moved_l.unsafe_ptr()  # (round, tag) it goes to
     var tags = L
     for l in range(L):
@@ -821,7 +811,7 @@ def build_set_dfa(
     var tag = tag_l.unsafe_ptr()
     var touched_l = List[Int](unsafe_uninit_length=classes)
     var touched = touched_l.unsafe_ptr()
-    var round_l = _filled(classes, -5)  # no round
+    var round_l = filled(classes, -5)  # no round
     var round = round_l.unsafe_ptr()
     var now_l = List[UInt64](unsafe_uninit_length=K)
     var now = now_l.unsafe_ptr()  # the state's key

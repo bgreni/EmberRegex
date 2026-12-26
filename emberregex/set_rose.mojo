@@ -44,6 +44,7 @@ from std.bit import count_leading_zeros, count_trailing_zeros, pop_count
 from std.math import max, min
 from std.sys.intrinsics import unlikely
 
+from .raw import filled
 from .ast import AnchorKind
 from .nfa import NFA, NFAStateKind
 from .set_index import (
@@ -135,6 +136,13 @@ comptime _SPELL_STEPS = 600
 """States `_spell` visits before it gives up."""
 
 
+def _work_size(states: Int) -> Int:
+    """Entries of one of the six buffers in `_PatternScan.work`: `_around`
+    comes to a state with up to four kinds of bytes, and leaves a pair for
+    each of its two edges."""
+    return 16 * states + 64
+
+
 struct _PatternScan(Movable):
     """One pattern of a union NFA: its states, its cuts and what the
     literals behind each cut are. The lists over all states of the union
@@ -154,6 +162,8 @@ struct _PatternScan(Movable):
     var turned_from: List[Int]
     var sides: List[Int]
     var stamp: Int
+    # Stacks and lists of a walk, as buffers with a top of their own.
+    var work: List[Int]
     # Of the pattern at hand.
     var path: List[Int]
     var order: List[Int]  # its states, by region
@@ -161,6 +171,7 @@ struct _PatternScan(Movable):
     # `_spell`'s result: strings one after the other.
     var lits: List[Int]
     var lit_off: List[Int]
+    var word: List[Int]  # the one it is at
     var complete: Bool
 
     def __init__(out self, n: Int):
@@ -175,11 +186,15 @@ struct _PatternScan(Movable):
         self.turned_from = List[Int]()
         self.sides = List[Int](unsafe_uninit_length=n)
         self.stamp = 0
+        self.work = List[Int](unsafe_uninit_length=6 * _work_size(n))
         self.path = List[Int]()
         self.order = List[Int]()
         self.is_cut = List[Bool]()
-        self.lits = List[Int]()
+        self.lits = List[Int](
+            unsafe_uninit_length=(ROSE_STRINGS + 1) * (EXACT_LEN + 8)
+        )
         self.lit_off = List[Int]()
+        self.word = List[Int](fill=0, length=EXACT_LEN + 8)
         self.complete = False
 
 
@@ -203,23 +218,31 @@ def _find_path(nfa: NFA, start: Int, mut ps: _PatternScan) -> Bool:
     ps.stamp += 1
     var seen = ps.seen.unsafe_ptr()
     var states = nfa.states.unsafe_ptr()
-    # Two levels: states at this distance, and at the next.
-    var parent = List[Int]()  # (state, index of parent) pairs, all levels
-    var level: List[Int] = [start, -1]
+    # Two levels: states at this distance, and at the next; (state, index of
+    # its parent) pairs. `parent`: such pairs too, of all levels.
+    var size = _work_size(len(nfa.states))
+    var parent = ps.work.unsafe_ptr()
+    var level = parent.unsafe_offset(size)
+    var later = level.unsafe_offset(size)
+    var known = 0
+    level[unsafe_offset=0] = start
+    level[unsafe_offset=1] = -1
+    var top = 2
     var goal = -1
-    while len(level) > 0 and goal < 0:
-        var later = List[Int]()
-        while len(level) > 0:
-            var from_ = level.pop()
-            var s = level.pop()
+    while top > 0 and goal < 0:
+        var next = 0
+        while top > 0:
+            top -= 2
+            var s = level[unsafe_offset=top]
             if s < 0:
                 return False
             if seen[unsafe_offset=s] == ps.stamp:
                 continue
             seen[unsafe_offset=s] = ps.stamp
-            var me = len(parent)
-            parent.append(s)
-            parent.append(from_)
+            var me = known
+            parent[unsafe_offset=me] = s
+            parent[unsafe_offset=me + 1] = level[unsafe_offset=top + 1]
+            known += 2
             ref st = states[unsafe_offset=s]
             match st.kind:
                 case .match:
@@ -227,29 +250,42 @@ def _find_path(nfa: NFA, start: Int, mut ps: _PatternScan) -> Bool:
                     break
                 case .split:
                     if st.out2 >= 0:
-                        level.append(st.out2)
-                        level.append(me)
-                    level.append(st.out1)
-                    level.append(me)
+                        level[unsafe_offset=top] = st.out2
+                        level[unsafe_offset=top + 1] = me
+                        top += 2
+                    level[unsafe_offset=top] = st.out1
+                    level[unsafe_offset=top + 1] = me
+                    top += 2
                 case .save | .anchor:
                     if st.kind == .anchor and st.charset_index >= 0:
                         return False
-                    level.append(st.out1)
-                    level.append(me)
+                    level[unsafe_offset=top] = st.out1
+                    level[unsafe_offset=top + 1] = me
+                    top += 2
                 case .char | .charset | .any:
-                    later.append(st.out1)
-                    later.append(me)
+                    later[unsafe_offset=next] = st.out1
+                    later[unsafe_offset=next + 1] = me
+                    next += 2
                 case .lookahead | .lookbehind | .backref | .atomic | .cut:
                     return False
-        level = later^
+        var was = level
+        level = later
+        later = was
+        top = next
     if goal < 0:
         return False
-    ps.path = List[Int]()
+    var n = 0
     var at = goal
     while at >= 0:
-        ps.path.append(parent[at])
-        at = parent[at + 1]
-    ps.path.reverse()
+        n += 1
+        at = parent[unsafe_offset=at + 1]
+    ps.path = List[Int](unsafe_uninit_length=n)
+    var pp = ps.path.unsafe_ptr()
+    at = goal
+    while at >= 0:
+        n -= 1
+        pp[unsafe_offset=n] = parent[unsafe_offset=at]
+        at = parent[unsafe_offset=at + 1]
     return True
 
 
@@ -271,13 +307,14 @@ def _find_cuts(nfa: NFA, mut ps: _PatternScan) -> Bool:
     var pp = ps.path.unsafe_ptr()
     for i in range(n):
         place[unsafe_offset=pp[unsafe_offset=i]] = i + 1
-    ps.order = List[Int]()
+    ps.order.resize(unsafe_uninit_length=len(nfa.states))
+    var op = ps.order.unsafe_ptr()
+    var ordered = 0
     ps.is_cut = List[Bool](capacity=n)
     var furthest = 0
     var regions = 0
     var positions = 0
-    var stack_l = List[Int](unsafe_uninit_length=2 * len(nfa.states) + 2)
-    var stack = stack_l.unsafe_ptr()
+    var stack = ps.work.unsafe_ptr()
     for i in range(n):
         ps.is_cut.append(furthest <= i)
         if furthest <= i:
@@ -301,7 +338,8 @@ def _find_cuts(nfa: NFA, mut ps: _PatternScan) -> Bool:
                 continue
             seen[unsafe_offset=s] = stamp
             region[unsafe_offset=s] = regions
-            ps.order.append(s)
+            op[unsafe_offset=ordered] = s
+            ordered += 1
             match kind:
                 case .match:
                     pass
@@ -325,16 +363,19 @@ def _find_cuts(nfa: NFA, mut ps: _PatternScan) -> Bool:
                     top += 1
                 case _:
                     return False
+    ps.order.shrink(ordered)
     return positions <= ROSE_POSITIONS
 
 
-def _cells_of(nfa: NFA, s: Int, mut ps: _PatternScan) -> Int:
+def _cells_of[
+    o1: MutOrigin, o2: MutOrigin, //
+](nfa: NFA, s: Int, asked: Pointer[Int, o1], cells: Pointer[Int, o2]) -> Int:
     """How many literal positions (`LitPool` cells) stand for what the
-    consuming state `s` accepts; 0 when more than _CELLS would have to."""
-    var known = ps.cell_n.unsafe_ptr()[unsafe_offset=s]
+    consuming state `s` accepts; 0 when more than _CELLS would have to.
+    `asked` and `cells`: `_PatternScan.cell_n` and `.cells`."""
+    var known = asked[unsafe_offset=s]
     if known >= 0:
         return known
-    var out = ps.cells.unsafe_ptr()
     var set = _state_bytes(nfa, s)
     var count = 0
     var total = 0
@@ -358,13 +399,13 @@ def _cells_of(nfa: NFA, s: Int, mut ps: _PatternScan) -> Int:
                 var both = b & 0x20 == 0 and (
                     (set[(b + 32) >> 6] >> UInt64((b + 32) & 63)) & 1 != 0
                 )
-                out[unsafe_offset=s * _CELLS + count] = (
+                cells[unsafe_offset=s * _CELLS + count] = (
                     b + 32 + _CASELESS
                 ) if both else b
                 count += 1
             if total < 0:
                 break
-    ps.cell_n.unsafe_ptr()[unsafe_offset=s] = count
+    asked[unsafe_offset=s] = count
     return count
 
 
@@ -374,14 +415,19 @@ def _spell(nfa: NFA, start: Int, longest: Int, mut ps: _PatternScan) -> Bool:
     wide class, or ends. False when there are too many, or nothing.
     `ps.complete`: each of them went to a MATCH, over no anchor."""
     var states = nfa.states.unsafe_ptr()
-    ps.lits = List[Int]()
-    ps.lit_off = [0]
+    assert longest <= EXACT_LEN, "no room for the literal"
+    var lp = ps.lits.unsafe_ptr()
+    var end = 0
+    ps.lit_off.clear()
+    ps.lit_off.append(0)
     ps.complete = True
-    var buf = List[Int](unsafe_uninit_length=longest + 1)
-    var bp = buf.unsafe_ptr()
+    var bp = ps.word.unsafe_ptr()
+    var asked = ps.cell_n.unsafe_ptr()
+    var cp = ps.cells.unsafe_ptr()
     # (state, depth, cell) each.
-    var stack_l = List[Int](unsafe_uninit_length=3 * _SPELL_STEPS * _CELLS)
-    var stack = stack_l.unsafe_ptr()
+    if len(ps.work) < 3 * _SPELL_STEPS * _CELLS:
+        ps.work.resize(unsafe_uninit_length=3 * _SPELL_STEPS * _CELLS)
+    var stack = ps.work.unsafe_ptr()
     stack[unsafe_offset=0] = start
     stack[unsafe_offset=1] = 0
     stack[unsafe_offset=2] = 0
@@ -420,12 +466,11 @@ def _spell(nfa: NFA, start: Int, longest: Int, mut ps: _PatternScan) -> Bool:
                 case .char | .charset | .any:
                     var n = 0
                     if depth < longest:
-                        n = _cells_of(nfa, s, ps)
+                        n = _cells_of(nfa, s, asked, cp)
                     if n == 0:
                         ends = True
                         ps.complete = False
                     else:
-                        var cp = ps.cells.unsafe_ptr()
                         for j in range(1, n):
                             stack[unsafe_offset=top] = st.out1
                             stack[unsafe_offset=top + 1] = depth + 1
@@ -441,9 +486,15 @@ def _spell(nfa: NFA, start: Int, longest: Int, mut ps: _PatternScan) -> Bool:
             if ends:
                 if depth == 0 or len(ps.lit_off) > ROSE_STRINGS:
                     return False
-                for j in range(depth):
-                    ps.lits.append(bp[unsafe_offset=j])
-                ps.lit_off.append(len(ps.lits))
+                # Eight at a time, over the end: the next one goes there.
+                var j = 0
+                while j < depth:
+                    lp.unsafe_offset(end + j).unsafe_store(
+                        bp.unsafe_offset(j).unsafe_load[width=8]()
+                    )
+                    j += 8
+                end += depth
+                ps.lit_off.append(end)
                 break
     return True
 
@@ -454,7 +505,11 @@ def _drop_prefixed(mut ps: _PatternScan):
     var lp = ps.lits.unsafe_ptr()
     var op = ps.lit_off.unsafe_ptr()
     var n = len(ps.lit_off) - 1
-    var keep = List[Int]()
+    if n == 1:
+        return
+    # Bit i: literal i stays.
+    var keep = 0
+    var kept = 0
     for i in range(n):
         var a = op[unsafe_offset=i]
         var size = op[unsafe_offset=i + 1] - a
@@ -473,17 +528,23 @@ def _drop_prefixed(mut ps: _PatternScan):
                 covered = True
                 break
         if not covered:
-            keep.append(i)
-    if len(keep) == n:
+            keep |= 1 << i
+            kept += 1
+    if kept == n:
         return
-    var lits = List[Int]()
-    var off: List[Int] = [0]
-    for i in keep:
-        for k in range(op[unsafe_offset=i], op[unsafe_offset=i + 1]):
-            lits.append(lp[unsafe_offset=k])
-        off.append(len(lits))
-    ps.lits = lits^
-    ps.lit_off = off^
+    var end = 0
+    var a = 0
+    kept = 0
+    for i in range(n):
+        var b = op[unsafe_offset=i + 1]
+        if (keep >> i) & 1 != 0:
+            for k in range(a, b):
+                lp[unsafe_offset=end] = lp[unsafe_offset=k]
+                end += 1
+            kept += 1
+            op[unsafe_offset=kept] = end
+        a = b
+    ps.lit_off.shrink(kept + 1)
 
 
 def _spelled_rate(ps: _PatternScan) -> Float64:
@@ -703,20 +764,29 @@ def _emit_tables(
     var states = nfa.states.unsafe_ptr()
     var pos_of = ps.pos_of.unsafe_ptr()
     # Positions: the path's first, so that a run of them is a shift.
-    var at = List[Int]()
-    for s in ps.path:
+    var n_order = len(ps.order)
+    var at = List[Int](unsafe_uninit_length=n_order + 1)
+    var atp = at.unsafe_ptr()
+    var n = 0
+    var pp = ps.path.unsafe_ptr()
+    for i in range(len(ps.path)):
+        var s = pp[unsafe_offset=i]
         if states[unsafe_offset=s].kind.is_consuming():
-            pos_of[unsafe_offset=s] = len(at)
-            at.append(s)
+            pos_of[unsafe_offset=s] = n
+            atp[unsafe_offset=n] = s
+            n += 1
     var place = ps.place.unsafe_ptr()
     var kinds = List[AnchorKind]()
-    for s in ps.order:
+    var op = ps.order.unsafe_ptr()
+    for i in range(n_order):
+        var s = op[unsafe_offset=i]
         if (
             states[unsafe_offset=s].kind.is_consuming()
             and place[unsafe_offset=s] == 0
         ):
-            pos_of[unsafe_offset=s] = len(at)
-            at.append(s)
+            pos_of[unsafe_offset=s] = n
+            atp[unsafe_offset=n] = s
+            n += 1
         elif states[unsafe_offset=s].kind == .anchor:
             var kind = states[unsafe_offset=s].anchor_type
             if not _runs_anchor(kind):
@@ -726,9 +796,7 @@ def _emit_tables(
                 known = known or k == kind
             if not known:
                 kinds.append(kind)
-    var n = len(at)
     var words = (n + 63) // 64
-    var atp = at.unsafe_ptr()
 
     # A variant per different answer of the anchors.
     var sides_of = List[Int]()  # one `sides` value per variant
@@ -748,7 +816,7 @@ def _emit_tables(
     var variants = len(answer)
 
     # Byte classes: refined by one accepted set after the other.
-    var class_of = List[Int](fill=0, length=256)
+    var class_of = filled(256, 0)
     var clp = class_of.unsafe_ptr()
     var size_l = List[Int](unsafe_uninit_length=257)
     var size = size_l.unsafe_ptr()
@@ -760,7 +828,7 @@ def _emit_tables(
     var set_l = List[Int](unsafe_uninit_length=n)  # per position
     var set_of = set_l.unsafe_ptr()
     # The set a kind of state had last time.
-    var known_l = List[Int](fill=-1, length=257 + len(nfa.charsets))
+    var known_l = filled(257 + len(nfa.charsets), -1)
     var known = known_l.unsafe_ptr()
     for k in range(n):
         ref st = states[unsafe_offset=atp[unsafe_offset=k]]
@@ -785,9 +853,9 @@ def _emit_tables(
 
     # Transitions.
     var sets_len = variants * 5 * words
-    var masks = List[UInt64](fill=0, length=sets_len)
-    var mp = masks.unsafe_ptr()
-    var row_of = List[Int](fill=0, length=variants * n)
+    var masks = filled(sets_len, 0)
+    var mp = masks.unsafe_ptr().unsafe_bitcast[UInt64]()
+    var row_of = filled(variants * n, 0)
     var rop = row_of.unsafe_ptr()
     var rows_l = List[UInt64](unsafe_uninit_length=variants * n * words + words)
     var rows = rows_l.unsafe_ptr()
@@ -795,8 +863,7 @@ def _emit_tables(
     var row = List[UInt64](fill=0, length=words)
     var rp = row.unsafe_ptr()
     var seen = ps.seen.unsafe_ptr()
-    var stack_l = List[Int](unsafe_uninit_length=2 * len(nfa.states) + 2)
-    var stack = stack_l.unsafe_ptr()
+    var stack = ps.work.unsafe_ptr()
     for k in range(-1, n):
         var from_ = start
         if k >= 0:
@@ -917,10 +984,14 @@ def _emit_tables(
     for c in range(256):
         p[unsafe_offset=_C_CLASS + c] = UInt8(clp[unsafe_offset=c])
     # Which classes each different set holds, then every position's.
-    var holds = List[List[Int]]()
+    var holds = List[Int](unsafe_uninit_length=len(sets) * classes)
+    var hp = holds.unsafe_ptr()
+    var end_l = List[Int](unsafe_uninit_length=len(sets))
+    var ends = end_l.unsafe_ptr()
+    var had_l = filled(classes, -1)
+    var had = had_l.unsafe_ptr()
     for j in range(len(sets)):
-        var mine = List[Int]()
-        var had = List[Bool](fill=False, length=classes)
+        var end = j * classes
         for w in range(4):
             var bits = sets[j][w]
             while bits != 0:
@@ -928,17 +999,18 @@ def _emit_tables(
                     unsafe_offset=64 * w + Int(count_trailing_zeros(bits))
                 ]
                 bits &= bits - 1
-                if not had[c]:
-                    had[c] = True
-                    mine.append(c)
-        holds.append(mine^)
+                if had[unsafe_offset=c] != j:
+                    had[unsafe_offset=c] = j
+                    hp[unsafe_offset=end] = c
+                    end += 1
+        ends[unsafe_offset=j] = end
     var reach_p = p.unsafe_offset(reach_at).unsafe_bitcast[UInt64]()
     for k in range(n):
-        ref mine = holds.unsafe_ptr()[unsafe_offset=set_of[unsafe_offset=k]]
-        for c in mine:
-            reach_p[unsafe_offset=c * words + (k >> 6)] |= UInt64(1) << UInt64(
-                k & 63
-            )
+        var j = set_of[unsafe_offset=k]
+        var bit = UInt64(1) << UInt64(k & 63)
+        for i in range(j * classes, ends[unsafe_offset=j]):
+            var c = hp[unsafe_offset=i]
+            reach_p[unsafe_offset=c * words + (k >> 6)] |= bit
     var masks_p = p.unsafe_offset(var_at).unsafe_bitcast[UInt64]()
     for i in range(sets_len):
         masks_p[unsafe_offset=i] = mp[unsafe_offset=i]
@@ -1085,17 +1157,21 @@ def _around(
     nfa: NFA,
     goal: Int,
     var near: _Bytes,
-    var here: List[Int],
+    var n_here: Int,
     mut ps: _PatternScan,
 ) -> _Around:
-    """The classes that can come next, on and on, from the states `here`:
-    along the pattern (`goal` < 0) up to a MATCH, or back from there to its
+    """The classes that can come next, on and on, from `n_here` states, the
+    first ones in `ps.work`: along the pattern (`goal` < 0) up to a MATCH, or back from there to its
     first state `goal`, over the edges `ps.turned`. `near`: the byte before."""
     var states = nfa.states.unsafe_ptr()
     var forward = goal < 0
     var seen = ps.seen.unsafe_ptr()
     var came = ps.sides.unsafe_ptr()
     var out = _Around()
+    var size = _work_size(len(nfa.states))
+    var here = ps.work.unsafe_ptr()
+    var other = here.unsafe_offset(size)
+    var stack = other.unsafe_offset(size)
     while out.count < MARGIN:
         var beside = _sides_of(near)
         # More than one kind beside an anchor, or more than one state: what
@@ -1103,17 +1179,22 @@ def _around(
         var one_side = beside & (beside - 1) == 0
         var ways = 0
         ps.stamp += 1
-        var stack = List[Int]()  # (state, kinds the next byte may have)
-        for s in here:
-            stack.append(s)
-            stack.append(15)
-        here = List[Int]()
+        # (state, kinds the next byte may have)
+        for i in range(n_here):
+            stack[unsafe_offset=2 * i] = here[unsafe_offset=i]
+            stack[unsafe_offset=2 * i + 1] = 15
+        var top = 2 * n_here
+        n_here = 0
+        var was = here
+        here = other
+        other = was
         var set = _Bytes(0)
         var edge = False
         var over = False
-        while len(stack) > 0:
-            var sides = stack.pop()
-            var s = stack.pop()
+        while top > 0:
+            top -= 2
+            var s = stack[unsafe_offset=top]
+            var sides = stack[unsafe_offset=top + 1]
             if s < 0:
                 continue
             if seen[unsafe_offset=s] != ps.stamp:
@@ -1130,7 +1211,8 @@ def _around(
                         set |= _side_bytes(sides)
                         edge = edge or sides >> _SIDE_EDGE != 0
                         # Whatever is behind it.
-                        here.append(-1)
+                        here[unsafe_offset=n_here] = -1
+                        n_here += 1
                         ways += 1
                         over = True
                     case .char | .charset | .any:
@@ -1138,27 +1220,33 @@ def _around(
                         ways += 1
                         if b.reduce_or() != 0:
                             set |= b
-                            here.append(st.out1)
+                            here[unsafe_offset=n_here] = st.out1
+                            n_here += 1
                     case .split:
-                        stack.append(st.out1)
-                        stack.append(sides)
-                        stack.append(st.out2)
-                        stack.append(sides)
+                        stack[unsafe_offset=top] = st.out1
+                        stack[unsafe_offset=top + 1] = sides
+                        top += 2
+                        stack[unsafe_offset=top] = st.out2
+                        stack[unsafe_offset=top + 1] = sides
+                        top += 2
                     case .anchor:
                         sides = _next_sides(st.anchor_type, beside, sides, True)
                         out.exact = out.exact and one_side
                         if sides != 0:
-                            stack.append(st.out1)
-                            stack.append(sides)
+                            stack[unsafe_offset=top] = st.out1
+                            stack[unsafe_offset=top + 1] = sides
+                            top += 2
                     case _:
-                        stack.append(st.out1)
-                        stack.append(sides)
+                        stack[unsafe_offset=top] = st.out1
+                        stack[unsafe_offset=top + 1] = sides
+                        top += 2
             else:
                 if s == goal:
                     ways += 1
                     set |= _side_bytes(sides)
                     edge = edge or sides >> _SIDE_EDGE != 0
-                    here.append(-1)
+                    here[unsafe_offset=n_here] = -1
+                    n_here += 1
                 var e = ps.turned.unsafe_ptr()[unsafe_offset=s]
                 while e >= 0:
                     var q = ps.turned_from.unsafe_ptr()[unsafe_offset=e]
@@ -1169,21 +1257,23 @@ def _around(
                         ways += 1
                         if b.reduce_or() != 0:
                             set |= b
-                            here.append(q)
+                            here[unsafe_offset=n_here] = q
+                            n_here += 1
                         continue
                     var left = sides
                     if sq.kind == .anchor:
                         left = _next_sides(sq.anchor_type, beside, sides, False)
                         out.exact = out.exact and one_side
                     if left != 0:
-                        stack.append(q)
-                        stack.append(left)
+                        stack[unsafe_offset=top] = q
+                        stack[unsafe_offset=top + 1] = left
+                        top += 2
         out.exact = out.exact and ways == 1
         if over and out.exact:
             out.finish = out.count
         var ends = False
-        for s in here:
-            ends = ends or s < 0
+        for i in range(n_here):
+            ends = ends or here[unsafe_offset=i] < 0
         if ends and out.count == 0:
             out.ends_here = True
         if (~set).reduce_or() == 0 and edge:
@@ -1203,8 +1293,6 @@ def _before_cut(
     var region = ps.region.unsafe_ptr()
     var last = region[unsafe_offset=ps.path[cut]]
     var first = ps.turned.unsafe_ptr()
-    ps.turned_next = List[Int]()
-    ps.turned_from = List[Int]()
     first[unsafe_offset=ps.path[cut]] = -1
     var count = 0
     var op = ps.order.unsafe_ptr()
@@ -1214,6 +1302,12 @@ def _before_cut(
     ):
         first[unsafe_offset=op[unsafe_offset=count]] = -1
         count += 1
+    if len(ps.turned_from) < 2 * count:
+        ps.turned_next.resize(unsafe_uninit_length=2 * count)
+        ps.turned_from.resize(unsafe_uninit_length=2 * count)
+    var next = ps.turned_next.unsafe_ptr()
+    var from_ = ps.turned_from.unsafe_ptr()
+    var edges = 0
     var second = -1
     for k in range(count):
         var s = op[unsafe_offset=k]
@@ -1222,10 +1316,12 @@ def _before_cut(
             var t = a if turn == 0 else second
             if t < 0:
                 continue
-            ps.turned_next.append(first[unsafe_offset=t])
-            first[unsafe_offset=t] = len(ps.turned_from)
-            ps.turned_from.append(s)
-    return _around(nfa, start, near, [ps.path[cut]], ps)
+            next[unsafe_offset=edges] = first[unsafe_offset=t]
+            from_[unsafe_offset=edges] = s
+            first[unsafe_offset=t] = edges
+            edges += 1
+    ps.work.unsafe_ptr()[] = ps.path[cut]
+    return _around(nfa, start, near, 1, ps)
 
 
 def _behind_literal(
@@ -1236,7 +1332,10 @@ def _behind_literal(
     var states = nfa.states.unsafe_ptr()
     var seen = ps.seen.unsafe_ptr()
     var pos_of = ps.pos_of.unsafe_ptr()
-    var here: List[Int] = [cut]
+    var here = ps.work.unsafe_ptr()
+    var next = here.unsafe_offset(_work_size(len(nfa.states)))
+    here[] = cut
+    var top = 1
     var set = _Bytes(0)
     var jump = UInt64(0)
     var certain = True
@@ -1244,9 +1343,10 @@ def _behind_literal(
         set = _cell_bytes(ps.lits[k])
         jump = 0
         ps.stamp += 1
-        var next = List[Int]()
-        while len(here) > 0:
-            var s = here.pop()
+        var n_next = 0
+        while top > 0:
+            top -= 1
+            var s = here[unsafe_offset=top]
             if s < 0 or seen[unsafe_offset=s] == ps.stamp:
                 continue
             seen[unsafe_offset=s] = ps.stamp
@@ -1255,7 +1355,8 @@ def _behind_literal(
                 case .char | .charset | .any:
                     var both = _state_bytes(nfa, s) & set
                     if both.reduce_or() != 0:
-                        next.append(st.out1)
+                        next[unsafe_offset=n_next] = st.out1
+                        n_next += 1
                         # Takes one case only, or no word holds its bit.
                         certain = (
                             certain
@@ -1268,15 +1369,26 @@ def _behind_literal(
                 case .match:
                     pass
                 case .split:
-                    here.append(st.out1)
-                    here.append(st.out2)
+                    here[unsafe_offset=top] = st.out1
+                    top += 1
+                    here[unsafe_offset=top] = st.out2
+                    top += 1
                 case .anchor:
                     certain = False
-                    here.append(st.out1)
+                    here[unsafe_offset=top] = st.out1
+                    top += 1
                 case _:
-                    here.append(st.out1)
-        here = next^
-    var out = _around(nfa, -1, set, here^, ps)
+                    here[unsafe_offset=top] = st.out1
+                    top += 1
+        var was = here
+        here = next
+        next = was
+        top = n_next
+    var first = ps.work.unsafe_ptr()
+    if (b - a) & 1 != 0:
+        for i in range(top):
+            first[unsafe_offset=i] = here[unsafe_offset=i]
+    var out = _around(nfa, -1, set, top, ps)
     if not certain:
         out.finish = -1
     elif not out.ends_here:
@@ -1299,6 +1411,8 @@ def _margin_bytes(
     var fp = Pointer(to=freq).unsafe_bitcast[Float64]()
     var out = SIMD[DType.uint8, 64](0)
     var boxes = List[Int]()  # low nibbles, and the high ones above
+    var mine_l = List[Int](unsafe_uninit_length=16)
+    var mine = mine_l.unsafe_ptr()
     var edge = 0
     for i in range(2 * MARGIN):
         # Nearest first, one side after the other.
@@ -1318,7 +1432,7 @@ def _margin_bytes(
         var ends = before.edge if i & 1 != 0 else behind.edge
         edge |= ((ends >> k) & 1) << lane
         # Rows of the byte table with the same low nibbles are one box.
-        var mine = List[Int]()
+        var n_mine = 0
         for w in range(4):
             var word = set[w]
             var row = 4 * w
@@ -1329,16 +1443,19 @@ def _margin_bytes(
                 if lo == 0:
                     continue
                 var j = 0
-                while j < len(mine) and mine[j] & 0xFFFF != lo:
+                while j < n_mine and mine[unsafe_offset=j] & 0xFFFF != lo:
                     j += 1
-                if j == len(mine):
-                    mine.append(lo)
-                mine[j] |= 1 << (15 + row)
-        if len(mine) == 0:
+                if j == n_mine:
+                    mine[unsafe_offset=j] = lo
+                    n_mine += 1
+                mine[unsafe_offset=j] |= 1 << (15 + row)
+        if n_mine == 0:
             # Only an end of the input will do.
-            mine.append(0)
+            mine[] = 0
+            n_mine = 1
         var sel = 0
-        for box in mine:
+        for m in range(n_mine):
+            var box = mine[unsafe_offset=m]
             var at = 0
             while at < len(boxes) and boxes[at] != box:
                 at += 1
@@ -1537,7 +1654,15 @@ def build_rose(
             if not ps.is_cut[i]:
                 continue
             if consuming:
-                if _cells_of(nfa, ps.path[i], ps) == 0:
+                if (
+                    _cells_of(
+                        nfa,
+                        ps.path[i],
+                        ps.cell_n.unsafe_ptr(),
+                        ps.cells.unsafe_ptr(),
+                    )
+                    == 0
+                ):
                     continue
             elif st.kind != .split or st.out2 < 0:
                 continue
