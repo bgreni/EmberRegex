@@ -302,11 +302,8 @@ def _keep[
     inputs: the offset and length constraints still apply — a report
     they reject is not a match of that pattern — but QUIET and
     SINGLEMATCH, which only hide reports, do not."""
-    # Engine reports always carry a valid id (baked from the pattern
-    # index); this only keeps a hand-built list from indexing the table
-    # and `seen` out of range.
-    if id < 0 or id >= num_patterns:
-        return True
+    # Baked from the pattern index by every engine.
+    assert 0 <= id < num_patterns, "a report of a pattern that is not there"
     ref t = global_constant[tbl]()
     var b = SEM_STRIDE * id
     var f = Int(t.unsafe_get(b + SEM_FLAG))

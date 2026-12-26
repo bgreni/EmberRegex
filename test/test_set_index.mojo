@@ -119,9 +119,12 @@ def _fill_eager(
 
 def _fill[
     most: Int = 1 << 30
-](index: LitIndex, text: Span[Byte, _], limit: Int) raises -> List[SetMatch]:
+](
+    index: LitIndex, text: Span[Byte, _], limit: Int, crowd: Int = Int.max
+) raises -> List[SetMatch]:
     """A scan that stops after every `limit` bytes. A fill goes `most` bytes
-    and the block it is in, whatever the limit."""
+    and the block it is in, whatever the limit. One that finds more than
+    `crowd` places to look at is the last."""
     var blob = rebind[Pointer[Byte, ImmStaticOrigin]](
         index.blob.as_bytes().unsafe_ptr()
     )
@@ -130,7 +133,8 @@ def _fill[
     for k in range(len(index.shapes)):
         var s = index.shapes[k]
         var cur = IndexCursor(k)
-        while not cur.done:
+        cur.most = crowd
+        while not cur.done and not cur.crowded:
             var from_ = cur.pos
             var until = from_ + limit
             comptime for g in range(1, 5):
@@ -343,7 +347,33 @@ def test_teddy_length() raises:
         assert_equal(many.shapes[0].gram, 4)
 
 
+def test_text_full_of_literals() raises:
+    # A batch of candidates is full long before the text is over; and a scan
+    # with something better to do hands over at the first batch, before it has
+    # reported any of it. Each of the fillers.
+    var r = _Rng(17)
+    # count, length, Teddy's window or 0 for hashed grams
+    for k in [(1, 1, 1), (3, 2, 2), (3, 3, 3), (600, 6, 0)]:
+        var lits = _random_lits(r, k[0], k[1], k[1], 3 if k[0] < 9 else 26, 0)
+        var index = build_lit_index(_pool(lits))
+        assert_equal(len(index.shapes), 1)
+        comptime if HAS_FAST_BYTE_SHUFFLE:
+            ref shape = index.shapes[0]
+            assert_equal(shape.gram if shape.teddy else 0, k[2])
+        var text = List[Byte]()
+        while len(text) < 3000:
+            for b in lits[r.below(len(lits))].bytes:
+                text.append(Byte(b))
+        var want = _brute(lits, text)
+        assert_true(len(want) >= 400)
+        var label = String(k[0], " of ", k[1])
+        _assert_same(_fill(index, text, 1 << 60), want, label)
+        _assert_same(_fill(index, text, 1 << 60, 9000), want, label)
+        _assert_same(_fill(index, text, 1 << 60, 20), List[SetMatch](), label)
+
+
 def test_what_is_refused() raises:
+    var r = _Rng(11)
     # Literals that no bytes tell apart: a hash chain may not hold them all.
     var same = List[_Lit]()
     for n in range(1, 41):
@@ -354,8 +384,23 @@ def test_what_is_refused() raises:
         same.append(lit^)
     assert_false(build_lit_index(_pool(same)).valid)
     assert_false(build_lit_index(LitPool()).valid)
+    assert_false(build_lit_index(_words(["ab", ""])).valid)
+    # More one-byte literals than Teddy takes, and nothing to hash.
+    var bytes = List[_Lit]()
+    for i in range(513):
+        var lit = _Lit()
+        lit.bytes.append(i & 255)
+        lit.fold.append(False)
+        bytes.append(lit^)
+    assert_false(build_lit_index(_pool(bytes)).valid)
+    # Its records have numbers of 16 bits, and each literal has one for each
+    # of the places a step can land on.
+    assert_false(
+        build_lit_index(
+            _pool(_random_lits(r, (1 << 16) // MAX_STEP + 1, 12, 12, 26, 0))
+        ).valid
+    )
     # Two hundred that end alike are found by their beginnings.
-    var r = _Rng(11)
     var tails = _random_lits(r, 200, 4, 4, 26, 0)
     for i in range(200):
         for _ in range(12):

@@ -12,7 +12,9 @@
 """
 
 from emberregex import SetMatch, RegexSet
-from emberregex.set_index import IndexShapes
+from emberregex.nfa import NFA, build_nfa
+from emberregex.parser import parse
+from emberregex.set_index import IndexShape, IndexShapes
 from emberregex.set_nfa import build_union_nfa
 from emberregex.set_pike import (
     KeepScanning,
@@ -20,7 +22,13 @@ from emberregex.set_pike import (
     order_reports,
     set_pike_scan,
 )
-from emberregex.set_rose import RoseSet, build_rose, rose_scan_until
+from emberregex.set_rose import (
+    _LitUses,
+    RoseSet,
+    build_rose,
+    rose_scan_until,
+)
+from emberregex.simd_kernels import HAS_FAST_BYTE_SHUFFLE
 from emberregex.static_bytes import static_bytes
 from std.testing import assert_equal, assert_false, assert_true, TestSuite
 
@@ -105,8 +113,90 @@ def test_what_has_none() raises:
         ),
         "100000",
     )
+    # Too many ways to spell what is in front, and the literal behind it.
+    assert_equal(
+        _factored(["a?b?c?d?e?f?g?h?i?j?k?l?m?n?o?p?q?r?s?t?u?v?w?x?y?zero"]),
+        "1",
+    )
+    var way = String("a!")
+    for c in range(98, 118):
+        way += "|" + chr(c) + "!"
+    assert_equal(
+        _factored(["(?:" + way + ")" + "\\b\\B" * 20 + "zero[0-9]"]), "1"
+    )
     # A pattern that matches the empty string has a match without it.
     assert_equal(_factored(["(?:hello)*", "hello"], True), "01")
+
+
+def test_what_is_refused() raises:
+    # Left to the other engines: no answer instead of a wrong one.
+    def rose(
+        patterns: List[String], enabled: Bool, most_left: Int
+    ) raises -> RoseSet:
+        var n = len(patterns)
+        return build_rose(
+            build_union_nfa(patterns), _all(n), n, enabled, most_left
+        )
+
+    assert_true(rose(["hello[0-9]", "[ab]+"], True, 1).valid)
+    assert_false(rose(["hello[0-9]", "[ab]+"], False, 1).valid)
+    assert_false(rose(["hello[0-9]", "[ab]+"], True, 0).valid)
+    assert_false(rose(["[ab]+", "[bc]+", "hello"], True, 0).valid)
+    # Forty literals that no bytes tell apart: the index has no room.
+    var same = List[String]()
+    for n in range(8, 48):
+        same.append("z" * n)
+    assert_false(rose(same, True, 0).valid)
+
+    # A union has no states like these, a pattern of its own does.
+    for p in [
+        "hello(?=a)",
+        "hello[0-9](?:|(?=x)y)",
+        "(*UTF8)(*UCP)hello\\b[0-9]",
+        "(*UTF8)(*UCP)hello[0-9](?:|\\b[a-c])",
+        "(?mR)hello[0-9]$",
+        "(a)hello\\1",
+        "hello",
+    ]:
+        var ast = parse(p)
+        var flags = ast.flags
+        var nfa = build_nfa(ast^, flags)
+        nfa.pattern_starts = [nfa.start]
+        var left = build_rose(nfa, [0], 1, True, 1)
+        assert_equal(left.valid, p == "hello", p)
+        assert_equal(len(left.residual), Int(p != "hello"), p)
+
+
+def test_more_literals_than_the_table_takes() raises:
+    # Half of its slots are used, then no pattern gets another literal: not a
+    # pattern that is one, nor one with an automaton. The ones before are
+    # there, each of them once.
+    var uses = _LitUses()
+    var margin = SIMD[DType.uint8, 64](0)
+    var full = _LitUses.SLOTS // 2 + 1
+    for i in range(full):
+        var cells: List[Int] = [97 + i % 26, 97 + i // 26 % 26, 97 + i // 676]
+        for _ in range(2):
+            assert_true(
+                uses.add(cells.unsafe_ptr(), 0, 3, 7, 0, margin), String(i)
+            )
+    assert_equal(uses.pool.count(), full)
+    var one_more: List[Int] = [48, 49]
+    assert_false(uses.add(one_more.unsafe_ptr(), 0, 2, 7, 0, margin))
+    # The same in a set: it is left to an engine that has the room.
+    var pats = List[String]()
+    for i in range(full):
+        pats.append(
+            chr(97 + i % 26) + chr(97 + i // 26 % 26) + chr(97 + i // 676) + "!"
+        )
+    pats.append("0123")
+    pats.append("012[5-9]")
+    var nfa = build_union_nfa(pats)
+    var sel = _all(full)
+    sel.append(full)
+    assert_false(build_rose(nfa, sel, full + 2, True, 0).valid)
+    sel[full] = full + 1
+    assert_false(build_rose(nfa, sel, full + 2, True, 0).valid)
 
 
 # --- The scan ---------------------------------------------------------------
@@ -152,6 +242,44 @@ struct _Ear(Movable, ReportGate):
         self.until = end
 
 
+struct _First(Movable, ReportGate):
+    """Wants each pattern once, and stops after `left` of them. Every other
+    report goes back into the list."""
+
+    comptime EARLY = True
+    var seen: List[Bool]
+    var left: Int
+    var until: Int
+
+    def __init__(out self, patterns: Int, left: Int):
+        self.seen = List[Bool](fill=False, length=patterns)
+        self.left = left
+        self.until = Int.max
+
+    def _take(mut self, m: SetMatch):
+        if m.end <= self.until and not self.seen[m.id]:
+            self.seen[m.id] = True
+            self.left -= 1
+
+    def enough(mut self, mut out: List[SetMatch]) -> Bool:
+        for m in out:
+            self._take(m)
+        out.clear()
+        return self.left <= 0
+
+    def wants(self, id: Int) -> Bool:
+        return not self.seen[id]
+
+    def offer(mut self, m: SetMatch) -> Bool:
+        if m.end & 1 == 0:
+            return False
+        self._take(m)
+        return True
+
+    def only_until(mut self, end: Int):
+        self.until = end
+
+
 def _check[
     patterns: List[String]
 ](tokens: List[String], least: Int = 1000) raises:
@@ -161,9 +289,54 @@ def _check[
     comptime valid = R.valid
     assert_true(valid)
     comptime SHAPES = IndexShapes(R.index.shapes)
-    var index = static_bytes[R.index.blob]().ptr()
-    var tables = static_bytes[R.blob]().ptr()
-    var nfa = build_union_nfa(materialize[patterns]())
+    _check_scan[SHAPES](
+        static_bytes[R.index.blob]().ptr(),
+        static_bytes[R.blob]().ptr(),
+        build_union_nfa(materialize[patterns]()),
+        tokens,
+        least,
+    )
+
+
+def _check_built(
+    patterns: List[String], tokens: List[String], least: Int
+) raises:
+    """`_check` without a comptime set: the tables are built at run time. The
+    walkers are compiled for one shape of index."""
+    comptime SHAPES = IndexShapes([IndexShape(True, 3, 1, True)])
+    comptime if HAS_FAST_BYTE_SHUFFLE:
+        var n = len(patterns)
+        var nfa = build_union_nfa(patterns)
+        var rose = build_rose(nfa, _all(n), n, True, 0)
+        assert_true(rose.valid)
+        assert_equal(len(rose.index.shapes), 1)
+        ref shape = rose.index.shapes[0]
+        assert_true(shape.teddy and shape.gram == 3 and shape.plain)
+        _check_scan[SHAPES](
+            rebind[Pointer[Byte, ImmStaticOrigin]](
+                rose.index.blob.as_bytes().unsafe_ptr()
+            ),
+            rebind[Pointer[Byte, ImmStaticOrigin]](
+                rose.blob.as_bytes().unsafe_ptr()
+            ),
+            nfa,
+            tokens,
+            least,
+        )
+        # The scans above read it through pointers.
+        _ = rose^
+
+
+def _check_scan[
+    SHAPES: IndexShapes
+](
+    index: Pointer[Byte, ImmStaticOrigin],
+    tables: Pointer[Byte, ImmStaticOrigin],
+    nfa: NFA,
+    tokens: List[String],
+    least: Int,
+) raises:
+    var N = len(nfa.pattern_starts)
     var hits = 0
     var gone = 0
     for seed in range(3):
@@ -201,6 +374,21 @@ def _check[
             )
             order_reports(ear.heard)
             assert_reports(ear.heard, want, label + " heard in rounds")
+            # Which patterns match, all of them or as many as are asked for.
+            var ids = List[Bool](fill=False, length=N)
+            var count = 0
+            for m in want:
+                count += Int(not ids[m.id])
+                ids[m.id] = True
+            var most = [1, count, N + 1][i % 3]
+            var some = _First(N, most)
+            var rest = rose_scan_until[shapes=SHAPES, round=37](
+                index, tables, part, some, left
+            )
+            _ = some.enough(rest)
+            assert_true(most - some.left >= min(most, count), label)
+            for id in range(N):
+                assert_true(ids[id] or not some.seen[id], label)
             assert_false(left)
             # All or nothing where it may leave the text to another engine.
             var got = rose_scan_until[shapes=SHAPES, or_leave=True](
@@ -211,9 +399,10 @@ def _check[
                 gone += 1
             else:
                 assert_reports(got, want, label + " or nothing")
-    assert_true(hits > least)
-    # Short ones are never left, and these are full of literals.
-    assert_true(0 < gone < 3 * 76)
+    assert_true(hits > least, String(hits, " reports"))
+    # Short ones are never left, and most of these are full of literals.
+    assert_true(gone < 3 * 76)
+    assert_true(gone > 0 or least == 0)
 
 
 comptime LOG_PATS: List[String] = [
@@ -399,6 +588,71 @@ def test_matches_longer_than_a_round() raises:
     )
 
 
+def test_what_a_conditional_leaves() raises:
+    # The one construct that brings states for the ends of groups into a set.
+    # And more classes around a literal than there are bits for them, ways of
+    # different lengths before it, anchors of half an edge, and an automaton
+    # of more than a word with anchors.
+    _check_built(
+        [
+            "(x)?(?:ab1|cd2)hello(?(1)[0-9]|z)",
+            "\\b{start-half}world\\b{end-half}",
+            (
+                "need(?:[0-9][!-/]|[!-/][:-@]|[:-@][[-`]|[[-`][{-~]|[{-~][!-/]"
+                "|[a-cx][{-~]|[d-w][A-Z]|[A-F][d-f])[0-9][acegikmoqsuwy]"
+                "[bdfhjlnprt][AFGHZ][!%&+.][,;:_][<=>]"
+            ),
+            "\\b[0-9]{66,140}stop[0-9]*\\b",
+            "again$",
+            "ov(?:)er[0-9](?:)",
+            "(?:a|bc|cde)near[0-9]",
+            "ever(a)?[0-9](?(1)b|c)",
+            "(?u)fell[^a]",
+        ],
+        [
+            "x",
+            "ab1",
+            "cd2",
+            "hello",
+            "z",
+            "7",
+            "world",
+            " ",
+            "need",
+            "4+3apZ!:=",
+            "cde",
+            "bc",
+            "near",
+            "over",
+            "ever",
+            "a5b",
+            "5c",
+            "fell",
+            "é",
+            "0123456789" * 7,
+            "stop",
+            "again",
+        ],
+        250,
+    )
+
+
+def test_what_ends_rounds_after_its_literal() raises:
+    # Next to nothing but filler, so that the state of a pattern lives from
+    # one stretch of the text to the next, and the report that a verb waits
+    # for comes from there: behind another literal, or behind none.
+    _check_built(
+        [
+            "(?s)wait[^z]{0,700}z",
+            "(?s)stop.{300,900}done",
+            "(?s)wait.*[0-9]hello",
+            "again",
+        ],
+        ["." * 97, "-" * 61, "wait", "stop", "z", "done", "5hello", "again"],
+        0,
+    )
+
+
 # --- Through RegexSet -------------------------------------------------------
 
 
@@ -506,6 +760,10 @@ def test_patterns_left_over_have_their_own_engines() raises:
         _ = ear.enough(left)
         assert_true(ear.heard[0].end < 16, early)
         assert_true(len(ear.heard) >= 4, early)
+        var first = _First(comptime (len(EVERY_ENGINE)), 1)
+        left = db._scan_ladder_until(text.as_bytes(), first)
+        assert_true(first.enough(left), early)
+        assert_true(db.is_match(text), early)
 
 
 def main() raises:

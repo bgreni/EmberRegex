@@ -92,8 +92,69 @@ struct _Dfa(Movable):
                     order_reports(turns)
                     if turns != out:
                         abort(String("in turns of ", least))
+                self._stops[count](p, input, out)
                 return out^
         return List[SetMatch]()
+
+    def _stops[
+        count: Int
+    ](
+        self,
+        p: Pointer[Byte, ImmStaticOrigin],
+        input: Span[Byte, _],
+        want: List[SetMatch],
+    ):
+        """A verb that is content with one pattern, or with all of those that
+        match, hears of them, and has them from the start of the input."""
+        var n = len(self.nfa.pattern_starts)
+        var first = List[Int](fill=-1, length=n)
+        var last = -1
+        var ids = 0
+        for m in want:
+            if first[m.id] < 0:
+                first[m.id] = m.end
+                last = m.end
+                ids += 1
+        for most in [1, max(ids, 1)]:
+            var gate = _First(n, most)
+            var rest = dfas_scan_until[count](p, input, gate)
+            _ = gate.enough(rest)
+            var got = 0
+            for id in range(n):
+                got += Int(gate.ends[id] >= 0)
+                if gate.ends[id] >= 0 and gate.ends[id] != first[id]:
+                    abort(String("pattern ", id, " at ", gate.ends[id]))
+            if got < min(ids, most):
+                abort(String(got, " patterns of ", ids))
+
+
+struct _First(Movable, ReportGate):
+    """Wants the first report of each pattern, and stops after `left`."""
+
+    comptime EARLY = True
+    var ends: List[Int]
+    var left: Int
+
+    def __init__(out self, patterns: Int, left: Int):
+        self.ends = List[Int](fill=-1, length=patterns)
+        self.left = left
+
+    def enough(mut self, mut out: List[SetMatch]) -> Bool:
+        for m in out:
+            if self.ends[m.id] < 0:
+                self.ends[m.id] = m.end
+                self.left -= 1
+        out.clear()
+        return self.left <= 0
+
+    def wants(self, id: Int) -> Bool:
+        return self.ends[id] < 0
+
+    def offer(mut self, m: SetMatch) -> Bool:
+        return False
+
+    def only_until(mut self, end: Int):
+        pass
 
 
 struct _Ear(ReportGate, TrivialRegisterPassable):
@@ -300,29 +361,50 @@ def test_a_union_that_blows_up_is_split() raises:
     # Two members that double each other's states: apart they fit.
     var pats: List[String] = [
         "x[^y]*a[^y]{5}b",
-        "p[^q]*c[^q]{5}d",
-        "\\bab\\b",
+        "p[^q]*c[^q]{4}[bd]",
+        "[ab]b\\b",
         "\\d+",
         "[ab ]+$",
     ]
+    # The first two and the others end at the same places, too.
     var one = _Dfa(pats, most=200)
     assert_equal(one.count, 0)
     var d = _Dfa(pats, most=200, split=True)
     assert_true(d.count > 1)
     assert_equal(len(d.rest), 0)
     var alphabet: List[Byte] = [120, 97, 98, 112, 99, 100, 32, 49]
+    var quiet: List[Byte] = [46, 45]
     # Short inputs go through all automata side by side, in blocks of 128
     # bytes; the slice shows a read past the end.
     var lengths = [i for i in range(140)]
     lengths += [255, 256, 257, 300, 383, 384, 385, 700]
     for n in lengths:
         var text = _lcg_bytes(n + 3, n + 9, alphabet)
+        if n >= 20:
+            # Two of them at once.
+            var both = "xpac1111b ".as_bytes()
+            for i in range(10):
+                text[9 + i] = both[i]
+        if n % 3 == 0:
+            # Next to nothing in the middle.
+            var calm = _lcg_bytes(n, n + 9, quiet)
+            for i in range(n // 4, n - n // 4):
+                text[i] = calm[i]
         var data = List[Byte](Span(text)[9 - n % 9 : 9 - n % 9 + n])
         assert_reports(
             d.scan(data),
             set_pike_scan(d.nfa, Span(data)),
             String("split n=", n),
         )
+    # Those that are too large alone do not keep the others from fitting.
+    pats.append("a[^b]{12}")
+    pats.append("[cd]+x")
+    var some = _Dfa(pats, most=200, split=True)
+    assert_equal(some.count, d.count)
+    assert_equal(some.rest, [5])
+    var none = _Dfa(["a[^b]{12}", "b[^c]{12}"], most=200, split=True)
+    assert_equal(none.count, 0)
+    assert_equal(len(none.rest), 2)
 
 
 # --- Differential vs the tagged Pike reference ------------------------------
@@ -352,17 +434,18 @@ def _assert_matches_pike[
 
 def test_every_length_and_offset() raises:
     # Sets with every anchor, among them one whose walk can end (all `^`),
-    # one that no guess of a lane meets again (pairs of bytes: which half
-    # the walk is in depends on all that was before), and one with states
-    # that skip. Lengths around the first lanes and the vector widths, then
+    # one that no guess of a lane meets again (three bytes at a time, and the
+    # lanes start a multiple of eight apart), one with states
+    # that skip, and one with the states a conditional leaves. Lengths around the first lanes and the vector widths, then
     # some of many rounds. The walk gets a slice, so that a read
     # past the end sees other bytes than it should.
     var sets: List[List[String]] = [
         ["\\b[ab]+\\b", "\\Ba", "\\b{start}b", "b\\b{end}", "(?m)^a", "(?m)a$"],
         ["^ab*", "^b+$", "^(?:a|b )*a$"],
-        ["^(?:..)*b", "a$", "\\n"],
+        ["^(?:...)*b", "a$", "\\n"],
         ["\\db", "b\\d", "\\d$"],
         ["a*", "\\b", "$", "(?m)^"],
+        ["(a)?b(?(1)1|_)", "[ab]+_"],
     ]
     var alphabet: List[Byte] = [97, 98, 32, 97, 98, 10, 95, 49, 200]
     var quiet: List[Byte] = [120, 121, 122, 32]
@@ -448,7 +531,9 @@ def test_states_that_skip() raises:
     var d = _Dfa(pats)
     for n in [100, 1000, 4096]:
         var data = List[Byte](length=n, fill=122)
-        for hit in range(7, n, 97):
+        # (The long one is empty for so long that a skip is broken off when
+        # the scan may stop early.)
+        for hit in range(7, n, 97 if n < 4096 else 3900):
             var word = "needle7 " if hit & 1 else "waaldo n"
             for j in range(min(8, n - hit)):
                 data[hit + j] = word.as_bytes()[j]

@@ -497,9 +497,7 @@ def _rev_flat_closure(
     while top > 0:
         top -= 1
         var s = sp[unsafe_offset=top]
-        if s < 0 or s >= n:
-            continue
-        if (visited[s >> 6] >> UInt64(s & 63)) & 1 != 0:
+        if s < 0 or s >= n or (visited[s >> 6] >> UInt64(s & 63)) & 1 != 0:
             continue
         _bs_set(visited, s)
         _bs_set(bits, s)

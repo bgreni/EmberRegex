@@ -26,13 +26,14 @@ from emberregex.set_bitnfa import (
     BITNFA_POS_CAP,
 )
 from emberregex.set_combine import _eval
-from emberregex.set_dfa import SetDFA, build_set_dfa
+from emberregex.set_dfa import SetDFA, build_set_dfa, build_set_dfas
 from emberregex.set_nfa import (
     build_union_nfa,
     build_union_subset_nfa,
     matches_empty_buffer,
 )
 from emberregex.set_pike import (
+    KeepScanning,
     PikeReverse,
     SetMatch,
     SetSpan,
@@ -96,7 +97,8 @@ def assert_spans(
 def _tagged(pattern: String) raises -> NFA:
     """A single-pattern NFA — captures intact, so it carries SAVE states
     (and a BACKREF state when the pattern has one) — tagged as set
-    pattern 0. No union build produces this shape."""
+    pattern 0. A union has SAVE states only where a conditional asked for
+    the group, and never the others."""
     var ast = parse(pattern)
     var flags = ast.flags
     var nfa = build_nfa(ast^, flags)
@@ -220,6 +222,45 @@ def test_conditional_patterns_build_at_runtime() raises:
     _ = build_union_nfa(["(a)?(?(1)b|)"], True)
 
 
+def test_what_a_part_in_byte_mode_may_do() raises:
+    # Its matches may end inside a character, so the gate is off; but not an
+    # empty one, and which those are only a confirm can say.
+    var taken = build_union_nfa(["(?u)x(?-u:\\xc3)", "(?u)xé?"])
+    assert_false(taken.pattern_unicode[0])
+    assert_true(taken.pattern_unicode[1])
+    assert_equal(len(taken.confirm_ids), 0)
+    assert_reports(
+        set_pike_scan(taken, "xé".as_bytes()),
+        [SetMatch(1, 1), SetMatch(0, 2), SetMatch(1, 3)],
+        "a byte part",
+    )
+    var empty = build_union_nfa(["(?u)(?-u:\\xc3?)"], True)
+    assert_false(empty.pattern_unicode[0])
+    assert_equal(empty.confirm_ids, [0])
+    # Within an edit there is nothing to confirm with: the gate stays for a
+    # pattern that can be empty, and only for that.
+    var ext: List[Int] = [-1, -1, -1, 1, -1]
+    var near = build_union_nfa(["(?u)xy(?-u:\\xc3)"], False, ext)
+    assert_false(near.pattern_unicode[0])
+    near = build_union_nfa(["(?u)(?-u:\\xc3)"], True, ext)
+    assert_true(near.pattern_unicode[0])
+
+
+def test_anchors_no_automaton_decides_are_confirmed() raises:
+    # (pattern, is it widened)
+    for c in [
+        ("(?mR)a$", True),
+        ("(?R)a$", False),
+        ("(?m)a$", False),
+        ("(*UTF8)(*UCP)a\\b", True),
+        ("(*UTF8)a\\b", False),
+        ("(*UTF8)(*UCP)\\Aa\\z", False),
+        ("(?m)a(?R:$)", True),
+    ]:
+        var nfa = build_union_nfa([String(c[0])])
+        assert_equal(len(nfa.confirm_ids), Int(c[1]), c[0])
+
+
 def test_subset_builds_leave_holes() raises:
     # `pattern_starts` goes by the caller's ids: -1 for the ones left out.
     var nfa = build_union_subset_nfa(["x", "abc"], [1])
@@ -228,6 +269,11 @@ def test_subset_builds_leave_holes() raises:
     var rd = build_reverse_dfa(nfa, True)
     assert_equal(rd.num_states, 4)
     assert_equal(_ids(rd.pool, rd.norm_off[3], rd.norm_len[3]), [1])
+    var rev = PikeReverse()
+    for id in range(3):
+        var bits: List[UInt64] = [0]
+        rev.starts(nfa, "abc".as_bytes(), id, 3, 0, bits, 0)
+        assert_equal(Int(bits[0]), Int(id == 1))
     for id in [0, 2]:  # left out, and never there
         var none = expression_info(nfa, id)
         assert_equal(none.min_width, 0)
@@ -448,6 +494,39 @@ def test_set_dfa_states() raises:
     var front = _automaton("^ab")
     assert_equal(front.num_states, 4)
     assert_true(front.dead)
+    # SAVE states are epsilon to it.
+    var saved = build_set_dfa(_tagged("^(a)b()"), [0], 1, 1000, 1 << 20)
+    assert_true(saved.valid)
+    assert_equal(saved.num_states, 4)
+
+
+def test_set_dfa_refuses() raises:
+    # A state it does not know, or an anchor that two bytes do not decide.
+    for p in ["(?=a)b", "(a)\\1", "(?>ab|a)b", "(?mR)a$", "(*UTF8)(*UCP)a\\b"]:
+        assert_false(build_set_dfa(_tagged(p), [0], 1, 1000, 1 << 20).valid, p)
+    # Out of work before the first state, out of states at the second, and
+    # out of room for what one state leads to: behind the `x` it stands
+    # before a hundred `\\w` with ways on of their own, for each of the fifty
+    # letters told apart.
+    var two = build_union_nfa(["ab"])
+    assert_true(build_set_dfa(two, [0], 1, 3, 1 << 20).valid)
+    assert_false(build_set_dfa(two, [0], 1, 3, 2).valid)
+    assert_false(build_set_dfa(two, [0], 1, 1, 1 << 20).valid)
+    var wide = String("x(?:\\w1", "|\\w1" * 99, ")")
+    var letters: List[String] = [wide]
+    var ids: List[Int] = [0]
+    for i in range(50):
+        letters.append(chr(65 + i + 6 * (i // 26)) + "-")
+        ids.append(i + 1)
+    var many = build_union_nfa(letters)
+    assert_false(build_set_dfa(many, ids, 51, 1000, 1 << 30).valid)
+    letters[0] = "x\\w1"
+    many = build_union_nfa(letters)
+    assert_true(build_set_dfa(many, ids, 51, 1000, 1 << 30).valid)
+    # Not asked for: all patterns are left to the other engines.
+    var none = build_set_dfas(two, [0], 1, False, 1000, 1 << 20, True)
+    assert_equal(none.count, 0)
+    assert_equal(none.rest, [0])
 
 
 # --- Reverse union DFA builder (set_reverse) --------------------------------
@@ -517,6 +596,14 @@ def test_pike_reference_degenerate_and_save_paths() raises:
     assert_reports(
         set_pike_scan(saved, "a".as_bytes()), [SetMatch(0, 1)], "pike SAVE"
     )
+    # What it cannot follow leads nowhere: no match rather than a wrong one.
+    for p in ["a(?=b)", "(a)\\1", "(?>ab|a)b"]:
+        assert_equal(len(set_pike_scan(_tagged(p), "aab".as_bytes())), 0, p)
+    # And it hears every report.
+    var gate = KeepScanning()
+    var one: List[SetMatch] = [SetMatch(0, 1)]
+    assert_false(gate.enough(one))
+    assert_equal(len(one), 1)
     assert_spans(
         set_pike_som_scan(saved, "a".as_bytes()),
         [SetSpan(0, 0, 1)],

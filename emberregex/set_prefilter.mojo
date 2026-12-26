@@ -1180,6 +1180,5 @@ def _confirm_pike_continue[
     )
     # (The VM refuses an empty match inside a character, but takes its own
     # first position as given.)
-    if r.start > confirm_last_start[pattern=pattern](input, end):
-        return -1
-    return r.start if r.matched else -1
+    var last = confirm_last_start[pattern=pattern](input, end)
+    return r.start if r.matched and r.start <= last else -1

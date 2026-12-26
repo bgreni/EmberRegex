@@ -181,9 +181,8 @@ def sort_reports(mut r: List[SetMatch]):
 
 
 def dedup_reports(mut r: List[SetMatch]):
-    """Collapse duplicate (id, end) pairs in a sorted report list."""
-    if len(r) < 2:
-        return
+    """Collapse duplicate (id, end) pairs in a sorted report list, which has
+    at least one."""
     # `last` in a register for the same reason as `sort_reports`' `top`.
     var last = r.unsafe_get(0)
     var w = 1

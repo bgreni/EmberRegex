@@ -108,21 +108,15 @@ def _state_bytes(nfa: NFA, s: Int) -> _Bytes:
             out[0] = out[0] & ~(UInt64(1) << 10)
         case .charset:
             ref cs = nfa.charsets.unsafe_ptr()[unsafe_offset=st.charset_index]
-            if cs.bitmap_valid:
-                var bitmap = cs.bitmap
-                out = (
-                    Pointer(to=bitmap)
-                    .unsafe_bitcast[UInt64]()
-                    .unsafe_load[width=4]()
-                )
-                if cs.negated:
-                    out = ~out
-            else:
-                for b in range(256):
-                    if cs.contains(UInt32(b)):
-                        out[b >> 6] = out[b >> 6] | (
-                            UInt64(1) << UInt64(b & 63)
-                        )
+            assert cs.bitmap_valid, "a consuming state's set has no bitmap"
+            var bitmap = cs.bitmap
+            out = (
+                Pointer(to=bitmap)
+                .unsafe_bitcast[UInt64]()
+                .unsafe_load[width=4]()
+            )
+            if cs.negated:
+                out = ~out
         case _:
             pass
     return out
@@ -199,22 +193,20 @@ struct _PatternScan(Movable):
 
 
 def _succ(nfa: NFA, s: Int, mut second: Int) -> Int:
-    """The one or two states behind `s` (-1: none)."""
+    """The one or two states behind `s` (-1: none), which is not a MATCH."""
     ref st = nfa.states.unsafe_ptr()[unsafe_offset=s]
     second = -1
     match st.kind:
-        case .match:
-            return -1
         case .split:
             second = st.out2
-            return st.out1
         case _:
-            return st.out1
+            pass
+    return st.out1
 
 
 def _find_path(nfa: NFA, start: Int, mut ps: _PatternScan) -> Bool:
-    """A shortest path (in consumed bytes) from `start` to a MATCH, as
-    `ps.path`; False for states this lane does not run."""
+    """A shortest path (in consumed bytes) from `start` to a MATCH, which every
+    pattern has, as `ps.path`; False for states this lane does not run."""
     ps.stamp += 1
     var seen = ps.seen.unsafe_ptr()
     var states = nfa.states.unsafe_ptr()
@@ -234,8 +226,6 @@ def _find_path(nfa: NFA, start: Int, mut ps: _PatternScan) -> Bool:
         while top > 0:
             top -= 2
             var s = level[unsafe_offset=top]
-            if s < 0:
-                return False
             if seen[unsafe_offset=s] == ps.stamp:
                 continue
             seen[unsafe_offset=s] = ps.stamp
@@ -272,8 +262,6 @@ def _find_path(nfa: NFA, start: Int, mut ps: _PatternScan) -> Bool:
         level = later
         later = was
         top = next
-    if goal < 0:
-        return False
     var n = 0
     var at = goal
     while at >= 0:
@@ -324,8 +312,6 @@ def _find_cuts(nfa: NFA, mut ps: _PatternScan) -> Bool:
         while top > 0:
             top -= 1
             var s = stack[unsafe_offset=top]
-            if s < 0:
-                return False
             var at = place[unsafe_offset=s] - 1
             if at >= 0 and at != i:
                 furthest = max(furthest, at)
@@ -442,7 +428,7 @@ def _spell(nfa: NFA, start: Int, longest: Int, mut ps: _PatternScan) -> Bool:
             bp[unsafe_offset=depth - 1] = cell
         while True:
             steps += 1
-            if steps > _SPELL_STEPS or s < 0:
+            if steps > _SPELL_STEPS:
                 return False
             ref st = states[unsafe_offset=s]
             var ends = False
@@ -459,9 +445,6 @@ def _spell(nfa: NFA, start: Int, longest: Int, mut ps: _PatternScan) -> Bool:
                         top += 3
                     s = st.out1
                 case .save:
-                    s = st.out1
-                case .anchor:
-                    ps.complete = False
                     s = st.out1
                 case .char | .charset | .any:
                     var n = 0
@@ -482,7 +465,9 @@ def _spell(nfa: NFA, start: Int, longest: Int, mut ps: _PatternScan) -> Bool:
                         depth += 1
                         s = st.out1
                 case _:
-                    return False
+                    # An anchor: `_find_cuts` let nothing else pass.
+                    ps.complete = False
+                    s = st.out1
             if ends:
                 if depth == 0 or len(ps.lit_off) > ROSE_STRINGS:
                     return False
@@ -1716,9 +1701,8 @@ def build_rose(
         tables.append(table^)
         result.covered += 1
 
-    if result.covered == 0 or len(result.residual) > most_left:
-        return
-    result.index = build_lit_index(uses.pool)
+    if result.covered != 0 and len(result.residual) <= most_left:
+        result.index = build_lit_index(uses.pool)
     if not result.index.valid:
         return
     # The set's own tables.

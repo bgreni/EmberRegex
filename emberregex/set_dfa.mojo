@@ -1640,9 +1640,6 @@ def _walk_lanes[
                             return True
             i += W
         pos += total
-        comptime if G.EARLY:
-            if gate.enough(out):
-                return True
         if size < _STRETCH:
             size *= 2
     return False
