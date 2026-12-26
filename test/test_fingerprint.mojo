@@ -1,8 +1,9 @@
 """The start scans of fingerprint.mojo and gap.mojo: neither passes a start
 the pattern matches at, or answers "none" ahead of one; and the verbs that
-run on them."""
+run on them and on the reverse walk of end_anchor.mojo."""
 
 from emberregex import Regex
+from emberregex.end_anchor import build_end_plan
 from emberregex.executor import heapbt_match
 from emberregex.fingerprint import (
     FP_VERIFY,
@@ -363,6 +364,58 @@ def test_lane() raises:
         assert_false(Regex["[a-z.]+@[a-z.]+"]._use_fp)
         # A literal prefix keeps its scanner.
         assert_false(Regex["ab[0-9]-[0-9]"]._use_fp)
+
+
+def test_from_the_end() raises:
+    """`$` and `(?m)$`: matches at the end, none there, a walk that runs
+    into its limit, and captures."""
+    var re = Regex["([a-z]+) *$"]()
+    assert_equal(Regex["([a-z]+) *$"]._use_end, HAS_FAST_BYTE_SHUFFLE)
+    assert_true(Regex["([a-z]+) *$"]._end_min_rest < 300)
+    var text = String("1") * 300
+    assert_false(re.is_match(text))
+    text += "abc  "
+    var m = re.search(text)
+    assert_equal(m.start, 300)
+    assert_equal(m.end, 305)
+    assert_equal(m.group_str(text, 1), "abc")
+    text = "7" + String("a") * 1000
+    assert_equal(re.search(text).start, 1)
+    assert_equal(re.count(text), 1)
+
+    var blanks = Regex["(?m)[a-d][ \t]+$"]()
+    assert_equal(Regex["(?m)[a-d][ \t]+$"]._use_end, HAS_FAST_BYTE_SHUFFLE)
+    assert_equal(
+        blanks.replace("a \na b \t\n\nc  d\nc\t", "<>"),
+        "<>\na <>\n\nc  d\n<>",
+    )
+    assert_equal(blanks.count("a b c" * 60), 0)
+    # A last byte so rare that it is looked for alone, at every distance
+    # from the end: a hit need not have the newline behind it.
+    comptime Marks = Regex["(?m)(?:[#~]x)?[#~]+$"]
+    var marks = Marks()
+    assert_equal(Marks._use_end, HAS_FAST_BYTE_SHUFFLE)
+    comptime if HAS_FAST_BYTE_SHUFFLE:
+        assert_equal(Marks._end.fp.n, 1)
+    for n in range(130):
+        var line = String("m") * n + "## #~"
+        for tail in ["", "\n", "\nmm# m"]:
+            assert_equal(marks.search(line + tail).start, n + 3)
+    # Its literal prefix is a better scan, and so are the class-run masks.
+    assert_false(Regex["(?m)[ \t]+$"]._use_end)
+    assert_false(Regex["(?m)é+$"]._use_end)
+    # Not with a match that crosses lines, or can be empty.
+    assert_false(Regex["(?m)\\s+$"]._use_end)
+    # Nor what the reverse automaton does not know: it would step over a
+    # backreference as if it took no bytes.
+    comptime backref = _build_static_nfa("([a-z])\\1$")
+    comptime ahead = _build_static_nfa("(?=a)[a-z]b$")
+    comptime kinds = (
+        build_end_plan(backref, True).kind.code(),
+        build_end_plan(ahead, True).kind.code(),
+    )
+    assert_equal(kinds[0], -1)
+    assert_equal(kinds[1], -1)
 
 
 def test_attempts() raises:

@@ -89,6 +89,7 @@ from .simd_scan import (
 )
 from std.math import exp
 from std.memory import bitcast
+from .end_anchor import END_WINDOW, build_end_plan
 from .gap import (
     GAP_NOT_BEGUN,
     GAP_ASK_REST,
@@ -1558,6 +1559,12 @@ comptime PLAN_NEAR = 8
 # to the plan, which asks when its candidates have stopped paying: over a
 # long text that question is another scan as long as the plan's.
 comptime PLAN_ASKS_FIRST = 2048
+# A pattern tied to the end is tried from there (Regex._use_end) with this
+# many bytes to go: on fewer the forward lane has walked them in the time the
+# reverse walk needs, with the confirm of the captures behind it. The second
+# number is for a pattern whose lane skips to a rare byte.
+comptime END_MIN_REST = 64
+comptime END_MIN_REST_SCAN = 1024
 # What an attempt with the search for its candidate costs beside its steps,
 # in table steps: see `GapAt.credit`.
 comptime PLAN_ATTEMPT_COST = 32
@@ -2986,7 +2993,42 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         Self._fp.min_len <= LF_CLASSIC_WINDOW // 2
     ) else Self._fp.min_len + LF_CLASSIC_WINDOW
     # A walk has a `GapAt` to keep from one match to the next.
-    comptime _tracks_gap = Self._use_plan or Self._part.valid
+    comptime _tracks_gap = (Self._use_plan or Self._part.valid or Self._use_end)
+    # Every match ends at `$`: looked for from there (end_anchor.mojo),
+    # over the reverse automaton, before any other scan. Not for a pattern
+    # that a literal scan serves, a literal at a known offset included: most
+    # texts do not have the literal, and that scan says so sooner than a walk
+    # back from the end.
+    comptime _end = build_end_plan(
+        Self.nfa,
+        not Self._use_runs
+        and not Self._strategy.start_anchor.is_bol_kind()
+        and Self._strategy.start_anchor != AnchorKind.bol_crlf
+        and not Self._strategy.use_teddy
+        and not Self._use_scan_filter
+        and (Self._use_lf_lane or not Self._use_lazy_dfa)
+        and not Self._refuses
+        and not Self._bt_by_literal,
+    )
+    comptime _erdfa = build_reverse_dfa(
+        Self.nfa, Self._end.kind != AnchorKind.none
+    )
+    comptime _use_end = Self._erdfa.valid
+    comptime _end_min_rest = END_MIN_REST_SCAN if (
+        Self._use_plan or Self._use_rev_literal or Self._lf_pivot[0] >= 0
+    ) else END_MIN_REST
+    comptime _ERDFA_TN = edfa_table_len(Self._erdfa.num_states)
+    comptime _ERDFA_DT = edfa_id_dtype(Self._erdfa.num_states)
+    comptime _ERDFA_TABLE_S = table_bytes[Self._ERDFA_DT](
+        Self._erdfa.table, Self._ERDFA_TN
+    )
+    comptime _ERDFA_FLAGS = int_arr[DType.uint8, Self._erdfa.num_states](
+        Self._erdfa.flags, 0
+    )
+    comptime _ERDFA_TABLE = static_bytes[Self._ERDFA_TABLE_S]()
+    comptime _bt_by_literal = (
+        Self._use_bt_window and len(Self._bt_lit.bytes) >= 2
+    ) if not (Self._use_lf_lane or Self._use_lazy_dfa) else False
     # Backtracker lane: a required literal at a SMALL bounded offset window
     # [min, max] (a single rare byte counts: `[a-q][^u-z]{13}x`) makes the
     # candidate starts `max(pos, L - max)` for each occurrence L — the
@@ -3774,6 +3816,19 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         every line); a failed (-1) attempt is bounded by the scan's walk
         as above.
         """
+        comptime if Self._use_end:
+            if (
+                len(input) - pos >= Self._end_min_rest
+                and walk.pike[].gap.end_open
+            ):
+                var m = self._end_next(input, pos, walk.pike[].gap.end_open)
+                if walk.pike[].gap.end_open:
+                    comptime if Self._use_dfa_span:
+                        if fill and m[0] >= 0:
+                            self._span_fill_slots(
+                                input, m[0], m[1], slots, walk.pike
+                            )
+                    return m
         comptime if Self._use_lazy_lf:
             return self._llf_next_match(input, pos, walk.starts)
         elif Self._strategy.start_anchor == AnchorKind.bol:
@@ -4306,6 +4361,59 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             walk.accel,
             s0 if walk.starts else -1,
         )
+
+    @no_inline
+    def _end_next[
+        origin: Origin, //
+    ](self, input: Span[Byte, origin], pos: Int, mut open: Bool) -> Tuple[
+        Int, Int
+    ]:
+        """The leftmost-first match from `pos` on of a pattern whose
+        matches end at `$` (`_use_end`), or (-1, -1). Where the walk ran
+        into its limit `open` is False, and nothing is decided."""
+        var n = len(input)
+        comptime if Self._end.kind == AnchorKind.eol:
+            var start: Int
+            if n - pos <= END_WINDOW:
+                if pos >= n:
+                    return (-1, -1)
+                start = rdfa_find_start[
+                    d=Self._erdfa,
+                    table=Self._ERDFA_TABLE,
+                    flags=Self._ERDFA_FLAGS,
+                ](input, n, pos)
+            else:
+                start = rdfa_find_start_lim[
+                    d=Self._erdfa,
+                    table=Self._ERDFA_TABLE,
+                    flags=Self._ERDFA_FLAGS,
+                ](input, n, n - END_WINDOW)
+                open = start != -2
+            return (start, n) if start >= 0 else (-1, -1)
+        else:
+            # No match holds a newline: the walk from one line end never
+            # reaches another, and the first line with a match has the
+            # leftmost.
+            var p = pos
+            var ahead = pos
+            while p < n:
+                var e = fingerprint_find[fp=Self._end.fp](input, ahead) + 1
+                ahead = e
+                if e == 0:
+                    e = n
+                elif input.unsafe_get(e) != CHAR_NEWLINE:
+                    # Near the end of the input a hit is a candidate only:
+                    # not a line end, and nothing in front is ruled out.
+                    continue
+                var start = rdfa_find_start[
+                    d=Self._erdfa,
+                    table=Self._ERDFA_TABLE,
+                    flags=Self._ERDFA_FLAGS,
+                ](input, e, p)
+                if start >= 0:
+                    return (start, e)
+                p = e
+            return (-1, -1)
 
     @always_inline
     def _plan_worth[
@@ -4883,7 +4991,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         that stops paying raises out of either walk, and the call is
         re-run on the Pike VM from `pos`."""
         var input_len = len(input)
-        var gap = GapAt(Self._use_plan)
+        var gap = GapAt(Self._use_plan or Self._use_end)
         var p = self._llf_next(input, input_len, pos, gap)
         if p < 0:
             return (-1, -1)
@@ -5685,7 +5793,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 # A greedy loop over one class.
                 return end
             elif Self._use_lazy_lf and not Self._lf_end_is_dfa_end:
-                var gap = GapAt(Self._use_plan)
+                var gap = GapAt(Self._use_plan or Self._use_end)
                 return self._llf_find_end(input, start, gap)[0]
             else:
                 return self._lf_end_at(input, start, end)
@@ -5887,7 +5995,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         # One (state, pos) memo for this whole walk — see _sbt_run.
         var sbt_memo = List[UInt64]()
         var sbt_loops = SbtLoopMemo()
-        var gap = GapAt(Self._use_plan, True)
+        var gap = GapAt(Self._use_plan or Self._use_end, True)
         var pos = start_pos
         var far_at = 0
         while pos <= input_len:
@@ -6225,7 +6333,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             comptime if limited and Self._use_bt_far:
                 # Its steps are not counted.
                 far_at = FAR_OFF
-            var gap = GapAt(Self._use_plan, True)
+            var gap = GapAt(Self._use_plan or Self._use_end, True)
             try:
                 while pos <= input_len:
                     var slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
@@ -6506,7 +6614,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             var n = len(input)
             var sbt_memo = List[UInt64]()
             var slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
-            var gap = GapAt(Self._use_plan, True)
+            var gap = GapAt(Self._use_plan or Self._use_end, True)
             var pos = start
             var far_at = 0
             while pos <= n:
@@ -6540,6 +6648,12 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         One case asks `_lf_next_match` instead (with `fill`, see
         `_count_in`): a UTF-8 pattern with an empty match beside a `\\B`
         has to refuse those inside a character (see `_lf_scan_match`)."""
+        comptime if Self._use_end:
+            if len(input) - start >= Self._end_min_rest:
+                var open = True
+                var m = self._end_next(input, start, open)
+                if open:
+                    return m[0] >= 0
         var from_ = start
         comptime if Self._use_plan and not Self._use_lazy_lf:
             if len(input) - start >= Self._plan_scan_rest:
@@ -6583,7 +6697,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 rng = self._lf_unrefused(input, start, rng, walk, slots)
             return rng[0] >= 0
         elif Self._use_lazy_lf:
-            var gap = GapAt(Self._use_plan)
+            var gap = GapAt(Self._use_plan or Self._use_end)
             var p = self._llf_next(input, len(input), start, gap)
             if p < 0:
                 return False
@@ -8159,7 +8273,13 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     ) -> Int:
         """`_bt_candidate` behind the pattern's start plan, while that pays.
         A candidate is one more start the backtracker steps through either
-        way, so it costs a quarter of an attempt on a table."""
+        way, so it costs a quarter of an attempt on a table. Before both, the
+        match from the end of a pattern that has one (`_use_end`)."""
+        comptime if Self._use_end:
+            if gap.end_open and input_len - pos >= Self._end_min_rest:
+                var m = self._end_next(input, pos, gap.end_open)
+                if gap.end_open:
+                    return m[0]
         comptime if Self._use_plan:
             if self._plan_worth(input, pos) and gap.credit >= 0:
                 return self._bt_plan_next(input, pos, Pointer(to=gap), far_at)
@@ -8652,6 +8772,13 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         ):
             # The literal scan is the engine; a `^` pattern is tried at
             # offset 0 only.
+            pass
+        elif Self._use_end:
+            prefilter.append("from the end")
+        comptime if (
+            Self._strategy.use_simd_literal
+            or Self._strategy.start_anchor == AnchorKind.bol
+        ):
             pass
         elif Self._use_fp:
             prefilter.append("fingerprint")

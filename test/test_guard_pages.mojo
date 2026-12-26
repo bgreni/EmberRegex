@@ -6,6 +6,7 @@ masked off as a rule and changes no answer, so neither an answer check nor
 `GuardPages` holds a text with such a page right behind it, or right in
 front of it. A test here reads one byte too many: the process dies."""
 
+from emberregex import Regex
 from emberregex.fingerprint import build_fingerprint, fingerprint_find
 from emberregex.gap import GapAt, build_gap_plan, gap_seek
 from emberregex.nfa import _build_static_nfa, split_cycle_flags
@@ -201,6 +202,39 @@ def test_start_scans() raises:
     )
     _start_scans["[a-c]+xyz", False, True](["ab", "xyz", "xy", "z ", "."])
     _start_scans["[a-d ]{2,9}Q[0-9]", False, True](["ab ", "Q", "7", "d-"])
+
+
+def _whole[pattern: String](pieces: List[String]) raises:
+    """search(), count() and is_match() against guard pages, and in the
+    middle of a buffer."""
+    var re = Regex[pattern]()
+    var pages = GuardPages()
+    var texts = Texts(14)
+    var hits = 0
+    for n in scan_lengths():
+        for _ in range(3):
+            var text = texts.make(pieces, n)
+            var around = List[Byte](length=n + 512, fill=0x41)
+            for i in range(n):
+                around[256 + i] = text[i]
+            var alone = Span(around)[256 : 256 + n]
+            var want = re.search(alone)
+            for front in [False, True]:
+                var s = pages.hold(text, front)
+                var got = re.search(s)
+                assert_equal(got.start, want.start, pattern)
+                assert_equal(got.end, want.end, pattern)
+                assert_equal(re.is_match(s), want.matched)
+                assert_equal(re.count(s), re.count(alone))
+            hits += Int(want.matched)
+    assert_true(hits > 50, pattern)
+
+
+def test_from_the_end() raises:
+    """The verbs of end_anchor.mojo's patterns (both are test_fingerprint's),
+    over the scan for line ends and the walks back from them."""
+    _whole["(?m)[a-d][ \t]+$"]([" ", "ab", "\n", " \n", "c d"])
+    _whole["([a-z]+) *$"](["ab", " ", "7", "c "])
 
 
 def main() raises:

@@ -582,6 +582,13 @@ is left until then on `PLAN_ASKS_FIRST` bytes or more, and at the same
 point a plan with a second anchor (`GapPlan.other`) asks once whether the
 input has that one: lines that all have the first part and lack a later one.
 
+A pattern whose every match leaves through one `$` is tried from there
+(`end_anchor.mojo`): a reverse walk of at most `END_WINDOW` bytes from the
+end of the input, or under `(?m)` one from each line end that has a byte in
+front of it which a match can end with. Not with fewer than `END_MIN_REST`
+bytes to go (`END_MIN_REST_SCAN` for a pattern whose lane skips to a rare
+byte), nor for a pattern that a literal scan serves.
+
 On the backtracker lane three more apply. A required literal
 at a bounded offset narrows the candidates to a window before each
 occurrence (`_use_bt_window`). A pattern led by `\b` and a word byte only

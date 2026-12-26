@@ -620,16 +620,20 @@ struct GapAt(TrivialRegisterPassable):
     where they lie far apart: `near_backoff` of them behind each that it
     did not find, up to 63, and half as many behind each that it did."""
     var near_backoff: Int
+    var end_open: Bool
+    """The walk from the end of the input (end_anchor.mojo) has not run into
+    its limit."""
 
     @always_inline
     def __init__(out self, tracks: Bool = True, later: Bool = False):
         """`tracks`: the pattern has a plan that uses this; nothing is
         written otherwise. `later`: `begin` is called before anything but
-        `credit` is read."""
+        `credit`, or `end_open`, is read."""
         __mlir_op.`lit.ownership.mark_initialized`(__get_mvalue_as_litref(self))
         if not tracks:
             return
         self.near = 0
+        self.end_open = True
         self.credit = GAP_NOT_BEGUN
         if not later:
             self.begin()
