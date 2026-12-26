@@ -106,8 +106,10 @@ from .gap import (
 )
 from .fingerprint import (
     BYTE_PROBS,
+    FP_MAX_DENSITY,
     Fingerprint,
     NOT_IN_WORD,
+    _state_set,
     bits_prob,
     build_fingerprint,
     fingerprint_find,
@@ -1066,6 +1068,52 @@ def _has_general_loop(nfa: NFA, cyclic: List[Bool]) -> Bool:
     return False
 
 
+def _tries_first(nfa: NFA) -> Bool:
+    """Comptime: is `nfa` little code for the backtracker and much work for a
+    determinizer that starts from nothing? Little code: at most
+    LLF_TRY_MAX_CODE consuming states, a chain over one byte set (`x{0,100}`,
+    which is one loop there) counted once. Much work: such a chain of
+    LLF_TRY_MIN_CHAIN states over a set that most text is made of. How far
+    along it a walk is makes a state, for each start that is still alive."""
+    var n = len(nfa.states)
+    var sp = Raw(nfa.states.unsafe_ptr())
+    var code = 0
+    var chain = 0
+    var window = False
+    for i in range(n):
+        ref st = sp[unsafe_offset=i]
+        if not st.kind.is_consuming():
+            continue
+        var o = st.out1
+        if o >= 0 and o < n and sp[unsafe_offset=o].kind == NFAStateKind.split:
+            var o2 = sp[unsafe_offset=o].out2
+            o = sp[unsafe_offset=o].out1
+            if o != i and _same_bytes(nfa, i, o2):
+                o = o2
+        if o != i and _same_bytes(nfa, i, o):
+            chain += 1
+            continue
+        code += 1
+        if (
+            chain >= LLF_TRY_MIN_CHAIN
+            and bits_prob(_state_set(nfa, i)) >= LLF_TRY_WIDE
+        ):
+            window = True
+        chain = 0
+    return window and code <= LLF_TRY_MAX_CODE
+
+
+def _same_bytes(nfa: NFA, a: Int, b: Int) -> Bool:
+    """Comptime: are `a` and `b` consuming states over one byte set?"""
+    if b < 0 or b >= len(nfa.states):
+        return False
+    var sp = Raw(nfa.states.unsafe_ptr())
+    return (
+        sp[unsafe_offset=b].kind.is_consuming()
+        and _state_set(nfa, a).eq(_state_set(nfa, b)).reduce_and()
+    )
+
+
 def _reaches_consuming_before_match(
     nfa: NFA, start: Int, mut stamp: List[Int], mark: Int, mut stack: List[Int]
 ) -> Bool:
@@ -1347,6 +1395,10 @@ comptime LF_TRY_PAY = 32
 comptime LF_TRY_CHARGE = 4
 # The largest NFA for it: every state is an instantiation.
 comptime LF_TRY_MAX_STATES = 64
+# `_tries_first`.
+comptime LLF_TRY_MAX_CODE = 40
+comptime LLF_TRY_MIN_CHAIN = 8
+comptime LLF_TRY_WIDE = 0.4
 
 # What the attempts that FAIL may cost one call before the unanchored
 # scan takes over (capture lane, see Regex._lf_next_match): each is
@@ -2123,7 +2175,10 @@ def _lane_near_ok[pattern: String, flags: RegexFlags]() -> Bool:
 def _lane_lf_loops[pattern: String, flags: RegexFlags]() -> Bool:
     comptime R = Regex[pattern, flags]
     comptime if (
-        not R._wide and (R._lf_anchored_sbt or R._lf_sbt_first or R._near_ok)
+        not R._wide
+        and (
+            R._lf_anchored_sbt or R._lf_sbt_first or R._near_ok or R._llf_tries
+        )
     ) and _SbtSt[R._pat, R._start].info.loop_rows > 0:
         return True
     return False
@@ -2163,6 +2218,19 @@ def _lane_use_look[pattern: String, flags: RegexFlags]() -> Bool:
 def _lane_use_lazy_slots[pattern: String, flags: RegexFlags]() -> Bool:
     comptime R = Regex[pattern, flags]
     comptime if R._use_lazy_lf and R._group_count > 0:
+        return True
+    return False
+
+
+def _lane_llf_tries[pattern: String, flags: RegexFlags]() -> Bool:
+    comptime R = Regex[pattern, flags]
+    comptime if (
+        R._use_lazy_lf
+        and not R._wide
+        and R._use_plan
+        and not R._can_be_empty
+        and _tries_first(R.nfa)
+    ):
         return True
     return False
 
@@ -2348,7 +2416,7 @@ def _lane_plan_stops[
     pattern: String, flags: RegexFlags
 ]() -> SIMD[DType.int32, 4]:
     comptime R = Regex[pattern, flags]
-    comptime if R._use_fp or R._gap.bounded or R._gap.max_off >= 0:
+    comptime if R._use_fp or R._gap.narrows():
         return _lf_start_states[pattern, flags]()
     return {-1}
 
@@ -2647,7 +2715,7 @@ def _lane_fp_on[pattern: String, flags: RegexFlags]() -> Bool:
 
 def _lane_fp_ok[pattern: String, flags: RegexFlags]() -> Bool:
     comptime R = Regex[pattern, flags]
-    comptime if R._fp.valid:
+    comptime if R._fp.valid and R._fp.density <= FP_MAX_DENSITY:
         comptime PIVOT = R._lf_pivot[
             1
         ] if R._use_lf_lane and not R._use_lazy_lf else -1
@@ -2669,11 +2737,19 @@ def _lane_gap_on[pattern: String, flags: RegexFlags]() -> Bool:
         R._plan_ok
         and not R._use_scan_filter
         and (not R._fp_ok or R._fp.density >= PLAN_WEAK_FP)
-        and not R._use_lazy_lf
         and (R._use_lf_lane or not (R._bt_by_line or R._use_bt_window))
         and not R._use_rev_inner
     ):
         return True
+    return False
+
+
+def _lane_gap_fp[pattern: String, flags: RegexFlags]() -> Bool:
+    comptime R = Regex[pattern, flags]
+    comptime if R._use_gap and R._gap.narrows() and R._fp.valid:
+        return R._fp.density < 0.5 * bits_prob(
+            bitcast[DType.uint64, 4](R._first_byte_bitmap)
+        )
     return False
 
 
@@ -3089,7 +3165,7 @@ struct MatchIter[
                             self._far_at = FAR_NOW
                             comptime if Self._R._use_plan:
                                 # Its next candidate may be the same start.
-                                self._pike.gap.credit = -1
+                                self._pike.gap.stop()
                             self._memo = List[UInt64]()
                             self._loops = SbtLoopMemo()
                             return self._step_again()
@@ -3308,6 +3384,11 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     # walk reports the start too, so no reverse walk runs: on
     # `(?u)\\p{L}{8,13}` over Russian prose that walk was a fifth of the
     # search, its 600-state cache spilling out of L1.
+    # A start plan's candidates are tried on the backtracker first
+    # (`_llf_try`), when that is little code: every state that this automaton
+    # builds costs as much as a walk over hundreds of bytes, and one with a
+    # counted gap (`(?s:.){0,100}`) builds them all along the text.
+    comptime _llf_tries = _lane_llf_tries[Self.pattern, Self.flags]()
     comptime _llf_start_from_walk = _lane_llf_start_from_walk[
         Self.pattern, Self.flags
     ]()
@@ -3503,6 +3584,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         Self.nfa, Self._cyclic, _lane_gap_on[Self.pattern, Self.flags]()
     )
     comptime _use_gap = Self._plans.use_gap
+    # What is ahead of its anchor is looked over with the fingerprint, too
+    # weak for a plan of its own (`[A-Za-z]{10}\\s`), before an attempt.
+    comptime _gap_fp = _lane_gap_fp[Self.pattern, Self.flags]()
     # See `_part_absent`.
     comptime _part = build_gap_plan(
         Self.nfa,
@@ -4744,7 +4828,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                             )
                     return m
         comptime if Self._use_lazy_lf:
-            var m = self._llf_next_match(input, pos, walk.starts)
+            var m = self._llf_next_match(input, pos, walk.starts, walk.pike)
             comptime if (
                 Self._use_look
                 and Self._is_unicode
@@ -4763,7 +4847,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                         var r = self._pike_search(input, from_)
                         slots = r.slots.copy()
                         return (r.start, r.end)
-                    m = self._llf_next_match(input, from_, walk.starts)
+                    m = self._llf_next_match(
+                        input, from_, walk.starts, walk.pike
+                    )
             comptime if Self._use_lazy_slots:
                 if fill and walk.starts and m[0] >= 0:
                     self._lazy_fill_slots(input, m[0], m[1], slots, walk.pike)
@@ -5826,8 +5912,10 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             if p < -1:
                 p = pos
         gap.earn((p - from_) >> Self._plan_hop_shift, cost)
-        if gap.credit < 0 and self._ask_required(input, p, gap):
-            return -1
+        if gap.credit < 0:
+            gap.pause(p)
+            if self._ask_required(input, p, gap):
+                return -1
         return p
 
     @always_inline
@@ -5864,6 +5952,17 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                     if pos != 0 and input.unsafe_get(pos - 1) != CHAR_NEWLINE:
                         from_ = _line_start_after[crlf=False](input, pos)
                     return p
+            elif Self._gap_fp:
+                # The starts between here and the anchor.
+                var top = gap.anchor - Self._gap.min_off
+                if p <= top:
+                    var q = fingerprint_find[fp=Self._fp](
+                        input[: min(len(input), top + Self._fp.min_len)], p
+                    )
+                    if q >= 0:
+                        return q
+                    p = top + 1
+                continue
             elif Self._strategy.first_byte_useful:
                 # (There is a byte at `p`: the anchor is behind it.)
                 if not self._first_byte_hit(input.unsafe_get(p)):
@@ -5937,49 +6036,106 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
 
     @no_inline
     def _llf_next_match[
-        origin: Origin, //
-    ](mut self, input: Span[Byte, origin], pos: Int, starts: Bool) -> Tuple[
-        Int, Int
-    ]:
+        origin: Origin, wo: MutOrigin, //, earliest: Bool = False
+    ](
+        mut self,
+        input: Span[Byte, origin],
+        pos: Int,
+        starts: Bool,
+        pike: Pointer[_SpanPike[Self._num_slots, Self._span_lane], wo],
+    ) -> Tuple[Int, Int]:
         """`_lf_next_match` on the lazy leftmost-first engine
         (`_use_lazy_lf`): the forward walk from the first candidate for
         the end, the reverse walk back to `pos` for the start. A cache
         that stops paying raises out of either walk, and the call is
-        re-run on the Pike VM from `pos`."""
+        re-run on the Pike VM from `pos`. In front of that, the
+        backtracker at the start plan's candidates (`_llf_tries`).
+        `earliest`: any match end will do."""
         var input_len = len(input)
-        var gap = GapAt(Self._use_plan or Self._use_end)
-        var p = self._llf_next(input, input_len, pos, gap)
-        if p < 0:
-            return (-1, -1)
+        ref gap = pike[].gap
+        comptime if Self._use_plan:
+            gap.begin()
+        var p = pos
         try:
-            comptime if Self._use_look:
-                var end = self._look_find_end(input, p, gap)
-                if end < 0 or not starts:
-                    return (min(p, end), end)
-                var start = self._look.rev_find_start(
-                    rebind[NFA](self._dfa_nfa), input, end, p
-                )
-                assert start >= 0, "lazy reverse DFA lost the match start"
-                return (start, end)
-            else:
-                var fe = self._llf_find_end(input, p, gap)
-                var end = fe[0]
-                if end < 0:
+            while True:
+                comptime if Self._llf_tries:
+                    if self._plan_worth(input, p) and gap.on(p):
+                        var r = self._llf_try(input, p, pike)
+                        if r[0] != -2:
+                            return r
+                        p = r[1]
+                p = self._llf_next(input, input_len, p, gap)
+                if p < 0:
                     return (-1, -1)
-                comptime if Self._llf_start_from_walk:
-                    return (fe[1], end)
-                if not starts:
-                    return (p, end)
-                ref nfa = rebind[NFA](self._dfa_nfa)
-                ref llf = rebind[LazyLF](self._llf)
-                var start = llf.rev_find_start(nfa, input, end, p)
-                assert start >= 0, "lazy reverse DFA lost the match start"
-                return (start, end)
+                comptime if Self._use_look:
+                    var end = self._look_find_end[earliest=earliest](
+                        input, p, gap
+                    )
+                    if end < 0 or earliest or not starts:
+                        return (min(p, end), end)
+                    var start = self._look.rev_find_start(
+                        rebind[NFA](self._dfa_nfa), input, end, p
+                    )
+                    assert start >= 0, "lazy reverse DFA lost the match start"
+                    return (start, end)
+                else:
+                    var fe = self._llf_find_end[
+                        earliest=earliest, tries=Self._llf_tries
+                    ](input, p, Pointer(to=gap))
+                    var end = fe[0]
+                    if end < 0:
+                        comptime if Self._llf_tries:
+                            if end == -2:
+                                p = fe[1]
+                                continue
+                        return (-1, -1)
+                    comptime if Self._llf_start_from_walk:
+                        return (fe[1], end)
+                    if earliest or not starts:
+                        return (p, end)
+                    ref nfa = rebind[NFA](self._dfa_nfa)
+                    ref llf = rebind[LazyLF](self._llf)
+                    var start = llf.rev_find_start(nfa, input, end, p)
+                    assert start >= 0, "lazy reverse DFA lost the match start"
+                    return (start, end)
         except EngineGaveUp:
             var r = pike_run[Self._num_slots, Self._may_look](
                 nfa_bytes[Self._pat](), input, pos, unanchored=True
             )
             return (r.start, r.end)  # no match is (-1, -1)
+
+    @no_inline
+    def _llf_try[
+        origin: Origin, wo: MutOrigin, //
+    ](
+        self,
+        input: Span[Byte, origin],
+        pos: Int,
+        pike: Pointer[_SpanPike[Self._num_slots, Self._span_lane], wo],
+    ) -> Tuple[Int, Int]:
+        """The backtracker at the start plan's candidates from `pos` on,
+        while they pay: a match, (-1, -1) when there is none, or (-2, p) when
+        the automaton is to go on from `p`, nothing starting before that."""
+        ref gap = pike[].gap
+        var p = pos
+        var cost = PLAN_ATTEMPT_COST // 4
+        while self._plan_worth(input, p):
+            p = self._plan_candidate(input, p, gap, cost)
+            if p < 0:
+                return (-1, -1)
+            if gap.credit < 0:
+                break
+            var slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
+            var budget = LF_TRY_BUDGET
+            var end = self._sbt_match_at(input, p, slots, budget, pike[].loops)
+            if end >= 0:
+                return (p, end)
+            if end == -2:
+                gap.pause(p)
+                break
+            cost = (LF_TRY_BUDGET - budget + PLAN_ATTEMPT_COST) // 4
+            p = self._bt_fail_next(input, p)
+        return (-2, p)
 
     @always_inline
     def _llf_candidate[
@@ -6005,9 +6161,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         pos: Int,
         mut gap: GapAt,
     ) -> Int:
-        """`_llf_candidate` behind the fingerprint, while that pays."""
-        comptime if Self._use_fp:
-            if gap.credit >= 0 and self._plan_worth(input, pos):
+        """`_llf_candidate` behind the start plan, while that pays."""
+        comptime if Self._use_plan:
+            if self._plan_worth(input, pos) and gap.on(pos):
                 var c = self._plan_candidate(input, pos, gap, PLAN_ATTEMPT_COST)
                 if c < 0 or gap.credit >= 0:
                     return c
@@ -6076,7 +6232,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 last = q
             comptime if (
                 Self._use_scan_filter
-                or Self._use_fp
+                or Self._use_plan
                 or Self._strategy.first_byte_useful
             ):
                 if (t & LLF_START_TAG) != 0:
@@ -6095,9 +6251,13 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         return last
 
     def _llf_find_end[
-        origin: Origin, //, earliest: Bool = False
+        origin: Origin,
+        go: MutOrigin,
+        //,
+        earliest: Bool = False,
+        tries: Bool = False,
     ](
-        mut self, input: Span[Byte, origin], p: Int, mut gap: GapAt
+        mut self, input: Span[Byte, origin], p: Int, gap_at: Pointer[GapAt, go]
     ) raises EngineGaveUp -> Tuple[Int, Int]:
         """Leftmost-first end of the first match starting at or after `p`
         (a candidate), or -1: one unanchored walk of the forward lazy
@@ -6106,7 +6266,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         Second: where the walk last left that state (from `p`) — the
         match start under `_llf_start_from_walk`, whose walks keep the
         start tag for it. `earliest` ends the walk at the first match it
-        meets: is_match()'s question."""
+        meets: is_match()'s question. `tries`: (-2, q) when nothing is alive
+        at `q` and the start plan is on, for `_llf_try` to go on there."""
+        ref gap = gap_at[]
         ref nfa = rebind[NFA](self._dfa_nfa)
         ref llf = rebind[LazyLF](self._llf)
         llf.ensure_init(nfa)
@@ -6176,13 +6338,20 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                         tstart = q - 1
                 comptime if (
                     Self._use_scan_filter
-                    or Self._use_fp
+                    or Self._use_plan
                     or Self._strategy.first_byte_useful
                 ):
                     if (t & LLF_START_TAG) != 0:
                         # Bare restart state: nothing live, so no match
                         # can begin before the next candidate.
                         llf.f_end(q)
+                        comptime if tries:
+                            if (
+                                last < 0
+                                and self._plan_worth(input, q)
+                                and gap.on(q)
+                            ):
+                                return (-2, q)
                         var c = self._llf_next(input, input_len, q, gap)
                         if c < 0 or c >= input_len:
                             return (last, tstart)
@@ -6955,7 +7124,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 return end
             elif Self._use_lazy_lf and not Self._lf_end_is_dfa_end:
                 var gap = GapAt(Self._use_plan or Self._use_end)
-                return self._llf_find_end(input, start, gap)[0]
+                return self._llf_find_end(input, start, Pointer(to=gap))[0]
             else:
                 return self._lf_end_at(input, start, end)
 
@@ -7983,21 +8152,15 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 rng = self._lf_unrefused(input, start, rng, walk, slots)
             return rng[0] >= 0
         elif Self._use_lazy_lf:
-            var gap = GapAt(Self._use_plan or Self._use_end)
-            var p = self._llf_next(input, len(input), start, gap)
-            if p < 0:
-                return False
-            try:
-                comptime if Self._use_look:
-                    return (
-                        self._look_find_end[earliest=True](input, p, gap) >= 0
-                    )
-                else:
-                    return (
-                        self._llf_find_end[earliest=True](input, p, gap)[0] >= 0
-                    )
-            except EngineGaveUp:
-                return self._pike_search(input, start, True).matched
+            var pike = _SpanPike[Self._num_slots, Self._span_lane](
+                Self._lf_loops, Self._tracks_gap, Self._use_plan
+            )
+            return (
+                self._llf_next_match[earliest=True](
+                    input, start, False, Pointer(to=pike)
+                )[0]
+                >= 0
+            )
         else:
             var p = from_
             var accel = True
@@ -9623,7 +9786,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 if gap.end_open:
                     return m[0]
         comptime if Self._use_plan:
-            if self._plan_worth(input, pos) and gap.credit >= 0:
+            if self._plan_worth(input, pos) and gap.on(pos):
                 return self._bt_plan_next(input, pos, Pointer(to=gap), far_at)
         return self._bt_candidate(input, input_len, pos, far_at)
 
@@ -9719,7 +9882,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             var p = self._llf_candidate(input, n, pos)
             var read = llf.fwd.bytes
             var gap = GapAt(Self._use_plan)
-            var end = self._llf_find_end(input, p, gap)[0]
+            var end = self._llf_find_end(input, p, Pointer(to=gap))[0]
             if end < 0:
                 return -1
             read = rebind[LazyLF](self._llf).fwd.bytes - read

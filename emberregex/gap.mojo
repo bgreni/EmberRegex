@@ -53,10 +53,21 @@ comptime GAP_ASK_REST = 512
 # See `GapAt.credit`: at the start, and at most.
 comptime GAP_CREDIT = 128
 comptime GAP_CREDIT_MAX = 4096
+# Bytes a walk goes on without its plan once the credit is spent: at first,
+# and twice as many each time after (`GapAt.on`).
+comptime GAP_WAIT = 2048
 # `GapAt.credit` of a walk that has not asked its plan yet.
 comptime GAP_NOT_BEGUN = Int.max
-# Longest bounded gap, in bytes, that is followed to its end.
-comptime GAP_LEVELS = 64
+# Longest bounded gap, in bytes, that is followed to its end, and the states
+# that may be stepped for it.
+comptime GAP_LEVELS = 256
+comptime GAP_VISITS = 4096
+# Alternations weighed as anchors, and what makes one the last resort of its
+# kind, behind any other anchor that bounds the start (or does not). It stands
+# behind that one as a rule, with more starts to try in front of it:
+# `\w{4,20}\s+\d+\s*(?:kg|lb|oz)` has one ahead of a blank and a digit.
+comptime GAP_SPLITS = 4
+comptime GAP_SPLIT_COST = 1e3
 
 
 @fieldwise_init
@@ -65,10 +76,12 @@ struct GapPlan(Copyable, Movable, TrivialRegisterPassable):
 
     var valid: Bool
     var fp: Fingerprint
-    """The anchor, one byte ahead of it included: a hit at h is an anchor
-    at h + 1."""
+    """The anchor, `lead` bytes ahead of it included: a hit at h is an
+    anchor at h + lead."""
+    var lead: Int
+    """1, or 0 when a match can begin at the anchor."""
     var min_off: Int
-    """A match has at least this many bytes ahead of the anchor (>= 1)..."""
+    """A match has at least this many bytes ahead of the anchor..."""
     var max_off: Int
     """...and at most this many, or -1."""
     var inside: ByteBits
@@ -78,6 +91,13 @@ struct GapPlan(Copyable, Movable, TrivialRegisterPassable):
     more by itself: in `\\w+\\s+foo` a word and then blanks."""
     var bounded: Bool
     """`inside` leaves out bytes that text has."""
+    var run: ByteBits
+    """Of a gap that has one loop, of a single byte set, and is not
+    `bounded`: the loop's bytes (`\\s+` in `\\w{9}\\s+(?s:.){0,99}foo`)..."""
+    var ahead: Int
+    """...the most bytes ahead of the loop..."""
+    var behind: Int
+    """...and between it and the anchor, or -1 for a gap of another kind."""
     var other: Fingerprint
     """The second best anchor, or an invalid one. Asked for once the first
     has stopped paying: lines that look right and lack one delimiter."""
@@ -88,14 +108,22 @@ struct GapPlan(Copyable, Movable, TrivialRegisterPassable):
         self = Self(
             False,
             Fingerprint(),
+            1,
             0,
             -1,
             ByteBits(~UInt64(0)),
             ByteBits(0),
             False,
+            ByteBits(0),
+            0,
+            -1,
             Fingerprint(),
             0,
         )
+
+    def narrows(self) -> Bool:
+        """An anchor says from where on a match can begin."""
+        return self.bounded or self.max_off >= 0 or self.behind >= 0
 
 
 struct _Stretch(Copyable, Movable, TrivialRegisterPassable):
@@ -291,6 +319,7 @@ def build_gap_plan(
     var chain_loops = False
     # Consuming states met since the last anchor, itself included.
     var met = 0
+    var splits = 0
 
     @always_inline
     def close() {
@@ -331,7 +360,10 @@ def build_gap_plan(
                 close()
             if (
                 far <= i
-                and level[unsafe_offset=v] >= past
+                and (
+                    level[unsafe_offset=v] >= past
+                    or (not absent and _has_bytes(part, parts))
+                )
                 and not (
                     sp[unsafe_offset=v].kind == NFAStateKind.char
                     and Int(sp[unsafe_offset=v].char_value) == taken
@@ -352,6 +384,28 @@ def build_gap_plan(
             else:
                 close()
             met = 0
+        elif (
+            sp[unsafe_offset=v].kind == NFAStateKind.split
+            and far <= i
+            and not absent
+            and splits < GAP_SPLITS
+            and not cyc[unsafe_offset=v]
+            and (level[unsafe_offset=v] >= past or _has_bytes(part, parts))
+        ):
+            # `(?:Tom|Finn)`: no state of it is on every path, but the byte
+            # sets of its branches say as much as a literal's.
+            close()
+            var offs = _collect_offsets(nfa, v, ByteBits(0), GAP_SPAN)
+            if offs.ok and offs.branches > 1:
+                splits += 1
+                chain_low = SIMD[DType.float64, 2](
+                    _fingerprint_of(offs, False, 1, 1.0).density, 1.0
+                )
+                chain_at = v
+                chain_ways = _Ways(part, parts)
+                chain_loops = loops
+                chain = 1
+                close()
         # From here on, past the state.
         part[unsafe_offset=parts] = _Stretch(
             i,
@@ -437,6 +491,11 @@ def build_gap_plan(
                     way[j] = t
             if best_loops[j] and out[j] <= GAP_MIN_OUTSIDE:
                 cost *= GAP_OPEN_COST
+            if (
+                sp[unsafe_offset=best[unsafe_offset=j]].kind
+                == NFAStateKind.split
+            ):
+                cost *= GAP_SPLIT_COST
         full[j] = fp.full
         costs[j] = cost
         lengths[j] = fp.last(fp.n) + 1
@@ -452,8 +511,14 @@ def build_gap_plan(
             return GapPlan()
         costs[chosen] = 1e30
         v = best[unsafe_offset=chosen]
+        plan.lead = 1 if level[unsafe_offset=v] > 0 else 0
         plan.fp = _fingerprint_of(
-            _collect_offsets(nfa, v, _bytes_before(nfa, v), GAP_SPAN),
+            _collect_offsets(
+                nfa,
+                v,
+                _bytes_before(nfa, v) if plan.lead > 0 else ByteBits(0),
+                GAP_SPAN,
+            ),
             False,
             2,
             GAP_MAX_DENSITY,
@@ -483,9 +548,78 @@ def build_gap_plan(
     plan.inside = ways.far[way[chosen]]
     if way[chosen] != 0:
         plan.near = ways.near[way[chosen]]
-    plan.max_off = -1 if best_loops[chosen] else _longest_gap(nfa, v)
+    plan.max_off = -1 if best_loops[chosen] else _longest_gap(nfa, nfa.start, v)
     plan.bounded = out[chosen] > GAP_MIN_OUTSIDE
+    if best_loops[chosen] and not plan.bounded and not absent:
+        _one_loop_gap(nfa, cyc, v, plan)
     return plan
+
+
+def _has_bytes[o: MutOrigin](part: Raw[_Stretch, o], parts: Int) -> Bool:
+    """Comptime: some byte may stand ahead of the place the walk is at."""
+    return parts > 0 and part[unsafe_offset=parts - 1].upto.ne(0).reduce_or()
+
+
+def _one_loop_gap[
+    o: Origin
+](nfa: NFA, cyc: Raw[Bool, o], v: Int, mut plan: GapPlan):
+    """Comptime: `plan.run`, `.ahead` and `.behind`, when what is ahead of
+    the anchor `v` has one loop, over one consuming state."""
+    var n = len(nfa.states)
+    var sp = Raw(nfa.states.unsafe_ptr())
+    var seen_l = List[Bool](fill=False, length=n)
+    var seen = Raw(seen_l.unsafe_ptr())
+    var stack_l = List[Int](unsafe_uninit_length=2 * n + 2)
+    var stack = Raw(stack_l.unsafe_ptr())
+    var top = 1
+    stack[unsafe_offset=0] = nfa.start
+    var loop = -1
+    while top > 0:
+        top -= 1
+        var s = stack[unsafe_offset=top]
+        if s < 0 or s >= n or s == v or seen[unsafe_offset=s]:
+            continue
+        seen[unsafe_offset=s] = True
+        ref st = sp[unsafe_offset=s]
+        match st.kind:
+            case .split:
+                if cyc[unsafe_offset=s]:
+                    if loop >= 0:
+                        return
+                    loop = s
+                stack[unsafe_offset=top] = st.out2
+                stack[unsafe_offset=top + 1] = st.out1
+                top += 2
+            case .match | .backref:
+                return
+            case _:
+                stack[unsafe_offset=top] = st.out1
+                top += 1
+    if loop < 0:
+        return
+    ref lp = sp[unsafe_offset=loop]
+    var body = lp.out1
+    var exit = lp.out2
+    if body < 0 or not (
+        sp[unsafe_offset=body].kind.is_consuming()
+        and sp[unsafe_offset=body].out1 == loop
+    ):
+        swap(body, exit)
+        if body < 0 or not (
+            sp[unsafe_offset=body].kind.is_consuming()
+            and sp[unsafe_offset=body].out1 == loop
+        ):
+            return
+    var ahead = max(
+        _longest_gap(nfa, nfa.start, body, loop),
+        _longest_gap(nfa, nfa.start, loop, body),
+    )
+    var behind = _longest_gap(nfa, exit, v)
+    if ahead < 0 or behind < 0:
+        return
+    plan.run = _state_set(nfa, body)
+    plan.ahead = ahead
+    plan.behind = behind
 
 
 def _bytes_before(nfa: NFA, v: Int) -> ByteBits:
@@ -536,9 +670,10 @@ def _bytes_before(nfa: NFA, v: Int) -> ByteBits:
     return out
 
 
-def _longest_gap(nfa: NFA, v: Int) -> Int:
-    """Comptime: the most bytes a path from the start to `v` takes, or -1
-    past GAP_LEVELS. There is no loop on the way."""
+def _longest_gap(nfa: NFA, frm: Int, v: Int, never: Int = -1) -> Int:
+    """Comptime: the most bytes a path from `frm` to `v` takes that does not
+    pass `never`, or -1: there is none, or one of more than GAP_LEVELS. No
+    loop is on the way."""
     var n = len(nfa.states)
     var sp = Raw(nfa.states.unsafe_ptr())
     var stamp_l = List[Int](unsafe_uninit_length=n + 1)
@@ -550,9 +685,10 @@ def _longest_gap(nfa: NFA, v: Int) -> Int:
     var stack = Raw(work_l.unsafe_ptr())
     var next_l = List[Int](unsafe_uninit_length=n + 1)
     var nxt = Raw(next_l.unsafe_ptr())
-    var longest = 0
+    var longest = -1
     var top = 1
-    stack[unsafe_offset=0] = nfa.start
+    var visits = 0
+    stack[unsafe_offset=0] = frm
     for lv in range(GAP_LEVELS + 1):
         var count = 0
         while top > 0:
@@ -561,8 +697,9 @@ def _longest_gap(nfa: NFA, v: Int) -> Int:
             if s == v:
                 longest = lv
                 continue
-            if s < 0 or s >= n or stamp[unsafe_offset=s] == lv:
+            if s < 0 or s >= n or s == never or stamp[unsafe_offset=s] == lv:
                 continue
+            visits += 1
             stamp[unsafe_offset=s] = lv
             ref st = sp[unsafe_offset=s]
             match st.kind:
@@ -580,6 +717,8 @@ def _longest_gap(nfa: NFA, v: Int) -> Int:
                     top += 1
         if count == 0:
             return longest
+        if visits > GAP_VISITS:
+            return -1
         for i in range(count):
             stack[unsafe_offset=i] = nxt[unsafe_offset=i]
         top = count
@@ -607,8 +746,12 @@ struct GapAt(TrivialRegisterPassable):
     """Whether the candidates of a fingerprint or a gap plan still pay, in
     steps of the scan without them: a scan earns the bytes it skips and
     pays for each candidate and what it leads to (`earn`). Below 0 the
-    walk goes on without them, for good: where every other word is a
-    candidate it is then as fast as it was before."""
+    walk goes on without them: where every other word is a candidate it is
+    then as fast as it was before. Some lanes ask again further on (`on`)."""
+    var again: Int
+    """The position where they do."""
+    var wait: Int
+    """How many bytes further on they do the time after that."""
 
     var near: Int
     """Whether the first candidate behind the last match is the next one
@@ -648,6 +791,8 @@ struct GapAt(TrivialRegisterPassable):
         self.asked = False
         self.seen = False
         self.credit = GAP_CREDIT
+        self.again = 0
+        self.wait = GAP_WAIT
         self.near_skip = 0
         self.near_backoff = 0
 
@@ -655,6 +800,34 @@ struct GapAt(TrivialRegisterPassable):
     def earn(mut self, skipped: Int, cost: Int):
         if self.credit >= 0:
             self.credit = min(self.credit + skipped - cost, GAP_CREDIT_MAX)
+            if self.credit == GAP_CREDIT_MAX:
+                self.wait = GAP_WAIT
+
+    @always_inline
+    def pause(mut self, pos: Int):
+        """The credit was spent at `pos`. The candidates that cost it may
+        stand close together, in one table of a long text: the plan gets
+        another GAP_CREDIT behind `wait` bytes, which doubles while the plan
+        does not fill it, so all these together cost next to nothing."""
+        self.credit = -1
+        self.again = pos + self.wait
+        self.wait *= 2
+
+    @always_inline
+    def stop(mut self):
+        """The walk goes on without the plan, for good."""
+        self.credit = -1
+        self.again = Int.max
+
+    @always_inline
+    def on(mut self, pos: Int) -> Bool:
+        """Is the plan asked at `pos`?"""
+        if self.credit >= 0:
+            return True
+        if pos < self.again:
+            return False
+        self.credit = GAP_CREDIT
+        return True
 
     @always_inline
     def near_now(mut self) -> Bool:
@@ -688,14 +861,14 @@ def gap_seek[
     grow."""
     if at.anchor < pos + plan.min_off:
         var h = fingerprint_find[fp=plan.fp, concede=True, least=least](
-            input, pos + plan.min_off - 1
+            input, pos + plan.min_off - plan.lead
         )
         if h < -1:
             at.credit = -1
             return -2
         if h < 0:
             return -1
-        at.anchor = h + 1
+        at.anchor = h + plan.lead
         at.lo = pos
         comptime if plan.max_off >= 0:
             at.lo = max(at.lo, at.anchor - plan.max_off)
@@ -710,6 +883,18 @@ def gap_seek[
             at.lo = rfind_in_class[kind=km[0], t0=km[1], t1=km[2]](
                 input, from_, at.lo
             )
+        elif plan.behind >= 0:
+            # The loop ends within `behind` bytes of the anchor, and the
+            # match begins at most `ahead` bytes ahead of the loop.
+            comptime rm = class_masks(~plan.run)
+            if at.anchor - plan.behind > at.lo:
+                at.lo = max(
+                    at.lo,
+                    rfind_in_class[kind=rm[0], t0=rm[1], t1=rm[2]](
+                        input, at.anchor - plan.behind, at.lo
+                    )
+                    - plan.ahead,
+                )
     return max(pos, at.lo)
 
 

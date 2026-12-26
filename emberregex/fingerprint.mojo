@@ -71,6 +71,9 @@ comptime FP_VISITS = 6000
 # fingerprint.
 comptime FP_ENOUGH = 0.0005
 comptime FP_MAX_DENSITY = 0.01
+# ...but in the few bytes ahead of an anchor one that is no filter by itself
+# still names the starts worth an attempt (`Regex._gap_candidate`).
+comptime FP_WEAK_DENSITY = 0.3
 comptime FP_MAX_OFFSETS = 4
 # Offsets an `exact` scan adds when its candidates keep failing the check.
 comptime FP_MORE_OFFSETS = 2
@@ -303,8 +306,8 @@ def _collect_offsets(
     offset. Zero-width states are passed through whatever they ask for,
     which only makes the sets larger; a branch ends at the first offset
     a match need not reach, and at a backreference. A `before` that is not
-    empty is the set of the byte ahead of `start`: it takes offset 0, and
-    the branches count as one."""
+    empty is the set of the byte ahead of `start`: it takes offset 0 of
+    every branch."""
     res = _Offsets()
     var n = len(nfa.states)
     if n == 0:
@@ -331,7 +334,7 @@ def _collect_offsets(
     ):
         return
     var ahead = before.ne(0).reduce_or()
-    var single = num_heads == 1 or num_heads > FP_MAX_BRANCHES or ahead
+    var single = num_heads == 1 or num_heads > FP_MAX_BRANCHES
     res.branches = 1 if single else num_heads
     res.span = min(FP_SPAN_SINGLE if single else FP_SPAN, max_span)
     res.length = res.span
@@ -342,6 +345,7 @@ def _collect_offsets(
     # A charset's estimate is wanted at every offset it stands at.
     var last_set = ByteBits(0)
     var last_prob = 0.0
+    var ahead_prob = bits_prob(before) if ahead else 0.0
     var visits = 0
     for b in range(res.branches):
         var cur = 0
@@ -356,8 +360,8 @@ def _collect_offsets(
             count = 1
         var j = 0
         if ahead:
-            sets[unsafe_offset=0] = before
-            probs[unsafe_offset=0] = bits_prob(before)
+            sets[unsafe_offset=b * res.span] = before
+            probs[unsafe_offset=b * res.span] = ahead_prob
             j = 1
         while j < res.length:
             var v = ByteBits(0)
@@ -639,7 +643,8 @@ def build_fingerprint(
 ) -> Fingerprint:
     """Comptime: the pattern's fingerprint, or an invalid one: when a match
     can be shorter than two bytes, and when no few offsets keep the
-    estimated density under FP_MAX_DENSITY. `word_start`: every match
+    estimated density under FP_WEAK_DENSITY; as a plan of its own it is asked
+    under FP_MAX_DENSITY only (`Regex._fp_ok`). `word_start`: every match
     begins at the start of a word (`Regex._use_word_start`'s test)."""
     if not enabled or not HAS_FAST_BYTE_SHUFFLE:
         return Fingerprint()
@@ -647,7 +652,7 @@ def build_fingerprint(
         _collect_offsets(nfa, nfa.start, ByteBits(0), FP_SPAN_SINGLE),
         word_start,
         2,
-        FP_MAX_DENSITY,
+        FP_WEAK_DENSITY,
     )
 
 

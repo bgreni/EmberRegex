@@ -40,7 +40,7 @@ quantified in every spelling; the other grammar profiles have a few; best
 with `--allbytes`), `nl` / `nlc` / `nlmix` (nullable loop bodies), `cata` / `cata2`
 / `lookcata` (budget and stack exhaustion, Pike fallback), `real` /
 `idiom` / `idiomcap` (real-world shapes), `lanes2` / `sandwich` /
-`run` / `lead` / `shortlit` / `longlit` / `scan` / `ends` / `wbm` / `capbt` / `bigalt` / `look` (one lane or
+`run` / `lead` / `shortlit` / `longlit` / `scan` / `window` / `ends` / `wbm` / `capbt` / `bigalt` / `look` (one lane or
 one hazard each), `parts` ((?u) patterns with parts in byte mode, over
 whole, truncated and stray sequences; Python gets the pattern spelled out
 in bytes, and its matches go through the rule of tools/byte_parts.py), and the hand-written tables `misc` / `edge` / `bytes`
@@ -1789,6 +1789,39 @@ def t_scan(ctx):
     return Node("cat", parts)
 
 
+def t_window(ctx):
+    """Words with a counted window between them (`Tom.{10,25}river` in both
+    orders, `[a-z]{2,6} .{0,30}Result`): no table holds them, and the start
+    plans, the backtracker and the lazy automaton answer in turns."""
+    rng = ctx.rng
+
+    def words():
+        w = [lit_word(ctx, 2, 5) for _ in range(rng.randint(1, 3))]
+        return w[0] if len(w) == 1 else Node("grp", Node("alt", w), "non")
+
+    def window():
+        lo = rng.choice([0, 0, 1, 3, 10])
+        return Node("rep", Node("set", rng.choice([".", ".", "[^a]", "[^ ]", "\\w", "[ab ]"])), lo, lo + rng.randint(9, 45), rng.random() < 0.15)
+
+    def lead():
+        x = Node("rep", Node("set", rng.choice(["[a-z]", "[A-Za-z]", "\\w", "[0-9]"])), rng.randint(1, 4), rng.randint(5, 9), False)
+        return Node("cat", [x, Node("set", rng.choice(["\\s", "[ -]", "[^a-z]"]))])
+
+    r = rng.random()
+    if r < 0.4:
+        a, b = words(), words()
+        body = Node("alt", [Node("cat", [a, window(), b]), Node("cat", [b, window(), a])])
+    elif r < 0.75:
+        body = Node("cat", [lead(), window(), words()] + ([window(), Node("set", rng.choice(["[A-Z]", "\\d", "\\s"]))] if rng.random() < 0.6 else []))
+    else:
+        body = Node("cat", [words(), window(), words()])
+    if rng.random() < 0.25:
+        ctx.ngroups += 1
+        ctx.closed.append(ctx.ngroups)
+        body = Node("grp", body, "cap", ctx.ngroups)
+    return body
+
+
 def t_ends(ctx):
     """Patterns tied to the end of the input or of a line: what a search
     from there must refuse or answer as the forward engines do."""
@@ -1832,6 +1865,7 @@ def t_ends(ctx):
 TEMPLATES = {
     "scan": t_scan,
     "ends": t_ends,
+    "window": t_window,
     "misc": t_raw_from(MISC),
     "edge": t_raw_from(EDGE),
     "bytes": t_raw_from(BYTES),
@@ -1869,6 +1903,7 @@ TEMPLATES = {
 
 PROFILES = {
     "ends": dict(tw=dict(ends=1), p_i=0.05, p_s=0.15, p_m=0.6, maxlen=400),
+    "window": dict(tw=dict(window=1), p_i=0.1, p_s=0.2, p_m=0.05, maxlen=400),
     "scan": dict(tw=dict(scan=1), p_i=0.12, p_s=0.1, p_m=0.12, maxlen=300),
     "parts": dict(tw=dict(parts=1)),
     "misc": dict(tw=dict(misc=1), p_i=0.0, p_s=0.0, p_m=0.0, raw=True),

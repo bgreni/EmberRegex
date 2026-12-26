@@ -594,7 +594,13 @@ which the start is bounded by the bytes that cannot stand between
 (`gap.mojo`), whichever is estimated rarer than the scans above. Where the
 bytes right in front of that part are of another kind than those before them
 (`\w+\s+Holmes`) the bound is taken in two stretches, blanks and then word
-bytes. The patterns that no table can run (lookaround, backreferences, `\b`
+bytes; where there is one loop, of one byte set, among counted parts
+(`[A-Za-z]{10}\s+[\s\S]{0,100}Result`), from where the loop's run ends and
+begins. The part may be an alternation (`.{0,2}(?:Tom|Finn)`), and may stand
+where a match begins in one of the pattern's own branches. In what is left
+between the bound and the part the starts are looked for with the first
+offsets' byte sets, when those say more than the first byte does (`_gap_fp`).
+The patterns that no table can run (lookaround, backreferences, `\b`
 under `(*UCP)`) get these plans, too, from fewer bytes on
 (`PLAN_MIN_REST_BT`). A plan takes
 nothing from the lane behind it. With fewer than `PLAN_MIN_REST` bytes to go
@@ -607,8 +613,15 @@ on one, before it misses that byte. Where the lane hops between occurrences of a
 byte, the plan waits for `PLAN_MIN_REST_PIVOT` bytes. After that it
 pays from a credit (`GapAt.credit`): bytes skipped earn (a quarter of the
 others where that lane skips them with a vector scan too, `PLAN_HOP_SHIFT`),
-candidates and the attempts at them cost, and below 0 the walk goes on for good as if there were
-no plan. The question whether the required byte or literal is there at all
+candidates and the attempts at them cost, and below 0 the walk goes on as if
+there were no plan. The backtracker lane and the lazy automaton ask it again
+`GAP_WAIT` bytes further on, and twice as far each time after that
+(`GapAt.pause`): what spent the credit may have been one table in a long text.
+On the lazy automaton the starts a plan names go to the backtracker first
+(`_llf_try`), where the pattern is little code for it and holds a counted
+window over most bytes (`_tries_first`): such a window makes that automaton a
+new state at nearly every byte, each as dear as a walk over hundreds. The
+question whether the required byte or literal is there at all
 is left until then on `PLAN_ASKS_FIRST` bytes or more, and at the same
 point a plan with a second anchor (`GapPlan.other`) asks once whether the
 input has that one: lines that all have the first part and lack a later one.

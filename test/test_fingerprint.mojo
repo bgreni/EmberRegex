@@ -216,7 +216,8 @@ def test_second_anchor() raises:
 
 
 def test_credit() raises:
-    """What `GapAt.credit` allows: spent it stays spent."""
+    """What `GapAt.credit` allows: spent it stays spent, but where the lane
+    asks again further on, each time twice as far."""
     var at = GapAt()
     for _ in range(100):
         at.earn(1000, 32)
@@ -226,6 +227,58 @@ def test_credit() raises:
     assert_true(left > 1000 and left < 10000)
     at.earn(10000, 0)
     assert_true(at.credit < 0)
+    var asked = 0
+    var pos = 0
+    at.pause(0)
+    while pos < 1 << 20:
+        if at.on(pos):
+            asked += 1
+            at.pause(pos)
+        pos += 1
+    assert_true(5 < asked < 12)
+
+
+def test_window_on_the_lazy_lane() raises:
+    """`_llf_try`: the backtracker at the plan's candidates, the automaton
+    where they stand too close, and the backtracker again behind that."""
+    comptime R = Regex["[A-Za-z]{4}\\s+[^z]{0,60}Yield[^z]{0,50}\\s[A-Z][a-z]"]
+    comptime if HAS_FAST_BYTE_SHUFFLE:
+        assert_true(R._use_lazy_lf and R._use_plan and R._llf_tries)
+        assert_true(R._gap.behind >= 0)
+    var re = R()
+    var near = "word Yield 1 2 3 z "  # a candidate that fails
+    var far = "z nothing here but some prose " * 40
+    var text = (
+        near * 300 + far * 8 + "z abcd one Yield of  Xy z" + far + near * 9
+    )
+    var hit = 300 * near.byte_length() + 8 * far.byte_length() + 2
+    var m = re.search(text)
+    assert_equal(m.start, hit)
+    assert_equal(m.end, hit + 21)
+    assert_equal(re.count(text), 1)
+    assert_true(re.is_match(text))
+    assert_false(re.is_match(text.as_bytes()[: hit + 20]))
+    # Its credit is spent and earned again.
+    var gap = GapAt()
+    var walk_from = re._llf_next(text.as_bytes(), text.byte_length(), 0, gap)
+    assert_equal(walk_from, 0)
+    var seed = UInt64(77)
+    var pieces: List[String] = ["Yield", " ab", "cd ", " Xy", "z", " Q", "e  "]
+    for n in range(100, 700, 9):
+        var t = String()
+        while t.byte_length() < n:
+            t += pieces[_next(seed) % len(pieces)]
+        var at = 0
+        while True:
+            var want = re._pike_search(t, at)
+            var got = re.search(t, at)
+            assert_equal(got.matched, want.matched)
+            assert_equal(re.is_match(t, at), want.matched)
+            if not want.matched:
+                break
+            assert_equal(got.start, want.start)
+            assert_equal(got.end, want.end)
+            at = want.end
 
 
 def test_near() raises:
@@ -298,6 +351,16 @@ def test_plans_hold_for_every_match() raises:
         ("\\w+\\s+Holmes", "Mr  Holmes Sherlock\n Holmes"),
         ("\\b[a-z]+(?:-[a-z]+)*%$", "ab-cd% x% a-b-c%"),
         ("(?m)^[^\\n]*?[A-Z]{2}~", "\nabc AB~ XY~\nQZ~"),
+        # Anchored at an alternation, one with a branch that starts there...
+        (
+            "(?:Tom|Huck).{1,4}(?:saw|row)|(?:saw|row).{1,4}(?:Tom|Huck)",
+            "Tom saw Huck row Tom Huck saw",
+        ),
+        # ...and one loop in the gap, with bytes on either side of it.
+        (
+            "[A-Za-z]{2,4}\\s+[^z]{0,5}Yield[^z]{0,4}\\s+[A-Z][a-z]",
+            "abcde   uv Yield w  Xy ab Yieldx Az",
+        ),
     ]
     comptime if HAS_FAST_BYTE_SHUFFLE:
         var seed = UInt64(20261226)
@@ -337,6 +400,13 @@ def test_plans_hold_for_every_match() raises:
                             and (gap.max_off < 0 or off <= gap.max_off)
                             and _hit(gap.fp, text, p - 1)
                         )
+                        if ok and gap.behind >= 0:
+                            # The loop's run ends close to the anchor, and
+                            # begins at most `ahead` behind the start.
+                            var e = max(p - 1 - gap.behind, 0)
+                            while e > 0 and _in(gap.run, text[e - 1]):
+                                e -= 1
+                            ok = q >= e - gap.ahead
                         var b = Int(text[p])
                         var set = gap.inside | gap.near
                         p += 1
@@ -344,6 +414,10 @@ def test_plans_hold_for_every_match() raises:
                             break
                     assert_true(ok, String("gap: ", at))
             assert_true(matches > 40, String(pattern, ": ", matches))
+
+
+def _in(set: SIMD[DType.uint64, 4], b: Byte) -> Bool:
+    return (set[Int(b) >> 6] >> UInt64(b & 63)) & 1 != 0
 
 
 def test_no_fingerprint() raises:
