@@ -25,6 +25,9 @@ struct StopAtFirst(ReportGate, TrivialRegisterPassable):
     def offer(mut self, m: SetMatch) -> Bool:
         return False
 
+    def only_until(mut self, end: Int):
+        pass
+
 
 def _assert_reduces_scan[
     patterns: List[String],
@@ -96,54 +99,78 @@ def _runs(n: Int) -> List[String]:
 
 
 def test_rose_lane_and_its_residuals() raises:
+    # Padding, because short inputs are walked by the automaton.
     comptime R: List[String] = ["ERROR", "\\d+ms", "GET /[a-z]+"]
     comptime rose = RegexSet[R]._use_rose
     comptime bare = RegexSet[R]._has_residual
     assert_true(rose)
     assert_false(bare)
+    var far = String("- ") * 200
     _assert_reduces_scan[R](
-        ["GET /", "x 42ms", "ERROR 1ms GET /a", "ERRORERROR"], "rose"
+        ["GET /", far, "x 42ms" + far, far + "ERROR 1ms GET /a", "ERRORERROR"],
+        "rose",
     )
-    _assert_stops[R](String("ERROR 12ms ") * 40, "rose")
+    _assert_stops[R](String("ERROR 12ms ") * 400, "rose")
     # The second pass only runs for the ids the first one did not find.
-    comptime M: List[String] = ["foo[ab]", "bar[0-9]", "[a-c]+z"]
-    comptime mdfa = RegexSet[M]._use_res_mdfa
-    assert_true(mdfa)
+    comptime M: List[String] = [
+        "foo[ab]",
+        "bar[0-9]",
+        "quux",
+        "[a-c]+z",
+        "x[^y]{10}8",
+    ]
+    comptime split = RegexSet[M]
+    comptime m_rose = split._use_rose
+    comptime m_parts = split._parts.valid
+    assert_true(m_rose)
+    assert_true(m_parts)
     _assert_reduces_scan[M](
-        ["az", "fooa", "fooa bar1 bz", "bar bar1", "zz"], "rose + mdfa"
+        ["az", "fooa", "fooa bar1 bz", "bar bar1", "zz", "x123456789 8"],
+        "rose + automaton",
     )
-    _assert_stops[M](String("fooa cz ") * 40, "rose + mdfa")
-    _assert_stops[M](String("abcz ") * 40, "residual only")
+    _assert_stops[M](String("fooa cz ") * 400, "rose + automaton")
+    _assert_stops[M](String("abcz ") * 400, "residual only")
 
 
 def test_dfa_lane() raises:
     comptime P: List[String] = ["a[0-9]+", "(?m)b$", "c$"]
-    comptime lane = RegexSet[P]._use_mdfa
+    comptime lane = RegexSet[P]._use_whole
     assert_true(lane)
     _assert_reduces_scan[P](
-        ["", "a", "a12", "b\nx", "xb", "bc", "c a1 b", "a1b\nc"], "mdfa"
+        ["", "a", "a12", "b\nx", "xb", "bc", "c a1 b", "a1b\nc"], "automaton"
     )
-    _assert_stops[P](String("a1234 ") * 40, "mdfa")
+    _assert_stops[P](String("a1234 ") * 400, "automaton")
 
 
 def test_bitnfa_lane() raises:
-    comptime P: List[String] = ["a[ab]{10}", "\\d+x$"]
+    comptime P: List[String] = ["a[^b]{10}", "(?:c[^d]{9})+x$"]
     comptime lane = RegexSet[P]._use_bitnfa
     assert_true(lane)
     _assert_reduces_scan[P](
-        ["", "abababababa", "ababababab 1x", "12x", "aaaaaaaaaaaa 7x"], "bit"
+        ["", "ababacacaca", "acacacacac 1x", "c23456789 x", "aaaaaaaaaaaa"],
+        "bit",
     )
-    _assert_stops[P](String("abababababab") * 20, "bit")
+    _assert_stops[P](String("acacacacacac") * 200, "bit")
 
 
 def test_pike_lane() raises:
-    comptime P: List[String] = ["\\bcat\\b", "at+", "(?u)\\B\u00e9*"]
-    comptime lane = RegexSet[P, True]._use_pike
+    # Too many states each, and a word boundary is not for the bit-parallel
+    # NFA.
+    comptime P: List[String] = ["\\bc[^b]{10}[0-9]", "[a-d][^c]{10}\\b"]
+    comptime lane = RegexSet[P]._use_pike
     assert_true(lane)
-    _assert_reduces_scan[P, True](
-        ["", "cat", "cats", "a cat att", "\u00e9\u00e9", "att"], "pike"
+    _assert_reduces_scan[P](
+        [
+            "",
+            "cat",
+            "c1234567890 1",
+            "a cat att att",
+            "\u00e9\u00e9c",
+            "a c23456789x",
+        ],
+        "pike",
     )
-    _assert_stops[P, True](String("cat att ") * 40, "pike")
+    _assert_stops[P](String("c 2 4 6 8 0 2 4 6 8 0 2 ") * 400, "pike")
 
 
 def test_candidates_are_not_matches() raises:

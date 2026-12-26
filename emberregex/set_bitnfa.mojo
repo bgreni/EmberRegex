@@ -16,7 +16,7 @@ the vector shift; everything else — alternation joins, quantifier
 loops, anchor crossings — sits in a small exception table indexed only
 when its bits actually fire. Construction is LINEAR in the NFA (no
 subset blowup), so this lane catches the sets whose determinization
-exceeds MDFA_STATE_CAP and degrades them to "somewhat slower" instead
+exceeds the caps of set_dfa.mojo and degrades them to "somewhat slower" instead
 of the tagged Pike.
 
 Anchor handling (mirrors the closure contexts of the DFA lanes, plus
@@ -613,7 +613,7 @@ def _emit_bits[
         out.append(SetMatch(ids[i], end))
 
 
-# `@always_inline` for the same reason as `mdfa_scan`: `d` is a
+# `@always_inline` because `d` is a
 # List-carrying value parameter printed into an out-of-line
 # instantiation's symbol name (macOS ld asserts past its maximum symbol
 # length). Inlined, no symbol is emitted.

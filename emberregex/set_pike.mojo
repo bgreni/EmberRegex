@@ -71,6 +71,11 @@ struct SetSpan(Equatable, TrivialRegisterPassable, Writable):
         )
 
 
+comptime HEAD_MARGIN = 8
+"""How far a report has to be from the end of a part of an input for that end
+not to matter (`ReportGate.only_until`). Anchors look one character ahead."""
+
+
 trait ReportGate:
     """Whether a scan may stop. `scan` never does (`KeepScanning`);
     `RegexSet.is_match` and `matched_ids` stop as soon as they have seen
@@ -95,6 +100,11 @@ trait ReportGate:
         has to go into the list."""
         ...
 
+    def only_until(mut self, end: Int):
+        """From here on, forget reports that end behind `end`: the engine has
+        only a part of the input, whose own end they may owe themselves to."""
+        ...
+
 
 struct KeepScanning(ReportGate, TrivialRegisterPassable):
     comptime EARLY = False
@@ -112,6 +122,9 @@ struct KeepScanning(ReportGate, TrivialRegisterPassable):
     @always_inline
     def offer(mut self, m: SetMatch) -> Bool:
         return False
+
+    def only_until(mut self, end: Int):
+        pass
 
 
 # Capacity a scan's report list reserves at its first report. Grown from

@@ -11,14 +11,10 @@ from emberregex.set_bitnfa import (
     bitnfa_scan,
     build_bitnfa,
 )
-from emberregex.static_bytes import int_arr, list_arr, static_bytes, table_bytes
-from emberregex.set_dfa import (
-    build_multi_dfa,
-    mdfa_scan,
-    mdfa_slices_arr,
-)
+from emberregex.static_bytes import int_arr, list_arr
+from emberregex.set_dfa import dfas_scan_until
 from emberregex.set_nfa import build_union_nfa
-from emberregex.set_pike import set_pike_scan
+from emberregex.set_pike import KeepScanning, set_pike_scan
 from std.testing import assert_equal, assert_false, assert_true, TestSuite
 
 comptime HAYSTACK_LEN = 16 * 1024
@@ -132,18 +128,15 @@ def make_dense_haystack(length: Int = HAYSTACK_LEN) -> String:
     return s^
 
 
-def mdfa_direct_scan[
+def dfa_direct_scan[
     origin: Origin, //, patterns: List[String]
 ](input: Span[Byte, origin]) -> List[SetMatch]:
-    """Mirror of the bench's phase-2 baseline helper."""
+    """The automaton of the whole set, which selection takes only for short
+    inputs when the patterns have literals."""
     comptime S = RegexSet[patterns]
-    comptime MD = build_multi_dfa(S.nfa, S.nfa.can_use_dfa)
-    comptime T = static_bytes[
-        table_bytes[DType.int16](MD.table, MD.num_states * 256)
-    ]()
-    comptime P = int_arr[DType.int32, len(MD.pool)](MD.pool, 0)
-    comptime SL = mdfa_slices_arr[6 * MD.num_states](MD)
-    return mdfa_scan[d=MD, table=T, pool=P, slices=SL](input)
+    comptime assert S._use_whole
+    var gate = KeepScanning()
+    return dfas_scan_until[count=1](S._DFA.ptr(), input, gate)
 
 
 def _brute_literal_reports(pats: List[String], input: String) -> List[SetMatch]:
@@ -334,12 +327,11 @@ def test_bench_rose_log_dense() raises:
     assert_true(len(got) > 1000)
 
 
-def _check_mdfa_direct[
+def _check_dfa_direct[
     patterns: List[String]
 ](input: String, label: String) raises -> List[SetMatch]:
-    """Pin a direct-engine bench row: the phase-2 baseline must agree with
-    the reference on the very haystack it is timed against."""
-    var got = mdfa_direct_scan[patterns](input.as_bytes())
+    """Pin a direct-engine bench row on the haystack it is timed against."""
+    var got = dfa_direct_scan[patterns](input.as_bytes())
     var unfa = build_union_nfa(materialize[patterns]())
     var expected = set_pike_scan(unfa, input.as_bytes())
     assert_equal(len(got), len(expected), label + ": count vs reference")
@@ -348,25 +340,29 @@ def _check_mdfa_direct[
     return got^
 
 
-def test_bench_mdfa_log_direct() raises:
-    var sparse = _check_mdfa_direct[LOG_PATS](
-        make_sparse_haystack(), "mdfa log sparse"
+def test_bench_dfa_direct() raises:
+    var log = _check_dfa_direct[LOG_PATS](
+        make_sparse_haystack(HAYSTACK_LEN_64K), "log sparse 64k"
     )
-    assert_true(_has_id(sparse, 0))
-    assert_true(_has_id(sparse, 3))
-    var sparse64 = _check_mdfa_direct[LOG_PATS](
-        make_sparse_haystack(HAYSTACK_LEN_64K), "mdfa log sparse 64k"
+    assert_true(_has_id(log, 0))
+    assert_true(_has_id(log, 3))
+    log = _check_dfa_direct[LOG_PATS](make_dense_haystack(), "log dense")
+    assert_true(len(log) > 1000)
+    var full = _check_dfa_direct[ROSE_FULL_PATS](
+        make_dense_haystack(), "full dense"
     )
-    assert_true(len(sparse64) > 0)
-    var dense = _check_mdfa_direct[LOG_PATS](
-        make_dense_haystack(), "mdfa log dense"
+    assert_true(len(full) > 400)
+    var anchors = _check_dfa_direct[ANCHOR_PATS](
+        make_dense_haystack(), "anchors dense"
     )
-    assert_true(len(dense) > 1000)
+    assert_true(_has_id(anchors, 0))
+    assert_true(_has_id(anchors, 1))
+    assert_true(len(anchors) > 400)
 
 
 def test_bench_rose_full_coverage() raises:
     # The fully-covered variant: no residual automaton, so `scan` is the
-    # Teddy front end plus per-candidate confirmation. `took \d+` has no
+    # literal index plus per-candidate confirmation. `took \d+` has no
     # hits in these corpora by design — it stands in for `\d+ms` to
     # remove the residual pass without perturbing the shared haystacks
     # (the recorded phase-1/2/3 numbers are measured against them).
@@ -386,21 +382,15 @@ def test_bench_rose_full_coverage() raises:
     assert_true(_has_id(dense, 2))  # timeout
     assert_true(_has_id(dense, 7))  # GET /api
     assert_true(len(dense) > 400)
-    # And the phase-2 baseline it is timed against.
-    var mdfa_sparse = _check_mdfa_direct[ROSE_FULL_PATS](
-        make_sparse_haystack(HAYSTACK_LEN_64K), "mdfa full sparse 64k"
-    )
-    assert_true(len(mdfa_sparse) > 0)
-    var mdfa_dense = _check_mdfa_direct[ROSE_FULL_PATS](
-        make_dense_haystack(), "mdfa full dense"
-    )
-    assert_true(len(mdfa_dense) > 400)
 
 
 def test_bench_rose_anchors_dense() raises:
     comptime S = RegexSet[ANCHOR_PATS]
+    # Their literals are one byte and two common ones, so there is none.
     comptime uses_rose = S._use_rose
-    assert_true(uses_rose)
+    comptime uses_whole = S._use_whole
+    assert_false(uses_rose)
+    assert_true(uses_whole)
     var got = _check_against_pike[ANCHOR_PATS](
         make_dense_haystack(), "anchors dense"
     )
@@ -410,25 +400,12 @@ def test_bench_rose_anchors_dense() raises:
     assert_true(len(got) > 400)
 
 
-def test_bench_mdfa_anchors_direct() raises:
-    var got = _check_mdfa_direct[ANCHOR_PATS](
-        make_dense_haystack(), "mdfa anchors dense"
-    )
-    assert_true(_has_id(got, 0))
-    assert_true(_has_id(got, 1))
-    assert_true(len(got) > 400)
-
-
 def test_bench_bitnfa_blowup_dense() raises:
     comptime S = RegexSet[BITNFA_PATS]
-    comptime uses_bitnfa = S._use_bitnfa
-    comptime uses_res_bitnfa = S._use_res_bitnfa
-    # Since phase 4.5 `timeout` and `\d+ms` both decompose, so Rose owns
-    # the set and `a[ab]{10}` — whose determinization is the blowup this
-    # row exists for — lands on the bit-parallel NFA as the RESIDUAL
-    # engine. The lane is still exercised, just one level down.
-    assert_false(uses_bitnfa)
-    assert_true(uses_res_bitnfa)
+    comptime uses_rose = S._use_rose
+    comptime rest = len(S._rest)
+    assert_true(uses_rose)
+    assert_equal(rest, 0)
     var got = _check_against_pike[BITNFA_PATS](
         make_dense_haystack(), "bitnfa blowup dense"
     )
@@ -440,7 +417,7 @@ def test_bench_bitnfa_blowup_dense() raises:
 
 def test_bench_bitnfa_log_direct() raises:
     # The direct-engine bench row must agree with the reference on the
-    # same haystack (the mdfa row's own coverage already pins the set).
+    # same haystack (`test_bench_dfa_direct` pins the set).
     comptime S = RegexSet[LOG_PATS]
     comptime BN = build_bitnfa(S.nfa, True)
     comptime bn_valid = BN.valid
@@ -469,8 +446,8 @@ def test_bench_bitnfa_log_direct() raises:
 
 def test_bench_pike_wb_sparse() raises:
     comptime S = RegexSet[WB_PATS]
-    comptime uses_pike = S._use_pike
-    assert_true(uses_pike)
+    comptime uses_rose = S._use_rose
+    assert_true(uses_rose)
     var got = _check_against_pike[WB_PATS](make_sparse_haystack(), "wb sparse")
     assert_equal(len(got), 1)
     assert_true(_has_id(got, 0))  # " cat "

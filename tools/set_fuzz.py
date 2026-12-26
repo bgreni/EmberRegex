@@ -74,7 +74,7 @@ from regex_oracle import WORD_EDGE, edge_py, midway, whole_chars
 warnings.simplefilter("ignore")
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 KINDS = ["parts", "ref", "ref", "look", "look", "anch", "crlf", "ucpb", "name", "edit", "utf", "char", "plain"]
-LANES = ["rose", "rose+mdfa", "rose+bit", "rose+pike", "mdfa", "bit", "pike",
+LANES = ["rose", "rose+parts", "rose+bit", "rose+pike", "parts", "bit", "pike",
          "literal", "ac", "free", "free", "free"]
 NO_EXT = [-1] * 5
 TEXT_KINDS = ("utf", "ucp", "ucpb")  # their reference reads str
@@ -448,11 +448,14 @@ def literal_member(rng):
 
 
 FILLERS = {
-    "rose+mdfa": ["foo[ab]", "bar[0-9]"],
-    "rose+bit": ["foo[ab]", "bar[0-9]", "baz[a-c]?", "a[ab]{10}c"],
-    "rose+pike": ["foo[ab]", "bar[0-9]", "baz[a-c]?", "\\bab?"],
-    "bit": ["a[ab]{10}"],
-    "pike": ["a\\Ba", "\\b(?:a|bc)\\b"],
+    # `a[^b]{10}` has no literal and too many states for an automaton, and
+    # with a `\b` the bit-parallel NFA does not take it either.
+    "rose+parts": ["foo[ab]", "bar[0-9]", "quux", "baz.*a", "a[^b]{7}c", "c[^a]{7}b"],
+    "rose+bit": ["foo[ab]", "bar[0-9]", "baz[a-c]?", "quux", "fo+b", "a[^b]{10}"],
+    "rose+pike": ["foo[ab]", "bar[0-9]", "baz[a-c]?", "quux", "fo+b", "a[^b]{10}\\b"],
+    "parts": ["a[^b]{7}c", "c[^a]{7}b", "[ab]+$"],
+    "bit": ["a[^b]{10}"],
+    "pike": ["a[^b]{10}\\b"],
 }
 
 
@@ -520,8 +523,8 @@ class Case:
         words = []
         if lane.startswith("rose"):
             words = ["foo", "fooa", "bar1", "baz", "FOO1", "fofoa", "quux", "a" + "c" * 9]
-        elif lane == "bit":
-            words = ["ab" * 6, "aabbabab" * 2]
+        elif lane in ("bit", "pike", "parts"):
+            words = ["ac" * 6, "aacccaca" * 2, "c" * 12]
         size, s = rng.choice([1, 2, 3, 4, 5, 6, 8, 9, 12, 17]), ""
         if long:  # what the lanes take that short inputs do not start
             size = rng.randint(150, 330)
@@ -621,11 +624,12 @@ def run[ps: List[String], fl: List[Int], ex: List[Int]](
     var db = D()
     var lane = String("lane:")
     comptime for k in range(9):
-        comptime on = [D._use_index, D._use_ac, D._use_rose, D._use_res_mdfa,
-            D._use_res_bitnfa, D._use_res_pike, D._use_mdfa, D._use_bitnfa,
+        comptime on = [D._use_index, D._use_ac, D._use_rose, D._use_whole,
+            D._parts.count == 1, D._parts.count > 1,
+            D._use_res_bitnfa, D._use_res_pike, D._use_bitnfa or
             D._use_pike][k]
-        comptime name = ["index", "ac", "rose", "+mdfa", "+bit", "+pike",
-            "mdfa", "bit", "pike"][k]
+        comptime name = ["index", "ac", "rose", "+dfa", "+part", "+parts",
+            "+bit", "+pike", "bit" if D._use_bitnfa else "pike"][k]
         comptime if on:
             lane += name
     comptime reverse = D._use_rdfa

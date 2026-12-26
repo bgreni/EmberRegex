@@ -1,16 +1,14 @@
 """Phase-3 tests: bit-parallel NFA (set_bitnfa.mojo).
 
-The lane only runs when determinization couldn't (cap blowups,
-EOL-consuming continuations), so tests force it via such shapes and
-differentially verify against the tagged Pike reference — including
+The lane only runs the patterns that have neither a literal nor an
+automaton, so the tests drive the engine directly and differentially
+verify against the tagged Pike reference — including
 multi-lane (> 64 position) sets, gated EOL followers, and anchor
 contexts. Sets stay small per the compile-time decision (2026-07-23).
 
-Sets whose members carry literal factors are claimed by the phase-4 Rose
-lane before they reach here, so the engine-specific tests scan through
-`_bitnfa_scan_direct` (the engine itself) rather than through
-`RegexSet` selection. Tests whose set genuinely lands on this lane
-keep their `_use_bitnfa` pins.
+The engine-specific tests scan through `_bitnfa_scan_direct` (the engine
+itself) rather than through `RegexSet` selection;
+`test_bitnfa_lane_selected_on_blowup` pins that.
 """
 
 from emberregex import SetMatch, RegexSet
@@ -84,32 +82,28 @@ def _assert_bitnfa_matches_pike[
     assert_reports(got, expected, label)
 
 
-def _assert_matches_pike[
-    patterns: List[String]
-](data: List[Byte], label: String) raises:
-    var db = RegexSet[patterns]()
-    var got = db.scan(Span(data))
-    # The database already holds the materialized union NFA: rebuilding
-    # it here elaborated the runtime parser + union builder into every
-    # instantiation of this helper.
-    ref unfa = db._nfa
-    var expected = set_pike_scan(unfa, Span(data))
-    assert_reports(got, expected, label)
-
-
-# A shape whose determinization blows MDFA_STATE_CAP but whose position
-# automaton is tiny — the canonical bitnfa resident.
+# Shapes that an automaton needs thousands of states for, and this engine a
+# bit per position.
 comptime BLOWUP_PATS: List[String] = ["a[ab]{10}", "b[ab]{9}c", "ca+b"]
 
 
 def test_bitnfa_lane_selected_on_blowup() raises:
-    comptime S = RegexSet[BLOWUP_PATS]
-    comptime s_mdfa = S._use_mdfa
+    # Neither has a literal, and either has more states than an automaton
+    # may (which byte of the last ten was an `a`).
+    comptime S = RegexSet[["a[^b]{10}", "b[^a]{9}c"]]
+    comptime s_whole = S._use_whole
+    comptime s_parts = S._parts.count
     comptime s_bitnfa = S._use_bitnfa
     comptime s_pike = S._use_pike
-    assert_false(s_mdfa)
+    assert_false(s_whole)
+    assert_equal(s_parts, 0)
     assert_true(s_bitnfa)
     assert_false(s_pike)
+    var db = S()
+    var data = _lcg_bytes(4, 200, [97, 98, 99, 99, 99, 99, 99, 99, 99])
+    assert_reports(
+        db.scan(Span(data)), set_pike_scan(db._nfa, Span(data)), "blowup"
+    )
 
 
 def test_bitnfa_construction_properties() raises:
@@ -127,15 +121,22 @@ def test_bitnfa_construction_properties() raises:
 
 
 def test_bitnfa_contract_basics() raises:
-    var db = RegexSet[BLOWUP_PATS]()
     # "caab": ca+b (id 2) matches [0,4); a[ab]{10} needs 11 more bytes.
-    assert_reports(db.scan("caab"), [SetMatch(2, 4)], "bitnfa caab")
     assert_reports(
-        db.scan("caabbabbabba"),
+        _bitnfa_scan_direct[BLOWUP_PATS]("caab".as_bytes()),
+        [SetMatch(2, 4)],
+        "bitnfa caab",
+    )
+    assert_reports(
+        _bitnfa_scan_direct[BLOWUP_PATS]("caabbabbabba".as_bytes()),
         [SetMatch(2, 4), SetMatch(0, 12)],
         "bitnfa blowup mix",
     )
-    assert_reports(db.scan(""), List[SetMatch](), "bitnfa empty")
+    assert_reports(
+        _bitnfa_scan_direct[BLOWUP_PATS]("".as_bytes()),
+        List[SetMatch](),
+        "bitnfa empty",
+    )
 
 
 def test_bitnfa_multilane() raises:
@@ -161,29 +162,42 @@ def test_bitnfa_multilane() raises:
 def test_bitnfa_gated_eol_followers() raises:
     # The mdfa-unrepresentable shape rides here (also pinned in
     # phase 2): cross-line match through (?m)$ then consuming '\n'.
-    var db = RegexSet[["(?m)a$\\nb"]]()
     assert_reports(
-        db.scan("a\nb a\nb"), [SetMatch(0, 3), SetMatch(0, 7)], "gated x2"
+        _bitnfa_scan_direct[["(?m)a$\\nb"]]("a\nb a\nb".as_bytes()),
+        [SetMatch(0, 3), SetMatch(0, 7)],
+        "gated x2",
     )
-    assert_reports(db.scan("ab\nb"), List[SetMatch](), "gated miss")
+    assert_reports(
+        _bitnfa_scan_direct[["(?m)a$\\nb"]]("ab\nb".as_bytes()),
+        List[SetMatch](),
+        "gated miss",
+    )
 
 
 def test_strict_bol_on_bitnfa() raises:
     # Strict ^ holds only in the entry walk, never in the restart
     # seeds — a fold-into-seeds regression would report mid-input hits.
     comptime PATS: List[String] = ["^a[ab]{10}", "b[ab]{10}c"]
-    comptime S = RegexSet[PATS]
-    comptime s_bitnfa = S._use_bitnfa
-    assert_true(s_bitnfa)
-    var db = RegexSet[PATS]()
-    assert_reports(db.scan("aabbabbabbab"), [SetMatch(0, 11)], "strict ^ at 0")
-    assert_reports(db.scan("xaabbabbabbab"), List[SetMatch](), "strict ^ off 0")
-    assert_reports(db.scan("babbabbabbac"), [SetMatch(1, 12)], "unanchored id1")
+    assert_reports(
+        _bitnfa_scan_direct[PATS]("aabbabbabbab".as_bytes()),
+        [SetMatch(0, 11)],
+        "strict ^ at 0",
+    )
+    assert_reports(
+        _bitnfa_scan_direct[PATS]("xaabbabbabbab".as_bytes()),
+        List[SetMatch](),
+        "strict ^ off 0",
+    )
+    assert_reports(
+        _bitnfa_scan_direct[PATS]("babbabbabbac".as_bytes()),
+        [SetMatch(1, 12)],
+        "unanchored id1",
+    )
     var alphabet: List[Byte] = [97, 98, 99, 120]  # a b c x
     for seed in [11, 43]:
         for n in [0, 5, 11, 12, 13, 40, 64, 100]:
             var data = _lcg_bytes(seed, n, alphabet)
-            _assert_matches_pike[PATS](
+            _assert_bitnfa_matches_pike[PATS](
                 data, String("strict-bol seed=", seed, " n=", n)
             )
 
@@ -195,21 +209,29 @@ def test_gated_seeds_and_entry() raises:
     # A pattern whose FIRST consuming position sits past an EOL_ML
     # crossing puts gated bits in entry_gated and the restart seeds
     # (not just exception data): `(?m)$\nb` matches "\nb" at line ends.
-    var db = RegexSet[GATED_SEED_PATS]()
-    comptime S = RegexSet[GATED_SEED_PATS]
-    comptime s_bitnfa = S._use_bitnfa
-    assert_true(s_bitnfa)
     # entry_gated: fires at position 0.
-    assert_reports(db.scan("\nb"), [SetMatch(0, 2)], "entry gated")
+    assert_reports(
+        _bitnfa_scan_direct[GATED_SEED_PATS]("\nb".as_bytes()),
+        [SetMatch(0, 2)],
+        "entry gated",
+    )
     # seed_gated_other: restart mid-input after a non-newline byte.
-    assert_reports(db.scan("x\nb"), [SetMatch(0, 3)], "seed gated other")
+    assert_reports(
+        _bitnfa_scan_direct[GATED_SEED_PATS]("x\nb".as_bytes()),
+        [SetMatch(0, 3)],
+        "seed gated other",
+    )
     # seed_gated_nl: restart whose previous byte is '\n'.
-    assert_reports(db.scan("\n\nb"), [SetMatch(0, 3)], "seed gated nl")
+    assert_reports(
+        _bitnfa_scan_direct[GATED_SEED_PATS]("\n\nb".as_bytes()),
+        [SetMatch(0, 3)],
+        "seed gated nl",
+    )
     var alphabet: List[Byte] = [98, 120, 10]  # b x \n
     for seed in [5, 87]:
         for n in [0, 1, 2, 3, 8, 16, 17, 50, 64, 90]:
             var data = _lcg_bytes(seed, n, alphabet)
-            _assert_matches_pike[GATED_SEED_PATS](
+            _assert_bitnfa_matches_pike[GATED_SEED_PATS](
                 data, String("gated-seed seed=", seed, " n=", n)
             )
 
@@ -306,7 +328,7 @@ def test_differential_blowup_shapes() raises:
     for seed in [1, 21, 55]:
         for n in [0, 1, 5, 11, 12, 13, 16, 33, 64, 65, 200]:
             var data = _lcg_bytes(seed, n, alphabet)
-            _assert_matches_pike[BLOWUP_PATS](
+            _assert_bitnfa_matches_pike[BLOWUP_PATS](
                 data, String("blowup seed=", seed, " n=", n)
             )
 
@@ -320,14 +342,11 @@ def test_differential_gated_and_anchors() raises:
         "(?m)^b+",
         "ab$",
     ]
-    comptime S = RegexSet[PATS]
-    comptime s_bitnfa = S._use_bitnfa
-    assert_true(s_bitnfa)
     var alphabet: List[Byte] = [97, 98, 10]  # a b \n
     for seed in [7, 39]:
         for n in [0, 1, 2, 6, 13, 14, 16, 40, 64, 65, 150]:
             var data = _lcg_bytes(seed, n, alphabet)
-            _assert_matches_pike[PATS](
+            _assert_bitnfa_matches_pike[PATS](
                 data, String("gated seed=", seed, " n=", n)
             )
 
@@ -336,14 +355,11 @@ def test_differential_classes_and_lazy() raises:
     # Lazy quantifiers and charsets on the bitnfa lane (blowup-forced:
     # `a[ab]{11}` tracks a 2^11 window under the folded start).
     comptime PATS: List[String] = ["a[ab]{11}", "a+?b", "\\d+x"]
-    comptime S = RegexSet[PATS]
-    comptime s_bitnfa = S._use_bitnfa
-    assert_true(s_bitnfa)
     var alphabet: List[Byte] = [97, 98, 99, 49, 50, 120]  # a b c 1 2 x
     for seed in [3, 91]:
         for n in [0, 8, 12, 16, 17, 48, 64, 130]:
             var data = _lcg_bytes(seed, n, alphabet)
-            _assert_matches_pike[PATS](
+            _assert_bitnfa_matches_pike[PATS](
                 data, String("lazy seed=", seed, " n=", n)
             )
 
@@ -351,14 +367,11 @@ def test_differential_classes_and_lazy() raises:
 def test_differential_high_bytes_bitnfa() raises:
     # `\xc3[\x80-\xff]{10}` is the high-byte window blowup.
     comptime PATS: List[String] = ["\\xc3[\\x80-\\xff]{10}", "a.b"]
-    comptime S = RegexSet[PATS]
-    comptime s_bitnfa = S._use_bitnfa
-    assert_true(s_bitnfa)
     var alphabet: List[Byte] = [97, 98, 0x80, 0xC3, 0xFF, 10]
     for seed in [13, 77]:
         for n in [0, 9, 16, 17, 64, 120]:
             var data = _lcg_bytes(seed, n, alphabet)
-            _assert_matches_pike[PATS](
+            _assert_bitnfa_matches_pike[PATS](
                 data, String("high seed=", seed, " n=", n)
             )
 

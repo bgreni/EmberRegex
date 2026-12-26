@@ -70,13 +70,7 @@ from emberregex.optimize import (
     loop_body_bitmap,
 )
 from emberregex.parser import Parser, parse
-from emberregex.simd_kernels import (
-    AccelKind,
-    AccelSet,
-    HAS_FAST_BYTE_SHUFFLE,
-    accel_pack,
-    accel_unpack_from,
-)
+from emberregex.simd_kernels import HAS_FAST_BYTE_SHUFFLE
 from emberregex.utf8 import utf8_seq_table
 from std.testing import (
     assert_equal,
@@ -1706,11 +1700,11 @@ def _assert_same_lists(
             assert_equal(a[i][j], b[i][j], what)
 
 
-def test_light_copies_of_the_literal_structs_round_trip() raises:
-    # The Teddy walkers read these copies instead of the originals
-    # (`literal_alt_unpack`, `accel_unpack`), so a field the pack drops would
-    # change generated code silently. Hand-built, with ragged shapes no
-    # extractor produces, so every length is carried by its own cell.
+def test_light_copy_of_a_literal_alternation_round_trips() raises:
+    # The Teddy walkers read this copy instead of the original
+    # (`literal_alt_unpack`), so a field the pack drops would change generated
+    # code silently. Hand-built, with ragged shapes no extractor produces, so
+    # every length is carried by its own cell.
     var alt = LiteralAlt()
     alt.valid = True
     alt.min_len = 3
@@ -1731,45 +1725,6 @@ def test_light_copies_of_the_literal_structs_round_trip() raises:
     assert_equal(alt3.valid, False)
     assert_equal(len(alt3.lits), 0)
     assert_equal(len(alt3.fold), 0)
-
-    # Two direct-compare states (one and two exits) and one nibble state
-    # of each kind: every list of the set is non-empty.
-    var acc = AccelSet()
-    acc.states = [3, 70]
-    acc.exit1 = [10, 34]
-    acc.exit2 = [-1, 39]
-    acc.nib_states = [5, 129]
-    acc.nib_kind = [AccelKind.truffle, AccelKind.shufti]
-    for k in range(32):
-        acc.nib_t0.append(k * 7 % 251)
-        acc.nib_t1.append(255 - k)
-    var xcells = accel_pack(acc)
-    var acc2 = accel_unpack_from(xcells.unsafe_ptr().unsafe_bitcast[Int64]())
-    _assert_same_lists(
-        [
-            acc.states.copy(),
-            acc.exit1.copy(),
-            acc.exit2.copy(),
-            acc.nib_states.copy(),
-            acc.nib_t0.copy(),
-            acc.nib_t1.copy(),
-        ],
-        [
-            acc2.states.copy(),
-            acc2.exit1.copy(),
-            acc2.exit2.copy(),
-            acc2.nib_states.copy(),
-            acc2.nib_t0.copy(),
-            acc2.nib_t1.copy(),
-        ],
-        "accel",
-    )
-    assert_equal(len(acc2.nib_kind), 2)
-    assert_true(acc2.nib_kind[0] == AccelKind.truffle)
-    assert_true(acc2.nib_kind[1] == AccelKind.shufti)
-    assert_equal(acc2.mask_word(0), acc.mask_word(0))
-    assert_equal(acc2.mask_word(1), acc.mask_word(1))
-    assert_equal(acc2.mask_word(2), acc.mask_word(2))
 
 
 def _same_set(a: SIMD[DType.uint8, 32], b: SIMD[DType.uint8, 32]) -> Bool:

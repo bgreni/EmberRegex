@@ -14,6 +14,7 @@ from emberregex import SetMatch, SetSpan, RegexSet
 from emberregex.set_approx import approx_nfa, approx_supported
 from emberregex.set_nfa import build_union_nfa
 from emberregex.set_pike import PikeReverse, set_pike_som_scan
+from emberregex.set_rose import build_rose
 from emberregex.set_semantics import SetFlags
 from std.testing import assert_equal, assert_false, assert_true, TestSuite
 
@@ -207,10 +208,8 @@ def test_fuzzy_patterns_leave_the_rose_lane() raises:
     comptime P: List[String] = ["hello", "world"]
     comptime E: List[Int] = [-1, -1, -1, 1, -1, -1, -1, -1, -1, -1]
     comptime S = RegexSet[P, False, List[Int](), E]
-    comptime n_res = len(S._rose.residual)
-    comptime res0 = S._rose.residual[0]
-    assert_equal(n_res, 1)
-    assert_equal(res0, 0)
+    var rose = build_rose(materialize[S.nfa](), [0, 1], 2, True, 2)
+    assert_equal(rose.residual, [0])
 
 
 def test_word_boundaries_refuse_approximation() raises:

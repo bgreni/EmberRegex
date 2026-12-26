@@ -26,7 +26,7 @@ from emberregex.set_bitnfa import (
     BITNFA_POS_CAP,
 )
 from emberregex.set_combine import _eval
-from emberregex.set_dfa import build_multi_dfa
+from emberregex.set_dfa import SetDFA, build_set_dfa
 from emberregex.set_nfa import (
     build_union_nfa,
     build_union_subset_nfa,
@@ -36,12 +36,12 @@ from emberregex.set_pike import (
     PikeReverse,
     SetMatch,
     SetSpan,
+    merge_reports,
     set_pike_scan,
     set_pike_som_scan,
 )
 from emberregex.set_prefilter import prefilter_ast
 from emberregex.set_reverse import build_reverse_dfa
-from emberregex.set_rose import merge_reports
 from emberregex.set_semantics import expression_info
 from emberregex.static_dfa import EDFA_NFA_CAP
 from std.testing import (
@@ -429,58 +429,25 @@ def test_bitnfa_caps_and_refusals() raises:
     assert_true(saved.any_end_accept)
 
 
-# --- Multi-accept DFA builder (set_dfa) -------------------------------------
+# --- The automaton of a set (set_dfa) ----------------------------------------
 
 
-def test_multi_dfa_eol_continuations() raises:
-    # Strict `$` followed by an optional consumer: the at-end walk skips
-    # the (provably dead) consumer, revisits MATCH once through the
-    # doubled `?` ladder, and slices the id at end of input.
-    var opt = build_multi_dfa(build_union_nfa(["a$(?:b?)?"]), True)
-    assert_true(opt.valid)
-    assert_equal(opt.num_states, 2)
-    assert_true(opt.any_end)
-    assert_false(opt.any_nl)
-    # Nested EOL anchors of a kind that holds in the same context resolve.
-    var strict2 = build_multi_dfa(build_union_nfa(["a$$"]), True)
-    assert_true(strict2.valid)
-    assert_true(strict2.any_end)
-    assert_false(strict2.any_nl)
-    var ml2 = build_multi_dfa(build_union_nfa(["(?m)a$$"]), True)
-    assert_true(ml2.valid)
-    assert_true(ml2.any_end)
-    assert_true(ml2.any_nl)
-    # The same consumer behind `(?m)$` is live at a mid-input newline,
-    # which the transition function cannot model: abandoned.
-    assert_false(
-        build_multi_dfa(build_union_nfa(["(?m)a$(?:b?)?"]), True).valid
-    )
-    # A nested anchor that does NOT hold in the context (a BOL after
-    # `(?m)$`, a strict `$` behind a scoped `(?m:$)`): abandoned.
-    assert_false(build_multi_dfa(build_union_nfa(["(?m)a$^b"]), True).valid)
-    assert_false(build_multi_dfa(build_union_nfa(["(?m:a$)$"]), True).valid)
-    # SAVE states are epsilon to the continuation walk.
-    var saved = build_multi_dfa(_tagged("a$()"), True)
-    assert_true(saved.valid)
-    assert_true(saved.any_end)
+def _automaton(pattern: String) raises -> SetDFA:
+    return build_set_dfa(build_union_nfa([pattern]), [0], 1, 1000, 1 << 20)
 
 
-def test_multi_dfa_pool_placeholder_and_nfa_cap() raises:
-    # `a^` never reaches MATCH: one state, no slices, placeholder pool;
-    # disabled, the builder hands back the invalid placeholder untouched.
-    var na = build_union_nfa(["a^"])
-    assert_false(build_multi_dfa(na, False).valid)
-    var never = build_multi_dfa(na, True)
+def test_set_dfa_states() raises:
+    # What follows an anchor that cannot hold is no state, and a walk that
+    # nothing can match any more is over.
+    assert_equal(_automaton("a$(?:b?)?").num_states, 2)
+    assert_equal(_automaton("a$$").num_states, 2)
+    var never = _automaton("a^")
     assert_true(never.valid)
     assert_equal(never.num_states, 1)
-    assert_equal(never.norm_len[0], 0)
-    assert_equal(never.end_len[0], 0)
-    assert_equal(len(never.pool), 1)
-    # Past the bitset capacity the List-based builder runs instead; the
-    # 4201-state counted chain then blows MDFA_STATE_CAP there.
-    var big = build_union_nfa(["x{4200}"])
-    assert_true(len(big.states) > EDFA_NFA_CAP)
-    assert_false(build_multi_dfa(big, True).valid)
+    assert_false(never.dead)
+    var front = _automaton("^ab")
+    assert_equal(front.num_states, 4)
+    assert_true(front.dead)
 
 
 # --- Reverse union DFA builder (set_reverse) --------------------------------
@@ -524,7 +491,7 @@ def test_reverse_dfa_caps() raises:
     # start: the forward table is small, the reverse one blows
     # RDFA_STATE_CAP and SOM must fall back to the Pike.
     var blow = build_union_nfa(["[ab]{10}a[ab]*"])
-    var fwd = build_multi_dfa(blow, True)
+    var fwd = build_set_dfa(blow, [0], 1, 1000, 1 << 20)
     assert_true(fwd.valid)
     assert_equal(fwd.num_states, 12)
     assert_false(build_reverse_dfa(blow, True).valid)

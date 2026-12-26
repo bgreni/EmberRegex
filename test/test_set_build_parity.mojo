@@ -1,23 +1,19 @@
-"""The bitset set-lane builders must be byte-identical to their List-based
-references.
+"""The bitset builder of the reverse automaton must be byte-identical to
+its List-based reference.
 
-`build_multi_dfa` / `build_reverse_dfa` are rewritten around SIMD bitsets
-for comptime speed; `_build_multi_dfa_list` / `_build_reverse_dfa_list`
-keep the original algorithms as the over-capacity fallback. The rewrite's
-contract is exact equality — same discovery order, same state numbering,
-same tables, pools, slices, and acceleration — so runtime matching is
-provably unchanged. This test holds the two implementations to that
-contract on one representative set per engine lane plus the shapes that
-exercise anchors, EOL slices, negation, and unicode tries.
+`build_reverse_dfa` is written around SIMD bitsets for comptime speed;
+`_build_reverse_dfa_list` keeps the original algorithm as the over-capacity
+fallback. The contract is exact equality: same discovery order, same state
+numbering, same tables, pools and slices. This test holds the two to it on
+one representative set per engine lane plus the shapes that exercise
+anchors, EOL slices, negation, and unicode tries, and the proof that a
+union has too many states (`_needs_more_sets`) to what a determinization
+that ran found, in both directions.
 """
 
 from emberregex.set_nfa import build_union_subset_nfa
 from emberregex.nfa import NFA
-from emberregex.set_dfa import (
-    build_multi_dfa,
-    _build_multi_dfa_list,
-    _needs_more_sets,
-)
+from emberregex.set_dfa import _needs_more_sets, build_set_dfa
 from emberregex.set_reverse import (
     build_reverse_dfa,
     _build_reverse_dfa_list,
@@ -38,30 +34,6 @@ def check(pats: List[String]) raises:
     for i in range(len(pats)):
         sel.append(i)
     var nfa = build_union_subset_nfa(pats, sel)
-
-    var a = _build_multi_dfa_list(nfa)
-    var b = build_multi_dfa(nfa, True)
-    assert_equal(a.valid, b.valid, "mdfa valid")
-    assert_equal(a.num_states, b.num_states, "mdfa num_states")
-    assert_equal(a.num_report_states, b.num_report_states, "mdfa reports")
-    assert_equal(a.start, b.start, "mdfa start")
-    assert_equal(a.any_nl, b.any_nl, "mdfa any_nl")
-    assert_equal(a.any_end, b.any_end, "mdfa any_end")
-    check_lists(a.table, b.table, "mdfa table")
-    check_lists(a.pool, b.pool, "mdfa pool")
-    check_lists(a.norm_off, b.norm_off, "mdfa norm_off")
-    check_lists(a.norm_len, b.norm_len, "mdfa norm_len")
-    check_lists(a.nl_off, b.nl_off, "mdfa nl_off")
-    check_lists(a.nl_len, b.nl_len, "mdfa nl_len")
-    check_lists(a.end_off, b.end_off, "mdfa end_off")
-    check_lists(a.end_len, b.end_len, "mdfa end_len")
-    check_lists(a.accel.states, b.accel.states, "mdfa accel")
-    check_lists(a.accel.exit1, b.accel.exit1, "mdfa exit1")
-    check_lists(a.accel.exit2, b.accel.exit2, "mdfa exit2")
-    check_lists(a.accel.nib_states, b.accel.nib_states, "mdfa nib states")
-    assert_equal(a.accel.nib_kind, b.accel.nib_kind, "mdfa nib kind")
-    check_lists(a.accel.nib_t0, b.accel.nib_t0, "mdfa nib t0")
-    check_lists(a.accel.nib_t1, b.accel.nib_t1, "mdfa nib t1")
 
     var ra = _build_reverse_dfa_list(nfa)
     var rb = build_reverse_dfa(nfa, True)
@@ -85,8 +57,9 @@ def check(pats: List[String]) raises:
 
     # The early exit for unions past the state cap must be a proof: it may
     # never claim more sets than a determinization that ran found.
-    if a.valid:
-        assert_true(a.num_states >= surely_needed(nfa, False), "mdfa bound")
+    var fwd = build_set_dfa(nfa, sel, len(pats), 1000, 1 << 18)
+    if fwd.valid:
+        assert_true(fwd.num_states >= surely_needed(nfa, False), "dfa bound")
     if ra.valid:
         assert_true(ra.num_states >= surely_needed(nfa, True), "rdfa bound")
 
@@ -141,7 +114,7 @@ def test_many_patterns_are_not_a_blowup() raises:
     for i in range(120):
         many.append(String("[a-z]{1,3}k", i, "[0-9a-f]"))
     var nfa = build_union_subset_nfa(many, List[Int](fill=0, length=120), True)
-    assert_true(build_multi_dfa(nfa, True).valid)
+    assert_true(build_reverse_dfa(nfa, True).valid)
 
 
 def test_parity_capped_blowup() raises:
@@ -171,7 +144,7 @@ def test_counted_ladders_are_known_to_blow_the_cap() raises:
     check(["a{1,40}b", "x*a{40}.*b"])
     check(["a{20}[^\\x00-\\xff]b{10}", "ab"])
     var long = build_union_subset_nfa(["a{1,2000}b"], [0])
-    assert_false(build_multi_dfa(long, True).valid)
+    assert_true(_needs_more_sets(long, False, 1000))
     assert_false(build_reverse_dfa(long, True).valid)
 
 
@@ -197,7 +170,7 @@ def test_parity_small_shapes() raises:
 
 def test_parity_anchor_chains() raises:
     # Zero-width chains: nested and doubled BOL/EOL anchors, anchors
-    # between consumers (the shapes that abandon the forward lane), a
+    # between consumers, a
     # duplicated alternative, and a set whose `\n`-consuming member
     # steps into a `(?m)^` context.
     check(["a$(?:b?)?", "a$$"])
@@ -215,20 +188,14 @@ def test_parity_anchor_chains() raises:
 
 
 def test_parity_over_capacity_fallbacks() raises:
-    # Past EDFA_NFA_CAP states both public builders dispatch to the List
-    # form, which has to give what the bitsets give for an equal language
-    # (this 4600-state union blows both state caps there); a reverse-only
-    # blowup declines identically on both forms.
+    # Past EDFA_NFA_CAP states the public builder dispatches to the List
+    # form, which has to give what the bitsets give for an equal language;
+    # a blowup declines identically on both forms.
     var few = build_union_subset_nfa(["ab", "(?m)^b$"], [0, 1])
     var many = build_union_subset_nfa(
         [String("ab|") * 1400 + "ab", "(?m)^b$"], [0, 1]
     )
     assert_true(len(many.states) > EDFA_NFA_CAP)
-    var f = build_multi_dfa(few, True)
-    var g = build_multi_dfa(many, True)
-    assert_true(g.valid)
-    check_lists(f.table, g.table, "mdfa table past the capacity")
-    check_lists(f.pool, g.pool, "mdfa pool past the capacity")
     var rf = build_reverse_dfa(few, True)
     var rg = build_reverse_dfa(many, True)
     assert_true(rg.valid)

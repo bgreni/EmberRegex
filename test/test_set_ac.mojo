@@ -167,7 +167,7 @@ def test_ac_lane_takes_what_the_index_refuses() raises:
     comptime T = RegexSet[_suffix_chain(41)]
     comptime t_index = T._use_index
     comptime t_ac = T._use_ac
-    comptime t_dfa = T._use_mdfa
+    comptime t_dfa = T._use_dfa
     assert_false(t_index)
     assert_true(t_ac)
     assert_false(t_dfa)

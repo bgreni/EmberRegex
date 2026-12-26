@@ -3,17 +3,14 @@
 Sparse and dense haystacks per lane:
 - set_teddy_*, set_ac_*: literal sets of 8, 64 and 256 (one engine, the
                literal index; the names are older than it)
-- set_rose_*:  literal decomposition — Teddy front end + per-pattern
-               confirm DFAs, with the residual union on the lane below
-- set_mdfa_*:  multi-accept eager DFA (the phase-2 baseline; called
-               DIRECTLY, since selection now routes these sets to Rose —
-               that is the point of the pair)
-- set_bitnfa_*: bit-parallel NFA
-- set_pike_*:  tagged Pike reference (word-boundary set, the fallback)
+- set_rose_*:  patterns run around their literals
+- set_mdfa_*:  the automaton of the whole set, called DIRECTLY: `scan`
+               takes it for these sets only on short inputs
+- set_bitnfa_*: the bit-parallel NFA, for what has neither a literal nor
+               an automaton
+- set_pike_wb: a word-boundary set, which was on the Pike VM
 
-The rose/mdfa rows scan the SAME set over the SAME haystack, so their
-ratio is the phase-4 acceptance number (>= 10x sparse, <= ~10% dense
-regression).
+The rose/mdfa rows scan the SAME set over the SAME haystack.
 
 Every pattern/input pair here is pinned by test/test_set_bench_coverage.mojo
 (CLAUDE.md rule: a bench without a matching-count test can silently time
@@ -34,12 +31,9 @@ from emberregex.set_bitnfa import (
     bitnfa_scan,
     build_bitnfa,
 )
-from emberregex.set_dfa import (
-    build_multi_dfa,
-    mdfa_scan,
-    mdfa_slices_arr,
-)
-from emberregex.static_bytes import int_arr, list_arr, static_bytes, table_bytes
+from emberregex.set_dfa import dfas_scan_until
+from emberregex.set_pike import KeepScanning
+from emberregex.static_bytes import int_arr, list_arr
 
 
 # ---------------------------------------------------------------------------
@@ -179,19 +173,15 @@ def _throughput(input: String) -> List[ThroughputMeasure]:
     return [ThroughputMeasure(BenchMetric.bytes, input.byte_length())]
 
 
-def mdfa_direct_scan[
+def dfa_direct_scan[
     origin: Origin, //, patterns: List[String]
 ](input: Span[Byte, origin]) -> List[SetMatch]:
-    """Phase-2 baseline: determinize the WHOLE union and walk it, bypassing
-    engine selection (which now sends these sets to Rose)."""
+    """The automaton of the whole set, which selection takes only for short
+    inputs when the patterns have literals."""
     comptime S = RegexSet[patterns]
-    comptime MD = build_multi_dfa(S.nfa, S.nfa.can_use_dfa)
-    comptime T = static_bytes[
-        table_bytes[DType.int16](MD.table, MD.num_states * 256)
-    ]()
-    comptime P = int_arr[DType.int32, len(MD.pool)](MD.pool, 0)
-    comptime SL = mdfa_slices_arr[6 * MD.num_states](MD)
-    return mdfa_scan[d=MD, table=T, pool=P, slices=SL](input)
+    comptime assert S._use_whole
+    var gate = KeepScanning()
+    return dfas_scan_until[count=1](S._DFA.ptr(), input, gate)
 
 
 # ---------------------------------------------------------------------------
@@ -334,7 +324,7 @@ def bench_set_mdfa_log_sparse_64k(mut b: Bench) raises:
     def go(mut bench: Bencher) raises {imm input}:
         @always_inline
         def call() raises {imm input}:
-            var r = mdfa_direct_scan[LOG_PATS](input.as_bytes())
+            var r = dfa_direct_scan[LOG_PATS](input.as_bytes())
             keep(len(r))
 
         bench.iter(call)
@@ -344,7 +334,7 @@ def bench_set_mdfa_log_sparse_64k(mut b: Bench) raises:
 
 def bench_set_rose_full_sparse_64k(mut b: Bench) raises:
     # Fully covered: no pattern needs a per-byte automaton, so the scan
-    # is the Teddy front end plus a confirm per candidate.
+    # is the literal index plus a confirm per candidate.
     var db = RegexSet[ROSE_FULL_PATS]()
     var input = make_sparse_haystack(HAYSTACK_LEN_64K)
 
@@ -369,7 +359,7 @@ def bench_set_mdfa_full_sparse_64k(mut b: Bench) raises:
     def go(mut bench: Bencher) raises {imm input}:
         @always_inline
         def call() raises {imm input}:
-            var r = mdfa_direct_scan[ROSE_FULL_PATS](input.as_bytes())
+            var r = dfa_direct_scan[ROSE_FULL_PATS](input.as_bytes())
             keep(len(r))
 
         bench.iter(call)
@@ -402,7 +392,7 @@ def bench_set_mdfa_full_dense(mut b: Bench) raises:
     def go(mut bench: Bencher) raises {imm input}:
         @always_inline
         def call() raises {imm input}:
-            var r = mdfa_direct_scan[ROSE_FULL_PATS](input.as_bytes())
+            var r = dfa_direct_scan[ROSE_FULL_PATS](input.as_bytes())
             keep(len(r))
 
         bench.iter(call)
@@ -433,7 +423,7 @@ def bench_set_mdfa_log_sparse(mut b: Bench) raises:
     def go(mut bench: Bencher) raises {imm input}:
         @always_inline
         def call() raises {imm input}:
-            var r = mdfa_direct_scan[LOG_PATS](input.as_bytes())
+            var r = dfa_direct_scan[LOG_PATS](input.as_bytes())
             keep(len(r))
 
         bench.iter(call)
@@ -466,7 +456,7 @@ def bench_set_mdfa_log_dense(mut b: Bench) raises:
     def go(mut bench: Bencher) raises {imm input}:
         @always_inline
         def call() raises {imm input}:
-            var r = mdfa_direct_scan[LOG_PATS](input.as_bytes())
+            var r = dfa_direct_scan[LOG_PATS](input.as_bytes())
             keep(len(r))
 
         bench.iter(call)
@@ -501,7 +491,7 @@ def bench_set_mdfa_anchors_dense(mut b: Bench) raises:
     def go(mut bench: Bencher) raises {imm input}:
         @always_inline
         def call() raises {imm input}:
-            var r = mdfa_direct_scan[ANCHOR_PATS](input.as_bytes())
+            var r = dfa_direct_scan[ANCHOR_PATS](input.as_bytes())
             keep(len(r))
 
         bench.iter(call)
@@ -517,10 +507,10 @@ def bench_set_mdfa_anchors_dense(mut b: Bench) raises:
 
 
 def bench_set_bitnfa_blowup_dense(mut b: Bench) raises:
-    # `a[ab]{10}` cannot determinize, so it rides the bit-parallel NFA.
-    # Since phase 4.5 the other two patterns decompose, so this times
-    # Rose plus a bitnfa residual rather than a pure bitnfa scan — the
-    # `set_bitnfa_log_dense_16k` row below is the direct-engine one.
+    # `a[ab]{10}` has more states than an automaton may. All three patterns
+    # have literals (1024 strings of ten bytes for that one, of which the
+    # index takes a few bytes); the `set_bitnfa_log_dense_16k` row below is
+    # the bit-parallel NFA.
     var db = RegexSet[BITNFA_PATS]()
     var input = make_dense_haystack()
 
@@ -572,7 +562,7 @@ def bench_set_bitnfa_log_dense(mut b: Bench) raises:
 
 
 # ---------------------------------------------------------------------------
-# Tagged Pike reference lane (fallback ladder bottom)
+# Word boundaries
 # ---------------------------------------------------------------------------
 
 

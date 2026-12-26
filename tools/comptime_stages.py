@@ -8,8 +8,8 @@ the difference between adjacent rows is that stage's cost:
     baseline   nothing (import + main only)
     nfa        union NFA construction
     +index     literal extraction and the literal index
-    +rose      literal decomposition + confirm automata
-    +mdfa      subset construction (the known dominant cost)
+    +rose      literals of the patterns + their confirm tables
+    +dfas      subset construction (the known dominant cost)
     +bitnfa    LimEx bit-parallel NFA
     +rdfa      reverse determinization (start-of-match)
     full       the real RegexSet, i.e. everything plus table arrays
@@ -51,7 +51,7 @@ SETS = {
         "fatal", "GET /[a-z]+",
     ],
     # Mixed shapes that force determinization rather than decomposition.
-    "mdfa_mixed": [
+    "dfa_mixed": [
         "[a-z]+x1", "foo2|bar2", "(?i)case3", "\\\\d+ms4", "[0-9]{3}-5",
         "a[ab]{4}6", "x[yz]+7", "q(?:ab|cd)8",
     ],
@@ -69,7 +69,7 @@ from emberregex import RegexSet
 from emberregex.set_nfa import build_union_subset_nfa
 from emberregex.set_index import build_literal_index
 from emberregex.set_rose import build_rose
-from emberregex.set_dfa import build_multi_dfa
+from emberregex.set_dfa import build_set_dfas
 from emberregex.set_bitnfa import build_bitnfa
 from emberregex.set_reverse import build_reverse_dfa
 from emberregex.nfa import NFA
@@ -100,13 +100,14 @@ STAGES = [
     ),
     (
         "rose",
-        _U + "\ncomptime RS = build_rose(PATS, N, True)",
+        _U + "\ncomptime RS = build_rose(UNFA, SEL, N, True, N)",
         "print(UNFA.start, RS.valid)",
     ),
     (
-        "mdfa",
-        _U + "\ncomptime MD = build_multi_dfa(UNFA, UNFA.can_use_dfa)",
-        "print(UNFA.start, MD.valid, MD.num_states)",
+        "dfas",
+        _U + "\ncomptime MD = build_set_dfas(UNFA, SEL.copy(), N, True,"
+        " most=400, budget=1 << 18, split=True)",
+        "print(UNFA.start, MD.count, MD.states)",
     ),
     (
         "bitnfa",
@@ -207,7 +208,7 @@ def main():
                 if tag == "nfa":
                     prev = t
     print(
-        "\nDeltas for index/rose/mdfa/bitnfa/rdfa are vs the `nfa` row,"
+        "\nDeltas for index/rose/dfas/bitnfa/rdfa are vs the `nfa` row,"
         " since each\nbuilds the union NFA first. `full` includes table"
         " materialization and\nevery lane, so it is not the sum of the parts."
     )

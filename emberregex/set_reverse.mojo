@@ -75,8 +75,7 @@ from .static_dfa import (
     WbMode,
 )
 
-# Mirrors MDFA_STATE_CAP: the reverse table is the same shape and the same
-# comptime cost, and a set that blows it falls back to the SOM Pike.
+# A set that blows it falls back to the SOM Pike.
 comptime RDFA_STATE_CAP = 512
 
 

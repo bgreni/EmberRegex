@@ -1,1631 +1,2670 @@
-"""Rose-lite: literal decomposition for pattern sets.
+"""Rose lane: sets whose patterns contain literals.
 
-The multi-accept DFA and the bit-parallel NFA touch every byte with one
-big automaton. Hyperscan's real performance move is decomposition: a multi-literal front end drives
-*small* per-pattern automata that run only near candidates. This module is
-that move, cut down to what comptime can bake:
+A set of a hundred signatures is a hundred automata, but a match of nearly
+every one of them has to contain one of a few literals: `AKIA` or `ASIA`,
+`password`, `level=`. This lane looks for all of those at once with the
+literal index (set_index.mojo) and runs a pattern's automaton only around
+the places where one of its literals is. Hyperscan's Rose does the same;
+here both halves are tables, built once per set and read by a few walkers
+that do not depend on the patterns, so a set costs little more to compile
+than its union NFA.
 
-1. **Factor extraction.** Each pattern is walked from its start state,
-   expanding the leading SPLIT tree into arms and tracking byte offsets, to
-   find a literal run that EVERY match must contain at a FIXED distance
-   from the match start. `ERROR` yields ("ERROR", 0); `\\d{4}-\\d{2} GET`
-   yields (" GET", 7); `(?:GET|POST) /` yields ("GET /", 0) and
-   ("POST /", 0) — two entries, same pattern id. Because the factor is
-   required, a match starting at `s` guarantees the factor sits at
-   `s + offset`, so scanning for factors finds every match start.
+**Factors** (`_PatternScan`). A *cut* is an NFA state that every match goes
+through. From each cut, the literals that can follow it are spelled out
+(`_spell`): alternations, optional parts and small classes give several.
+Every match then contains one of them, at a distance from its start that the
+part of the pattern before the cut decides: between `min_pre` and `max_pre`
+bytes, or, behind a loop, any distance over bytes that loop can consume
+(`back`). The cut whose literals are the least likely in text wins. A
+pattern that IS a handful of literals needs nothing else: finding them is
+matching it.
 
-2. **Front end.** All factors from all patterns pool into one bucketed
-   Teddy scan (the machinery of set_literal.mojo, reused verbatim
-   for masks and bucket assignment). A candidate lane names a bucket set;
-   each literal in those buckets is verified with `_lit_at`.
+**Confirm** (`_emit_tables`, `_run`). A literal found says where a match can
+start. The pattern's position automaton (Glushkov's: one state per consumed
+byte, sets of them as bits) runs from there, with a thread for every
+possible start, until no thread is left. What an anchor or `\\b` needs is
+the kind of the byte on either side, so the automaton has one set of
+transitions per answer to its anchors (`variants`), and both sides are
+known when it steps.
 
-3. **Candidate lookaround.** Before any automaton runs, the bytes AROUND
-   the verified factor are checked against the classes the pattern's
-   consuming chain requires there (`_chain_look`, ROSE_LOOK_BYTES each
-   side). `conn=\\d+` insists on a digit after the factor, `\\d{2}:\\d{2}
-   WARN \\w+` on four fixed classes before it and a `\\w` after; a
-   required byte that falls off either end of the input is a rejection.
-   The confirm DFA would reject the same candidates, but it reaches those
-   bytes by stepping a table up to ROSE_CONF_STATE_CAP KB wide and, on
-   the after side, only after re-crossing the factor — these are 32-byte
-   constants read straight away. Worth ~10% on input where the factor
-   occurs without its context, and free where it does not (measured:
-   task-A5 report).
+**Margin** (`_margin_bytes`). Before that, one vector compare of the eight
+bytes on either side of the literal with the classes the pattern wants there:
+a literal that is common in the text (`x[a-z]needle` in a text of `needle`)
+costs a few nanoseconds a time, not an automaton's start. For a pattern that
+is all inside the margin (`needle[0-9]`) that is the whole confirm.
 
-4. **Confirmation.** A verified factor at `at` for entry `e` means "a match
-   of pattern `id[e]` may start at `at - offset[e]`". The per-pattern
-   ANCHORED eager DFA (static_dfa.mojo, one per covered pattern,
-   concatenated into one flat table with global state ids) runs from that
-   start and emits a report at EVERY accept visit — the set contract wants
-   all ends from that start, not leftmost-longest. The walk dies as soon
-   as the table says dead, which is what makes this cheap.
+The automaton is exact and runs each start at most once, so reports are
+right whatever the literals say, and a pattern's confirm reads no input
+byte twice: the lane is linear in the input for any set.
 
-5. **Residual.** Patterns with no usable factor keep a per-byte automaton;
-   they form their own union NFA (tagged with the ORIGINAL ids) and run on
-   the ordinary mdfa/bitnfa/Pike ladder in set_engine.mojo. The two report
-   streams are merged. Splitting strictly helps that lane too: a smaller
-   union determinizes smaller and accelerates better.
-
-Admission guards. Most are throughput judgements — a rejected pattern
-just moves to the residual lane, which is always correct — but the last
-two are capability gates the confirm DFA inherits from the DFA lanes:
-
-- factors shorter than ROSE_MIN_FACTOR filter no better than a byte scan;
-- a confirm DFA with a wide self-loop (`.*`, `[^,]*`) walks to end of input
-  from every candidate — quadratic work for linear output, so those stay
-  resident;
-- a factor whose FIRST byte can be consumed inside a cycle (`aa+b`,
-  `ab[a-z]+`) makes overlapping candidates re-walk the same run, which
-  measured 85 ms per 16KB against 1 us for the multi-accept DFA — see
-  `_conf_cycle_bytes`;
-- coverage below half the set means paying a Teddy pass for little;
-- word boundaries and EOL anchors the flag bytes cannot resolve
-  (`can_use_dfa`, `_eol_ml_continuation_consumes`,
-  `_eol_continuation_crosses_anchor`) are hard capability gates, not
-  preferences: the confirm engine is a DFA, so it inherits every
-  restriction that lane has.
-
-Duplicate `(id, end)` pairs are expected here (two candidate starts, or an
-accept state that also carries an EOL slice) and collapse in the final
-sort+dedup.
+Patterns without a usable literal are the caller's business (`residual`).
 """
 
-from std.bit import pop_count
-from std.builtin.globals import global_constant
-from std.collections import Array
-from std.memory import pack_bits
+from std.bit import count_leading_zeros, count_trailing_zeros, pop_count
+from std.math import max, min
+from std.sys.intrinsics import unlikely
 
-from .charset import BITMAP_WIDTH
-from .constants import CHAR_NEWLINE
-from .nfa import NFA, NFAStateKind, build_nfa
-from .optimize import _charset_filter_byte, _probe_rank_table
-from .parser import parse
-from .set_literal import (
-    LITSET_MAX,
-    LiteralSet,
-    TeddyMasks,
-    _NUM_BUCKETS,
-    _assign_buckets,
-    _folds,
-    teddy_front_end,
-    teddy_front_end_until,
+from .ast import AnchorKind
+from .nfa import NFA, NFAStateKind
+from .set_index import (
+    BYTE_FREQ,
+    HitSink,
+    IndexCursor,
+    IndexShape,
+    IndexShapes,
+    LitIndex,
+    LitPool,
+    build_lit_index,
+    lit_index_fill,
+    _cell_freq,
+    _get,
+    _nibble_share,
+    _put,
+    _put_row,
 )
 from .set_pike import (
-    KeepScanning,
+    HEAD_MARGIN,
     ReportGate,
     SetMatch,
-    _before,
-    dedup_reports,
+    order_reports,
     push_report,
-    sort_reports,
 )
-from .set_semantics import (
-    EXT_EDIT_DISTANCE,
-    EXT_HAMMING_DISTANCE,
-    ext_of,
-)
-from .simd_kernels import HAS_FAST_BYTE_SHUFFLE
-from .static_dfa import (
-    EDFA_EOL_AT_END,
-    EDFA_EOL_AT_NEWLINE,
-    EDFA_MATCH,
-    EagerDFA,
-    _eol_continuation_crosses_anchor,
-    _eol_ml_continuation_consumes,
-    build_eager_dfa,
-)
-from .teddy import _lit_at
-
-# A 1-byte factor filters no better than the first-byte bitmap the
-# residual automaton already has, and drags every occurrence of a common
-# byte through a confirm walk.
-comptime ROSE_MIN_FACTOR = 2
-
-# Verification is comptime-unrolled per factor byte; past this the extra
-# bytes stop paying for the code they emit.
-comptime ROSE_FACTOR_CAP = 8
-
-# Shares the litset lane's entry budget: same unrolled verification, same
-# 8 candidate-mask buckets.
-comptime ROSE_MAX_ENTRIES = LITSET_MAX
-
-# A confirm state self-looping on more than this many bytes keeps walking
-# on essentially any input (see _conf_dfa_ok).
-comptime ROSE_MAX_SELFLOOP = 128
-
-# Candidate lookaround (see _chain_look): how many chain positions on each
-# side of the factor are examined before a candidate reaches the confirm
-# DFA. Four is where the marginal position stops paying — the confirm walk
-# is already dead by then on anything the earlier ones let through.
-comptime ROSE_LOOK_BYTES = 4
-
-# A class wider than this rejects too little to be worth a load: `.`
-# (255 of 256 bytes), `\S`, `[^,]`. Skipping one does NOT stop the walk —
-# every chain position is required, so a narrow class further out stays
-# usable (`ab.[0-9]` checks the digit and not the dot).
-comptime ROSE_LOOK_MAX_POP = 128
-
-# One lookaround record: the signed offset from the FACTOR start, then the
-# byte set as 8 x 32-bit words.
-comptime _LOOK_STRIDE = 9
-
-# Total states across ALL confirm DFAs. The concatenated table travels to
-# the walkers as a comptime Array parameter, and Mojo spells such
-# parameters into the mangled symbol name at roughly 3 chars per entry —
-# 256 columns per state, so ~768 bytes of symbol per confirm state. The
-# linker rejects names past a few MB (measured: 3.5 MB already fails), so
-# this bounds the emitted name to ~400 KB. Patterns that would push past
-# the budget go to the residual lane instead; the same "fall down the
-# ladder" discipline as MDFA_STATE_CAP, and the same value.
-comptime ROSE_CONF_STATE_CAP = 512
-
-
-struct RoseSet(Copyable, Movable):
-    """Comptime-computed decomposition. Only ever exists as a comptime
-    value; the runtime walker reads the materialized forms (RegexSet's
-    `_ROSE_*` decls).
-
-    `lit` is entry-indexed and holds exactly what the litset Teddy
-    machinery needs (bytes, caseless flags, report ids, buckets);
-    `offsets` and `slots` extend each entry with its distance from the
-    match start and its confirm-DFA slot.
-    """
-
-    var valid: Bool
-    var lit: LiteralSet
-    var offsets: List[Int]  # per entry: match start -> factor start
-    var slots: List[Int]  # per entry: index into conf_start_*
-    # Factor skip (see _factor_skip_states): for an offset-0 entry whose
-    # factor bytes provably cross no reporting state, the confirm walk
-    # starts PAST the factor in a precomputed state — one per start
-    # context, -1 when the factor is unreachable there (an anchored
-    # pattern mid-line), which rejects the candidate outright.
-    var skip_ok: List[Bool]  # per entry
-    var skip_state: List[Int]  # per entry * 3: at-0 / after-'\n' / other
-    # Per entry: 8 words of byte bitmap for a variable-offset factor's
-    # backward extension, or empty for the fixed-offset majority.
-    var back_classes: List[List[Int]]
-    # Per entry: the candidate lookaround, _LOOK_STRIDE ints per record
-    # (see _chain_look). Empty when nothing around the factor filters.
-    var looks: List[List[Int]]
-    # Confirm DFAs, concatenated. State ids are global (per-pattern ids
-    # biased by that pattern's base); -1 stays dead.
-    var conf_table: List[Int]  # num_conf_states * 256
-    var conf_flags: List[Int]  # num_conf_states; EDFA_* bitmask
-    var num_conf_states: Int
-    var conf_start0: List[Int]  # per slot: start state at position 0
-    var conf_start_nl: List[Int]  # per slot: start state just after '\n'
-    var conf_start_other: List[Int]  # per slot: start state mid-line
-    var any_eol_nl: Bool
-    var any_eol_end: Bool
-    # Pattern ids on each lane (ascending).
-    var covered: List[Int]
-    var residual: List[Int]
-
-    def __init__(out self):
-        """Invalid placeholder with one dead confirm state (keeps
-        downstream Array sizes nonzero)."""
-        self.valid = False
-        self.lit = LiteralSet()
-        self.offsets = List[Int]()
-        self.slots = List[Int]()
-        self.skip_ok = List[Bool]()
-        self.skip_state = List[Int]()
-        self.back_classes = List[List[Int]]()
-        self.looks = List[List[Int]]()
-        self.conf_table = List[Int](fill=-1, length=256)
-        self.conf_flags = List[Int](fill=0, length=1)
-        self.num_conf_states = 1
-        self.conf_start0 = List[Int]()
-        self.conf_start_nl = List[Int]()
-        self.conf_start_other = List[Int]()
-        self.any_eol_nl = False
-        self.any_eol_end = False
-        self.covered = List[Int]()
-        self.residual = List[Int]()
-
-
-# RoseView.meta stride and field offsets.
-comptime _M_STRIDE = 15
-comptime _M_BYTE_OFF = 0  # start of this entry's bytes in fbytes/fcl
-comptime _M_LEN = 1  # factor length
-comptime _M_OFFSET = 2  # match start -> factor start
-comptime _M_BUCKET = 3  # candidate-mask bit
-comptime _M_PID = 4  # report id
-comptime _M_SKIP = 5  # 1 when the factor-skip states are usable
-comptime _M_K0 = 6  # skip state, position-0 context
-comptime _M_KNL = 7  # skip state, after-'\n' context
-comptime _M_KOTHER = 8  # skip state, mid-line context
-comptime _M_C0 = 9  # full-walk start state, position-0 context
-comptime _M_CNL = 10  # full-walk start state, after-'\n' context
-comptime _M_COTHER = 11  # full-walk start state, mid-line context
-comptime _M_BACKCLS = 12  # word offset into the class pool, or -1
-comptime _M_LOOKB = 13  # first lookaround record index in the look pool
-comptime _M_LOOKN = 14  # how many lookaround records this entry has
-
-
-struct RoseView(Copyable, Movable):
-    """Scalars the runtime walkers need. Deliberately POD: no List, no
-    nesting, nothing that owns memory.
-
-    This shape is forced by how Mojo mangles comptime parameter values
-    into symbol names. Measured on the 32-pattern dashboard rung, whose
-    `rose_scan` was too big for the inliner and so needed a real symbol:
-
-      - a `List[List[Int]]` parameter spelled every backing allocation
-        separately -> 12.4 MB symbol, which the linker refuses
-        (`ld: Assertion failed: (name.size() <= maxLength)`);
-      - flattening the nesting but keeping Lists -> 3.5 MB, still over:
-        EVERY List field costs a fixed ~1 MB of memref hex regardless of
-        how few elements it holds;
-      - the same data as `Array` costs ~4 chars per element.
-
-    So the per-entry pools travel as Array parameters
-    (`_rose_meta` / `_rose_lits`) and this struct carries only scalars.
-    The other lanes never hit this because their scan functions stay
-    small enough to inline, at which point no symbol spells the values
-    at all.
-    """
-
-    var n_entries: Int
-    var min_len: Int
-    var any_eol_nl: Bool
-    var any_eol_end: Bool
-
-    def __init__(out self):
-        self.n_entries = 0
-        self.min_len = 0
-        self.any_eol_nl = False
-        self.any_eol_end = False
-
-
-def rose_view(r: RoseSet) -> RoseView:
-    """Comptime: the scalar half of a built RoseSet."""
-    var v = RoseView()
-    v.n_entries = len(r.lit.lits)
-    v.min_len = r.lit.min_len
-    v.any_eol_nl = r.any_eol_nl
-    v.any_eol_end = r.any_eol_end
-    return v^
-
-
-def _rose_meta(r: RoseSet) -> List[Int]:
-    """Comptime: per-entry metadata, _M_STRIDE ints each."""
-    var meta = List[Int]()
-    var byte_off = 0
-    var look_base = 0
-    for i in range(len(r.lit.lits)):
-        var bucket = 0
-        for b in range(_NUM_BUCKETS):
-            for m in r.lit.buckets[b]:
-                if m == i:
-                    bucket = b
-        var slot = r.slots[i]
-        meta.append(byte_off)
-        meta.append(len(r.lit.lits[i]))
-        meta.append(r.offsets[i])
-        meta.append(bucket)
-        meta.append(r.lit.ids[i])
-        meta.append(1 if r.skip_ok[i] else 0)
-        meta.append(r.skip_state[3 * i])
-        meta.append(r.skip_state[3 * i + 1])
-        meta.append(r.skip_state[3 * i + 2])
-        meta.append(r.conf_start0[slot])
-        meta.append(r.conf_start_nl[slot])
-        meta.append(r.conf_start_other[slot])
-        if len(r.back_classes[i]) == 8:
-            meta.append(8 * i)
-        else:
-            meta.append(-1)
-        var n_look = len(r.looks[i]) // _LOOK_STRIDE
-        meta.append(look_base)
-        meta.append(n_look)
-        look_base += n_look
-        byte_off += len(r.lit.lits[i])
-    return meta^
-
-
-def _rose_lits(r: RoseSet) -> List[Int]:
-    """Comptime: concatenated factor bytes, caseless flag in bit 8."""
-    var out = List[Int]()
-    for i in range(len(r.lit.lits)):
-        for j in range(len(r.lit.lits[i])):
-            var v = r.lit.lits[i][j]
-            if r.lit.caseless[i][j]:
-                v |= 0x100
-            out.append(v)
-    return out^
-
-
-def rose_meta_len(r: RoseSet) -> Int:
-    return max(1, _M_STRIDE * len(r.lit.lits))
-
-
-def rose_lits_len(r: RoseSet) -> Int:
-    var n = 0
-    for i in range(len(r.lit.lits)):
-        n += len(r.lit.lits[i])
-    return max(1, n)
-
-
-def rose_bcls_len(r: RoseSet) -> Int:
-    return max(1, 8 * len(r.back_classes))
-
-
-def rose_bcls_arr[n: Int](r: RoseSet) -> Array[Int32, n]:
-    """Comptime: the byte bitmaps a variable-offset factor extends
-    backward over, 8 words per entry (0 for fixed-offset entries)."""
-    var arr = Array[Int32, n](fill=0)
-    for i in range(len(r.back_classes)):
-        if len(r.back_classes[i]) != 8:
-            continue
-        for w in range(8):
-            if 8 * i + w < n:
-                arr[8 * i + w] = Int32(r.back_classes[i][w])
-    return arr^
-
-
-def rose_look_len(r: RoseSet) -> Int:
-    var n = 0
-    for i in range(len(r.looks)):
-        n += len(r.looks[i])
-    return max(1, n)
-
-
-def rose_look_arr[n: Int](r: RoseSet) -> Array[Int32, n]:
-    """Comptime: the concatenated lookaround records, _LOOK_STRIDE ints
-    each (offset from the factor start, then 8 bitmap words). Entry i's
-    slice starts at record _M_LOOKB and runs for _M_LOOKN records."""
-    var arr = Array[Int32, n](fill=0)
-    var w = 0
-    for i in range(len(r.looks)):
-        for j in range(len(r.looks[i])):
-            if w < n:
-                arr[w] = Int32(r.looks[i][j])
-            w += 1
-    return arr^
-
-
-def _entry_bytes[
-    mn: Int, ln: Int
-](meta: Array[Int32, mn], lits: Array[Int32, ln], i: Int) -> List[Int]:
-    """Comptime: entry i's factor bytes."""
-    var off = Int(meta[_M_STRIDE * i + _M_BYTE_OFF])
-    var n = Int(meta[_M_STRIDE * i + _M_LEN])
-    var out = List[Int]()
-    for j in range(n):
-        out.append(Int(lits[off + j]) & 0xFF)
-    return out^
-
-
-def _entry_caseless[
-    mn: Int, ln: Int
-](meta: Array[Int32, mn], lits: Array[Int32, ln], i: Int) -> List[Bool]:
-    """Comptime: entry i's per-byte caseless flags."""
-    var off = Int(meta[_M_STRIDE * i + _M_BYTE_OFF])
-    var n = Int(meta[_M_STRIDE * i + _M_LEN])
-    var out = List[Bool]()
-    for j in range(n):
-        out.append((Int(lits[off + j]) & 0x100) != 0)
-    return out^
-
-
-def _bucket_entries[
-    mn: Int
-](meta: Array[Int32, mn], n_entries: Int, b: Int) -> List[Int]:
-    """Comptime: entry indices assigned to candidate-mask bit b."""
-    var out = List[Int]()
-    for i in range(n_entries):
-        if Int(meta[_M_STRIDE * i + _M_BUCKET]) == b:
-            out.append(i)
-    return out^
-
-
-# --- Factor extraction ------------------------------------------------------
-
-
-struct _Run(Copyable, Movable):
-    """One literal run: bytes plus how to get back to the match start.
-
-    Normally that is a FIXED distance (`offset`). A factor sitting behind
-    a simple class loop (`\\d+ms`, `[\\w.]+\\.com`) has no fixed
-    distance, and instead carries the loop's byte set in `back_class`:
-    the match start is found at scan time by extending backward while the
-    bytes stay in that set. `offset` is -1 for those.
-    """
-
-    var ok: Bool
-    var bytes: List[Int]
-    var caseless: List[Bool]
-    var offset: Int
-    var back_class: List[Int]  # 8 words of 32-bit bitmap, or empty
-    var look: List[Int]  # _LOOK_STRIDE ints per record (_chain_look)
-
-    def __init__(out self):
-        self.ok = False
-        self.bytes = List[Int]()
-        self.caseless = List[Bool]()
-        self.offset = 0
-        self.back_class = List[Int]()
-        self.look = List[Int]()
-
-
-struct _Factors(Copyable, Movable):
-    """One entry per arm of a pattern's leading alternation."""
-
-    var ok: Bool
-    var lits: List[List[Int]]
-    var caseless: List[List[Bool]]
-    var offsets: List[Int]
-    var back_classes: List[List[Int]]
-    var looks: List[List[Int]]
-
-    def __init__(out self):
-        self.ok = False
-        self.lits = List[List[Int]]()
-        self.caseless = List[List[Bool]]()
-        self.offsets = List[Int]()
-        self.back_classes = List[List[Int]]()
-        self.looks = List[List[Int]]()
-
-
-def _run_score(bytes: List[Int], caseless: List[Bool], ranks: List[Int]) -> Int:
-    """Comptime: rank a candidate factor. Length dominates (each byte
-    roughly halves the false-candidate rate); background rarity breaks
-    ties, so `\\n]` beats `he` on prose. A caseless position matches both
-    cases, so it counts both frequencies."""
-    var rarity = 0
-    for i in range(len(bytes)):
-        var r = ranks[bytes[i]]
-        if caseless[i]:
-            r += ranks[bytes[i] - 32]  # the uppercase member
-        rarity += r
-    return len(bytes) * 8192 - rarity
-
-
-def _flush_run(
-    mut cur_bytes: List[Int],
-    mut cur_cl: List[Bool],
-    cur_off: Int,
-    ranks: List[Int],
-    mut best: _Run,
-    mut best_score: Int,
-):
-    """End the run under construction, keeping it if it scores best."""
-    if len(cur_bytes) >= ROSE_MIN_FACTOR:
-        var sc = _run_score(cur_bytes, cur_cl, ranks)
-        if sc > best_score:
-            best_score = sc
-            best.bytes = cur_bytes.copy()
-            best.caseless = cur_cl.copy()
-            best.offset = cur_off
-            best.ok = True
-    cur_bytes.clear()
-    cur_cl.clear()
-
-
-def _class_words(nfa: NFA, state: Int) -> List[Int]:
-    """Comptime: 8 x 32-bit words naming the bytes a consuming state
-    accepts, or an empty list when the state is not a one-byte consumer.
-
-    This is exactly the byte set the confirm DFA was built from. CHARSET reads the parsed 256-bit bitmap
-    straight off the CharSet — comptime SIMD lane reads are
-    interpreter-native (~1us) and a 256-step `contains` loop is not
-    (35-70us per List step) — and complements it when negated, which is
-    what `contains` does for a byte once the bitmap is built.
-    """
-    var out = List[Int](fill=0, length=8)
-    var kind = nfa.states[state].kind
-    match kind:
+from .simd_kernels import HAS_FAST_BYTE_SHUFFLE, nibble_lookup
+from .simd_scan import any_nonzero_lane
+from .static_bytes import filled_string
+
+comptime ROSE_LEN = 8
+"""Bytes of a literal that are looked for: what one compare checks."""
+comptime ROSE_STRINGS = 24
+"""Literals one pattern may contribute."""
+comptime ROSE_POSITIONS = 2048
+"""Consuming states a pattern may have: 32 words of thread bits."""
+comptime ROSE_RATE = 0.004
+"""Largest estimated share of text positions a pattern's literals may be
+found at. A confirm costs tens of nanoseconds, a DFA step two."""
+comptime EXACT_LEN = 64
+"""Longest literal of a pattern that needs no automaton."""
+
+comptime _CASELESS = 0x100
+comptime _Bytes = SIMD[DType.uint64, 4]
+"""A set of byte values."""
+
+
+# --- Comptime: what follows a cut -------------------------------------------
+
+
+def _state_bytes(nfa: NFA, s: Int) -> _Bytes:
+    """The bytes a consuming state accepts."""
+    ref st = nfa.states.unsafe_ptr()[unsafe_offset=s]
+    var out = _Bytes(0)
+    match st.kind:
         case .char:
-            var cv = Int(nfa.states[state].char_value)
-            if cv >= 256:
-                return List[Int]()  # a codepoint, not a byte
-            out[cv >> 5] = 1 << (cv & 31)
-            return out^
+            var c = Int(st.char_value)
+            if c < 256:
+                out[c >> 6] = UInt64(1) << UInt64(c & 63)
         case .any:
-            for w in range(8):
-                out[w] = 0xFFFFFFFF
-            var nl = Int(CHAR_NEWLINE)
-            out[nl >> 5] &= 0xFFFFFFFF ^ (1 << (nl & 31))
-            return out^
+            out = ~out
+            out[0] = out[0] & ~(UInt64(1) << 10)
         case .charset:
-            ref cs = nfa.charsets[nfa.states[state].charset_index]
+            ref cs = nfa.charsets.unsafe_ptr()[unsafe_offset=st.charset_index]
             if cs.bitmap_valid:
-                # 32 bytes, byte j holding chars 8j..8j+7.
-                for j in range(BITMAP_WIDTH):
-                    out[j >> 2] |= Int(cs.bitmap[j]) << (8 * (j & 3))
+                var bitmap = cs.bitmap
+                out = (
+                    Pointer(to=bitmap)
+                    .unsafe_bitcast[UInt64]()
+                    .unsafe_load[width=4]()
+                )
                 if cs.negated:
-                    for w in range(8):
-                        out[w] ^= 0xFFFFFFFF
+                    out = ~out
             else:
-                # parse() finalizes every bitmap, so this never runs; kept
-                # because `contains` is the authority and a wrong class here
-                # would UNDER-report rather than merely lose filtering.
                 for b in range(256):
                     if cs.contains(UInt32(b)):
-                        out[b >> 5] |= 1 << (b & 31)
-            return out^
+                        out[b >> 6] = out[b >> 6] | (
+                            UInt64(1) << UInt64(b & 63)
+                        )
         case _:
             pass
-    return List[Int]()
+    return out
 
 
-def _look_record(nfa: NFA, state: Int, rel: Int) -> List[Int]:
-    """Comptime: one lookaround record — `rel`, then the state's byte set
-    as 8 x 32-bit words.
-
-    Empty when the state is not a one-byte consumer, or when its class is
-    too wide to be worth checking: a class accepting more than
-    ROSE_LOOK_MAX_POP bytes (`.` at 255, `\\S`, `[^,]`) rejects too
-    little to pay for the load. Counting stops as soon as that is known.
-    """
-    var words = _class_words(nfa, state)
-    if len(words) == 0:
-        return List[Int]()
-    var pop = 0
-    for w in range(8):
-        var v = words[w]
-        while v != 0:
-            v &= v - 1  # clear the lowest set bit (Kernighan)
-            pop += 1
-            if pop > ROSE_LOOK_MAX_POP:
-                return List[Int]()
-    if pop == 0:
-        return List[Int]()  # matches nothing; the confirm DFA is dead too
-    var out = List[Int](fill=0, length=_LOOK_STRIDE)
-    out[0] = rel
-    for w in range(8):
-        out[1 + w] = words[w]
-    return out^
+comptime _CELLS = 6
+"""Literal positions a class may stand for."""
 
 
-def _chain_look(
-    nfa: NFA, chain: List[Int], run_off: Int, run_len: Int
-) -> List[Int]:
-    """Comptime: the lookaround records for a literal run sitting at
-    `run_off` (length `run_len`) on a chain of one-byte consuming states.
-
-    Every state on the chain is required — the walk that built it stopped
-    at the first branch — so every one of them is a byte the input MUST
-    carry at a known distance from the factor, and a candidate whose
-    neighbours disagree cannot be a match no matter what the confirm DFA
-    would say. Up to ROSE_LOOK_BYTES positions each side; the ones whose
-    class is too wide to filter drop out without stopping the scan.
-    """
-    var out = List[Int]()
-    for j in range(1, ROSE_LOOK_BYTES + 1):
-        var idx = run_off - j
-        if idx < 0:
-            break
-        out.extend(_look_record(nfa, chain[idx], -j))
-    for j in range(ROSE_LOOK_BYTES):
-        var idx = run_off + run_len + j
-        if idx >= len(chain):
-            break
-        out.extend(_look_record(nfa, chain[idx], run_len + j))
-    return out^
+comptime _SPELL_STEPS = 600
+"""States `_spell` visits before it gives up."""
 
 
-def _best_run(nfa: NFA, head: Int, ranks: List[Int]) -> _Run:
-    """Comptime: walk one arm's unique chain, tracking the byte offset,
-    and return its best literal run.
+struct _PatternScan(Movable):
+    """One pattern of a union NFA: its states, its cuts and what the
+    literals behind each cut are. The lists over all states of the union
+    are shared by every pattern (each state belongs to one)."""
 
-    CHAR and filterable CHARSET states extend the current run; ANY and
-    multi-member CHARSET states consume a byte of unknown value, so they
-    end the run but keep the offset exact; SAVE / ANCHOR / no-op SPLIT
-    pass through consuming nothing; a real SPLIT (alternation or
-    quantifier), MATCH, or anything else ends the walk. The offset stays
-    exact precisely because every consuming state here is one byte wide.
+    # Over the union's states.
+    var place: List[Int]  # 1 + place on `path`, or 0
+    var seen: List[Int]  # stamp of the last walk that was here
+    var region: List[Int]
+    var cell_n: List[Int]  # cells of a consuming state; -1 = not asked
+    var cells: List[Int]  # _CELLS per state
+    var pos_of: List[Int]  # position number of a consuming state
+    # The edges before a cut, turned round (`_before_cut`), and which kinds of
+    # bytes a walk along them, or forward, came to a state with.
+    var turned: List[Int]  # per state: its first one, or -1
+    var turned_next: List[Int]
+    var turned_from: List[Int]
+    var sides: List[Int]
+    var stamp: Int
+    # Of the pattern at hand.
+    var path: List[Int]
+    var order: List[Int]  # its states, by region
+    var is_cut: List[Bool]  # over `path`
+    # `_spell`'s result: strings one after the other.
+    var lits: List[Int]
+    var lit_off: List[Int]
+    var complete: Bool
 
-    The consuming states are also kept in chain order, so the winning run
-    can be handed its surrounding byte classes (`_chain_look`) — the whole
-    chain is required, run or not.
-    """
-    var result = _Run()
-    var num_states = len(nfa.states)
-    var best_score = -1
-    var offset = 0
-    var chain = List[Int]()
-    var cur_bytes = List[Int]()
-    var cur_cl = List[Bool]()
-    var cur_off = 0
-    var s = head
-    var steps = 0
-    while True:
-        steps += 1
-        if steps > num_states or s < 0 or s >= num_states:
-            break
-        var kind = nfa.states[s].kind
-        match kind:
-            case .char:
-                var cv = nfa.states[s].char_value
-                if cv >= 256:
-                    # A non-ASCII codepoint is not a byte: neither the run nor
-                    # the offset can be trusted past it.
-                    return _Run()
-                if len(cur_bytes) >= ROSE_FACTOR_CAP:
-                    _flush_run(
-                        cur_bytes, cur_cl, cur_off, ranks, result, best_score
-                    )
-                if len(cur_bytes) == 0:
-                    cur_off = offset
-                cur_bytes.append(Int(cv))
-                cur_cl.append(False)
-                chain.append(s)
-                offset += 1
-                s = nfa.states[s].out1
-            case .charset:
-                var fb = _charset_filter_byte(nfa, nfa.states[s].charset_index)
-                if fb[0] < 0:
-                    _flush_run(
-                        cur_bytes, cur_cl, cur_off, ranks, result, best_score
-                    )
-                else:
-                    if len(cur_bytes) >= ROSE_FACTOR_CAP:
-                        _flush_run(
-                            cur_bytes,
-                            cur_cl,
-                            cur_off,
-                            ranks,
-                            result,
-                            best_score,
-                        )
-                    if len(cur_bytes) == 0:
-                        cur_off = offset
-                    cur_bytes.append(fb[0])
-                    cur_cl.append(fb[1])
-                chain.append(s)
-                offset += 1
-                s = nfa.states[s].out1
-            case .any:
-                _flush_run(
-                    cur_bytes, cur_cl, cur_off, ranks, result, best_score
-                )
-                chain.append(s)
-                offset += 1
-                s = nfa.states[s].out1
-            case .save | .anchor:
-                s = nfa.states[s].out1
-            case .split if nfa.states[s].out2 == -1:
-                s = nfa.states[s].out1
-            case _:
-                break
-    _flush_run(cur_bytes, cur_cl, cur_off, ranks, result, best_score)
-    if result.ok:
-        result.look = _chain_look(nfa, chain, result.offset, len(result.bytes))
-    return result^
+    def __init__(out self, n: Int):
+        self.place = List[Int](fill=0, length=n)
+        self.seen = List[Int](fill=0, length=n)
+        self.region = List[Int](unsafe_uninit_length=n)
+        self.cell_n = List[Int](fill=-1, length=n)
+        self.cells = List[Int](unsafe_uninit_length=n * _CELLS)
+        self.pos_of = List[Int](unsafe_uninit_length=n)
+        self.turned = List[Int](unsafe_uninit_length=n)
+        self.turned_next = List[Int]()
+        self.turned_from = List[Int]()
+        self.sides = List[Int](unsafe_uninit_length=n)
+        self.stamp = 0
+        self.path = List[Int]()
+        self.order = List[Int]()
+        self.is_cut = List[Bool]()
+        self.lits = List[Int]()
+        self.lit_off = List[Int]()
+        self.complete = False
 
 
-def _var_offset_run(nfa: NFA, head: Int, ranks: List[Int]) -> _Run:
-    """Comptime: the `CLASS+ LITERAL` / `CLASS* LITERAL` shape, whose
-    literal is required but sits at a VARIABLE distance from the start.
-
-    This is the family the fixed-offset walk gives up on (`\\d+ms`). Two
-    NFA shapes qualify:
-
-        `X+ L`   head is the consuming state X, whose successor is a
-                 SPLIT looping back to X; the SPLIT's other arm is L.
-        `X* L`   head is the SPLIT itself, one arm the consuming X that
-                 loops back, the other L.
-
-    Because every viable start lies inside the maximal run of X's byte
-    set ending at the literal, and all of them reach the literal in the
-    same automaton state, ONE confirm from the earliest covers every end.
-    """
-    var result = _Run()
-    var n = len(nfa.states)
-    if head < 0 or head >= n:
-        return result^
-
-    var loop_state = -1
-    var exit_state = -1
-    var kind = nfa.states[head].kind
-    match kind:
-        case .char | .charset | .any:
-            # `X+`: X -> SPLIT(back to X, exit)
-            var sp = nfa.states[head].out1
-            if sp < 0 or sp >= n or nfa.states[sp].kind != NFAStateKind.split:
-                return result^
-            if nfa.states[sp].out1 == head:
-                loop_state = head
-                exit_state = nfa.states[sp].out2
-            elif nfa.states[sp].out2 == head:
-                loop_state = head
-                exit_state = nfa.states[sp].out1
-            else:
-                return result^
+def _succ(nfa: NFA, s: Int, mut second: Int) -> Int:
+    """The one or two states behind `s` (-1: none)."""
+    ref st = nfa.states.unsafe_ptr()[unsafe_offset=s]
+    second = -1
+    match st.kind:
+        case .match:
+            return -1
         case .split:
-            # `X*`: SPLIT(X, exit) with X -> back to the SPLIT
-            var a = nfa.states[head].out1
-            var b = nfa.states[head].out2
-            if a >= 0 and a < n and nfa.states[a].kind.is_consuming():
-                if nfa.states[a].out1 == head:
-                    loop_state = a
-                    exit_state = b
-            if loop_state < 0 and b >= 0 and b < n:
-                if nfa.states[b].kind.is_consuming():
-                    if nfa.states[b].out1 == head:
-                        loop_state = b
-                        exit_state = a
-            if loop_state < 0:
-                return result^
+            second = st.out2
+            return st.out1
         case _:
-            return result^
-
-    if exit_state < 0 or exit_state >= n:
-        return result^
-    var cls = _class_words(nfa, loop_state)
-    if len(cls) == 0:
-        return result^
-
-    # The literal immediately after the loop, walked with the ordinary
-    # fixed-offset machinery (its own offset is meaningless here).
-    var lit = _best_run(nfa, exit_state, ranks)
-    if not lit.ok or lit.offset != 0:
-        return result^
-    result.ok = True
-    result.bytes = lit.bytes.copy()
-    result.caseless = lit.caseless.copy()
-    result.offset = -1
-    result.back_class = cls^
-    # `lit.offset == 0` above means the literal opens that chain, so the
-    # records are all forward ones — which is what this shape can use:
-    # backward, the loop is a class the match start floats inside, not a
-    # fixed position.
-    result.look = lit.look.copy()
-    return result^
+            return st.out1
 
 
-def _extract_factors(nfa: NFA, ranks: List[Int]) -> _Factors:
-    """Comptime: required literal factors for one pattern, one per arm of
-    its leading SPLIT tree.
+def _find_path(nfa: NFA, start: Int, mut ps: _PatternScan) -> Bool:
+    """A shortest path (in consumed bytes) from `start` to a MATCH, as
+    `ps.path`; False for states this lane does not run."""
+    ps.stamp += 1
+    var seen = ps.seen.unsafe_ptr()
+    var states = nfa.states.unsafe_ptr()
+    # Two levels: states at this distance, and at the next.
+    var parent = List[Int]()  # (state, index of parent) pairs, all levels
+    var level: List[Int] = [start, -1]
+    var goal = -1
+    while len(level) > 0 and goal < 0:
+        var later = List[Int]()
+        while len(level) > 0:
+            var from_ = level.pop()
+            var s = level.pop()
+            if s < 0:
+                return False
+            if seen[unsafe_offset=s] == ps.stamp:
+                continue
+            seen[unsafe_offset=s] = ps.stamp
+            var me = len(parent)
+            parent.append(s)
+            parent.append(from_)
+            ref st = states[unsafe_offset=s]
+            match st.kind:
+                case .match:
+                    goal = me
+                    break
+                case .split:
+                    if st.out2 >= 0:
+                        level.append(st.out2)
+                        level.append(me)
+                    level.append(st.out1)
+                    level.append(me)
+                case .save | .anchor:
+                    if st.kind == .anchor and st.charset_index >= 0:
+                        return False
+                    level.append(st.out1)
+                    level.append(me)
+                case .char | .charset | .any:
+                    later.append(st.out1)
+                    later.append(me)
+                case .lookahead | .lookbehind | .backref | .atomic | .cut:
+                    return False
+        level = later^
+    if goal < 0:
+        return False
+    ps.path = List[Int]()
+    var at = goal
+    while at >= 0:
+        ps.path.append(parent[at])
+        at = parent[at + 1]
+    ps.path.reverse()
+    return True
 
-    EVERY arm must yield a run — a match takes exactly one arm, so the
-    factor set is required only if no arm can slip through without one.
-    Leading anchors pass through (they consume nothing, so the offsets
-    stay right and the confirm DFA re-checks them anyway).
-    """
-    var result = _Factors()
-    var num_states = len(nfa.states)
 
-    var heads = List[Int]()
-    var stack: List[Int] = [nfa.start]
-    var budget = 4 * ROSE_MAX_ENTRIES
-    while len(stack) > 0:
-        budget -= 1
-        if budget < 0:
-            return result^  # quantifier cycle or a tree too wide to bound
-        var s = stack.pop()
-        if s < 0 or s >= num_states:
-            return result^
-        var kind = nfa.states[s].kind
-        match kind:
-            case .split:
-                if nfa.states[s].out2 == -1:
-                    stack.append(nfa.states[s].out1)
-                else:
-                    stack.append(nfa.states[s].out2)
-                    stack.append(nfa.states[s].out1)
-            case .save | .anchor:
-                stack.append(nfa.states[s].out1)
-            case .char | .charset | .any:
-                var seen = False
-                for h in heads:
-                    if h == s:
-                        seen = True
+def _find_cuts(nfa: NFA, mut ps: _PatternScan) -> Bool:
+    """Which states of the path no match can avoid. Everything off the path
+    is walked once, from the first path state that leads there; a path state
+    is a cut when nothing from before it lands behind it.
+
+    `ps.order` gets every state, those of one region (from a cut to just
+    before the next) together; `ps.region` its number, from 1. False for a
+    state the lane does not run, or too many positions."""
+    ps.stamp += 1
+    var stamp = ps.stamp
+    var seen = ps.seen.unsafe_ptr()
+    var place = ps.place.unsafe_ptr()
+    var region = ps.region.unsafe_ptr()
+    var states = nfa.states.unsafe_ptr()
+    var n = len(ps.path)
+    var pp = ps.path.unsafe_ptr()
+    for i in range(n):
+        place[unsafe_offset=pp[unsafe_offset=i]] = i + 1
+    ps.order = List[Int]()
+    ps.is_cut = List[Bool](capacity=n)
+    var furthest = 0
+    var regions = 0
+    var positions = 0
+    var stack_l = List[Int](unsafe_uninit_length=2 * len(nfa.states) + 2)
+    var stack = stack_l.unsafe_ptr()
+    for i in range(n):
+        ps.is_cut.append(furthest <= i)
+        if furthest <= i:
+            regions += 1
+        stack[unsafe_offset=0] = pp[unsafe_offset=i]
+        var top = 1
+        while top > 0:
+            top -= 1
+            var s = stack[unsafe_offset=top]
+            if s < 0:
+                return False
+            var at = place[unsafe_offset=s] - 1
+            if at >= 0 and at != i:
+                furthest = max(furthest, at)
+                continue
+            # Several MATCH states are one end.
+            var kind = states[unsafe_offset=s].kind
+            if kind == .match and at < 0:
+                furthest = n - 1
+            if seen[unsafe_offset=s] == stamp:
+                continue
+            seen[unsafe_offset=s] = stamp
+            region[unsafe_offset=s] = regions
+            ps.order.append(s)
+            match kind:
+                case .match:
+                    pass
+                case .split:
+                    if states[unsafe_offset=s].out2 >= 0:
+                        stack[unsafe_offset=top] = states[unsafe_offset=s].out2
+                        top += 1
+                    stack[unsafe_offset=top] = states[unsafe_offset=s].out1
+                    top += 1
+                case .save:
+                    stack[unsafe_offset=top] = states[unsafe_offset=s].out1
+                    top += 1
+                case .anchor:
+                    if states[unsafe_offset=s].charset_index >= 0:
+                        return False
+                    stack[unsafe_offset=top] = states[unsafe_offset=s].out1
+                    top += 1
+                case .char | .charset | .any:
+                    positions += 1
+                    stack[unsafe_offset=top] = states[unsafe_offset=s].out1
+                    top += 1
+                case _:
+                    return False
+    return positions <= ROSE_POSITIONS
+
+
+def _cells_of(nfa: NFA, s: Int, mut ps: _PatternScan) -> Int:
+    """How many literal positions (`LitPool` cells) stand for what the
+    consuming state `s` accepts; 0 when more than _CELLS would have to."""
+    var known = ps.cell_n.unsafe_ptr()[unsafe_offset=s]
+    if known >= 0:
+        return known
+    var out = ps.cells.unsafe_ptr()
+    var set = _state_bytes(nfa, s)
+    var count = 0
+    var total = 0
+    for w in range(4):
+        total += Int(pop_count(set[w]))
+    if total <= 2 * _CELLS:
+        for w in range(4):
+            var bits = set[w]
+            while bits != 0:
+                var b = 64 * w + Int(count_trailing_zeros(bits))
+                bits &= bits - 1
+                # The upper half of a pair stands for both.
+                if b & 0x20 != 0 and (
+                    (set[(b - 32) >> 6] >> UInt64((b - 32) & 63)) & 1 != 0
+                ):
+                    continue
+                if count == _CELLS:
+                    count = 0
+                    total = -1
+                    break
+                var both = b & 0x20 == 0 and (
+                    (set[(b + 32) >> 6] >> UInt64((b + 32) & 63)) & 1 != 0
+                )
+                out[unsafe_offset=s * _CELLS + count] = (
+                    b + 32 + _CASELESS
+                ) if both else b
+                count += 1
+            if total < 0:
+                break
+    ps.cell_n.unsafe_ptr()[unsafe_offset=s] = count
+    return count
+
+
+def _spell(nfa: NFA, start: Int, longest: Int, mut ps: _PatternScan) -> Bool:
+    """Every literal of up to `longest` bytes that can come next at
+    `start`: `ps.lits`. A literal stops where the pattern goes on with a
+    wide class, or ends. False when there are too many, or nothing.
+    `ps.complete`: each of them went to a MATCH, over no anchor."""
+    var states = nfa.states.unsafe_ptr()
+    ps.lits = List[Int]()
+    ps.lit_off = [0]
+    ps.complete = True
+    var buf = List[Int](unsafe_uninit_length=longest + 1)
+    var bp = buf.unsafe_ptr()
+    # (state, depth, cell) each.
+    var stack_l = List[Int](unsafe_uninit_length=3 * _SPELL_STEPS * _CELLS)
+    var stack = stack_l.unsafe_ptr()
+    stack[unsafe_offset=0] = start
+    stack[unsafe_offset=1] = 0
+    stack[unsafe_offset=2] = 0
+    var top = 3
+    var steps = 0
+    while top > 0:
+        top -= 3
+        var s = stack[unsafe_offset=top]
+        var depth = stack[unsafe_offset=top + 1]
+        var cell = stack[unsafe_offset=top + 2]
+        if depth > 0:
+            bp[unsafe_offset=depth - 1] = cell
+        while True:
+            steps += 1
+            if steps > _SPELL_STEPS or s < 0:
+                return False
+            ref st = states[unsafe_offset=s]
+            var ends = False
+            match st.kind:
+                case .match:
+                    ends = True
+                case .split:
+                    if st.out2 >= 0:
+                        stack[unsafe_offset=top] = st.out2
+                        stack[unsafe_offset=top + 1] = depth
+                        stack[unsafe_offset=top + 2] = bp[
+                            unsafe_offset=max(depth - 1, 0)
+                        ]
+                        top += 3
+                    s = st.out1
+                case .save:
+                    s = st.out1
+                case .anchor:
+                    ps.complete = False
+                    s = st.out1
+                case .char | .charset | .any:
+                    var n = 0
+                    if depth < longest:
+                        n = _cells_of(nfa, s, ps)
+                    if n == 0:
+                        ends = True
+                        ps.complete = False
+                    else:
+                        var cp = ps.cells.unsafe_ptr()
+                        for j in range(1, n):
+                            stack[unsafe_offset=top] = st.out1
+                            stack[unsafe_offset=top + 1] = depth + 1
+                            stack[unsafe_offset=top + 2] = cp[
+                                unsafe_offset=s * _CELLS + j
+                            ]
+                            top += 3
+                        bp[unsafe_offset=depth] = cp[unsafe_offset=s * _CELLS]
+                        depth += 1
+                        s = st.out1
+                case _:
+                    return False
+            if ends:
+                if depth == 0 or len(ps.lit_off) > ROSE_STRINGS:
+                    return False
+                for j in range(depth):
+                    ps.lits.append(bp[unsafe_offset=j])
+                ps.lit_off.append(len(ps.lits))
+                break
+    return True
+
+
+def _drop_prefixed(mut ps: _PatternScan):
+    """Leave out a literal that starts with another of the same cut: the
+    shorter one is found wherever the longer one is."""
+    var lp = ps.lits.unsafe_ptr()
+    var op = ps.lit_off.unsafe_ptr()
+    var n = len(ps.lit_off) - 1
+    var keep = List[Int]()
+    for i in range(n):
+        var a = op[unsafe_offset=i]
+        var size = op[unsafe_offset=i + 1] - a
+        var covered = False
+        for j in range(n):
+            var b = op[unsafe_offset=j]
+            var other = op[unsafe_offset=j + 1] - b
+            if j == i or other > size or (other == size and j > i):
+                continue
+            var same = True
+            for k in range(other):
+                if lp[unsafe_offset=a + k] != lp[unsafe_offset=b + k]:
+                    same = False
+                    break
+            if same:
+                covered = True
+                break
+        if not covered:
+            keep.append(i)
+    if len(keep) == n:
+        return
+    var lits = List[Int]()
+    var off: List[Int] = [0]
+    for i in keep:
+        for k in range(op[unsafe_offset=i], op[unsafe_offset=i + 1]):
+            lits.append(lp[unsafe_offset=k])
+        off.append(len(lits))
+    ps.lits = lits^
+    ps.lit_off = off^
+
+
+def _spelled_rate(ps: _PatternScan) -> Float64:
+    """The estimated share of text positions with one of the literals:
+    each counted by its rarest 4 bytes, which is what is looked up."""
+    var freq = BYTE_FREQ
+    var fp = Pointer(to=freq).unsafe_bitcast[Float64]()
+    var lp = ps.lits.unsafe_ptr()
+    var total = 0.0
+    for i in range(len(ps.lit_off) - 1):
+        var a = ps.lit_off[i]
+        var size = ps.lit_off[i + 1] - a
+        var gram = min(4, size)
+        var least = 1.0
+        for at in range(size - gram + 1):
+            var p = 1.0
+            for j in range(gram):
+                p *= _cell_freq(fp, lp[unsafe_offset=a + at + j])
+            least = min(least, p)
+        total += least
+    return total
+
+
+@fieldwise_init
+struct _Reach(ImplicitlyCopyable, Movable):
+    """How far before a cut a match can start."""
+
+    var least: Int
+    var most: Int  # -1: any distance, over `back`
+    var back: _Bytes
+
+
+def _reach_of(nfa: NFA, cut: Int, ps: _PatternScan) -> _Reach:
+    """The distances from the pattern's start to `ps.path[cut]`, over the
+    regions before it: each region's longest way, or any distance once one
+    of them can loop."""
+    var states = nfa.states.unsafe_ptr()
+    var region = ps.region.unsafe_ptr()
+    var out = _Reach(0, 0, _Bytes(0))
+    for i in range(cut):
+        if states[unsafe_offset=ps.path[i]].kind.is_consuming():
+            out.least += 1
+    var last = region[unsafe_offset=ps.path[cut]]
+    # Kahn's order over the states of the regions before the cut.
+    var count = 0
+    var op = ps.order.unsafe_ptr()
+    while (
+        count < len(ps.order)
+        and region[unsafe_offset=op[unsafe_offset=count]] < last
+    ):
+        count += 1
+    var number = List[Int](unsafe_uninit_length=len(nfa.states))
+    var np = number.unsafe_ptr()
+    var waits = List[Int](fill=0, length=count)
+    var most = List[Int](fill=0, length=count)
+    var wp = waits.unsafe_ptr()
+    var mp = most.unsafe_ptr()
+    for k in range(count):
+        np[unsafe_offset=op[unsafe_offset=k]] = k
+    var second = -1
+    for k in range(count):
+        var s = op[unsafe_offset=k]
+        var a = _succ(nfa, s, second)
+        if a >= 0 and region[unsafe_offset=a] < last:
+            wp[unsafe_offset=np[unsafe_offset=a]] += 1
+        if second >= 0 and region[unsafe_offset=second] < last:
+            wp[unsafe_offset=np[unsafe_offset=second]] += 1
+        if states[unsafe_offset=s].kind.is_consuming():
+            out.back |= _state_bytes(nfa, s)
+    var ready = List[Int]()
+    if count > 0:
+        if wp[unsafe_offset=0] != 0:
+            out.most = -1
+            return out
+        ready.append(0)
+    var done = 0
+    while len(ready) > 0:
+        var k = ready.pop()
+        done += 1
+        var s = op[unsafe_offset=k]
+        var d = mp[unsafe_offset=k] + Int(
+            states[unsafe_offset=s].kind.is_consuming()
+        )
+        var a = _succ(nfa, s, second)
+        for turn in range(2):
+            var t = a if turn == 0 else second
+            if t < 0:
+                continue
+            if region[unsafe_offset=t] >= last:
+                out.most = max(out.most, d)
+                continue
+            var j = np[unsafe_offset=t]
+            mp[unsafe_offset=j] = max(mp[unsafe_offset=j], d)
+            wp[unsafe_offset=j] -= 1
+            if wp[unsafe_offset=j] == 0:
+                ready.append(j)
+    if done != count:
+        out.most = -1
+    return out
+
+
+# --- Comptime: the confirm tables -------------------------------------------
+
+# What the byte on one side of a position is, for the anchors.
+comptime _SIDE_OTHER = 0
+comptime _SIDE_NEWLINE = 1
+comptime _SIDE_WORD = 2
+comptime _SIDE_EDGE = 3  # no byte: an end of the input
+
+
+def _anchor_holds(kind: AnchorKind, sides: Int) -> Bool:
+    """Does `kind` hold between the bytes `sides` (4 * left + right)?"""
+    var left = sides >> 2
+    var right = sides & 3
+    match kind:
+        case .bol:
+            return left == _SIDE_EDGE
+        case .bol_multiline:
+            return left == _SIDE_EDGE or left == _SIDE_NEWLINE
+        case .eol:
+            return right == _SIDE_EDGE
+        case .eol_multiline:
+            return right == _SIDE_EDGE or right == _SIDE_NEWLINE
+        case _:
+            var w = 2 * Int(left == _SIDE_WORD) + Int(right == _SIDE_WORD)
+            return (kind.word_table() >> w) & 1 != 0
+
+
+def _runs_anchor(kind: AnchorKind) -> Bool:
+    """Is `kind` one that two neighbouring bytes decide?"""
+    match kind:
+        case .bol | .bol_multiline | .eol | .eol_multiline:
+            return True
+        case .word_boundary | .not_word_boundary | .word_start | .word_end:
+            return True
+        case .word_start_half | .word_end_half:
+            return True
+        case _:
+            return False
+
+
+# A pattern's tables: these Int32 cells, 16 variant numbers (one per `sides`),
+# the byte -> class map, then 64-bit words.
+comptime _C_WORDS = 0
+comptime _C_VARIANTS = 1
+comptime _C_LEAST = 2
+comptime _C_MOST = 3
+comptime _C_REACH = 4  # offset: per class, the positions that accept it
+comptime _C_VAR = 5  # offset: per variant, five sets of positions
+comptime _C_EXIDX = 6  # offset: per variant and position, a row (UInt16)
+comptime _C_ROWS = 7  # offset: rows, sets of positions
+comptime _C_POSITIONS = 8
+comptime _C_STATE = 9  # its place among the thread sets of all patterns
+# Offset, per variant and position (UInt8): the last of the positions from here
+# on, in one word, that all jump to this one's row. On the ladder of `x{2,200}`
+# one step does for them all.
+comptime _C_LADDER = 10
+comptime _C_BACK = 64  # 32 bytes
+comptime _C_SIDES = 96  # 16 bytes
+comptime _C_CLASS = 128
+comptime _C_BYTES = _C_CLASS + 256
+
+comptime _BEHIND_FIRST: UInt64 = 0xFFFFFFFFFFFFFFFE
+"""Shifted by `b`: what is behind bit `b` of a word."""
+
+# The five sets of a variant, in order.
+comptime _V_SHIFT = 0  # goes on at the next position
+comptime _V_LOOP = 1  # goes on at itself
+comptime _V_JUMP = 2  # goes on elsewhere: a row
+comptime _V_ACCEPT = 3
+comptime _V_FIRST = 4  # where a match can begin
+
+
+def _split_classes[
+    o1: MutOrigin, o2: MutOrigin, o3: MutOrigin, //
+](
+    b: _Bytes,
+    clp: Pointer[Int, o1],
+    size: Pointer[Int, o2],
+    into: Pointer[Int, o3],
+    count: Int,
+) -> Int:
+    """Refine the byte classes `clp`, `count` of them with `size` bytes each,
+    by the set `b`: those it cuts get a second half. How many there are then.
+    Reads the bytes of the set only; `into` is scratch."""
+    var classes = count
+    for c in range(classes):
+        into[unsafe_offset=c] = 0  # its bytes in the set
+    for w in range(4):
+        var bits = b[w]
+        while bits != 0:
+            var c = 64 * w + Int(count_trailing_zeros(bits))
+            bits &= bits - 1
+            into[unsafe_offset=clp[unsafe_offset=c]] += 1
+    for c in range(count):
+        var some = into[unsafe_offset=c]
+        var had = size[unsafe_offset=c]
+        into[unsafe_offset=c] = c
+        if some != 0 and some != had:
+            into[unsafe_offset=c] = classes
+            size[unsafe_offset=classes] = some
+            size[unsafe_offset=c] = had - some
+            classes += 1
+    for w in range(4):
+        var bits = b[w]
+        while bits != 0:
+            var c = 64 * w + Int(count_trailing_zeros(bits))
+            bits &= bits - 1
+            clp[unsafe_offset=c] = into[unsafe_offset=clp[unsafe_offset=c]]
+    return classes
+
+
+def _emit_tables(
+    nfa: NFA, start: Int, reach: _Reach, state_at: Int, mut ps: _PatternScan
+) -> String:
+    """The confirm tables of the pattern `_find_cuts` walked last."""
+    var states = nfa.states.unsafe_ptr()
+    var pos_of = ps.pos_of.unsafe_ptr()
+    # Positions: the path's first, so that a run of them is a shift.
+    var at = List[Int]()
+    for s in ps.path:
+        if states[unsafe_offset=s].kind.is_consuming():
+            pos_of[unsafe_offset=s] = len(at)
+            at.append(s)
+    var place = ps.place.unsafe_ptr()
+    var kinds = List[AnchorKind]()
+    for s in ps.order:
+        if (
+            states[unsafe_offset=s].kind.is_consuming()
+            and place[unsafe_offset=s] == 0
+        ):
+            pos_of[unsafe_offset=s] = len(at)
+            at.append(s)
+        elif states[unsafe_offset=s].kind == .anchor:
+            var kind = states[unsafe_offset=s].anchor_type
+            if not _runs_anchor(kind):
+                return String()
+            var known = False
+            for k in kinds:
+                known = known or k == kind
+            if not known:
+                kinds.append(kind)
+    var n = len(at)
+    var words = (n + 63) // 64
+    var atp = at.unsafe_ptr()
+
+    # A variant per different answer of the anchors.
+    var sides_of = List[Int]()  # one `sides` value per variant
+    var answer = List[Int]()
+    var variant = List[Int]()  # per `sides`
+    for sides in range(16):
+        var a = 0
+        for k in range(len(kinds)):
+            a |= Int(_anchor_holds(kinds[k], sides)) << k
+        var v = 0
+        while v < len(answer) and answer[v] != a:
+            v += 1
+        if v == len(answer):
+            answer.append(a)
+            sides_of.append(sides)
+        variant.append(v)
+    var variants = len(answer)
+
+    # Byte classes: refined by one accepted set after the other.
+    var class_of = List[Int](fill=0, length=256)
+    var clp = class_of.unsafe_ptr()
+    var size_l = List[Int](unsafe_uninit_length=257)
+    var size = size_l.unsafe_ptr()
+    size[unsafe_offset=0] = 256
+    var into_l = List[Int](unsafe_uninit_length=257)
+    var into = into_l.unsafe_ptr()
+    var classes = 1
+    var sets = List[_Bytes]()
+    var set_l = List[Int](unsafe_uninit_length=n)  # per position
+    var set_of = set_l.unsafe_ptr()
+    # The set a kind of state had last time.
+    var known_l = List[Int](fill=-1, length=257 + len(nfa.charsets))
+    var known = known_l.unsafe_ptr()
+    for k in range(n):
+        ref st = states[unsafe_offset=atp[unsafe_offset=k]]
+        var name = 256
+        if st.kind == .char:
+            name = Int(st.char_value) & 255
+        elif st.kind == .charset:
+            name = 257 + st.charset_index
+        if known[unsafe_offset=name] >= 0:
+            set_of[unsafe_offset=k] = known[unsafe_offset=name]
+            continue
+        var b = _state_bytes(nfa, atp[unsafe_offset=k])
+        var j = len(sets) - 1
+        while j >= 0 and (sets[j] ^ b).reduce_or() != 0:
+            j -= 1
+        if j < 0:
+            j = len(sets)
+            sets.append(b)
+            classes = _split_classes(b, clp, size, into, classes)
+        known[unsafe_offset=name] = j
+        set_of[unsafe_offset=k] = j
+
+    # Transitions.
+    var sets_len = variants * 5 * words
+    var masks = List[UInt64](fill=0, length=sets_len)
+    var mp = masks.unsafe_ptr()
+    var row_of = List[Int](fill=0, length=variants * n)
+    var rop = row_of.unsafe_ptr()
+    var rows_l = List[UInt64](unsafe_uninit_length=variants * n * words + words)
+    var rows = rows_l.unsafe_ptr()
+    var n_rows = 0
+    var row = List[UInt64](fill=0, length=words)
+    var rp = row.unsafe_ptr()
+    var seen = ps.seen.unsafe_ptr()
+    var stack_l = List[Int](unsafe_uninit_length=2 * len(nfa.states) + 2)
+    var stack = stack_l.unsafe_ptr()
+    for k in range(-1, n):
+        var from_ = start
+        if k >= 0:
+            from_ = states[unsafe_offset=atp[unsafe_offset=k]].out1
+        var v = 0
+        while v < variants:
+            var anchored = False
+            var jumps = False
+            var base = mp.unsafe_offset(v * 5 * words)
+            var kw = max(k, 0) >> 6
+            var kb = UInt64(1) << UInt64(max(k, 0) & 63)
+            ps.stamp += 1
+            stack[unsafe_offset=0] = from_
+            var top = 1
+            while top > 0:
+                top -= 1
+                var s = stack[unsafe_offset=top]
+                if s < 0 or seen[unsafe_offset=s] == ps.stamp:
+                    continue
+                seen[unsafe_offset=s] = ps.stamp
+                ref st = states[unsafe_offset=s]
+                match st.kind:
+                    case .match:
+                        if k >= 0:
+                            base[unsafe_offset=_V_ACCEPT * words + kw] |= kb
+                    case .split:
+                        stack[unsafe_offset=top] = st.out2
+                        stack[unsafe_offset=top + 1] = st.out1
+                        top += 2
+                    case .save:
+                        stack[unsafe_offset=top] = st.out1
+                        top += 1
+                    case .anchor:
+                        anchored = True
+                        if _anchor_holds(st.anchor_type, sides_of[v]):
+                            stack[unsafe_offset=top] = st.out1
+                            top += 1
+                    case _:
+                        var t = pos_of[unsafe_offset=s]
+                        var tb = UInt64(1) << UInt64(t & 63)
+                        if k < 0:
+                            base[
+                                unsafe_offset=_V_FIRST * words + (t >> 6)
+                            ] |= tb
+                        elif t == k + 1:
+                            base[unsafe_offset=_V_SHIFT * words + kw] |= kb
+                        elif t == k:
+                            base[unsafe_offset=_V_LOOP * words + kw] |= kb
+                        else:
+                            jumps = True
+                            rp[unsafe_offset=t >> 6] |= tb
+            if jumps:
+                base[unsafe_offset=_V_JUMP * words + kw] |= kb
+                # Neighbours on a ladder jump to the same place.
+                var r = n_rows - 1
+                var last = max(r - 8, -1)
+                while r > last:
+                    var same = True
+                    for w in range(words):
+                        if (
+                            rows[unsafe_offset=r * words + w]
+                            != rp[unsafe_offset=w]
+                        ):
+                            same = False
+                            break
+                    if same:
                         break
-                if not seen:
-                    heads.append(s)
-            case _:
-                # MATCH reachable without consuming (a vacuous arm), BACKREF,
-                # lookaround: no required factor exists.
-                return result^
-    if len(heads) == 0 or len(heads) > ROSE_MAX_ENTRIES:
-        return result^
+                    r -= 1
+                if r == last:
+                    r = n_rows
+                    n_rows += 1
+                    for w in range(words):
+                        rows[unsafe_offset=r * words + w] = rp[unsafe_offset=w]
+                for w in range(words):
+                    rp[unsafe_offset=w] = 0
+                rop[unsafe_offset=v * n + max(k, 0)] = r
+            if not anchored and v == 0:
+                # The anchors have no say here: every variant is the same.
+                for u in range(1, variants):
+                    var other = mp.unsafe_offset(u * 5 * words)
+                    for j in range(5):
+                        if k < 0 and j == _V_FIRST:
+                            for w in range(words):
+                                other[unsafe_offset=j * words + w] = base[
+                                    unsafe_offset=j * words + w
+                                ]
+                        elif k >= 0 and j != _V_FIRST:
+                            other[unsafe_offset=j * words + kw] |= (
+                                base[unsafe_offset=j * words + kw] & kb
+                            )
+                    if k >= 0:
+                        rop[unsafe_offset=u * n + k] = rop[unsafe_offset=k]
+                break
+            v += 1
 
-    for h in heads:
-        var run = _best_run(nfa, h, ranks)
-        if not run.ok:
-            # No literal at a fixed distance — try the class-loop shape,
-            # whose literal is required but floats (`\\d+ms`).
-            run = _var_offset_run(nfa, h, ranks)
-        if not run.ok:
-            return _Factors()
-        result.lits.append(run.bytes.copy())
-        result.caseless.append(run.caseless.copy())
-        result.offsets.append(run.offset)
-        result.back_classes.append(run.back_class.copy())
-        result.looks.append(run.look.copy())
-    result.ok = True
-    return result^
-
-
-# --- Confirmation automata --------------------------------------------------
-
-
-def _conf_cycle_bytes(d: EagerDFA) -> List[Bool]:
-    """Comptime: the bytes a confirm walk can consume *inside a cycle*.
-
-    Found by peeling the transition graph twice, each pass O(edges):
-    forward-peel states with no live out-edge (what remains can reach a
-    cycle), then reverse-peel states with no in-edge inside that
-    remainder (what remains is also reachable from a cycle). A state
-    surviving both lies on a cycle, and every edge between two survivors
-    carries a byte that can repeat.
-
-    `GET /[a-z]+` survives as just its `[a-z]` loop state, so 'G' is not
-    a cycle byte; `aa+b` survives as its `a` loop state, so 'a' is.
-    """
-    # Shaped for the comptime interpreter: the table and every scratch
-    # array are walked through raw pointers (~0.5 us an access, where
-    # `d.table[i]` is ~50 and a nested `preds[t].append(s)` more), which is
-    # what the four passes over n x 256 cells need — the List form spent
-    # 50-100 ms per confirm state here, the bulk of `build_rose`.
-    var n = d.num_states
-    var tp = d.table.unsafe_ptr()
-    var outdeg = List[Int](fill=0, length=n)
-    var od = outdeg.unsafe_ptr()
-    # In-edges as one flat list (one entry per edge, i.e. per byte) with
-    # per-target offsets.
-    var pred_off = List[Int](fill=0, length=n + 1)
-    var po = pred_off.unsafe_ptr()
-    for s in range(n):
-        var base = s * 256
-        var deg = 0
-        for b in range(256):
-            var t = tp[unsafe_offset=base + b]
-            if t >= 0:
-                deg += 1
-                po[unsafe_offset=t + 1] = po[unsafe_offset=t + 1] + 1
-        od[unsafe_offset=s] = deg
-    for t in range(n):
-        po[unsafe_offset=t + 1] = po[unsafe_offset=t + 1] + po[unsafe_offset=t]
-    var fill_at = pred_off.copy()
-    var fa = fill_at.unsafe_ptr()
-    var pred_data = List[Int](unsafe_uninit_length=po[unsafe_offset=n] + 1)
-    var pd = pred_data.unsafe_ptr()
-    for s in range(n):
-        var base = s * 256
-        for b in range(256):
-            var t = tp[unsafe_offset=base + b]
-            if t >= 0:
-                pd[unsafe_offset=fa[unsafe_offset=t]] = s
-                fa[unsafe_offset=t] = fa[unsafe_offset=t] + 1
-
-    # Forward peel: a state with no live out-edge cannot reach a cycle.
-    # Each state is pushed at most once per peel (when its degree reaches
-    # zero), so `n` slots hold the stack.
-    var live = List[Bool](fill=True, length=n)
-    var lv = live.unsafe_ptr()
-    var stack = List[Int](unsafe_uninit_length=n + 1)
-    var sp = stack.unsafe_ptr()
-    var top = 0
-    for s in range(n):
-        if od[unsafe_offset=s] == 0:
-            sp[unsafe_offset=top] = s
-            top += 1
-    while top > 0:
-        top -= 1
-        var s = sp[unsafe_offset=top]
-        if not lv[unsafe_offset=s]:
-            continue
-        lv[unsafe_offset=s] = False
-        for k in range(po[unsafe_offset=s], po[unsafe_offset=s + 1]):
-            var p = pd[unsafe_offset=k]
-            if lv[unsafe_offset=p]:
-                od[unsafe_offset=p] = od[unsafe_offset=p] - 1
-                if od[unsafe_offset=p] == 0:
-                    sp[unsafe_offset=top] = p
-                    top += 1
-
-    # Reverse peel over the survivors: a state with no in-edge from a
-    # survivor is not reachable from a cycle.
-    var indeg = List[Int](fill=0, length=n)
-    var ind = indeg.unsafe_ptr()
-    for s in range(n):
-        if not lv[unsafe_offset=s]:
-            continue
-        var base = s * 256
-        for b in range(256):
-            var t = tp[unsafe_offset=base + b]
-            if t >= 0 and lv[unsafe_offset=t]:
-                ind[unsafe_offset=t] = ind[unsafe_offset=t] + 1
-    for s in range(n):
-        if lv[unsafe_offset=s] and ind[unsafe_offset=s] == 0:
-            sp[unsafe_offset=top] = s
-            top += 1
-    while top > 0:
-        top -= 1
-        var s = sp[unsafe_offset=top]
-        if not lv[unsafe_offset=s]:
-            continue
-        lv[unsafe_offset=s] = False
-        var base = s * 256
-        for b in range(256):
-            var t = tp[unsafe_offset=base + b]
-            if t >= 0 and lv[unsafe_offset=t]:
-                ind[unsafe_offset=t] = ind[unsafe_offset=t] - 1
-                if ind[unsafe_offset=t] == 0:
-                    sp[unsafe_offset=top] = t
-                    top += 1
-
-    var out = List[Bool](fill=False, length=256)
-    var op = out.unsafe_ptr()
-    for s in range(n):
-        if not lv[unsafe_offset=s]:
-            continue
-        var base = s * 256
-        for b in range(256):
-            var t = tp[unsafe_offset=base + b]
-            if t >= 0 and lv[unsafe_offset=t]:
-                op[unsafe_offset=b] = True
+    var reach_at = _C_BYTES
+    var var_at = reach_at + 8 * words * classes
+    var rows_at = var_at + 8 * sets_len
+    var exidx_at = rows_at + 8 * n_rows * words
+    var ladder_at = exidx_at + 2 * variants * n
+    var out = filled_string((ladder_at + variants * n + 63) & ~63, 0)
+    var p = out.unsafe_ptr_mut()
+    _put[DType.int32](p, 4 * _C_WORDS, Int32(words))
+    _put[DType.int32](p, 4 * _C_VARIANTS, Int32(variants))
+    _put[DType.int32](p, 4 * _C_LEAST, Int32(reach.least))
+    _put[DType.int32](p, 4 * _C_MOST, Int32(reach.most))
+    _put[DType.int32](p, 4 * _C_REACH, Int32(reach_at))
+    _put[DType.int32](p, 4 * _C_VAR, Int32(var_at))
+    _put[DType.int32](p, 4 * _C_EXIDX, Int32(exidx_at))
+    _put[DType.int32](p, 4 * _C_LADDER, Int32(ladder_at))
+    _put[DType.int32](p, 4 * _C_ROWS, Int32(rows_at))
+    _put[DType.int32](p, 4 * _C_POSITIONS, Int32(n))
+    _put[DType.int32](p, 4 * _C_STATE, Int32(state_at))
+    for w in range(4):
+        _put[DType.uint64](p, _C_BACK + 8 * w, reach.back[w])
+    for sides in range(16):
+        p[unsafe_offset=_C_SIDES + sides] = UInt8(variant[sides])
+    for c in range(256):
+        p[unsafe_offset=_C_CLASS + c] = UInt8(clp[unsafe_offset=c])
+    # Which classes each different set holds, then every position's.
+    var holds = List[List[Int]]()
+    for j in range(len(sets)):
+        var mine = List[Int]()
+        var had = List[Bool](fill=False, length=classes)
+        for w in range(4):
+            var bits = sets[j][w]
+            while bits != 0:
+                var c = clp[
+                    unsafe_offset=64 * w + Int(count_trailing_zeros(bits))
+                ]
+                bits &= bits - 1
+                if not had[c]:
+                    had[c] = True
+                    mine.append(c)
+        holds.append(mine^)
+    var reach_p = p.unsafe_offset(reach_at).unsafe_bitcast[UInt64]()
+    for k in range(n):
+        ref mine = holds.unsafe_ptr()[unsafe_offset=set_of[unsafe_offset=k]]
+        for c in mine:
+            reach_p[unsafe_offset=c * words + (k >> 6)] |= UInt64(1) << UInt64(
+                k & 63
+            )
+    var masks_p = p.unsafe_offset(var_at).unsafe_bitcast[UInt64]()
+    for i in range(sets_len):
+        masks_p[unsafe_offset=i] = mp[unsafe_offset=i]
+    var rows_p = p.unsafe_offset(rows_at).unsafe_bitcast[UInt64]()
+    for i in range(n_rows * words):
+        rows_p[unsafe_offset=i] = rows[unsafe_offset=i]
+    for v in range(variants):
+        var jumps = mp.unsafe_offset((5 * v + _V_JUMP) * words)
+        for w in range(words):
+            var bits = jumps[unsafe_offset=w]
+            # Down from the last: each looks at the one behind it.
+            var behind = 64
+            var row_behind = -1
+            var last = 0
+            while bits != 0:
+                var b = 63 - Int(count_leading_zeros(bits))
+                bits &= ~(UInt64(1) << UInt64(b))
+                var i = v * n + 64 * w + b
+                var r = rop[unsafe_offset=i]
+                if b + 1 != behind or r != row_behind:
+                    last = b
+                behind = b
+                row_behind = r
+                _put[DType.uint16](p, exidx_at + 2 * i, UInt16(r))
+                p[unsafe_offset=ladder_at + i] = UInt8(last)
     return out^
 
 
-def _conf_dfa_ok(d: EagerDFA) -> Bool:
-    """Comptime: is this confirm automaton cheap to run per candidate?
+# --- Comptime: what is around a literal ------------------------------------
 
-    A state that self-loops on a wide byte set (`.*`, `[^,]*`, `\\S*`)
-    keeps walking on essentially any input, so every candidate costs
-    O(remaining input) — quadratic work even when the report stream is
-    linear. Those patterns belong on the residual lane, which pays for
-    them exactly once.
-    """
-    # A row at a time: one load, one compare, one `pack_bits` (256 List
-    # reads per state cost the comptime interpreter ~13 ms).
-    var rows = d.table.unsafe_ptr().unsafe_bitcast[Int64]()
-    for s in range(d.num_states):
-        var row = rows.unsafe_offset(s * 256).unsafe_load[width=256]()
-        var m = pack_bits[dtype=DType.uint64, width=4](
-            row.eq(SIMD[DType.int64, 256](Int64(s)))
+# A margin: per position a class of bytes, as the rectangles of nibbles it is
+# made of. Eight positions before the literal and eight behind it, so 16 lanes;
+# `lo[b & 15] & hi[b >> 4] & sel[lane]` is 0 for a byte that no match has there.
+# Then a bit per lane whose place may be an end of the input as well, and, if
+# what fits is certain to begin like a match, the positions it is at behind the
+# literal: the automaton starts from there.
+comptime MARGIN = 8
+"""Bytes looked at on either side of a literal."""
+comptime _G_LO = 0
+comptime _G_HI = 16
+comptime _G_SEL = 32
+comptime _G_EDGE = 48  # UInt16
+comptime _G_JUMP = 56  # UInt64: see `_Around.jump`
+comptime _G_BYTES = 64
+
+comptime _WORD_BYTES = _Bytes(0x03FF000000000000, 0x07FFFFFE87FFFFFE, 0, 0)
+
+
+def _side_bytes(sides: Int) -> _Bytes:
+    """The bytes of the kinds (`_SIDE_*`) in the bit set `sides`."""
+    var newline = _Bytes(1 << 10, 0, 0, 0)
+    var out = _Bytes(0)
+    if sides & (1 << _SIDE_OTHER) != 0:
+        out |= ~(_WORD_BYTES | newline)
+    if sides & (1 << _SIDE_NEWLINE) != 0:
+        out |= newline
+    if sides & (1 << _SIDE_WORD) != 0:
+        out |= _WORD_BYTES
+    return out
+
+
+def _sides_of(b: _Bytes) -> Int:
+    """The kinds of the bytes in `b`."""
+    var out = 0
+    if (b & _WORD_BYTES).reduce_or() != 0:
+        out |= 1 << _SIDE_WORD
+    if b[0] & (1 << 10) != 0:
+        out |= 1 << _SIDE_NEWLINE
+    if (b & _side_bytes(1 << _SIDE_OTHER)).reduce_or() != 0:
+        out |= 1 << _SIDE_OTHER
+    return out
+
+
+def _cell_bytes(c: Int) -> _Bytes:
+    """The bytes a literal position stands for."""
+    var out = _Bytes(0)
+    var b = c & 0xFF
+    out[b >> 6] = UInt64(1) << UInt64(b & 63)
+    if c >= _CASELESS:
+        out[(b - 32) >> 6] = out[(b - 32) >> 6] | (
+            UInt64(1) << UInt64((b - 32) & 63)
         )
-        var loops = Int(
-            pop_count(m[0])
-            + pop_count(m[1])
-            + pop_count(m[2])
-            + pop_count(m[3])
+    return out
+
+
+struct _Around(Movable):
+    """The classes on one side of a literal, nearest first: `count` of them.
+    Behind those anything goes. `edge`: a bit for each where a match may also
+    have its end, so that the input may."""
+
+    var sets: SIMD[DType.uint64, 4 * MARGIN]
+    var count: Int
+    var edge: Int
+    var ends_here: Bool
+    """Can a match end where the literal does?"""
+    var exact: Bool
+    """Do any bytes of these classes do, whatever the others are? And there is
+    one of each: nothing on this side is optional."""
+    var finish: Int
+    """Behind a literal: how many bytes on every match ends, if `exact`; or
+    -1."""
+    var jump: UInt64
+    """The positions of the automaton that take the last byte of the literal,
+    if they are those whatever else is there; 0 for "not known"."""
+
+    def __init__(out self):
+        self.sets = SIMD[DType.uint64, 4 * MARGIN](0)
+        self.count = 0
+        self.edge = 0
+        self.ends_here = False
+        self.exact = True
+        self.finish = -1
+        self.jump = 0
+
+    def add(mut self, b: _Bytes, edge: Bool):
+        for w in range(4):
+            self.sets[4 * self.count + w] = b[w]
+        self.edge |= Int(edge) << self.count
+        self.count += 1
+
+    def at(self, k: Int) -> _Bytes:
+        var b = _Bytes(0)
+        for w in range(4):
+            b[w] = self.sets[4 * k + w]
+        return b
+
+
+def _next_sides(kind: AnchorKind, near: Int, far: Int, forward: Bool) -> Int:
+    """Of the kinds `far` that a byte may have, those with which `kind` can
+    hold beside a byte of one of the kinds `near`, which is the left one when
+    `forward`."""
+    var out = 0
+    for a in range(4):
+        if (near >> a) & 1 == 0:
+            continue
+        for b in range(4):
+            var sides = 4 * a + b if forward else 4 * b + a
+            if _anchor_holds(kind, sides):
+                out |= 1 << b
+    return out & far
+
+
+def _around(
+    nfa: NFA,
+    goal: Int,
+    var near: _Bytes,
+    var here: List[Int],
+    mut ps: _PatternScan,
+) -> _Around:
+    """The classes that can come next, on and on, from the states `here`:
+    along the pattern (`goal` < 0) up to a MATCH, or back from there to its
+    first state `goal`, over the edges `ps.turned`. `near`: the byte before."""
+    var states = nfa.states.unsafe_ptr()
+    var forward = goal < 0
+    var seen = ps.seen.unsafe_ptr()
+    var came = ps.sides.unsafe_ptr()
+    var out = _Around()
+    while out.count < MARGIN:
+        var beside = _sides_of(near)
+        # More than one kind beside an anchor, or more than one state: what
+        # is allowed here depends on what is there.
+        var one_side = beside & (beside - 1) == 0
+        var ways = 0
+        ps.stamp += 1
+        var stack = List[Int]()  # (state, kinds the next byte may have)
+        for s in here:
+            stack.append(s)
+            stack.append(15)
+        here = List[Int]()
+        var set = _Bytes(0)
+        var edge = False
+        var over = False
+        while len(stack) > 0:
+            var sides = stack.pop()
+            var s = stack.pop()
+            if s < 0:
+                continue
+            if seen[unsafe_offset=s] != ps.stamp:
+                seen[unsafe_offset=s] = ps.stamp
+                came[unsafe_offset=s] = 0
+            if sides & ~came[unsafe_offset=s] == 0:
+                continue
+            came[unsafe_offset=s] |= sides
+            sides = came[unsafe_offset=s]
+            ref st = states[unsafe_offset=s]
+            if forward:
+                match st.kind:
+                    case .match:
+                        set |= _side_bytes(sides)
+                        edge = edge or sides >> _SIDE_EDGE != 0
+                        # Whatever is behind it.
+                        here.append(-1)
+                        ways += 1
+                        over = True
+                    case .char | .charset | .any:
+                        var b = _state_bytes(nfa, s) & _side_bytes(sides)
+                        ways += 1
+                        if b.reduce_or() != 0:
+                            set |= b
+                            here.append(st.out1)
+                    case .split:
+                        stack.append(st.out1)
+                        stack.append(sides)
+                        stack.append(st.out2)
+                        stack.append(sides)
+                    case .anchor:
+                        sides = _next_sides(st.anchor_type, beside, sides, True)
+                        out.exact = out.exact and one_side
+                        if sides != 0:
+                            stack.append(st.out1)
+                            stack.append(sides)
+                    case _:
+                        stack.append(st.out1)
+                        stack.append(sides)
+            else:
+                if s == goal:
+                    ways += 1
+                    set |= _side_bytes(sides)
+                    edge = edge or sides >> _SIDE_EDGE != 0
+                    here.append(-1)
+                var e = ps.turned.unsafe_ptr()[unsafe_offset=s]
+                while e >= 0:
+                    var q = ps.turned_from.unsafe_ptr()[unsafe_offset=e]
+                    e = ps.turned_next.unsafe_ptr()[unsafe_offset=e]
+                    ref sq = states[unsafe_offset=q]
+                    if sq.kind.is_consuming():
+                        var b = _state_bytes(nfa, q) & _side_bytes(sides)
+                        ways += 1
+                        if b.reduce_or() != 0:
+                            set |= b
+                            here.append(q)
+                        continue
+                    var left = sides
+                    if sq.kind == .anchor:
+                        left = _next_sides(sq.anchor_type, beside, sides, False)
+                        out.exact = out.exact and one_side
+                    if left != 0:
+                        stack.append(q)
+                        stack.append(left)
+        out.exact = out.exact and ways == 1
+        if over and out.exact:
+            out.finish = out.count
+        var ends = False
+        for s in here:
+            ends = ends or s < 0
+        if ends and out.count == 0:
+            out.ends_here = True
+        if (~set).reduce_or() == 0 and edge:
+            break
+        out.add(set, edge)
+        if ends:
+            break
+        near = set
+    return out^
+
+
+def _before_cut(
+    nfa: NFA, start: Int, cut: Int, near: _Bytes, mut ps: _PatternScan
+) -> _Around:
+    """The classes before `ps.path[cut]`, where a literal starts with one of
+    the bytes `near`."""
+    var region = ps.region.unsafe_ptr()
+    var last = region[unsafe_offset=ps.path[cut]]
+    var first = ps.turned.unsafe_ptr()
+    ps.turned_next = List[Int]()
+    ps.turned_from = List[Int]()
+    first[unsafe_offset=ps.path[cut]] = -1
+    var count = 0
+    var op = ps.order.unsafe_ptr()
+    while (
+        count < len(ps.order)
+        and region[unsafe_offset=op[unsafe_offset=count]] < last
+    ):
+        first[unsafe_offset=op[unsafe_offset=count]] = -1
+        count += 1
+    var second = -1
+    for k in range(count):
+        var s = op[unsafe_offset=k]
+        var a = _succ(nfa, s, second)
+        for turn in range(2):
+            var t = a if turn == 0 else second
+            if t < 0:
+                continue
+            ps.turned_next.append(first[unsafe_offset=t])
+            first[unsafe_offset=t] = len(ps.turned_from)
+            ps.turned_from.append(s)
+    return _around(nfa, start, near, [ps.path[cut]], ps)
+
+
+def _behind_literal(
+    nfa: NFA, cut: Int, a: Int, b: Int, mut ps: _PatternScan
+) -> _Around:
+    """The classes behind the literal `ps.lits[a:b]` of the state `cut`, and
+    where the automaton is there (`jump`)."""
+    var states = nfa.states.unsafe_ptr()
+    var seen = ps.seen.unsafe_ptr()
+    var pos_of = ps.pos_of.unsafe_ptr()
+    var here: List[Int] = [cut]
+    var set = _Bytes(0)
+    var jump = UInt64(0)
+    var certain = True
+    for k in range(a, b):
+        set = _cell_bytes(ps.lits[k])
+        jump = 0
+        ps.stamp += 1
+        var next = List[Int]()
+        while len(here) > 0:
+            var s = here.pop()
+            if s < 0 or seen[unsafe_offset=s] == ps.stamp:
+                continue
+            seen[unsafe_offset=s] = ps.stamp
+            ref st = states[unsafe_offset=s]
+            match st.kind:
+                case .char | .charset | .any:
+                    var both = _state_bytes(nfa, s) & set
+                    if both.reduce_or() != 0:
+                        next.append(st.out1)
+                        # Takes one case only, or no word holds its bit.
+                        certain = (
+                            certain
+                            and (both ^ set).reduce_or() == 0
+                            and pos_of[unsafe_offset=s] < 64
+                        )
+                        jump |= UInt64(1) << UInt64(
+                            pos_of[unsafe_offset=s] & 63
+                        )
+                case .match:
+                    pass
+                case .split:
+                    here.append(st.out1)
+                    here.append(st.out2)
+                case .anchor:
+                    certain = False
+                    here.append(st.out1)
+                case _:
+                    here.append(st.out1)
+        here = next^
+    var out = _around(nfa, -1, set, here^, ps)
+    if not certain:
+        out.finish = -1
+    elif not out.ends_here:
+        out.jump = jump
+    return out^
+
+
+def _margin_bytes(
+    before: _Around, behind: _Around, reach: _Reach, mut finish: Int
+) -> SIMD[DType.uint8, 64]:
+    """The margin of a literal; all zeros when it says nothing. `finish`: how
+    many bytes behind the literal a match ends that has passed the margin; -1
+    when the automaton has to say."""
+    # A literal at one distance from the start, all of it in the margin.
+    var certain = (
+        before.exact and reach.least == reach.most and reach.least < MARGIN
+    )
+    finish = behind.finish if certain else -1
+    var freq = BYTE_FREQ
+    var fp = Pointer(to=freq).unsafe_bitcast[Float64]()
+    var out = SIMD[DType.uint8, 64](0)
+    var boxes = List[Int]()  # low nibbles, and the high ones above
+    var edge = 0
+    for i in range(2 * MARGIN):
+        # Nearest first, one side after the other.
+        var k = i >> 1
+        var lane = MARGIN + k
+        if i & 1 != 0:
+            lane = MARGIN - 1 - k
+        if k >= (before.count if i & 1 != 0 else behind.count):
+            continue
+        var set = before.at(k) if i & 1 != 0 else behind.at(k)
+        if Int(pop_count(set).reduce_add()) > 224:
+            # `.` and `[^"]` reject next to nothing.
+            certain = certain and (i & 1 == 0 or (~set).reduce_or() == 0)
+            # Not even that there is a byte.
+            finish = -1
+            continue
+        var ends = before.edge if i & 1 != 0 else behind.edge
+        edge |= ((ends >> k) & 1) << lane
+        # Rows of the byte table with the same low nibbles are one box.
+        var mine = List[Int]()
+        for w in range(4):
+            var word = set[w]
+            var row = 4 * w
+            while word != 0:
+                var lo = Int(word & 0xFFFF)
+                word >>= 16
+                row += 1
+                if lo == 0:
+                    continue
+                var j = 0
+                while j < len(mine) and mine[j] & 0xFFFF != lo:
+                    j += 1
+                if j == len(mine):
+                    mine.append(lo)
+                mine[j] |= 1 << (15 + row)
+        if len(mine) == 0:
+            # Only an end of the input will do.
+            mine.append(0)
+        var sel = 0
+        for box in mine:
+            var at = 0
+            while at < len(boxes) and boxes[at] != box:
+                at += 1
+            if at == len(boxes):
+                if at < 8:
+                    boxes.append(box)
+                else:
+                    # Eight are all: into the one that grows least.
+                    var least = 1.0e30
+                    for j in range(8):
+                        var more = _nibble_share(
+                            fp, boxes[j] | box
+                        ) - _nibble_share(fp, boxes[j])
+                        if more < least:
+                            least = more
+                            at = j
+                    boxes[at] = boxes[at] | box
+                    certain = False
+                    finish = -1
+            sel |= 1 << at
+        out[_G_SEL + lane] = UInt8(sel)
+    for j in range(len(boxes)):
+        var bits = UInt64(boxes[j])
+        while bits != 0:
+            var v = Int(count_trailing_zeros(bits))
+            bits &= bits - 1
+            out[v] = out[v] | UInt8(1 << j)
+    out[_G_EDGE] = UInt8(edge & 255)
+    out[_G_EDGE + 1] = UInt8(edge >> 8)
+    if certain:
+        for k in range(8):
+            out[_G_JUMP + k] = UInt8((behind.jump >> UInt64(8 * k)) & 255)
+    return out
+
+
+# --- Comptime: the set ------------------------------------------------------
+
+# The set's blob: Int32 cells, then the tables of the patterns.
+comptime _S_LITS = 0  # offset: per literal, its first use (one more at the end)
+comptime _S_USES = 1  # offset: (pattern, literal length, margin) each
+comptime _S_TABLES = 2  # offset: per pattern, the offset of its tables
+comptime _S_STATE = 3  # words all thread sets take together
+comptime _S_IDS = 4  # how many pattern ids there are
+comptime _U_BYTES = 12  # a use; its margin is the offset of one, or 0
+comptime _U_FINISH = 16
+"""Above so many bits of the literal's length: 0, or 1 + how many bytes behind
+the literal a match ends for certain, once the margin fits."""
+comptime _S_BYTES = 64
+
+
+struct RoseSet(Movable):
+    """What `build_rose` found: the literal index, the confirm tables,
+    and the ids of the patterns that are not in it."""
+
+    var valid: Bool
+    var index: LitIndex
+    var blob: String
+    var residual: List[Int]
+    var covered: Int
+    var direct: Int
+    """How many of the covered patterns are literals and nothing else."""
+
+    def __init__(out self):
+        self.valid = False
+        self.index = LitIndex()
+        self.blob = String()
+        self.residual = List[Int]()
+        self.covered = 0
+        self.direct = 0
+
+
+struct _LitUses(Movable):
+    """Different literals, and which patterns use each: the same literal in
+    twenty patterns is looked for once."""
+
+    var pool: LitPool
+    var table: List[Int]  # hash -> 1 + literal
+    var next: List[Int]  # per use: the next one of the same literal, or -1
+    var head: List[Int]  # per literal: its last use
+    var pattern: List[Int]
+    var size: List[Int]  # and `finish` + 1 above `_U_FINISH`
+    var margin: List[SIMD[DType.uint8, 64]]
+
+    comptime SLOTS = 1 << 13
+
+    def __init__(out self):
+        self.pool = LitPool()
+        self.table = List[Int](fill=0, length=Self.SLOTS)
+        self.next = List[Int]()
+        self.head = List[Int]()
+        self.pattern = List[Int]()
+        self.size = List[Int]()
+        self.margin = List[SIMD[DType.uint8, 64]]()
+
+    def add(
+        mut self,
+        lits: Pointer[Int, _],
+        a: Int,
+        b: Int,
+        id: Int,
+        finish: Int,
+        margin: SIMD[DType.uint8, 64] = SIMD[DType.uint8, 64](0),
+    ) -> Bool:
+        """Pattern `id` uses the literal `lits[a:b]` (`finish`: see
+        `_margin_bytes`); False when the table is full."""
+        var h = 0
+        for k in range(a, b):
+            h = (h * 31 + lits[unsafe_offset=k] + 1) & 0xFFFFFF
+        h = ((h * 0x9E3779B1) >> 11) % Self.SLOTS
+        var lit = -1
+        while self.table[h] != 0:
+            var i = self.table[h] - 1
+            var at = self.pool.off[i]
+            var same = self.pool.off[i + 1] - at == b - a
+            if same:
+                var cp = self.pool.cells.unsafe_ptr()
+                for k in range(b - a):
+                    if cp[unsafe_offset=at + k] != lits[unsafe_offset=a + k]:
+                        same = False
+                        break
+            if same:
+                lit = i
+                break
+            h = (h + 1) % Self.SLOTS
+        if lit < 0:
+            lit = self.pool.count()
+            if 2 * lit > Self.SLOTS:
+                return False
+            for k in range(a, b):
+                self.pool.cells.append(lits[unsafe_offset=k])
+            self.pool.off.append(len(self.pool.cells))
+            self.pool.ids.append(lit)
+            self.head.append(-1)
+            self.table[h] = lit + 1
+        self.next.append(self.head[lit])
+        self.head[lit] = len(self.pattern)
+        self.pattern.append(id)
+        self.size.append(b - a | (finish + 1) << _U_FINISH)
+        self.margin.append(margin)
+        return True
+
+
+def build_rose(
+    nfa: NFA,
+    sel: List[Int],
+    num_patterns: Int,
+    enabled: Bool,
+    most_left: Int,
+    out result: RoseSet,
+):
+    """Comptime: factor every pattern of `sel` that has a usable literal; the
+    others are `residual`. Invalid when disabled, or when that is more than
+    `most_left` of them."""
+    result = RoseSet()
+    if not enabled or len(sel) == 0:
+        return
+    var uses = _LitUses()
+    var ps = _PatternScan(len(nfa.states))
+    var tables = List[String]()
+    var table_of = List[Int](fill=-1, length=num_patterns)
+    var state_words = 0
+    for id in sel:
+        if len(result.residual) > most_left:
+            return
+        var start = nfa.pattern_starts[id]
+        if not _find_path(nfa, start, ps) or not _find_cuts(nfa, ps):
+            result.residual.append(id)
+            continue
+        # The whole pattern, if it is a few literals.
+        if (
+            _spell(nfa, start, EXACT_LEN, ps)
+            and ps.complete
+            and _worth_it(ps) >= 0.0
+        ):
+            for i in range(len(ps.lit_off) - 1):
+                if not uses.add(
+                    ps.lits.unsafe_ptr(),
+                    ps.lit_off[i],
+                    ps.lit_off[i + 1],
+                    id,
+                    0,
+                ):
+                    return
+            result.direct += 1
+            result.covered += 1
+            continue
+        var best = -1
+        var least = 1.0e30
+        var best_len = ROSE_LEN
+        var consumed = 0
+        for i in range(len(ps.path) - 1):
+            ref st = nfa.states.unsafe_ptr()[unsafe_offset=ps.path[i]]
+            var here = consumed
+            var consuming = st.kind.is_consuming()
+            consumed += Int(consuming)
+            if not ps.is_cut[i]:
+                continue
+            if consuming:
+                if _cells_of(nfa, ps.path[i], ps) == 0:
+                    continue
+            elif st.kind != .split or st.out2 < 0:
+                continue
+            var size = ROSE_LEN
+            while size > 1 and not _spell(nfa, ps.path[i], size, ps):
+                size = size // 2 if size > 4 else size - 1
+            if size == 1:
+                continue
+            _drop_prefixed(ps)
+            var rate = _worth_it(ps)
+            if rate < 0.0:
+                continue
+            # A literal found is worth what the automaton then runs over.
+            if rate * _confirm_price(here) >= least:
+                continue
+            var reach = _reach_of(nfa, i, ps)
+            var far = here
+            if reach.most < 0:
+                far += _run_length(reach.back)
+            rate *= _confirm_price(far)
+            if rate < least and rate <= ROSE_RATE:
+                least = rate
+                best = i
+                best_len = size
+        if best < 0:
+            result.residual.append(id)
+            continue
+        var reach = _reach_of(nfa, best, ps)
+        _ = _spell(nfa, ps.path[best], best_len, ps)
+        _drop_prefixed(ps)
+        var table = _emit_tables(nfa, start, reach, state_words, ps)
+        if table.byte_length() == 0:
+            result.residual.append(id)
+            continue
+        var near = _Bytes(0)
+        for i in range(len(ps.lit_off) - 1):
+            near |= _cell_bytes(ps.lits[ps.lit_off[i]])
+        var before = _before_cut(nfa, start, best, near, ps)
+        for i in range(len(ps.lit_off) - 1):
+            var a = ps.lit_off[i]
+            var b = ps.lit_off[i + 1]
+            var behind = _behind_literal(nfa, ps.path[best], a, b, ps)
+            var finish = -1
+            var margin = _margin_bytes(before, behind, reach, finish)
+            if not uses.add(ps.lits.unsafe_ptr(), a, b, id, finish, margin):
+                return
+        state_words += Int(
+            _get[DType.int32](table.as_bytes().unsafe_ptr(), 4 * _C_WORDS)
         )
-        if loops > ROSE_MAX_SELFLOOP:
+        table_of[id] = len(tables)
+        tables.append(table^)
+        result.covered += 1
+
+    if result.covered == 0 or len(result.residual) > most_left:
+        return
+    result.index = build_lit_index(uses.pool)
+    if not result.index.valid:
+        return
+    # The set's own tables.
+    var n_lits = uses.pool.count()
+    var lits_at = _S_BYTES
+    var uses_at = lits_at + 4 * (n_lits + 1)
+    var tables_at = uses_at + _U_BYTES * len(uses.pattern)
+    var margins_at = (tables_at + 4 * num_patterns + 63) & ~63
+    var at = margins_at
+    for k in range(len(uses.margin)):
+        if uses.margin[k].reduce_or() != 0:
+            at += _G_BYTES
+    var total = at
+    for t in tables:
+        total += t.byte_length()
+    result.blob = filled_string(total, 0)
+    var p = result.blob.unsafe_ptr_mut()
+    _put[DType.int32](p, 4 * _S_LITS, Int32(lits_at))
+    _put[DType.int32](p, 4 * _S_USES, Int32(uses_at))
+    _put[DType.int32](p, 4 * _S_TABLES, Int32(tables_at))
+    _put[DType.int32](p, 4 * _S_STATE, Int32(state_words))
+    _put[DType.int32](p, 4 * _S_IDS, Int32(num_patterns))
+    var u = 0
+    for i in range(n_lits):
+        _put[DType.int32](p, lits_at + 4 * i, Int32(u))
+        var k = uses.head[i]
+        while k >= 0:
+            var use = uses_at + _U_BYTES * u
+            _put[DType.int32](p, use, Int32(uses.pattern[k]))
+            _put[DType.int32](p, use + 4, Int32(uses.size[k]))
+            var margin = uses.margin[k]
+            if margin.reduce_or() != 0:
+                _put[DType.int32](p, use + 8, Int32(margins_at))
+                p.unsafe_offset(margins_at).unsafe_store(margin)
+                margins_at += _G_BYTES
+            u += 1
+            k = uses.next[k]
+    _put[DType.int32](p, lits_at + 4 * n_lits, Int32(u))
+    var offs = List[Int]()
+    for t in range(len(tables)):
+        offs.append(at)
+        var src = tables[t].as_bytes().unsafe_ptr()
+        var n = tables[t].byte_length()
+        var i = 0
+        while i + 256 <= n:
+            _put_row(p, at + i, src, i)
+            i += 256
+        while i < n:
+            _put[DType.uint64](p, at + i, _get[DType.uint64](src, i))
+            i += 8
+        at += n
+    for id in range(num_patterns):
+        var t = table_of[id]
+        _put[DType.int32](
+            p, tables_at + 4 * id, Int32(offs[t] if t >= 0 else 0)
+        )
+    result.valid = True
+
+
+def _confirm_price(far: Int) -> Float64:
+    """What a confirm that begins `far` bytes before the literal costs, as
+    a multiple of one that begins there."""
+    return 1.0 + Float64(far) / 16.0
+
+
+def _run_length(back: _Bytes) -> Int:
+    """The estimated length of a run of these bytes in text."""
+    var other = 0.0
+    for w in range(2):
+        var bits = ~back[w]
+        while bits != 0:
+            other += BYTE_FREQ[64 * w + Int(count_trailing_zeros(bits))]
+            bits &= bits - 1
+    return Int(1.0 / max(other, 1.0e-3))
+
+
+def _worth_it(ps: _PatternScan) -> Float64:
+    """The rate of the literals spelled out last, or -1 when they are not
+    worth looking for: one is a single byte, or they are too common."""
+    for i in range(len(ps.lit_off) - 1):
+        if ps.lit_off[i + 1] - ps.lit_off[i] < 2:
+            return -1.0
+    var rate = _spelled_rate(ps)
+    if rate > ROSE_RATE:
+        return -1.0
+    return rate
+
+
+# --- Runtime ----------------------------------------------------------------
+
+comptime _Static = Pointer[Byte, ImmStaticOrigin]
+
+comptime _ROUND = 1 << 16
+"""Input bytes searched for literals before the confirms run: what bounds
+the memory the hits take."""
+comptime _FIRST_ROUND = 256
+"""The first round of a scan that may stop early."""
+comptime _TRIAL_ROUND = 1 << 10
+"""And of one that may leave the input to an automaton."""
+comptime DENSE_EVERY = 64
+"""One pattern started in so many bytes is too many: that costs tens of
+nanoseconds, a byte of an automaton for the whole set half of one."""
+comptime _LOOKS = 8
+"""This many literals found, or looked at for a pattern, cost what starting
+one pattern does."""
+
+
+@always_inline
+def _too_many(seen: Int, n: Int) -> Int:
+    """With more patterns than this started in the first `seen` of `n` bytes,
+    an automaton takes over. It starts from the first byte again, so not before
+    the confirms would have cost a quarter of what it will: a head full of
+    literals does not decide about a long text, and what is wasted is
+    bounded."""
+    return max(seen // DENSE_EVERY, n // (4 * DENSE_EVERY) + 2)
+
+
+@always_inline
+def _side(b: Byte) -> Int:
+    """The kind of a byte, as the anchors see it."""
+    if b == 10:
+        return _SIDE_NEWLINE
+    var letter = (b | 0x20) - 97
+    return _SIDE_WORD if (letter < 26 or b - 48 < 10 or b == 95) else 0
+
+
+@always_inline
+def _variant_at(
+    tables: _Static, input: Pointer[Byte, _], n: Int, at: Int
+) -> Int:
+    var left = _side(input[unsafe_offset=at - 1]) if at > 0 else _SIDE_EDGE
+    var right = _side(input[unsafe_offset=at]) if at < n else _SIDE_EDGE
+    return Int(tables[unsafe_offset=_C_SIDES + 4 * left + right])
+
+
+@fieldwise_init
+struct _Run(TrivialRegisterPassable):
+    """Where a pattern's automaton is."""
+
+    var pos: Int
+    """The next byte to read, or, with no thread alive, the first start not
+    decided yet."""
+    var alive: Bool
+    var listed: Bool
+    """Is it in `_Confirms.alive`?"""
+
+
+@no_inline
+def _run[
+    G: ReportGate, //, one_word: Bool, anchored: Bool
+](
+    tables: _Static,
+    id: Int,
+    input: Pointer[Byte, _],
+    n: Int,
+    threads: Pointer[UInt64, MutUntrackedOrigin],
+    mut run: _Run,
+    to: Int,
+    starts: Bool,
+    mut gate: G,
+    mut out: List[SetMatch],
+) -> Bool:
+    """Step the pattern's automaton up to `to`, with a new thread at every
+    position when `starts`; without, it stops early once no thread is left.
+    Reports go to `out`. True when `gate` wants no more of this pattern."""
+    var words = 1
+    comptime if not one_word:
+        words = Int(_get[DType.int32](tables, 4 * _C_WORDS))
+    var reach = tables.unsafe_offset(
+        Int(_get[DType.int32](tables, 4 * _C_REACH))
+    ).unsafe_bitcast[UInt64]()
+    var sets = tables.unsafe_offset(
+        Int(_get[DType.int32](tables, 4 * _C_VAR))
+    ).unsafe_bitcast[UInt64]()
+    var rows = tables.unsafe_offset(
+        Int(_get[DType.int32](tables, 4 * _C_ROWS))
+    ).unsafe_bitcast[UInt64]()
+    var exidx = tables.unsafe_offset(
+        Int(_get[DType.int32](tables, 4 * _C_EXIDX))
+    ).unsafe_bitcast[UInt16]()
+    var ladder = tables.unsafe_offset(
+        Int(_get[DType.int32](tables, 4 * _C_LADDER))
+    )
+    var positions = Int(_get[DType.int32](tables, 4 * _C_POSITIONS))
+    var pos = run.pos
+    var v = 0
+    comptime if anchored:
+        v = _variant_at(tables, input, n, pos)
+    var one = UInt64(0)
+    var next = Array[UInt64, 1 if one_word else ROSE_POSITIONS // 64](
+        uninitialized=True
+    )
+    comptime if one_word:
+        one = threads[]
+    var alive = run.alive
+    while pos < to:
+        var b = Int(input[unsafe_offset=pos])
+        var c = Int(tables[unsafe_offset=_C_CLASS + b])
+        var set = sets.unsafe_offset(v * 5 * words)
+        comptime if one_word:
+            var t = (one & set[unsafe_offset=_V_SHIFT]) << 1
+            t |= one & set[unsafe_offset=_V_LOOP]
+            var jump = one & set[unsafe_offset=_V_JUMP]
+            while jump != 0:
+                var k = v * positions + Int(count_trailing_zeros(jump))
+                jump &= _BEHIND_FIRST << UInt64(ladder[unsafe_offset=k])
+                t |= rows[unsafe_offset=Int(exidx[unsafe_offset=k])]
+            if starts:
+                t |= set[unsafe_offset=_V_FIRST]
+            one = t & reach[unsafe_offset=c]
+            alive = one != 0
+        else:
+            var carry = UInt64(0)
+            for w in range(words):
+                var s = threads[unsafe_offset=w]
+                var go = s & set[unsafe_offset=_V_SHIFT * words + w]
+                var t = (go << 1) | carry
+                carry = go >> 63
+                t |= s & set[unsafe_offset=_V_LOOP * words + w]
+                if starts:
+                    t |= set[unsafe_offset=_V_FIRST * words + w]
+                next.unsafe_get(w) = t
+            for w in range(words):
+                var jump = (
+                    threads[unsafe_offset=w]
+                    & set[unsafe_offset=_V_JUMP * words + w]
+                )
+                while jump != 0:
+                    var k = (
+                        v * positions + 64 * w + Int(count_trailing_zeros(jump))
+                    )
+                    jump &= _BEHIND_FIRST << UInt64(ladder[unsafe_offset=k])
+                    var r = Int(exidx[unsafe_offset=k])
+                    for u in range(words):
+                        next.unsafe_get(u) |= rows[unsafe_offset=r * words + u]
+            var any = UInt64(0)
+            for w in range(words):
+                var t = next.unsafe_get(w) & reach[unsafe_offset=c * words + w]
+                threads[unsafe_offset=w] = t
+                any |= t
+            alive = any != 0
+        pos += 1
+        if not alive:
+            if not starts:
+                break
+            comptime if anchored:
+                v = _variant_at(tables, input, n, pos)
+            continue
+        comptime if anchored:
+            v = _variant_at(tables, input, n, pos)
+            set = sets.unsafe_offset(v * 5 * words)
+        var accepts: Bool
+        comptime if one_word:
+            accepts = one & set[unsafe_offset=_V_ACCEPT] != 0
+        else:
+            var any = UInt64(0)
+            for w in range(words):
+                any |= (
+                    threads[unsafe_offset=w]
+                    & set[unsafe_offset=_V_ACCEPT * words + w]
+                )
+            accepts = any != 0
+        if unlikely(accepts):
+            var m = SetMatch(id, pos)
+            comptime if G.EARLY:
+                if not gate.offer(m):
+                    push_report(out, m)
+                if gate.enough(out) or not gate.wants(id):
+                    return True
+            else:
+                push_report(out, m)
+    comptime if one_word:
+        threads[] = one
+    run.pos = pos
+    run.alive = alive
+    return False
+
+
+@always_inline
+def _run_any[
+    G: ReportGate, //
+](
+    tables: _Static,
+    id: Int,
+    input: Pointer[Byte, _],
+    n: Int,
+    threads: Pointer[UInt64, MutUntrackedOrigin],
+    mut run: _Run,
+    to: Int,
+    starts: Bool,
+    mut gate: G,
+    mut out: List[SetMatch],
+) -> Bool:
+    if to <= run.pos:
+        return False
+    var one = _get[DType.int32](tables, 4 * _C_WORDS) == 1
+    if _get[DType.int32](tables, 4 * _C_VARIANTS) > 1:
+        if one:
+            return _run[one_word=True, anchored=True](
+                tables, id, input, n, threads, run, to, starts, gate, out
+            )
+        return _run[one_word=False, anchored=True](
+            tables, id, input, n, threads, run, to, starts, gate, out
+        )
+    if one:
+        return _run[one_word=True, anchored=False](
+            tables, id, input, n, threads, run, to, starts, gate, out
+        )
+    return _run[one_word=False, anchored=False](
+        tables, id, input, n, threads, run, to, starts, gate, out
+    )
+
+
+@always_inline
+def _confirm_literal[
+    G: ReportGate, //
+](
+    tables: _Static,
+    id: Int,
+    input: Pointer[Byte, _],
+    n: Int,
+    lit: Int,
+    size: Int,
+    jump: UInt64,
+    next: Int,
+    more: Bool,
+    threads: Pointer[UInt64, MutUntrackedOrigin],
+    mut run: _Run,
+    mut gate: G,
+    mut out: List[SetMatch],
+) -> Bool:
+    """Run pattern `id` around its literal at `lit`, found with room for `jump`
+    (`_Around`), after those before it. The next one is at `next` or, unless
+    `more`, no earlier. True when `gate` wants no more of this pattern."""
+    var least = Int(_get[DType.int32](tables, 4 * _C_LEAST))
+    var most = Int(_get[DType.int32](tables, 4 * _C_MOST))
+    # The starts a match around this literal can have.
+    var last = lit - least
+    if last >= run.pos:
+        var first: Int
+        if most >= 0:
+            first = max(lit - most, run.pos)
+        else:
+            var back = tables.unsafe_offset(_C_BACK)
+            first = last
+            while first > run.pos:
+                var b = input[unsafe_offset=first - 1]
+                if (back[unsafe_offset=Int(b >> 3)] >> (b & 7)) & 1 == 0:
+                    break
+                first -= 1
+        if run.alive:
+            if _run_any(
+                tables, id, input, n, threads, run, first, False, gate, out
+            ):
+                return True
+        if jump != 0 and not run.alive and next - most >= lit + size:
+            # The bytes up to the end of the literal are read already.
+            threads[] = jump
+            run.pos = lit + size
+            run.alive = True
+        else:
+            run.pos = first
+            if _run_any(
+                tables, id, input, n, threads, run, last + 1, True, gate, out
+            ):
+                return True
+    if not run.alive or (more and most < 0):
+        return False
+    return _run_on(tables, id, input, n, next, threads, run, gate, out)
+
+
+@always_inline
+def _run_on[
+    G: ReportGate, //
+](
+    tables: _Static,
+    id: Int,
+    input: Pointer[Byte, _],
+    n: Int,
+    safe: Int,
+    threads: Pointer[UInt64, MutUntrackedOrigin],
+    mut run: _Run,
+    mut gate: G,
+    mut out: List[SetMatch],
+) -> Bool:
+    """Take the threads of a pattern on to where a literal at `safe`, or later,
+    could still ask for a start."""
+    if safe > n:
+        return _run_any(tables, id, input, n, threads, run, n, False, gate, out)
+    var most = Int(_get[DType.int32](tables, 4 * _C_MOST))
+    if most >= 0:
+        return _run_any(
+            tables, id, input, n, threads, run, safe - most, False, gate, out
+        )
+    # It could be anywhere back from there: starts all the way.
+    var least = Int(_get[DType.int32](tables, 4 * _C_LEAST))
+    return _run_any(
+        tables, id, input, n, threads, run, safe - least, True, gate, out
+    )
+
+
+comptime _USE_BITS = 20
+"""Uses of literals a set may have, as bits."""
+comptime _FEW_BYTES = 1 << 28
+"""The longest input `_confirm_few` takes: the pattern goes above the place
+in its numbers."""
+comptime _FEW = 64
+"""Literals (one for each pattern that has it) sorted on the stack."""
+
+
+@always_inline
+def _load8(p: Pointer[Byte, _]) -> SIMD[DType.uint8, 8]:
+    return p.unsafe_load[width=8]()
+
+
+@no_inline
+def _fits_near_edge(
+    margin: _Static, input: Pointer[Byte, _], n: Int, at: Int, end: Int
+) -> Bool:
+    """`_fits`, a byte at a time and with what the ends of the input say."""
+    var edge = Int(_get[DType.uint16](margin, _G_EDGE))
+    for lane in range(MARGIN, 2 * MARGIN):
+        var sel = margin[unsafe_offset=_G_SEL + lane]
+        if sel == 0:
+            continue
+        var pos = end + lane - MARGIN
+        if pos >= n:
+            if pos > n or (edge >> lane) & 1 == 0:
+                return False
+            break
+        var b = Int(input[unsafe_offset=pos])
+        if (
+            margin[unsafe_offset=_G_LO + (b & 15)]
+            & margin[unsafe_offset=_G_HI + (b >> 4)]
+            & sel
+        ) == 0:
+            return False
+    for k in range(MARGIN):
+        var lane = MARGIN - 1 - k
+        var sel = margin[unsafe_offset=_G_SEL + lane]
+        if sel == 0:
+            continue
+        var pos = at - 1 - k
+        if pos < 0:
+            return pos == -1 and (edge >> lane) & 1 != 0
+        var b = Int(input[unsafe_offset=pos])
+        if (
+            margin[unsafe_offset=_G_LO + (b & 15)]
+            & margin[unsafe_offset=_G_HI + (b >> 4)]
+            & sel
+        ) == 0:
             return False
     return True
 
 
-def _factor_skip_states(
-    d: EagerDFA,
-    base: Int,
-    bytes: List[Int],
-    caseless: List[Bool],
-    offset: Int,
-    mut ok: Bool,
-) -> List[Int]:
-    """Comptime: the confirm state reached after consuming the factor,
-    per start context — so the walk can start past bytes the front end
-    has already verified.
-
-    Only for offset-0 factors: with an offset the match start precedes
-    the factor by bytes of unknown value, and the state at the factor is
-    not known until they are walked anyway.
-
-    `ok` goes False unless every state *entered on the way* (positions
-    match-start .. factor-end-1) carries no flag at all. A skipped
-    reporting state would drop a report; a skipped EOL slice would drop
-    one at a '\\n' inside the factor. Caseless positions additionally
-    require both cases to transition alike, since the front end folded
-    the case away.
-    """
-    var out = List[Int](fill=-1, length=3)
-    if offset != 0:
-        ok = False
-        return out^
-    var ctxs: List[Int] = [d.start_at_0, d.start_after_nl, d.start_other]
-    for c in range(3):
-        var cur = ctxs[c]
-        for t in range(len(bytes)):
-            if cur < 0:
-                break  # factor unreachable in this context: dead, not unsafe
-            if d.flags[cur] != 0:
-                ok = False
-                return out^
-            var nxt = d.table[cur * 256 + bytes[t]]
-            if caseless[t]:
-                var upper = bytes[t] - 32
-                if d.table[cur * 256 + upper] != nxt:
-                    ok = False
-                    return out^
-            cur = nxt
-        out[c] = base + cur if cur >= 0 else -1
-    return out^
-
-
-def _pattern_nfa(pattern: String, mut ok: Bool) -> NFA:
-    """Comptime: the single-pattern NFA behind one set member.
-
-    The union NFA shares one state pool, so a per-pattern confirm DFA
-    needs its own build. Inline flags are per pattern already.
-    """
-    try:
-        var ast = parse(pattern)
-        var flags = ast.flags
-        var nfa = build_nfa(ast^, flags)
-        ok = True
-        return nfa^
-    except e:
-        # build_union_nfa already accepted this set, so this is defensive
-        # only; the pattern falls to the residual lane.
-        ok = False
-        return NFA()
-
-
-def build_rose(
-    patterns: List[String],
-    num_patterns: Int,
-    enabled: Bool,
-    ext: List[Int] = List[Int](),
-    confirm_ids: List[Int] = List[Int](),
-    out result: RoseSet,
-):
-    """Comptime: split a set into a literal-factor group and a residual
-    group, building the front end and the confirm automata for the
-    former.
-
-    `confirm_ids` are the ids the union builder widened
-    (`NFA.confirm_ids`, set_prefilter.mojo). They always go to the
-    residual group: this function parses each pattern again and would
-    build a confirm DFA of the EXACT pattern, which no DFA can represent
-    — a backreference state is a dead end there, so `foo(\\d)\\1` never
-    reported — while the residual union holds the widened form whose
-    candidates `RegexSet._confirm` then checks.
-
-    Returns an invalid placeholder when disabled, when no pattern has a
-    usable factor, or when coverage is too thin to pay for the extra
-    pass.
-    """
-    result = RoseSet()
-    if not enabled or num_patterns < 1 or not HAS_FAST_BYTE_SHUFFLE:
-        return
-    var ranks = _probe_rank_table()
-
-    var lits = List[List[Int]]()
-    var cls = List[List[Bool]]()
-    var offs = List[Int]()
-    var ids = List[Int]()
-    var slots = List[Int]()
-    var skip_ok = List[Bool]()
-    var skip_state = List[Int]()
-    var back_classes = List[List[Int]]()
-    var looks = List[List[Int]]()
-    var covered = List[Int]()
-    var residual = List[Int]()
-
-    var conf_rows = List[SIMD[DType.int64, 256]]()
-    var conf_flags = List[Int]()
-    var starts0 = List[Int]()
-    var starts_nl = List[Int]()
-    var starts_other = List[Int]()
-    var any_nl = False
-    var any_end = False
-    var min_len = ROSE_FACTOR_CAP + 1
-
-    for i in range(num_patterns):
-        # Approximate matching destroys the premise of this lane: with a
-        # nonzero edit or Hamming distance ANY byte of the pattern may be
-        # substituted, so no literal is required and a factor-driven scan
-        # would under-report. Those patterns stay on the per-byte lane.
-        if (
-            ext_of(ext, i, EXT_EDIT_DISTANCE) > 0
-            or ext_of(ext, i, EXT_HAMMING_DISTANCE) > 0
-        ):
-            residual.append(i)
-            continue
-        if i in confirm_ids:
-            residual.append(i)
-            continue
-        var ok = False
-        var nfa = _pattern_nfa(patterns[i], ok)
-        if not ok:
-            residual.append(i)
-            continue
-        var fac = _extract_factors(nfa, ranks)
-        if not fac.ok or len(lits) + len(fac.lits) > ROSE_MAX_ENTRIES:
-            residual.append(i)
-            continue
-        # The confirm engine is a DFA, so it inherits the DFA lane's
-        # capability gaps: word boundaries and EOL_MULTILINE anchors whose
-        # continuation consumes (`(?m)a$\nb`) cannot be resolved by a
-        # per-state flag. Those stay resident.
-        if (
-            not nfa.can_use_dfa
-            or nfa.has_word_boundary
-            or _eol_ml_continuation_consumes(nfa)
-            or _eol_continuation_crosses_anchor(nfa)
-        ):
-            residual.append(i)
-            continue
-        var edfa = build_eager_dfa(nfa, True)
-        if not edfa.valid or not _conf_dfa_ok(edfa):
-            residual.append(i)
-            continue
-        # Quadratic-walk guard. If a confirm walk can consume the factor's
-        # OWN first byte inside a cycle, it runs past later candidate
-        # starts, and every one of them re-walks the same run: `aa+b` over
-        # a run of 'a' measured 85 ms per 16 KB against 1 us for the
-        # multi-accept DFA, growing exactly 4x per doubling (review,
-        # 2026-07-26). When that byte only appears on acyclic edges, a
-        # walk can cross at most the automaton's acyclic depth worth of
-        # later candidates, so the total stays linear in practice.
-        var cyc = _conf_cycle_bytes(edfa)
-        var recursive_factor = False
-        for j in range(len(fac.lits)):
-            var b0 = fac.lits[j][0]
-            if cyc[b0]:
-                recursive_factor = True
-            if fac.caseless[j][0] and cyc[b0 - 32]:
-                recursive_factor = True
-        if recursive_factor:
-            residual.append(i)
-            continue
-        if len(conf_flags) + edfa.num_states > ROSE_CONF_STATE_CAP:
-            residual.append(i)
-            continue
-
-        var slot = len(covered)
-        var base = len(conf_flags)
-        # Rows re-based as 256-lane vectors: one load, one select, one
-        # store per state instead of 256 List reads + appends.
-        # Rows re-based as 256-lane vectors and kept as rows until the
-        # end: growing the flat table here (`resize`) cost the comptime
-        # interpreter ~17 us per cell, 4 ms per confirm state.
-        var zero = SIMD[DType.int64, 256](0)
-        var basev = SIMD[DType.int64, 256](base)
-        var deadv = SIMD[DType.int64, 256](-1)
-        var erows = edfa.table.unsafe_ptr().unsafe_bitcast[Int64]()
-        for s in range(edfa.num_states):
-            conf_flags.append(edfa.flags[s])
-            var row = erows.unsafe_offset(s * 256).unsafe_load[width=256]()
-            conf_rows.append(row.ge(zero).select(row + basev, deadv))
-        starts0.append(base + edfa.start_at_0)
-        starts_nl.append(base + edfa.start_after_nl)
-        starts_other.append(base + edfa.start_other)
-        if edfa.any_eol_nl:
-            any_nl = True
-        if edfa.any_eol_end:
-            any_end = True
-        covered.append(i)
-
-        for j in range(len(fac.lits)):
-            if len(fac.lits[j]) < min_len:
-                min_len = len(fac.lits[j])
-            var sk = True
-            var st = _factor_skip_states(
-                edfa,
-                base,
-                fac.lits[j],
-                fac.caseless[j],
-                fac.offsets[j],
-                sk,
+@always_inline
+def _fits(
+    margin: _Static, input: Pointer[Byte, _], n: Int, at: Int, end: Int
+) -> Bool:
+    """Can the bytes around the literal `input[at:end]` be a match's?"""
+    comptime if HAS_FAST_BYTE_SHUFFLE:
+        if at >= MARGIN and end + MARGIN <= n:
+            var v = _load8(input.unsafe_offset(at - MARGIN)).join(
+                _load8(input.unsafe_offset(end))
             )
-            lits.append(fac.lits[j].copy())
-            cls.append(fac.caseless[j].copy())
-            offs.append(fac.offsets[j])
-            ids.append(i)
-            slots.append(slot)
-            skip_ok.append(sk)
-            skip_state.extend(st^)
-            back_classes.append(fac.back_classes[j].copy())
-            looks.append(fac.looks[j].copy())
+            var lo = margin.unsafe_load[width=16]()
+            var hi = margin.unsafe_offset(_G_HI).unsafe_load[width=16]()
+            var sel = margin.unsafe_offset(_G_SEL).unsafe_load[width=16]()
+            var same = nibble_lookup(lo, v & 15) & nibble_lookup(hi, v >> 4)
+            var out = (same & sel).eq(0) & sel.ne(0)
+            return not any_nonzero_lane[W=16](out.cast[DType.uint8]())
+    return _fits_near_edge(margin, input, n, at, end)
 
-    if len(covered) == 0:
-        return
-    # Coverage heuristic: with a residual group the per-byte automaton
-    # runs anyway, so the Teddy pass only pays when it removes most of the
-    # patterns from it. Revisit with measurements rather than by argument.
-    if len(covered) * 2 < num_patterns:
-        return
 
-    result.lit.lits = lits^
-    result.lit.caseless = cls^
-    result.lit.ids = ids^
-    result.lit.min_len = min_len
-    result.lit.buckets = _assign_buckets(
-        result.lit.lits, result.lit.caseless, min_len
+struct _Starts[G: ReportGate, gate_o: MutOrigin, stack_o: MutOrigin](HitSink):
+    """Turns the literals found into patterns to start, each one number: the
+    literal's place above the use. A pattern that is a literal and nothing
+    else is there with the place of its end. What the bytes around a literal
+    rule out is dropped: many a literal is all over a text without its
+    pattern."""
+
+    comptime STOPS = False
+
+    var lit_uses: _Static
+    var uses: _Static
+    var blob: _Static
+    var input: Pointer[Byte, ImmUntrackedOrigin]
+    var n: Int
+    var gate: Pointer[Self.G, Self.gate_o]
+    var to: Pointer[Int, Self.stack_o]
+    """The stack, or `heap`."""
+    var room: Int
+    var count: Int
+    var looks: Int
+    """Literals found, and patterns looked at for them."""
+    var heap: List[Int]
+
+    @always_inline
+    def __init__(
+        out self,
+        blob: _Static,
+        input: Span[Byte, _],
+        gate: Pointer[Self.G, Self.gate_o],
+        stack: Pointer[Int, Self.stack_o],
+        var heap: List[Int],
+    ):
+        """`heap` has what waits from the last round; if nothing does, `stack`
+        takes the first `_FEW`."""
+        self.lit_uses = blob.unsafe_offset(
+            Int(_get[DType.int32](blob, 4 * _S_LITS))
+        )
+        self.uses = blob.unsafe_offset(
+            Int(_get[DType.int32](blob, 4 * _S_USES))
+        )
+        self.blob = blob
+        self.input = Pointer[Byte, ImmUntrackedOrigin](
+            unsafe_from_address=Int(input.unsafe_ptr())
+        )
+        self.n = len(input)
+        self.gate = gate
+        self.to = stack
+        self.room = _FEW
+        self.count = len(heap)
+        self.looks = 0
+        self.heap = heap^
+        if self.count > 0:
+            self.grow(0)
+
+    @no_inline
+    def grow(mut self, more: Int):
+        var from_ = self.to
+        var was = len(self.heap)
+        self.room = max(self.heap.capacity(), 2 * (self.count + more))
+        self.heap.resize(unsafe_uninit_length=self.room)
+        self.to = self.heap.unsafe_ptr().unsafe_origin_cast[Self.stack_o]()
+        if was == 0:
+            for i in range(self.count):
+                self.to[unsafe_offset=i] = from_[unsafe_offset=i]
+
+    @always_inline
+    def over(self) -> Bool:
+        return False
+
+    @always_inline
+    def reserve(mut self, more: Int):
+        pass
+
+    @always_inline
+    def flush(mut self):
+        pass
+
+    @always_inline
+    def put(mut self, id: Int, end: Int, holds: Bool):
+        if holds:
+            self.found(id, end)
+
+    @always_inline
+    def found(mut self, lit: Int, end: Int):
+        var u = Int(_get[DType.int32](self.lit_uses, 4 * lit))
+        var stop = Int(_get[DType.int32](self.lit_uses, 4 * lit + 4))
+        if unlikely(self.count + stop - u > self.room):
+            self.grow(stop - u)
+        self.looks += 1 + stop - u
+        while u < stop:
+            var use = self.uses.unsafe_offset(_U_BYTES * u)
+            comptime if Self.G.EARLY:
+                if not self.gate[].wants(Int(_get[DType.int32](use, 0))):
+                    u += 1
+                    continue
+            var size = Int(_get[DType.int32](use, 4))
+            var margin = Int(_get[DType.int32](use, 8))
+            var at = end - (size & ((1 << _U_FINISH) - 1))
+            size >>= _U_FINISH
+            var place = at if size == 0 else end + size - 1
+            self.to[unsafe_offset=self.count] = place << _USE_BITS | u
+            self.count += Int(
+                margin == 0
+                or _fits(
+                    self.blob.unsafe_offset(margin), self.input, self.n, at, end
+                )
+            )
+            u += 1
+
+
+@no_inline
+def _confirm_few[
+    G: ReportGate, o: MutOrigin, //
+](
+    blob: _Static,
+    input: Span[Byte, _],
+    op: Pointer[Int, o],
+    count: Int,
+    mut gate: G,
+    mut out: List[SetMatch],
+) -> Bool:
+    """`_Confirms.take` for all there is to start in an input, `op[:count]`:
+    nothing is kept for later, so it all fits on the stack. False when bytes
+    behind the input could make a difference."""
+    var table_at = blob.unsafe_offset(
+        Int(_get[DType.int32](blob, 4 * _S_TABLES))
     )
-    result.lit.valid = True
-    result.offsets = offs^
-    result.slots = slots^
-    result.skip_ok = skip_ok^
-    result.skip_state = skip_state^
-    result.back_classes = back_classes^
-    result.looks = looks^
-    # The flat confirm table: one vector store per row.
-    var conf_table = List[Int](unsafe_uninit_length=len(conf_rows) * 256)
-    var conf_p = conf_table.unsafe_ptr().unsafe_bitcast[Int64]()
-    var conf_rows_p = conf_rows.unsafe_ptr()
-    for s in range(len(conf_rows)):
-        conf_p.unsafe_offset(s * 256).unsafe_store(conf_rows_p[unsafe_offset=s])
-    result.conf_table = conf_table^
-    result.conf_flags = conf_flags^
-    result.num_conf_states = len(result.conf_flags)
-    result.conf_start0 = starts0^
-    result.conf_start_nl = starts_nl^
-    result.conf_start_other = starts_other^
-    result.any_eol_nl = any_nl
-    result.any_eol_end = any_end
-    result.covered = covered^
-    result.residual = residual^
-    result.valid = True
-
-
-# --- Report ordering --------------------------------------------------------
-
-
-def merge_reports(var a: List[SetMatch], b: List[SetMatch]) -> List[SetMatch]:
-    """Merge two contract-ordered report lists, collapsing duplicates."""
-    var out = List[SetMatch](capacity=len(a) + len(b))
+    var uses = blob.unsafe_offset(Int(_get[DType.int32](blob, 4 * _S_USES)))
+    if count > 1:
+        # Pattern by pattern.
+        for i in range(count):
+            var s = op[unsafe_offset=i]
+            var u = s & ((1 << _USE_BITS) - 1)
+            op[unsafe_offset=i] = (
+                s | Int(_get[DType.int32](uses, _U_BYTES * u)) << 48
+            )
+        _sort_lits(op, count)
+    var threads_a = Array[UInt64, ROSE_POSITIONS // 64](uninitialized=True)
+    var threads = Pointer(to=threads_a.unsafe_get(0)).unsafe_origin_cast[
+        MutUntrackedOrigin
+    ]()
+    var run = _Run(0, False, False)
+    var last = -1
     var i = 0
-    var j = 0
-    while i < len(a) or j < len(b):
-        var take_a: Bool
-        if i >= len(a):
-            take_a = False
-        elif j >= len(b):
-            take_a = True
-        else:
-            take_a = _before(a[i], b[j])
-        var v = a[i] if take_a else b[j]
-        if take_a:
-            i += 1
-        else:
-            j += 1
-        if len(out) > 0 and out[len(out) - 1] == v:
+    var n = len(input)
+    var complete = True
+    while i < count:
+        var s = op[unsafe_offset=i]
+        var use = uses.unsafe_offset(_U_BYTES * (s & ((1 << _USE_BITS) - 1)))
+        var id = Int(_get[DType.int32](use, 0))
+        var place = (s & ((1 << 48) - 1)) >> _USE_BITS
+        var size = Int(_get[DType.int32](use, 4))
+        i += 1
+        if size >> _U_FINISH != 0:
+            var m = SetMatch(id, place)
+            complete = complete and place <= n - HEAD_MARGIN
+            comptime if G.EARLY:
+                if gate.offer(m):
+                    continue
+            push_report(out, m)
             continue
-        out.append(v)
-    return out^
-
-
-# --- Runtime walkers --------------------------------------------------------
-
-
-@always_inline
-def _in_class[bn: Int, //, words: Array[Int32, bn], base: Int](b: Byte) -> Bool:
-    """Is `b` in the 8-word byte set starting at `base`?"""
-    ref cls = global_constant[words]()
-    var w = Int(cls.unsafe_get(base + (Int(b) >> 5)))
-    return ((w >> (Int(b) & 31)) & 1) != 0
-
-
-@always_inline
-def _look_ok[
-    origin: Origin,
-    kn: Int,
-    //,
-    look: Array[Int32, kn],
-    base: Int,
-    n: Int,
-](input: Span[Byte, origin], at: Int) -> Bool:
-    """Can a factor hit at `at` have the neighbours its chain requires?
-
-    Each record names a position relative to the factor and the byte set
-    the pattern must have there (`_chain_look`). A required byte that
-    falls off either end of the input is a rejection, not a pass: the
-    match cannot exist if the input has no room for it.
-
-    This is a filter in front of the confirm DFA, and every byte it reads
-    the DFA would read too — but the DFA reaches them by stepping a
-    transition table that is up to ROSE_CONF_STATE_CAP * 1 KB, whereas
-    these are 32-byte constants, and the after-side ones sit past bytes
-    the walk has to re-cross first.
-    """
-    comptime if n == 0:
-        return True
-    else:
-        # One binding for the whole check: the pool is read from the
-        # binary's constant data (`global_constant`), and binding it per
-        # record instead measured +6s of codegen on test_set_phase4.mojo.
-        ref cls = global_constant[look]()
-        var input_len = len(input)
-        comptime for j in range(n):
-            comptime rec = _LOOK_STRIDE * (base + j)
-            comptime rel = Int(look[rec])
-            var p = at + rel
-            comptime if rel < 0:
-                # Dead under the current callers — a fixed-offset entry is
-                # verified only when `at >= off`, and its records reach
-                # back at most `off`; a variable-offset entry carries
-                # forward records only (`_var_offset_run`) — but it is the
-                # one check between an invariant slip and a negative-index
-                # read, so it stays.
-                if p < 0:
-                    return False
-            else:
-                if p >= input_len:
-                    return False
-            var bb = Int(input.unsafe_get(p))
-            var w = Int(cls.unsafe_get(rec + 1 + (bb >> 5)))
-            if ((w >> (bb & 31)) & 1) == 0:
-                return False
-        return True
+        var tables = blob.unsafe_offset(
+            Int(_get[DType.int32](table_at, 4 * id))
+        )
+        if id != last:
+            last = id
+            run = _Run(0, False, False)
+            for w in range(Int(_get[DType.int32](tables, 4 * _C_WORDS))):
+                threads[unsafe_offset=w] = 0
+        comptime if G.EARLY:
+            if not gate.wants(id):
+                continue
+        var more = i < count and op[unsafe_offset=i] >> 48 == id
+        var next = Int.max
+        if more:
+            next = (op[unsafe_offset=i] & ((1 << 48) - 1)) >> _USE_BITS
+        if _confirm_literal(
+            tables,
+            id,
+            input.unsafe_ptr(),
+            n,
+            place,
+            size,
+            _jump_of(blob, use),
+            next,
+            more,
+            threads,
+            run,
+            gate,
+            out,
+        ):
+            if gate.enough(out):
+                break
+        elif not more:
+            complete = complete and not run.alive and run.pos <= n - HEAD_MARGIN
+    # `threads` does not keep it alive.
+    _ = threads_a^
+    return complete
 
 
 @always_inline
-def _rose_walk[
-    origin: Origin,
-    //,
-    r: RoseView,
-    table: StringLiteral,
-    flags: StringLiteral,
-    pid: Int,
-](
-    input: Span[Byte, origin],
-    start_pos: Int,
-    start_state: Int,
-    mut out: List[SetMatch],
-):
-    """Run the confirm DFA from (`start_pos`, `start_state`), emitting a
-    report at every accept visit.
+def _jump_of(blob: _Static, use: _Static) -> UInt64:
+    var margin = Int(_get[DType.int32](use, 8))
+    if margin == 0:
+        return 0
+    return _get[DType.uint64](blob, margin + _G_JUMP)
 
-    This is `edfa_match_at` with all-ends reporting instead of
-    leftmost-longest tracking: the set contract wants every position where
-    a match starting here ends. Dying (a -1 table entry) ends the walk,
-    which is what keeps per-candidate cost near the match length.
-    """
-    # Comptime arrays bound to the binary's constant data (no copy).
-    var tbl = table.ptr().unsafe_bitcast[Int32]()
-    var flg = flags.ptr()
-    var cur = start_state
-    var pos = start_pos
-    var input_len = len(input)
-    if (flg[unsafe_offset=cur] & EDFA_MATCH) != 0:
-        push_report(out, SetMatch(pid, pos))
-    while pos < input_len:
-        var b = input.unsafe_get(pos)
-        comptime if r.any_eol_nl:
-            if (
-                b == CHAR_NEWLINE
-                and (flg[unsafe_offset=cur] & EDFA_EOL_AT_NEWLINE) != 0
+
+struct _Confirms(Movable):
+    """The confirm half of a scan: what every pattern's automaton keeps from
+    round to round. Allocated at the first pattern started."""
+
+    var runs: List[_Run]
+    var threads: List[UInt64]
+    var done: List[Bool]
+    var place: List[Int]  # per pattern: scratch, -1 between rounds
+    var next: List[Int]  # per start: that of the same pattern after it
+    var alive: List[Int]  # patterns with threads left at the end of a round
+    var starts: List[Int]
+    """Patterns to start, from `_Starts`; between rounds, those that wait for
+    the next."""
+
+    def __init__(out self, blob: _Static):
+        var ids = Int(_get[DType.int32](blob, 4 * _S_IDS))
+        self.runs = List[_Run](fill=_Run(0, False, False), length=ids)
+        self.threads = List[UInt64](
+            fill=0, length=Int(_get[DType.int32](blob, 4 * _S_STATE)) + 1
+        )
+        self.done = List[Bool](fill=False, length=ids)
+        self.place = List[Int](fill=-1, length=ids)
+        self.next = List[Int]()
+        self.alive = List[Int]()
+        self.starts = List[Int]()
+
+    @no_inline
+    def take[
+        G: ReportGate, //
+    ](
+        mut self,
+        blob: _Static,
+        input: Span[Byte, _],
+        safe: Int,
+        mut gate: G,
+        mut out: List[SetMatch],
+    ) -> Bool:
+        """Run what `starts` has, in the order of the text, so that the
+        reports nearly are. Literals from `safe` on stay there: a pattern may
+        still get an earlier one. True when `gate` has enough."""
+        var n = len(input)
+        var ip = input.unsafe_ptr()
+        var table_at = blob.unsafe_offset(
+            Int(_get[DType.int32](blob, 4 * _S_TABLES))
+        )
+        var uses = blob.unsafe_offset(Int(_get[DType.int32](blob, 4 * _S_USES)))
+        var all_threads = self.threads.unsafe_ptr().unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        var sp = self.starts.unsafe_ptr()
+        var total = len(self.starts)
+        _sort_lits(sp, total)
+        var ready = total
+        while ready > 0 and sp[unsafe_offset=ready - 1] >> _USE_BITS >= safe:
+            ready -= 1
+        # Where each pattern's next literal is, from the back.
+        self.next.resize(unsafe_uninit_length=ready)
+        var np = self.next.unsafe_ptr()
+        var pp = self.place.unsafe_ptr()
+        for i in range(ready - 1, -1, -1):
+            var s = sp[unsafe_offset=i]
+            var u = s & ((1 << _USE_BITS) - 1)
+            var id = Int(_get[DType.int32](uses, _U_BYTES * u))
+            if _get[DType.int32](uses, _U_BYTES * u + 4) >> _U_FINISH != 0:
+                continue
+            np[unsafe_offset=i] = pp[unsafe_offset=id]
+            pp[unsafe_offset=id] = s >> _USE_BITS
+        for i in range(ready):
+            var s = sp[unsafe_offset=i]
+            var use = uses.unsafe_offset(
+                _U_BYTES * (s & ((1 << _USE_BITS) - 1))
+            )
+            var id = Int(_get[DType.int32](use, 0))
+            var size = Int(_get[DType.int32](use, 4))
+            if size >> _U_FINISH != 0:
+                var m = SetMatch(id, s >> _USE_BITS)
+                comptime if G.EARLY:
+                    if gate.offer(m):
+                        continue
+                push_report(out, m)
+                continue
+            pp[unsafe_offset=id] = -1
+            comptime if G.EARLY:
+                if self.done.unsafe_get(id) or not gate.wants(id):
+                    continue
+            ref run = self.runs.unsafe_get(id)
+            var tables = blob.unsafe_offset(
+                Int(_get[DType.int32](table_at, 4 * id))
+            )
+            var next = np[unsafe_offset=i]
+            var more = next >= 0
+            if not more:
+                next = safe
+            if _confirm_literal(
+                tables,
+                id,
+                ip,
+                n,
+                s >> _USE_BITS,
+                size,
+                _jump_of(blob, use),
+                next,
+                more,
+                all_threads.unsafe_offset(
+                    Int(_get[DType.int32](tables, 4 * _C_STATE))
+                ),
+                run,
+                gate,
+                out,
             ):
-                push_report(out, SetMatch(pid, pos))
-        var nxt = Int(tbl[unsafe_offset=cur * 256 + Int(b)])
-        if nxt < 0:
-            return  # died mid-input: EOL-at-end flags cannot apply
-        cur = nxt
-        pos += 1
-        if (flg[unsafe_offset=cur] & EDFA_MATCH) != 0:
-            push_report(out, SetMatch(pid, pos))
-    comptime if r.any_eol_end:
-        if (flg[unsafe_offset=cur] & EDFA_EOL_AT_END) != 0:
-            push_report(out, SetMatch(pid, pos))
+                if gate.enough(out):
+                    return True
+                self.done.unsafe_get(id) = True
+                run.alive = False
+            elif run.alive and not run.listed:
+                run.listed = True
+                self.alive.append(id)
+        # What waits, to the front.
+        for i in range(ready, total):
+            sp[unsafe_offset=i - ready] = sp[unsafe_offset=i]
+        self.starts.shrink(total - ready)
+
+        var kept = 0
+        for k in range(len(self.alive)):
+            var id = self.alive.unsafe_get(k)
+            ref run = self.runs.unsafe_get(id)
+            if not run.alive:
+                run.listed = False
+                continue
+            var tables = blob.unsafe_offset(
+                Int(_get[DType.int32](table_at, 4 * id))
+            )
+            if _run_on(
+                tables,
+                id,
+                ip,
+                n,
+                safe,
+                all_threads.unsafe_offset(
+                    Int(_get[DType.int32](tables, 4 * _C_STATE))
+                ),
+                run,
+                gate,
+                out,
+            ):
+                if gate.enough(out):
+                    return True
+                self.done.unsafe_get(id) = True
+                run.alive = False
+            run.listed = run.alive
+            if run.alive:
+                self.alive.unsafe_get(kept) = id
+                kept += 1
+        self.alive.shrink(kept)
+        return False
+
+
+def _sort_lits[o: MutOrigin, //](p: Pointer[Int, o], n: Int):
+    """Ascending. Literals come in the order of the windows they were found
+    by, a few bytes off."""
+    for i in range(1, n):
+        var v = p[unsafe_offset=i]
+        var j = i - 1
+        while j >= 0 and p[unsafe_offset=j] > v:
+            p[unsafe_offset=j + 1] = p[unsafe_offset=j]
+            j -= 1
+        p[unsafe_offset=j + 1] = v
+
+
+struct RoseScan[shapes: IndexShapes, or_leave: Bool = False](Movable):
+    """A scan of the Rose lane, a stretch at a time (`advance`)."""
+
+    var index: _Static
+    var blob: _Static
+    var confirms: Optional[_Confirms]
+    """Most inputs have nothing to confirm."""
+    var first: IndexCursor
+    var second: IndexCursor
+    var work: Int
+    """The patterns started so far, and what else cost as much."""
+    var left: Bool
+    """With `or_leave`: the text is full of literals. The caller has an engine
+    that suits it better, and starts over with that (`_too_many`)."""
+    var over: Bool
+
+    @always_inline
+    def __init__(out self, index: _Static, blob: _Static):
+        self.index = index
+        self.blob = blob
+        self.confirms = None
+        self.first = IndexCursor(0)
+        self.second = IndexCursor(1)
+        comptime if Self.shapes.count < 2:
+            self.second.done = True
+        self.work = 0
+        self.left = False
+        self.over = False
+
+    @always_inline
+    def advance[
+        G: ReportGate, //
+    ](
+        mut self,
+        input: Span[Byte, _],
+        limit: Int,
+        mut gate: G,
+        mut out: List[SetMatch],
+    ):
+        """Search a little further than `limit` for literals and append the
+        reports of the patterns around them. Nothing more to come once
+        `over`: the input is done, or `gate` has enough, or `left`."""
+        var n = len(input)
+        var enough = 0
+        comptime if Self.or_leave:
+            enough = _too_many(min(max(limit, _TRIAL_ROUND), n), n)
+            # Most candidates start no pattern, but so many are not cheap.
+            self.first.most = 4 * enough
+            self.second.most = self.first.most
+        var stack = Array[Int, _FEW](uninitialized=True)
+        var waits = List[Int]()
+        if self.confirms:
+            swap(waits, self.confirms.unsafe_value().starts)
+        var starts = _Starts(
+            self.blob, input, Pointer(to=gate), stack.unsafe_ptr(), waits^
+        )
+        while (
+            not self.first.done
+            and self.first.pos <= limit
+            and not self.first.crowded
+        ):
+            lit_index_fill[Self.shapes.first](
+                self.index, input, self.first, limit, starts
+            )
+        comptime if Self.shapes.count > 1:
+            var split = starts.count
+            while (
+                not self.second.done
+                and self.second.pos <= limit
+                and not self.second.crowded
+            ):
+                lit_index_fill[Self.shapes.second](
+                    self.index, input, self.second, limit, starts
+                )
+            if split > 0 and split < starts.count:
+                # Two sorted halves: `_sort_lits` wants one.
+                sort(Span(unsafe_ptr=starts.to, length=starts.count))
+        var count = starts.count
+        comptime if Self.or_leave:
+            self.work += count + starts.looks // _LOOKS
+            if self.first.crowded or self.second.crowded or self.work > enough:
+                self.left = True
+                self.over = True
+                return
+        var safe = Int.max
+        if not self.first.done:
+            safe = self.first.pos - 2 * ROSE_LEN
+        if not self.second.done:
+            safe = min(safe, self.second.pos - 2 * ROSE_LEN)
+        if (
+            safe == Int.max
+            and count <= _FEW
+            and not self.confirms
+            and n < _FEW_BYTES
+        ):
+            # All of a short input: no state to keep.
+            if count > 0:
+                _ = _confirm_few(self.blob, input, starts.to, count, gate, out)
+                # `to` may point into its heap, and does not keep it.
+                _ = starts^
+        elif count > 0 or self.confirms:
+            comptime if G.EARLY:
+                if count <= _FEW and not self.confirms:
+                    # Mostly the bytes searched so far say all there is to
+                    # say about these: then there is no state yet.
+                    var head = max(self.first.pos, self.second.pos)
+                    head = min(n, head + 2 * ROSE_LEN + HEAD_MARGIN)
+                    if head < min(n, _FEW_BYTES):
+                        gate.only_until(head - HEAD_MARGIN)
+                        var complete = _confirm_few(
+                            self.blob, input[:head], starts.to, count, gate, out
+                        )
+                        self.over = gate.enough(out)
+                        gate.only_until(Int.max)
+                        if self.over or complete:
+                            _ = starts^
+                            return
+                        for i in range(count):
+                            starts.to[unsafe_offset=i] &= (1 << 48) - 1
+            if len(starts.heap) == 0:
+                starts.grow(0)
+            if not self.confirms:
+                self.confirms = _Confirms(self.blob)
+            ref confirms = self.confirms.unsafe_value()
+            swap(starts.heap, confirms.starts)
+            confirms.starts.shrink(count)
+            if confirms.take(self.blob, input, safe, gate, out):
+                self.over = True
+        comptime if G.EARLY:
+            self.over = self.over or gate.enough(out)
+        if safe == Int.max:
+            self.over = True
 
 
 @always_inline
-def _rose_confirm[
-    origin: Origin,
-    mn: Int,
-    //,
-    r: RoseView,
-    table: StringLiteral,
-    flags: StringLiteral,
-    meta: Array[Int32, mn],
-    entry: Int,
-    pid: Int,
-](input: Span[Byte, origin], start: Int, mut out: List[SetMatch]):
-    """Confirm a candidate whose match start is `start`, resolving the
-    start context the way `edfa_match_at` does."""
-    comptime s_at0 = Int(meta[_M_STRIDE * entry + _M_C0])
-    comptime s_nl = Int(meta[_M_STRIDE * entry + _M_CNL])
-    comptime s_other = Int(meta[_M_STRIDE * entry + _M_COTHER])
-    var cur: Int
-    if start == 0:
-        cur = s_at0
-    elif input.unsafe_get(start - 1) == CHAR_NEWLINE:
-        cur = s_nl
-    else:
-        cur = s_other
-    _rose_walk[r=r, table=table, flags=flags, pid=pid](input, start, cur, out)
-
-
-@always_inline
-def _rose_verify_at[
-    origin: Origin,
-    mn: Int,
-    ln: Int,
-    bn: Int,
-    kn: Int,
-    //,
-    r: RoseView,
-    table: StringLiteral,
-    flags: StringLiteral,
-    meta: Array[Int32, mn],
-    lits: Array[Int32, ln],
-    bcls: Array[Int32, bn],
-    look: Array[Int32, kn],
+def _scan_short[
+    G: ReportGate, //, shapes: IndexShapes, or_leave: Bool
 ](
-    input: Span[Byte, origin],
-    at: Int,
-    bucket_mask: UInt8,
+    index: _Static,
+    blob: _Static,
+    input: Span[Byte, _],
+    mut gate: G,
+    mut left: Bool,
     mut out: List[SetMatch],
-):
-    """Verify every factor in the flagged buckets at `at` and confirm each
-    hit from its implied match start."""
-    comptime for b in range(_NUM_BUCKETS):
-        comptime blits = _bucket_entries(meta, r.n_entries, b)
-        comptime if len(blits) > 0:
-            if (bucket_mask & (UInt8(1) << UInt8(b))) != 0:
-                comptime for t in range(len(blits)):
-                    comptime i = blits[t]
-                    comptime lit = _entry_bytes(meta, lits, i)
-                    comptime cli = _folds(_entry_caseless(meta, lits, i))
-                    comptime off = Int(meta[_M_STRIDE * i + _M_OFFSET])
-                    comptime pid = Int(meta[_M_STRIDE * i + _M_PID])
-                    comptime L = len(lit)
-                    comptime bc = Int(meta[_M_STRIDE * i + _M_BACKCLS])
-                    comptime k0 = Int(meta[_M_STRIDE * i + _M_K0])
-                    comptime k1 = Int(meta[_M_STRIDE * i + _M_KNL])
-                    comptime k2 = Int(meta[_M_STRIDE * i + _M_KOTHER])
-                    comptime skip = meta[_M_STRIDE * i + _M_SKIP] != 0
-                    comptime kb = Int(meta[_M_STRIDE * i + _M_LOOKB])
-                    comptime n_look = Int(meta[_M_STRIDE * i + _M_LOOKN])
-                    comptime if bc >= 0:
-                        # Variable-offset factor: the match start is the
-                        # start of the maximal run of the loop's byte set
-                        # ending here. Every start inside that run reaches
-                        # this literal in the same automaton state, so one
-                        # confirm from the earliest yields every end.
-                        if _lit_at[lit=lit, fold=cli](input, at) and _look_ok[
-                            look=look, base=kb, n=n_look
-                        ](input, at):
-                            var s0 = at
-                            while s0 > 0 and _in_class[words=bcls, base=bc](
-                                input.unsafe_get(s0 - 1)
-                            ):
-                                s0 -= 1
-                            _rose_confirm[
-                                r=r,
-                                table=table,
-                                flags=flags,
-                                meta=meta,
-                                entry=i,
-                                pid=pid,
-                            ](input, s0, out)
-                    elif skip and (k0 >= 0 or k1 >= 0 or k2 >= 0):
-                        # The front end already proved these L bytes;
-                        # resume past them in the baked state.
-                        if (
-                            at >= off
-                            and _lit_at[lit=lit, fold=cli](input, at)
-                            and _look_ok[look=look, base=kb, n=n_look](
-                                input, at
-                            )
-                        ):
-                            var cur: Int
-                            if at == 0:
-                                cur = k0
-                            elif input.unsafe_get(at - 1) == CHAR_NEWLINE:
-                                cur = k1
-                            else:
-                                cur = k2
-                            if cur >= 0:
-                                _rose_walk[
-                                    r=r, table=table, flags=flags, pid=pid
-                                ](input, at + L, cur, out)
-                    elif not skip:
-                        if (
-                            at >= off
-                            and _lit_at[lit=lit, fold=cli](input, at)
-                            and _look_ok[look=look, base=kb, n=n_look](
-                                input, at
-                            )
-                        ):
-                            _rose_confirm[
-                                r=r,
-                                table=table,
-                                flags=flags,
-                                meta=meta,
-                                entry=i,
-                                pid=pid,
-                            ](input, at - off, out)
-
-
-# `@always_inline` for the same reason as `mdfa_scan`: `r` is a
-# List-carrying value parameter and `table` a string literal, and an
-# out-of-line instantiation prints both into its symbol name (160 KB for
-# the bench's Rose sets; macOS ld asserts past its maximum). Inlined, no
-# symbol is emitted; each caller has exactly one call.
-@always_inline
-def rose_scan[
-    origin: Origin,
-    mn: Int,
-    ln: Int,
-    bn: Int,
-    kn: Int,
-    //,
-    r: RoseView,
-    table: StringLiteral,
-    flags: StringLiteral,
-    meta: Array[Int32, mn],
-    lits: Array[Int32, ln],
-    bcls: Array[Int32, bn],
-    look: Array[Int32, kn],
-    masks: TeddyMasks,
-](input: Span[Byte, origin]) -> List[SetMatch]:
-    """Scan for the factor-group patterns: Teddy front end
-    (`teddy_front_end`, over `masks` = `litset_masks` of the factor set),
-    per-candidate confirmation. Returns contract-ordered, deduped reports.
-
-    Non-mutating; buffers are local.
-    """
-    var gate = KeepScanning()
-    return rose_scan_until[
-        r=r,
-        table=table,
-        flags=flags,
-        meta=meta,
-        lits=lits,
-        bcls=bcls,
-        look=look,
-        masks=masks,
-    ](input, gate)
+) -> Bool:
+    """`rose_scan_until` for an input that one look at its literals covers, a
+    log line mostly: `RoseScan` in memory would take longer than the look.
+    False, and nothing done, when there are too many of them."""
+    var n = len(input)
+    var stack = Array[Int, _FEW](uninitialized=True)
+    var starts = _Starts(
+        blob, input, Pointer(to=gate), stack.unsafe_ptr(), List[Int]()
+    )
+    var enough = _too_many(n, n)
+    var crowded = False
+    comptime for segment in range(min(shapes.count, 2)):
+        var cur = IndexCursor(segment)
+        comptime if or_leave:
+            cur.most = 4 * enough
+        while not cur.done and not cur.crowded:
+            lit_index_fill[shapes.second if segment else shapes.first](
+                index, input, cur, n, starts
+            )
+        crowded = crowded or cur.crowded
+    var count = starts.count
+    comptime if or_leave:
+        if crowded or count + starts.looks // _LOOKS > enough:
+            left = True
+            return True
+    if count > _FEW:
+        return False
+    if count > 0:
+        _ = _confirm_few(blob, input, starts.to, count, gate, out)
+        comptime if not G.EARLY:
+            order_reports(out)
+        # `to` may point into its heap, and does not keep it.
+        _ = starts^
+    return True
 
 
 @always_inline
 def rose_scan_until[
-    origin: Origin,
-    mn: Int,
-    ln: Int,
-    bn: Int,
-    kn: Int,
     G: ReportGate,
     //,
-    r: RoseView,
-    table: StringLiteral,
-    flags: StringLiteral,
-    meta: Array[Int32, mn],
-    lits: Array[Int32, ln],
-    bcls: Array[Int32, bn],
-    look: Array[Int32, kn],
-    masks: TeddyMasks,
-](input: Span[Byte, origin], mut gate: G) -> List[SetMatch]:
-    """`rose_scan`, stopping when `gate` has enough (`ReportGate`). With a
-    `gate` that can stop, the reports come unsorted and with duplicates;
-    what is left in the result is for the caller to hand to `gate`."""
+    shapes: IndexShapes,
+    round: Int = _ROUND,
+    or_leave: Bool = False,
+](
+    index: _Static,
+    blob: _Static,
+    input: Span[Byte, _],
+    mut gate: G,
+    mut left: Bool,
+) -> List[SetMatch]:
+    """Every report of the factored patterns, in contract order, or what is
+    left once `gate` has enough. `left`: see `RoseScan`."""
     var out = List[SetMatch]()
-    var inp = Span[Byte, ImmOrigin(origin)](input)
-
+    if len(input) <= min(round, _FIRST_ROUND if G.EARLY else _TRIAL_ROUND):
+        if _scan_short[shapes, or_leave](index, blob, input, gate, left, out):
+            return out^
+    var scan = RoseScan[shapes, or_leave](index, blob)
+    var limit = round
     comptime if G.EARLY:
-
-        @always_inline
-        def verify_or_stop(
-            at: Int, bucket_mask: UInt8
-        ) {mut out, mut gate, imm inp} -> Bool:
-            _rose_verify_at[
-                r=r,
-                table=table,
-                flags=flags,
-                meta=meta,
-                lits=lits,
-                bcls=bcls,
-                look=look,
-            ](inp, at, bucket_mask, out)
-            return len(out) > 0 and gate.enough(out)
-
-        teddy_front_end_until[min_len=r.min_len, masks=masks](
-            inp, verify_or_stop
-        )
-    else:
-
-        @always_inline
-        def verify(at: Int, bucket_mask: UInt8) {mut out, imm inp}:
-            _rose_verify_at[
-                r=r,
-                table=table,
-                flags=flags,
-                meta=meta,
-                lits=lits,
-                bcls=bcls,
-                look=look,
-            ](inp, at, bucket_mask, out)
-
-        teddy_front_end[min_len=r.min_len, masks=masks](inp, verify)
-        sort_reports(out)
-        dedup_reports(out)
+        limit = min(_FIRST_ROUND, round)
+    elif or_leave:
+        limit = min(_TRIAL_ROUND, round)
+    while True:
+        scan.advance(input, limit, gate, out)
+        if scan.over:
+            break
+        comptime if G.EARLY:
+            limit = min(2 * limit, limit + round)
+        elif or_leave:
+            limit = min(4 * limit, limit + round)
+        else:
+            limit += round
+    comptime if or_leave:
+        if scan.left:
+            left = True
+            return List[SetMatch]()
+    comptime if not G.EARLY:
+        order_reports(out)
     return out^

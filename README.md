@@ -1239,9 +1239,10 @@ runs to the end and what stops early is the confirming.
 
 Two build-time notes: a pattern that can match the empty string is a compile
 error unless you opt in with `RegexSet[patterns, True]()` (`allow_empty`); and
-large sets that do NOT decompose into literal factors determinize in the
-comptime interpreter, whose cost grows superlinearly — see the warning at the
-top of `emberregex/set_engine.mojo` for numbers and for the lanes that avoid it.
+the patterns of a set that do NOT contain a literal are determinized in the
+comptime interpreter, 1-5 seconds for a few hundred states — see the top of
+`emberregex/set_engine.mojo` for the engines a set gets and what each costs to
+build.
 
 ### Start of match and spans
 

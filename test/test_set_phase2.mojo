@@ -1,63 +1,133 @@
-"""Phase-2 tests: multi-accept eager DFA (set_dfa.mojo).
+"""Phase-2 tests: the automata of a set (set_dfa.mojo).
 
 Lane pins plus differential verification against the tagged Pike
-reference across pseudo-random inputs — including newlines for the EOL
-slice machinery, lazy quantifiers (semantics-free under all-match
-reporting, so they ride the DFA lane), and long inputs that cross the
-accelerated self-loop paths.
+reference across pseudo-random inputs: newlines and word bytes for the
+anchors, lazy quantifiers (semantics-free under all-match reporting), long
+inputs that are walked at four places at once and that cross the class
+scans of states that loop.
 
-The lane pins assert what this lane can BUILD, and scans run through
-`_mdfa_scan` (the engine directly) rather than through `RegexSet`
-selection: since phase 4 the ladder may hand a set to the Rose lane
-instead, which would silently stop exercising this engine.
+Scans run through `_dfa_scan` (the engine directly, its tables built at run
+time) rather than through `RegexSet` selection, which may hand a set to the
+Rose lane instead.
 """
 
 from emberregex import SetMatch, RegexSet
-from emberregex.static_bytes import int_arr, static_bytes, table_bytes
+from emberregex.nfa import NFA
 from emberregex.set_dfa import (
-    build_multi_dfa,
-    mdfa_scan,
-    mdfa_slices_arr,
-    MultiDFA,
+    DFAScan,
+    SET_DFA_MOST,
+    build_set_dfa,
+    build_set_dfas,
+    dfas_scan_until,
 )
 from emberregex.set_nfa import build_union_nfa
-from emberregex.set_pike import set_pike_scan
+from emberregex.set_pike import (
+    KeepScanning,
+    ReportGate,
+    order_reports,
+    set_pike_scan,
+)
 from emberregex.simd_kernels import HAS_FAST_BYTE_SHUFFLE
-from std.testing import assert_false, assert_true, TestSuite
+from std.os import abort
+from std.testing import assert_equal, assert_false, assert_true, TestSuite
 
 
-def _mdfa_scan[
-    origin: Origin, //, patterns: List[String]
-](input: Span[Byte, origin]) -> List[SetMatch]:
-    """Scan on the multi-accept DFA, bypassing engine selection."""
-    comptime S = RegexSet[patterns]
-    comptime MD = build_multi_dfa(S.nfa, S.nfa.can_use_dfa)
-    comptime T = static_bytes[
-        table_bytes[DType.int16](MD.table, MD.num_states * 256)
-    ]()
-    comptime P = int_arr[DType.int32, len(MD.pool)](MD.pool, 0)
-    comptime SL = mdfa_slices_arr[6 * MD.num_states](MD)
-    return mdfa_scan[d=MD, table=T, pool=P, slices=SL](input)
+def _all(n: Int) -> List[Int]:
+    var ids = List[Int]()
+    for i in range(n):
+        ids.append(i)
+    return ids^
 
 
-def _accelerates(d: MultiDFA, state: Int) -> Bool:
-    """Comptime: is `state` one of the SIMD-scanned self-loop states?"""
-    for s in d.accel.states:
-        if s == state:
-            return True
-    for s in d.accel.nib_states:
-        if s == state:
-            return True
-    return False
+struct _Dfa(Movable):
+    """The automaton or automata of a set, built at run time."""
+
+    var nfa: NFA
+    var blob: String
+    var count: Int
+    var states: Int
+    var rest: List[Int]
+
+    def __init__(
+        out self,
+        patterns: List[String],
+        allow_empty: Bool = False,
+        most: Int = 1000,
+        split: Bool = False,
+    ) raises:
+        self.nfa = build_union_nfa(patterns, allow_empty)
+        var d = build_set_dfas(
+            self.nfa,
+            _all(len(patterns)),
+            len(patterns),
+            True,
+            most,
+            1 << 20,
+            split,
+        )
+        self.blob = d.blob
+        self.count = d.count
+        self.states = d.states
+        self.rest = d.rest.copy()
+
+    def scan(self, input: Span[Byte, _]) -> List[SetMatch]:
+        """As the engine does it, and again in turns, as for a verb that may
+        stop, with a gate that never does."""
+        # Alive as long as `self`.
+        var p = rebind[Pointer[Byte, ImmStaticOrigin]](
+            self.blob.as_bytes().unsafe_ptr()
+        )
+        comptime for count in range(1, SET_DFA_MOST + 1):
+            if self.count == count:
+                var gate = KeepScanning()
+                var out = dfas_scan_until[count](p, input, gate)
+                for least in [1, 40, 300]:
+                    var ear = _Ear()
+                    var turns = List[SetMatch]()
+                    var scan = DFAScan[count](p)
+                    var limit = least
+                    while not scan.over:
+                        scan.advance(input, limit, ear, turns)
+                        limit += least + limit // 3
+                    order_reports(turns)
+                    if turns != out:
+                        abort(String("in turns of ", least))
+                return out^
+        return List[SetMatch]()
 
 
-def _mdfa_builds[patterns: List[String]]() -> Bool:
-    """The lane's own eligibility predicate: `can_use_dfa` gates the
-    build (word boundaries are unresolvable in a DFA state set) and
-    determinization must stay inside MDFA_STATE_CAP."""
-    comptime S = RegexSet[patterns]
-    comptime MD = build_multi_dfa(S.nfa, S.nfa.can_use_dfa)
-    return MD.valid
+struct _Ear(ReportGate, TrivialRegisterPassable):
+    """Hears of every report and never has enough."""
+
+    comptime EARLY = True
+
+    def __init__(out self):
+        pass
+
+    def enough(mut self, mut out: List[SetMatch]) -> Bool:
+        return False
+
+    def wants(self, id: Int) -> Bool:
+        return True
+
+    def offer(mut self, m: SetMatch) -> Bool:
+        return False
+
+    def only_until(mut self, end: Int):
+        pass
+
+
+def _dfa_scan(
+    patterns: List[String], input: Span[Byte, _]
+) raises -> List[SetMatch]:
+    """Scan on one automaton, bypassing engine selection."""
+    var d = _Dfa(patterns)
+    assert_equal(d.count, 1)
+    return d.scan(input)
+
+
+def _dfa_builds(patterns: List[String]) raises -> Bool:
+    return _Dfa(patterns).count == 1
 
 
 def assert_reports(
@@ -84,69 +154,51 @@ def assert_reports(
 
 
 def test_mdfa_lane_builds() raises:
-    comptime a_mdfa = _mdfa_builds[["ERROR", "WARN", "timeout", "\\d+ms"]]()
+    var a_mdfa = _dfa_builds(["ERROR", "WARN", "timeout", "\\d+ms"])
     comptime A = RegexSet[["ERROR", "WARN", "timeout", "\\d+ms"]]
     comptime a_lit = A._use_index
     assert_true(a_mdfa)
     assert_false(a_lit)
-    # Lazy quantifiers are semantics-free for all-match reporting. No
-    # pattern here has a >= 2-byte factor, so this set is also the
-    # ladder's live mdfa choice.
-    comptime b_mdfa = _mdfa_builds[["a+?b", "c"]]()
+    # Lazy quantifiers are semantics-free for all-match reporting.
+    var b_mdfa = _dfa_builds(["a+?b", "c"])
     comptime B = RegexSet[["a+?b", "c"]]
-    comptime b_selected = B._use_mdfa
+    comptime b_selected = B._use_whole
     assert_true(b_mdfa)
     assert_true(b_selected)
-    # Anchored patterns determinize via the folded start contexts.
-    comptime c_mdfa = _mdfa_builds[["(?m)^ab", "cd$"]]()
+    var c_mdfa = _dfa_builds(["(?m)^ab", "cd$"])
     assert_true(c_mdfa)
 
 
-def test_word_boundary_stays_off_the_dfa_lane() raises:
-    # `\b` kills can_use_dfa, so neither the whole-set DFA nor a Rose
-    # residual DFA can build; the tagged Pike is the only home.
-    comptime s_mdfa = _mdfa_builds[["\\bcat\\b", "\\bdog\\b"]]()
-    comptime S = RegexSet[["\\bcat\\b", "\\bdog\\b"]]
+def test_word_boundaries_are_decided_in_the_automaton() raises:
+    # At a transition the bytes on both sides are known, so `\\b` costs a
+    # state per kind of byte before it and no more.
+    comptime S = RegexSet[["\\b\\d+\\b", "[a-c]+"]]
+    comptime s_whole = S._use_whole
     comptime s_pike = S._use_pike
-    assert_false(s_mdfa)
-    assert_true(s_pike)
-    # Mixed set: the plain arm decomposes, the `\b` arm stays resident
-    # and lands on the Pike as the residual engine.
-    comptime T = RegexSet[["\\bcat\\b", "dog"]]
-    comptime t_rose = T._use_rose
-    comptime t_res_pike = T._use_res_pike
-    assert_true(t_rose)
-    assert_true(t_res_pike)
-
-
-def test_literal_sets_stay_on_teddy() raises:
-    # Only on shuffle targets — elsewhere literal sets correctly route
-    # to the multi-accept DFA.
-    comptime if HAS_FAST_BYTE_SHUFFLE:
-        comptime S = RegexSet[["cat", "dog"]]
-        comptime s_mdfa = S._use_mdfa
-        assert_false(s_mdfa)
-
-
-def test_eol_consuming_continuation_falls_back() raises:
-    # `(?m)a$\nb` has a consuming continuation after the EOL anchor —
-    # the DFA's transition function cannot advance through ANCHOR
-    # states, so the build must abandon the lane (a silent under-report
-    # here was found and fixed in review). The bit-parallel NFA CAN
-    # express it (gated followers), so the ladder lands there.
-    comptime s_mdfa = _mdfa_builds[["(?m)a$\\nb"]]()
-    comptime S = RegexSet[["(?m)a$\\nb"]]
-    comptime s_bitnfa = S._use_bitnfa
-    assert_false(s_mdfa)
-    assert_true(s_bitnfa)
-    var db = RegexSet[["(?m)a$\\nb"]]()
-    assert_reports(db.scan("a\nb"), [SetMatch(0, 3)], "eol continuation")
-    # At-end consuming continuations are provably dead, so `a$b` (which
-    # can never match) must NOT force the set off the DFA lane.
-    comptime t_mdfa = _mdfa_builds[["a$b", "cd"]]()
-    assert_true(t_mdfa)
+    assert_true(s_whole)
+    assert_false(s_pike)
+    var db = S()
     assert_reports(
-        _mdfa_scan[["a$b", "cd"]]("a cd".as_bytes()),
+        db.scan("a1 22 3b 44"),
+        [
+            SetMatch(1, 1),
+            SetMatch(0, 5),
+            SetMatch(1, 8),
+            SetMatch(0, 11),
+        ],
+        "word boundaries",
+    )
+
+
+def test_an_anchor_between_two_consumed_bytes() raises:
+    # `(?m)a$\\nb` goes on behind the anchor; `a$b` never matches.
+    assert_reports(
+        _dfa_scan(["(?m)a$\\nb", "(?m)b$\\n^a"], "a\nb\na".as_bytes()),
+        [SetMatch(0, 3), SetMatch(1, 5)],
+        "eol continuation",
+    )
+    assert_reports(
+        _dfa_scan(["a$b", "cd"], "a cd ab".as_bytes()),
         [SetMatch(1, 4)],
         "a$b never matches",
     )
@@ -155,10 +207,10 @@ def test_eol_consuming_continuation_falls_back() raises:
 def test_strict_vs_multiline_eol_at_trailing_newline() raises:
     # Strict $ holds only at end-of-input (no PCRE before-trailing-
     # newline match); (?m)$ also holds before every '\n'.
-    comptime s_mdfa = _mdfa_builds[["ab$", "(?m)ab$"]]()
+    var s_mdfa = _dfa_builds(["ab$", "(?m)ab$"])
     assert_true(s_mdfa)
     assert_reports(
-        _mdfa_scan[["ab$", "(?m)ab$"]]("ab\nab\n".as_bytes()),
+        _dfa_scan(["ab$", "(?m)ab$"], "ab\nab\n".as_bytes()),
         [SetMatch(1, 2), SetMatch(1, 5)],
         "strict vs multiline $",
     )
@@ -168,7 +220,7 @@ def test_same_id_in_norm_and_eol_slices_dedups() raises:
     # `(?m)ab|b$` puts id 0 in BOTH the norm slice and the nl/end slice
     # at one position; the merged emit must collapse it.
     comptime S = RegexSet[["(?m)ab|b$"]]
-    comptime s_mdfa = S._use_mdfa
+    comptime s_mdfa = S._use_whole
     assert_true(s_mdfa)
     var db = RegexSet[["(?m)ab|b$"]]()
     assert_reports(
@@ -202,7 +254,7 @@ def test_caseless_charclass_and_scoped_flags() raises:
 def test_mdfa_high_bytes() raises:
     comptime HIGH_PATS: List[String] = ["[\\x80-\\xff]+", "a.b"]
     comptime S = RegexSet[HIGH_PATS]
-    comptime s_mdfa = S._use_mdfa
+    comptime s_mdfa = S._use_whole
     assert_true(s_mdfa)
     var db = RegexSet[HIGH_PATS]()
     var data: List[Byte] = [0x80, 0xFF]
@@ -220,23 +272,57 @@ def test_mdfa_high_bytes() raises:
             )
 
 
-def test_state_cap_overflow_falls_down_ladder() raises:
-    # `a[ab]{10}` needs ~2^10 subset states once the unanchored start
-    # closure is folded in — past MDFA_STATE_CAP. The bit-parallel NFA
-    # builds it with ~12 position bits: the no-determinization-cliff
-    # rung of the ladder, proven here.
-    comptime S = RegexSet[["a[ab]{10}", "c"]]
-    comptime s_mdfa = S._use_mdfa
-    comptime s_bitnfa = S._use_bitnfa
-    assert_false(s_mdfa)
-    assert_true(s_bitnfa)
-    # Correctness is unaffected on the fallback lane.
-    var db = RegexSet[["a[ab]{10}", "c"]]()
+def test_state_cap_overflow_leaves_only_the_member() raises:
+    # `a[^b]{10}` needs ~2^10 states of its own and has no literal. It goes to
+    # the bit-parallel NFA, and nothing else does (the digits are there for
+    # their number: all of a set that is one word of that engine goes to it).
+    comptime S = RegexSet[["a[^b]{10}", "[cd]+e", "[0-9]{60}[ce]"]]
+    comptime s_whole = S._use_whole
+    comptime s_parts = S._parts.count
+    comptime s_res = S._use_res_bitnfa
+    assert_false(s_whole)
+    assert_equal(s_parts, 1)
+    assert_true(s_res)
+    var db = S()
     assert_reports(
-        db.scan("caabbabbabba"),
-        [SetMatch(1, 1), SetMatch(0, 12)],
+        db.scan("cdeaccaccacca"),
+        [SetMatch(1, 3)],
+        "one byte short",
+    )
+    assert_reports(
+        db.scan("cdeaccaccaccad"),
+        [SetMatch(1, 3), SetMatch(0, 14)],
         "cap_overflow",
     )
+
+
+def test_a_union_that_blows_up_is_split() raises:
+    # Two members that double each other's states: apart they fit.
+    var pats: List[String] = [
+        "x[^y]*a[^y]{5}b",
+        "p[^q]*c[^q]{5}d",
+        "\\bab\\b",
+        "\\d+",
+        "[ab ]+$",
+    ]
+    var one = _Dfa(pats, most=200)
+    assert_equal(one.count, 0)
+    var d = _Dfa(pats, most=200, split=True)
+    assert_true(d.count > 1)
+    assert_equal(len(d.rest), 0)
+    var alphabet: List[Byte] = [120, 97, 98, 112, 99, 100, 32, 49]
+    # Short inputs go through all automata side by side, in blocks of 128
+    # bytes; the slice shows a read past the end.
+    var lengths = [i for i in range(140)]
+    lengths += [255, 256, 257, 300, 383, 384, 385, 700]
+    for n in lengths:
+        var text = _lcg_bytes(n + 3, n + 9, alphabet)
+        var data = List[Byte](Span(text)[9 - n % 9 : 9 - n % 9 + n])
+        assert_reports(
+            d.scan(data),
+            set_pike_scan(d.nfa, Span(data)),
+            String("split n=", n),
+        )
 
 
 # --- Differential vs the tagged Pike reference ------------------------------
@@ -264,15 +350,46 @@ def _assert_matches_pike[
     assert_reports(got, expected, label)
 
 
-def _assert_mdfa_matches_pike[
-    patterns: List[String]
-](data: List[Byte], label: String) raises:
-    """The engine itself against the tagged Pike — for sets the ladder
-    would hand to another lane (Rose claims any literal factor)."""
-    var db = RegexSet[patterns]()
-    ref unfa = db._nfa
-    var expected = set_pike_scan(unfa, Span(data))
-    assert_reports(_mdfa_scan[patterns](Span(data)), expected, label)
+def test_every_length_and_offset() raises:
+    # Sets with every anchor, among them one whose walk can end (all `^`),
+    # one that no guess of a lane meets again (pairs of bytes: which half
+    # the walk is in depends on all that was before), and one with states
+    # that skip. Lengths around the first lanes and the vector widths, then
+    # some of many rounds. The walk gets a slice, so that a read
+    # past the end sees other bytes than it should.
+    var sets: List[List[String]] = [
+        ["\\b[ab]+\\b", "\\Ba", "\\b{start}b", "b\\b{end}", "(?m)^a", "(?m)a$"],
+        ["^ab*", "^b+$", "^(?:a|b )*a$"],
+        ["^(?:..)*b", "a$", "\\n"],
+        ["\\db", "b\\d", "\\d$"],
+        ["a*", "\\b", "$", "(?m)^"],
+    ]
+    var alphabet: List[Byte] = [97, 98, 32, 97, 98, 10, 95, 49, 200]
+    var quiet: List[Byte] = [120, 121, 122, 32]
+    for k in range(len(sets)):
+        var d = _Dfa(sets[k], allow_empty=True)
+        assert_equal(d.count, 1)
+        var data = _lcg_bytes(77 + k, 9000, alphabet)
+        # Every other stretch of 256 has only bytes that no pattern wants.
+        var calm = _lcg_bytes(5 + k, 9000, quiet)
+        for i in range(9000):
+            if (i >> 8) & 1 != 0 or k == 2 and data[i] == 10:
+                data[i] = calm[i]
+        for n in range(131):
+            for at in [0, 1, 250]:
+                var part = Span(data)[at : at + n]
+                assert_reports(
+                    d.scan(part),
+                    set_pike_scan(d.nfa, part),
+                    String(k, " n=", n, " at=", at),
+                )
+        for n in [191, 192, 500, 1024, 4095, 4096, 4097, 5000, 8999]:
+            var part = Span(data)[1 : 1 + n]
+            assert_reports(
+                d.scan(part),
+                set_pike_scan(d.nfa, part),
+                String(k, " n=", n),
+            )
 
 
 def test_differential_quantifiers_classes() raises:
@@ -320,81 +437,30 @@ def test_differential_dotall_mixed() raises:
             )
 
 
-def test_differential_sparse_long_accel() raises:
-    # Sparse hits over long filler: the folded start state self-loops on
-    # filler bytes, so the accelerated skip paths carry the scan. Both
-    # members carry literal factors, so `RegexSet.scan` would ride Rose
-    # here — the engine is driven directly, and the pin says it is the
-    # accelerated start state being exercised.
-    comptime PATS: List[String] = ["needle\\d", "wa+ldo"]
-    comptime MD = build_multi_dfa(RegexSet[PATS].nfa, True)
-    comptime start_accel = _accelerates(MD, MD.start)
-    assert_true(start_accel)
-    var alphabet: List[Byte] = [
-        122,
-        122,
-        122,
-        122,
-        110,
-        101,
-        100,
-        108,
-        119,
-        97,
-        111,
-        49,
-    ]
-    for seed in [9, 63]:
-        for n in [100, 1000, 4096]:
-            var data = _lcg_bytes(seed, n, alphabet)
-            _assert_mdfa_matches_pike[PATS](
-                data, String("accel seed=", seed, " n=", n)
-            )
-    # Deterministic hit at the very end of a long haystack.
-    var tailhit = List[Byte]()
-    for _ in range(2000):
-        tailhit.append(122)
-    for b in "needle7".as_bytes():
-        tailhit.append(b)
-    _assert_mdfa_matches_pike[PATS](tailhit, "accel tailhit")
-
-
-def test_mdfa_accel_exit_in_scalar_tail() raises:
-    # The folded start state of {`a$b`, `cd`} self-loops on everything but
-    # `a` and `c`, so it is accelerated: the exit scan takes one SIMD
-    # block at a time and finishes the last partial block byte by byte.
-    # An exit sitting in that tail — past the last full block, inside the
-    # final W bytes, for any W up to 64 — must be found there.
-    comptime S = RegexSet[["a$b", "cd"]]
-    comptime MD = build_multi_dfa(S.nfa, S.nfa.can_use_dfa)
-    comptime start_accel = _accelerates(MD, MD.start)
-    assert_true(start_accel)
-    var data = List[Byte]()
-    for _ in range(70):
-        data.append(32)
-    data.append(99)  # c
-    data.append(100)  # d
-    assert_reports(
-        _mdfa_scan[["a$b", "cd"]](Span(data)),
-        [SetMatch(1, 72)],
-        "exit byte in the scalar tail",
-    )
-    # With no exit byte at all the scan runs off the end through that
-    # tail and the walk ends with nothing to report.
-    var none = List[Byte]()
-    for _ in range(70):
-        none.append(32)
-    assert_reports(
-        _mdfa_scan[["a$b", "cd"]](Span(none)),
-        List[SetMatch](),
-        "exit scan runs off the end",
-    )
+def test_states_that_skip() raises:
+    # Sparse hits over long filler: the state between them loops on nearly
+    # all bytes and is left by a class scan.
+    var pats: List[String] = ["needle\\d", "wa+ldo"]
+    var nfa = build_union_nfa(pats)
+    var one = build_set_dfa(nfa, [0, 1], 2, 1000, 1 << 20)
+    comptime if HAS_FAST_BYTE_SHUFFLE:
+        assert_true(one.num_skips > 0)
+    var d = _Dfa(pats)
+    for n in [100, 1000, 4096]:
+        var data = List[Byte](length=n, fill=122)
+        for hit in range(7, n, 97):
+            var word = "needle7 " if hit & 1 else "waaldo n"
+            for j in range(min(8, n - hit)):
+                data[hit + j] = word.as_bytes()[j]
+        assert_reports(
+            d.scan(data), set_pike_scan(nfa, Span(data)), String("n=", n)
+        )
 
 
 def test_differential_allow_empty_vacuous() raises:
     # Vacuous patterns report at every position on both lanes.
     comptime S = RegexSet[["a*b", "a*"], True]
-    comptime s_mdfa = S._use_mdfa
+    comptime s_mdfa = S._use_whole
     assert_true(s_mdfa)
     var db = RegexSet[["a*b", "a*"], True]()
     var unfa = build_union_nfa(["a*b", "a*"], True)

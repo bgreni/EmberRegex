@@ -699,20 +699,25 @@ Backreferences, lookaround, atomic groups, the CRLF line anchors and the
 Unicode `\b` are **widened** here rather than rejected — see "Exact backrefs
 and lookaround" below.
 
-### The engine ladder
-
-```
-index ──▶ ac ──▶ rose ──▶ mdfa ──▶ bitnfa ──▶ pike
-```
+### The engines of a set
 
 | Lane | When | File |
 | --- | --- | --- |
 | **index** | every pattern is a plain literal | `set_index.mojo` |
 | **ac** | literals the index cannot tell apart | `set_ac.mojo` |
-| **rose** | patterns carry required literal factors | `set_rose.mojo` |
-| **mdfa** | general, determinizes within `MDFA_STATE_CAP` | `set_dfa.mojo` |
-| **bitnfa** | determinization blew up, or EOL-consuming continuations | `set_bitnfa.mojo` |
-| **pike** | word boundaries, or anything above failed | `set_pike.mojo` |
+| **whole** | one automaton for the set, within `WHOLE_STATES` | `set_dfa.mojo` |
+| **rose** | the patterns with a usable literal | `set_rose.mojo` |
+| **parts** | several automata, for the patterns without one | `set_dfa.mojo` |
+| **bitnfa** | what no automaton takes: a state blowup of its own | `set_bitnfa.mojo` |
+| **pike** | the same with a word boundary, or anything above failed | `set_pike.mojo` |
+
+It is not a ladder: a set of regexes has as many of the last five as its
+members need, each over its own members, and the report streams merge. No
+member sends the others to a slower engine. A set with literals for all its
+members has `rose`, and when `whole` exists too, that one for inputs under
+`ROSE_LEAST` bytes and for texts in which the literals start a pattern every
+few bytes (`rose` stops at one in `DENSE_EVERY` and leaves the input to it);
+one whose automaton can die (every pattern starts with `^`) has only that.
 
 **index** — finds every occurrence of any number of literals. A filter lets
 few positions through, and a hash table says which literals to compare there,
@@ -728,30 +733,27 @@ their bytes (`a`, `aa`, `aaa`, …): a comptime trie over byte classes with
 failure links resolved and output links folded into each state's report
 slice, one table lookup per byte.
 
-**rose** — literal decomposition, Hyperscan's real performance move. Each
-pattern is walked at comptime for a literal run that every match must
-contain at a *fixed* offset from the match start; all factors pool into one
-Teddy front end, and a per-pattern **anchored** DFA runs only at candidate
-positions. Patterns with no usable factor stay resident on the lane below,
-over their own union NFA, and the two report streams merge. Measured 10.2x
-over the multi-accept DFA on sparse 64KB input.
+**rose** — Hyperscan's real performance move. Every match of a pattern goes
+through certain NFA states; from each, the literals that can follow are
+spelled out (alternations, optional parts and small classes give several),
+and the state with the rarest ones wins. The index looks for the literals of
+all patterns in one pass. The eight bytes on either side of an occurrence are
+compared with the classes the pattern wants there, in one vector compare, and
+most occurrences of a common literal end there. The others say where a match
+may start: at a known distance, or behind a loop anywhere on bytes that loop
+takes. From there the pattern's position automaton (one bit per consumed byte, a thread
+per start) runs until no thread is left. It is exact, and reads no byte twice
+for one pattern, so the lane is linear for any input.
 
-Between the two sits a **candidate lookaround**: the same comptime walk
-also records the byte classes the pattern's consuming chain requires up to
-`ROSE_LOOK_BYTES` positions on either side of the factor (`conn=\d+` wants
-a digit after it; `\d{2}:\d{2} WARN \w+` wants four fixed classes before
-and a `\w` after), and a Teddy hit whose neighbours disagree — or whose
-required neighbour falls off either end of the input — never reaches the
-confirm DFA. Classes wider than `ROSE_LOOK_MAX_POP` are dropped rather
-than checked, and dropping one does not hide the narrower ones behind it.
-Worth ~10% where the factor occurs without its context, neutral where it
-does not.
-
-**mdfa** — determinizes `.*?(P0|P1|…)` with the unanchored start closure
-folded into every state, so the automaton never dies and never restarts.
-Each state carries a slice into a flat report pool. Acceleration applies
-under a hard rule: a state with any report slice is never accelerated, or a
-skip could jump over a reporting position.
+**whole**, **parts** — determinize `.*?(P0|P1|…)` with the unanchored start
+folded into every state. A state is what may be consumed next, one set per
+kind of byte that may follow, so anchors and `\b` are decided at the
+transition, where the bytes on both sides are known. A union that blows up is
+split until the parts fit. The walk runs at four places of the input at once,
+three of them from a guessed state, and repeats a stretch until it meets the
+true one, with a limit on how often it tries when guesses fail. States few
+bytes leave are skipped by a class scan while that pays. Several automata walk
+an input under `TOGETHER_MOST` bytes each side by side, not one after the other.
 
 **bitnfa** — LimEx-style bit-parallel NFA over Glushkov positions.
 Chain successors ride one global bit-shift; joins, loops and anchor
@@ -794,16 +796,17 @@ also bounds the confirm and `min_length`.
 
 `is_match` and `matched_ids` run the same lane loops with a `ReportGate`
 that takes the reports as they come and may stop the scan; `scan` passes
-one that never does, and every use sits behind a `comptime if`. Teddy has a
-second loop for it. Where a report is only a candidate (a widened id,
-`min_length`) the scan completes and the reverse walks and confirms stop.
+one that never does, and every use sits behind a `comptime if`. With several
+lanes, each takes a stretch of the input in turn, and the stretches grow from
+128 bytes by a factor of four: the lane that stops the scan early is not known
+beforehand. Where a report is only a candidate (a widened id, `min_length`)
+the scan completes and the reverse walks and confirms stop.
 
 ### Streaming (`SetStream`)
 
 `set_stream.mojo`. Runs on the bit-parallel NFA regardless of which lane
 block mode picks — its construction is linear, so a set of up to
-`BITNFA_POS_CAP` (512) positions streams without paying determinization, and
-the measured per-byte cost is at parity with the multi-accept DFA.
+`BITNFA_POS_CAP` (512) positions streams without paying determinization.
 
 Stream state is the automaton's own state plus a global offset. Sets whose
 reports can depend on the byte *after* the match (`$`, `(?m)$`) additionally
@@ -872,7 +875,7 @@ Four constraints shape the code more than anything else:
   *not* fold, emits a symbol containing the whole database — and the linker
   refuses names past a few MB. Every `List` field costs a fixed ~1 MB
   regardless of length; the same data as `Array` costs ~4 chars per
-  element. Hence `RoseView` and `ReverseView`: POD scalars in the parameter,
+  element. Hence `ReverseView`: POD scalars in the parameter,
   bulk data in separate `Array`s.
 - **Walkers that take a table as a comptime parameter are
   `@always_inline`** for the same reason: out of line, `_edfa_walk_from`

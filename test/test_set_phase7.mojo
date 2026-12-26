@@ -258,17 +258,16 @@ def test_backref_multi_byte_group() raises:
     )
 
 
-def test_backref_with_literal_factor_is_not_a_rose_pattern() raises:
-    # `foo` is a factor Rose would take, and its per-pattern confirm DFA
-    # is built from the exact pattern, where a backreference is a dead
-    # state: every match was lost. A widened id belongs to the residual
-    # group, whose union holds the widened form.
+def test_backref_with_a_literal() raises:
+    # Both are found by their literals. The engine runs the widened form of
+    # `foo(\\d)\\1`, in which the backreference is any digit, and the
+    # candidate is then confirmed.
     comptime RB: List[String] = ["foo(\\d)\\1", "bar[0-9]"]
     comptime S = RegexSet[RB]
     comptime rose = S._use_rose
-    comptime residual = S._rose.residual
-    assert_true(rose, "bar[0-9] keeps the factor lane")
-    assert_equal(materialize[residual](), [0])
+    comptime rest = len(S._rest)
+    assert_true(rose)
+    assert_equal(rest, 0)
     var db = RegexSet[RB]()
     var spans = db.scan_som("foo11 foo12 bar7 foo22")
     assert_equal(len(spans), 3)

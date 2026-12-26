@@ -10,39 +10,35 @@ compilation. `scan` reports (id, end) for every position where some
 match of pattern id ends — Hyperscan's block-mode semantics (see
 set_nfa.mojo for the full contract).
 
-WARNING — compile time for large sets that do NOT decompose: the
-multi-accept DFA determinizes in the comptime interpreter, and its build
-cost grows superlinearly with the pattern mix. There is no pattern-count
-limit, so watch the build time when a set grows whose patterns mostly start
-with a character class. A cold build of one `scan()` program (Mojo 1.3.0,
-one Linux x86 core; ~9 s of it is there for any small set):
+**Lanes.** What each set gets is decided at compile time, and no member
+sends the others to a slower engine:
 
-    patterns                             8     16     32     64
-    `[c-t]+[0-9]{1,2}[B-K]`, any ranges 10 s   16 s   42 s    -
-    the mix of compile_dashboard.py     11 s   15 s   14 s   22 s
+- **index**: the whole set is plain literals. A filter over the rarest
+  windows of the literals and a hashed confirm (set_index.mojo), the same
+  for ten literals and for a thousand.
+- **ac**: the literals the index refuses, because hundreds of them share
+  every window (set_ac.mojo).
+- **whole**: one automaton for the set, if it has few states: a table walk
+  at four places at once (set_dfa.mojo). Any anchor that the bytes on both
+  sides decide is fine, `\\b` included.
+- **rose**: patterns with a usable literal somewhere are run only around its
+  occurrences, which the literal index finds (set_rose.mojo).
+- **parts**: automata for the patterns that have none, or for the whole set
+  when that is half of it. A union that blows up is split until its parts
+  fit.
+- **rest**: the patterns that take no automaton either, on the bit-parallel
+  NFA (set_bitnfa.mojo) or the tagged Pike VM (set_pike.mojo), which is the
+  reference engine and differential oracle.
 
-Three lanes do not determinize the union: index and ac (sets of
-literals), and rose, which builds one small DFA per pattern that has a
-literal factor, plus one for the patterns that have none.
+A set of regexes with literals has `rose`, and `whole`, if it exists, for
+inputs under `ROSE_LEAST` bytes and for texts full of those literals. The
+report streams of the lanes merge; `is_match` and `matched_ids`, which may stop
+early, give the lanes the input in turns that grow (`_take_turns`).
 
-Engine ladder, fastest first:
-
-  index -> ac -> rose -> mdfa -> bitnfa -> pike
-
-- **index**: the whole set is plain literals — one filter and one hash
-  table for any number of them (set_index.mojo), no automaton at all.
-- **ac**: still all literals, but ones the index cannot tell apart — one
-  Aho-Corasick automaton (set_ac.mojo), built linearly in the total
-  literal length instead of determinized.
-- **rose**: every pattern (or most) has a required literal
-  factor at a fixed offset — one Teddy front end over all factors plus a
-  small per-pattern anchored DFA run only at candidates. Patterns with no
-  usable factor stay resident on the ladder below, over their own union
-  NFA, and the two report streams merge.
-- **mdfa** / **bitnfa**: one big automaton, one step
-  per byte; the bit-parallel NFA catches what determinization could not.
-- **pike**: the tagged reference engine, permanent bottom rung
-  and differential oracle.
+WARNING — the automata are built in the comptime interpreter, ~2.5 ms a
+state, up to `WHOLE_STATES` / `PART_STATES` of them per attempt. There is no
+pattern-count limit, so watch the build time when a set grows whose patterns
+mostly start with a character class.
 
 `scan` is non-mutating by design — keep it that way.
 """
@@ -67,44 +63,26 @@ from .set_bitnfa import (
     bitnfa_scan_until,
     build_bitnfa,
 )
-from .set_dfa import (
-    build_multi_dfa,
-    mdfa_scan_until,
-    mdfa_slices_arr,
-)
+from .set_dfa import DFAScan, TOGETHER_MOST, build_set_dfas, dfas_scan_until
 from .set_index import (
     IndexShapes,
     build_literal_index,
     index_scan_until,
 )
-from .set_literal import (
-    litset_masks,
-)
 from .set_nfa import build_union_nfa, build_union_subset_nfa, _union_any_unicode
 from .set_pike import (
+    HEAD_MARGIN,
     KeepScanning,
     PikeReverse,
     ReportGate,
     SetMatch,
     SetSpan,
+    merge_reports,
     set_pike_scan,
     set_pike_scan_until,
     set_pike_som_scan,
 )
-from .set_rose import (
-    build_rose,
-    merge_reports,
-    rose_bcls_arr,
-    _rose_lits,
-    _rose_meta,
-    rose_bcls_len,
-    rose_lits_len,
-    rose_look_arr,
-    rose_look_len,
-    rose_meta_len,
-    rose_scan_until,
-    rose_view,
-)
+from .set_rose import RoseScan, RoseSet, build_rose, rose_scan_until
 from .set_reverse import (
     build_reverse_dfa,
     rdfa_slices_arr,
@@ -143,7 +121,6 @@ from .set_semantics import (
     sem_table_arr,
     sem_table_len,
 )
-from .simd_kernels import HAS_FAST_BYTE_SHUFFLE
 from .utf8 import inside_char
 
 
@@ -230,6 +207,32 @@ def _build_residual_nfa(
         return build_union_subset_nfa(patterns, sel, allow_empty, ext)
     except e:
         abort(String("RegexSet residual: ", e))
+
+
+def _all_ids(num_patterns: Int) -> List[Int]:
+    var ids = List[Int]()
+    for id in range(num_patterns):
+        ids.append(id)
+    return ids^
+
+
+def _left_over(num_patterns: Int, rose: RoseSet) -> List[Int]:
+    """The patterns the Rose lane leaves over: all without it."""
+    if rose.valid:
+        return rose.residual.copy()
+    return _all_ids(num_patterns)
+
+
+# Limits on the automata, in states and in words written or compared while
+# building one (~2 us each in the comptime interpreter).
+comptime WHOLE_STATES = 400
+comptime WHOLE_WORK = 1 << 18
+comptime PART_STATES = 400
+comptime PART_WORK = 1 << 18
+
+comptime ROSE_LEAST = 24
+"""Below this many bytes `scan` walks the automaton, if there is one: it is done
+before the literal matcher has loaded its tables."""
 
 
 @fieldwise_init
@@ -478,12 +481,14 @@ struct _WantedIds[
     and handed back element by element.)"""
     var left: Int
     """How many more ids are wanted."""
+    var until: Int
 
     def __init__(out self, input: Span[Byte, Self.origin], all: Bool):
         self.input = input
         self.base = 0
         self.seen = Array[UInt64, (Self.num_patterns + 63) // 64](fill=0)
         self.left = Self.num_patterns
+        self.until = Int.max
         comptime if Self.has_sem:
             ref t = global_constant[Self.sem]()
             for id in range(Self.num_patterns):
@@ -497,7 +502,7 @@ struct _WantedIds[
     def open(self, id: Int, end: Int) -> Bool:
         """Would a report of `id` at `end` (an offset into `input`) tell
         something new?"""
-        if not self.wants(id):
+        if not self.wants(id) or end > self.until:
             return False
         comptime if Self.any_unicode:
             if global_constant[Self.unicode]().unsafe_get(id) and inside_char(
@@ -539,6 +544,9 @@ struct _WantedIds[
         if self.open(m.id, m.end + self.base):
             _ = self.take(m.id)
         return True
+
+    def only_until(mut self, end: Int):
+        self.until = Int.max if end == Int.max else end + self.base
 
 
 def _seen_ids[words: Int](seen: Array[UInt64, words]) -> List[Int]:
@@ -670,68 +678,103 @@ struct RegexSet[
         Self._ac.pool, 0
     )
 
-    # --- Rose lane: literal decomposition -------------------------
-    # Extraction is linear, so this decides before anything determinizes.
-    comptime _rose = build_rose(
-        Self.patterns,
+    # --- Sets of regexes ----------------------------------------------------
+    # Three kinds of engine share them. An automaton for the whole set: one
+    # table walk, whatever the patterns. The Rose lane: the literals of the
+    # patterns that have usable ones, and a confirm around each found; the
+    # faster one on long inputs, if no pattern is left over. Several automata
+    # for what the literals leave over, or, when that is half of the set or
+    # more, for all of it.
+    comptime _is_literals = Self._use_index or Self._use_ac
+    comptime _whole = build_set_dfas(
+        Self.nfa,
+        _all_ids(Self.num_patterns),
         Self.num_patterns,
-        not Self._use_index and not Self._use_ac,
-        Self.ext,
-        Self._confirm_ids,
+        not Self._is_literals,
+        most=WHOLE_STATES,
+        budget=WHOLE_WORK,
+        split=False,
     )
-    comptime _use_rose = Self._rose.valid
-    comptime _ROSE_TABLE = static_bytes[Self._ROSE_TABLE_S]()
-    comptime _ROSE_TABLE_S = table_bytes[DType.int32](
-        Self._rose.conf_table, Self._rose.num_conf_states * 256
+    comptime _use_whole = Self._whole.valid
+    # Extraction is linear. An automaton that dies (every pattern starts
+    # with `^`) looks at the start of the input only.
+    comptime _rose_all = build_rose(
+        Self.nfa,
+        _all_ids(Self.num_patterns),
+        Self.num_patterns,
+        not Self._is_literals and not Self._whole.dead,
+        0 if Self._use_whole else (Self.num_patterns - 1) // 2,
     )
-    comptime _ROSE_FLAGS = static_bytes[
-        table_bytes[DType.uint8](
-            Self._rose.conf_flags, Self._rose.num_conf_states
-        )
-    ]()
-    # The walkers take the table-free view: comptime parameter values are
-    # mangled into symbol names, and carrying the confirm table there too
-    # blew the linker's symbol-length limit on a 32-pattern set.
-    comptime _rose_v = rose_view(Self._rose)
-    comptime _ROSE_META = int_arr[DType.int32, rose_meta_len(Self._rose)](
-        _rose_meta(Self._rose), 0
+    comptime _parts = build_set_dfas(
+        Self.nfa,
+        _left_over(Self.num_patterns, Self._rose_all),
+        Self.num_patterns,
+        not Self._is_literals and not Self._use_whole,
+        most=PART_STATES,
+        budget=PART_WORK,
+        split=True,
+        failed=Self.num_patterns,
     )
-    comptime _ROSE_LITS = int_arr[DType.int32, rose_lits_len(Self._rose)](
-        _rose_lits(Self._rose), 0
+    # What no automaton takes may still have a literal.
+    comptime _rose_rest = build_rose(
+        Self.nfa,
+        Self._parts.rest,
+        Self.num_patterns,
+        not Self._is_literals
+        and not Self._use_whole
+        and not Self._rose_all.valid,
+        Self.num_patterns,
     )
-    comptime _ROSE_BCLS = rose_bcls_arr[rose_bcls_len(Self._rose)](Self._rose)
-    comptime _ROSE_LOOK = rose_look_arr[rose_look_len(Self._rose)](Self._rose)
-    comptime _ROSE_MASKS = litset_masks(Self._rose.lit)
+    comptime _use_rose = Self._rose_all.valid or Self._rose_rest.valid
+    comptime _rose_index = (
+        Self._rose_all.index.blob if Self._rose_all.valid else Self._rose_rest.index.blob
+    )
+    comptime _rose_tables = (
+        Self._rose_all.blob if Self._rose_all.valid else Self._rose_rest.blob
+    )
+    comptime _ROSE_INDEX = static_bytes[Self._rose_index]()
+    comptime _ROSE_TABLES = static_bytes[Self._rose_tables]()
+    comptime _ROSE_SHAPES = IndexShapes(
+        Self._rose_all.index.shapes if Self._rose_all.valid else Self._rose_rest.index.shapes
+    )
 
-    # Patterns Rose could not decompose keep a per-byte automaton, over
-    # their own (smaller, better-accelerating) union.
-    comptime _has_residual = Self._use_rose and len(Self._rose.residual) > 0
+    comptime _DFA_COUNT = 1 if Self._use_whole else Self._parts.count
+    comptime _DFA = static_bytes[
+        Self._whole.blob if Self._use_whole else Self._parts.blob
+    ]()
+
+    comptime _rest = (
+        Self._rose_rest.residual if Self._rose_rest.valid else Self._parts.rest
+    )
+    # Patterns no automaton takes (an anchor that two bytes do not decide, a
+    # state blowup of its own) are run by the engines below, over their own
+    # union, or over the set's when there are no others.
+    comptime _has_rest = (
+        not Self._is_literals and not Self._use_whole and len(Self._rest) > 0
+    )
+    # All of the set, too, when it is one word of the bit-parallel engine:
+    # that walks every byte whatever it is given.
+    comptime _rest_is_all = Self._has_rest and (
+        len(Self._rest) == Self.num_patterns
+        or (
+            not Self._use_rose
+            and Self._bitnfa.valid
+            and Self._bitnfa.lanes == 1
+        )
+    )
+    comptime _has_residual = Self._has_rest and not Self._rest_is_all
+    comptime _use_dfa = Self._use_whole or (
+        Self._parts.valid and not Self._rest_is_all
+    )
     comptime _res_nfa = _build_residual_nfa(
         Self.patterns,
-        Self._rose.residual,
+        Self._rest,
         Self.allow_empty,
         Self._has_residual,
         Self.ext,
     )
-    comptime _res_mdfa = build_multi_dfa(
-        Self._res_nfa, Self._has_residual and Self._res_nfa.can_use_dfa
-    )
-    comptime _use_res_mdfa = Self._res_mdfa.valid
-    comptime _RES_TABLE = static_bytes[Self._RES_TABLE_S]()
-    comptime _RES_TABLE_S = table_bytes[DType.int16](
-        Self._res_mdfa.table, Self._res_mdfa.num_states * 256
-    )
-    comptime _RES_POOL = int_arr[DType.int32, len(Self._res_mdfa.pool)](
-        Self._res_mdfa.pool, 0
-    )
-    comptime _RES_SLICES = mdfa_slices_arr[6 * Self._res_mdfa.num_states](
-        Self._res_mdfa
-    )
     comptime _res_bitnfa = build_bitnfa(
-        Self._res_nfa,
-        Self._has_residual
-        and Self._res_nfa.can_use_dfa
-        and not Self._use_res_mdfa,
+        Self._res_nfa, Self._has_residual and Self._res_nfa.can_use_dfa
     )
     comptime _use_res_bitnfa = Self._res_bitnfa.valid
     comptime _RES_BN_REACH = list_arr[UInt64, 256 * Self._res_bitnfa.lanes](
@@ -749,34 +792,8 @@ struct RegexSet[
     comptime _RES_BN_SLICES = int_arr[
         DType.int32, 12 * Self._res_bitnfa.num_positions
     ](Self._res_bitnfa.slices, 0)
-    comptime _use_res_pike = (
-        Self._has_residual
-        and not Self._use_res_mdfa
-        and not Self._use_res_bitnfa
-    )
+    comptime _use_res_pike = Self._has_residual and not Self._use_res_bitnfa
 
-    # --- Whole-set automata lanes ------------------------------------------
-    # Teddy- and Rose-claimed sets skip determinization entirely (comptime
-    # cost); word-boundary sets can't determinize (can_use_dfa is False).
-    comptime _mdfa = build_multi_dfa(
-        Self.nfa,
-        Self.nfa.can_use_dfa
-        and not Self._use_index
-        and not Self._use_ac
-        and not Self._use_rose,
-    )
-    comptime _use_mdfa = Self._mdfa.valid
-    comptime _MDFA_TABLE = static_bytes[Self._MDFA_TABLE_S]()
-    # Int16 state ids: MDFA_STATE_CAP < 32768 by construction.
-    comptime _MDFA_TABLE_S = table_bytes[DType.int16](
-        Self._mdfa.table, Self._mdfa.num_states * 256
-    )
-    comptime _MDFA_POOL = int_arr[DType.int32, len(Self._mdfa.pool)](
-        Self._mdfa.pool, 0
-    )
-    comptime _MDFA_SLICES = mdfa_slices_arr[6 * Self._mdfa.num_states](
-        Self._mdfa
-    )
     # Bit-parallel NFA: catches what determinization couldn't (cap
     # blowups, EOL-consuming continuations) at linear build cost.
     #
@@ -786,19 +803,9 @@ struct RegexSet[
     # cliff, so this costs linear comptime work even when a faster lane
     # owns `scan`.
     comptime _bitnfa = build_bitnfa(Self.nfa, Self.nfa.can_use_dfa)
-    # Cheap lane predicates FIRST: comptime `and` short-circuits during
-    # elaboration, so testing `_bitnfa.valid` last means a set that Teddy,
-    # Rose or the multi-DFA already owns never runs the LimEx construction at
-    # all. Same value either way — `and` is commutative over these — but the
-    # order decides whether `build_bitnfa` above is elaborated. (`_use_res_pike`
-    # already orders its guards this way.)
-    comptime _use_bitnfa = (
-        not Self._use_index
-        and not Self._use_ac
-        and not Self._use_rose
-        and not Self._use_mdfa
-        and Self._bitnfa.valid
-    )
+    # `_bitnfa.valid` last: `and` short-circuits, so a set that another lane
+    # owns never runs the LimEx construction.
+    comptime _use_bitnfa = Self._rest_is_all and Self._bitnfa.valid
     comptime _BN_REACH = list_arr[UInt64, 256 * Self._bitnfa.lanes](
         Self._bitnfa.reach, 0
     )
@@ -815,13 +822,7 @@ struct RegexSet[
         Self._bitnfa.slices, 0
     )
 
-    comptime _use_pike = (
-        not Self._use_index
-        and not Self._use_ac
-        and not Self._use_rose
-        and not Self._use_mdfa
-        and not Self._use_bitnfa
-    )
+    comptime _use_pike = Self._rest_is_all and not Self._use_bitnfa
 
     # --- Start-of-match ------------------------------------------
     # SOM is a post-pass over the report stream, so it is lane-agnostic:
@@ -1140,15 +1141,8 @@ struct RegexSet[
     def _scan_residual[
         origin: Origin, G: ReportGate, //
     ](self, input: Span[Byte, origin], mut gate: G) -> List[SetMatch]:
-        """Reports for the patterns the Rose lane left resident."""
-        comptime if Self._use_res_mdfa:
-            return mdfa_scan_until[
-                d=Self._res_mdfa,
-                table=Self._RES_TABLE,
-                pool=Self._RES_POOL,
-                slices=Self._RES_SLICES,
-            ](input, gate)
-        elif Self._use_res_bitnfa:
+        """Reports for the patterns no other lane took."""
+        comptime if Self._use_res_bitnfa:
             return bitnfa_scan_until[
                 d=Self._res_bitnfa,
                 reach=Self._RES_BN_REACH,
@@ -2288,32 +2282,6 @@ struct RegexSet[
                 rep=Self._AC_REP,
                 pool=Self._AC_POOL,
             ](input, gate)
-        elif Self._use_rose:
-            var reports = rose_scan_until[
-                r=Self._rose_v,
-                table=Self._ROSE_TABLE,
-                flags=Self._ROSE_FLAGS,
-                meta=Self._ROSE_META,
-                lits=Self._ROSE_LITS,
-                bcls=Self._ROSE_BCLS,
-                look=Self._ROSE_LOOK,
-                masks=Self._ROSE_MASKS,
-            ](input, gate)
-            comptime if Self._has_residual:
-                comptime if G.EARLY:
-                    if gate.enough(reports):
-                        return reports^
-                    return self._scan_residual(input, gate)
-                return merge_reports(reports^, self._scan_residual(input, gate))
-            else:
-                return reports^
-        elif Self._use_mdfa:
-            return mdfa_scan_until[
-                d=Self._mdfa,
-                table=Self._MDFA_TABLE,
-                pool=Self._MDFA_POOL,
-                slices=Self._MDFA_SLICES,
-            ](input, gate)
         elif Self._use_bitnfa:
             return bitnfa_scan_until[
                 d=Self._bitnfa,
@@ -2323,5 +2291,105 @@ struct RegexSet[
                 pool=Self._BN_POOL,
                 slices=Self._BN_SLICES,
             ](input, gate)
-        else:
+        elif Self._use_pike:
             return set_pike_scan_until(self._nfa, input, gate)
+        elif Self._use_rose:
+            comptime if G.EARLY and (Self._parts.valid or Self._has_residual):
+                return self._take_turns(input, gate)
+            comptime if Self._use_whole and not G.EARLY:
+                if len(input) < ROSE_LEAST:
+                    return dfas_scan_until[count=Self._DFA_COUNT](
+                        Self._DFA.ptr(), input, gate
+                    )
+            var left = False
+            var reports = rose_scan_until[
+                shapes=Self._ROSE_SHAPES, or_leave=Self._use_whole
+            ](
+                Self._ROSE_INDEX.ptr(),
+                Self._ROSE_TABLES.ptr(),
+                input,
+                gate,
+                left,
+            )
+            comptime if Self._use_whole:
+                if left:
+                    return dfas_scan_until[count=Self._DFA_COUNT](
+                        Self._DFA.ptr(), input, gate
+                    )
+            comptime if Self._parts.valid:
+                reports = merge_reports(
+                    reports^,
+                    dfas_scan_until[count=Self._DFA_COUNT](
+                        Self._DFA.ptr(), input, gate
+                    ),
+                )
+            comptime if Self._has_residual:
+                reports = merge_reports(
+                    reports^, self._scan_residual(input, gate)
+                )
+            return reports^
+        elif Self._has_residual:
+            comptime if G.EARLY:
+                return self._take_turns(input, gate)
+            else:
+                return merge_reports(
+                    dfas_scan_until[count=Self._DFA_COUNT](
+                        Self._DFA.ptr(), input, gate
+                    ),
+                    self._scan_residual(input, gate),
+                )
+        else:
+            return dfas_scan_until[count=Self._DFA_COUNT](
+                Self._DFA.ptr(), input, gate
+            )
+
+    def _take_turns[
+        origin: Origin, G: ReportGate, //
+    ](self, input: Span[Byte, origin], mut gate: G) -> List[SetMatch]:
+        """A set with several engines, for a verb that may stop early: each
+        goes a stretch, small at first, then the next one, so that what one of
+        them finds early does not wait for the others to get through."""
+        var out = List[SetMatch]()
+        comptime ROSE = Self._use_rose
+        # Without literals the automata are the engine, not the parts.
+        comptime AUTOMATA = Self._parts.valid or not ROSE
+        var rose = RoseScan[Self._ROSE_SHAPES](
+            Self._ROSE_INDEX.ptr(), Self._ROSE_TABLES.ptr()
+        )
+        rose.over = not ROSE
+        var automata = DFAScan[Self._DFA_COUNT](Self._DFA.ptr())
+        automata.over = not AUTOMATA
+        var n = len(input)
+        var limit = TOGETHER_MOST
+        var next_head = limit
+        while True:
+            comptime if ROSE:
+                if not rose.over:
+                    # Hardly slower for the longer look.
+                    rose.advance(input, 2 * limit, gate, out)
+                    if gate.enough(out):
+                        return out^
+            comptime if AUTOMATA:
+                if not automata.over:
+                    automata.advance(input, limit, gate, out)
+                    if gate.enough(out):
+                        return out^
+            comptime if Self._has_residual:
+                # The rest cannot be stopped halfway: it gets a head of the
+                # input, one four times as long later, and all of it in the
+                # end.
+                if limit >= next_head and limit <= n // 16:
+                    next_head = 4 * limit
+                    gate.only_until(limit - HEAD_MARGIN)
+                    var head = self._scan_residual(input[:limit], gate)
+                    var over = gate.enough(head)
+                    gate.only_until(Int.max)
+                    if over:
+                        return head^
+            if rose.over and automata.over:
+                break
+            limit += min(3 * limit, 1 << 16)
+        comptime if Self._has_residual:
+            return self._scan_residual(input, gate)
+        else:
+            return out^
