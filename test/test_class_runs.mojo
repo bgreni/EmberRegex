@@ -201,7 +201,7 @@ def test_utf8_kernels_agree_with_pike() raises:
     _against_pike["(?u)\\p{L}+"](pieces)
     _against_pike["(?u)\\p{Lu}"](pieces)
     _against_pike["(?u)[^a ]{2,4}"](pieces)
-    _against_pike["(?u)[а-я]+"](pieces)
+    _against_pike["(?u)[а-я]{3,}"](pieces)
     _against_pike["(*UTF8)(*UCP)\\b\\w{3,6}\\b"](pieces)
     _against_pike["(*UTF8)(*UCP)\\b\\p{L}+"](pieces)
 

@@ -7441,6 +7441,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 return MatchResult[Self._num_slots].no_match()
             input = whole[: w[1]]
         comptime if Self._use_runs:
+            comptime if Self._lengths[0] > 1:
+                if len(input) - start_pos < Self._lengths[0]:
+                    return MatchResult[Self._num_slots].no_match()
             var cur = RunCursor()
             Self._run_start(input, start_pos, cur)
             var rng = Self._run_step(input, start_pos, cur)
@@ -8614,7 +8617,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     ](mut self, input: Span[Byte, origin], pos: Int, endpos: Int) -> Int:
         comptime if Self._use_runs:
             var w = _window(len(input), pos, endpos)
-            if w[0] > w[1]:
+            if w[1] - w[0] < Self._lengths[0]:
                 return 0
             return count_runs[Self._RUN_PLAN](
                 input[: w[1]], Self._RUN_TABLES.ptr(), w[0]

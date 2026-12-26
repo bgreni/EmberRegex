@@ -690,6 +690,11 @@ first one to four of them one by one, `run_at_once`, before it loads a block),
 a match cut off by an upper bound at that bound. Behind `(?m)^` the scan goes from newline to
 newline and looks at the class only there.
 
+A text shorter than a block is read by loads that stay inside it
+(`_short_vec`), in UTF-8 mode, too: the masks of the lead bytes and of what
+follows them are shifted against each other instead of loading the text at
+four offsets.
+
 `C{lo,}` and a literal of up to `RUN_TAIL_MAX` (8) bytes that are all in C
 (`\w+ing`, `\b[a-z]+ed\b`; `RunPlan.tail_n`) is the same lane read from the
 other side: a greedy match is a maximal run up to the last place in it where

@@ -150,6 +150,8 @@ struct RunPlan(Copyable, Movable, TrivialRegisterPassable):
     """Lead bytes behind which every character is in the class."""
     var some: ByteSet
     """Lead bytes behind which some are and some are not."""
+    var longest: Int
+    """The most bytes a character of the class has."""
     var first: ByteSet
     """Every byte that a character of the class can start with."""
     var rest: ByteSet
@@ -432,6 +434,7 @@ struct ClassRuns(Movable):
             low=none,
             full=none,
             some=none,
+            longest=4,
             first=none,
             rest=none,
             before=none,
@@ -509,6 +512,8 @@ struct ClassRuns(Movable):
         self.plan.full = ByteSet(sets.full, 0)
         self.plan.some = ByteSet(sets.some, 0)
         self.plan.first = ByteSet(low | sets.full | sets.some, 255)
+        var leads = (sets.full | sets.some)[3] >> 32
+        self.plan.longest = 2 + Int(leads != 0) + Int(leads >> 16 != 0)
         self.plan.leaves_at = sets.tables.byte_length() - 8 * len(blocks.leaves)
         self.tables = sets.tables
 
@@ -661,7 +666,7 @@ def _set_bits[S: ByteSet](v: _B64) -> UInt64:
 
 @always_inline
 def _short_vec(p: Pointer[UInt8, _], n: Int) -> Tuple[_B64, Int]:
-    """The 1 to 63 bytes at `p`, none of them behind: the first and the last
+    """The 1 to 64 bytes at `p`, none of them behind: the first and the last
     `w` bytes, w <= n <= 2 * w, side by side in one vector, and `w`."""
 
     @always_inline
@@ -811,75 +816,119 @@ def _wide_leaf_has[P: RunPlan](tables: Pointer[UInt8, _], cp: Int) -> Bool:
     return (word >> UInt64(cp & 63)) & 1 != 0
 
 
-@no_inline
+@always_inline
 def _wide_mixed[
-    P: RunPlan
-](p: Pointer[UInt8, _], tables: Pointer[UInt8, _], spill: UInt64) -> _WideBits:
-    """The block of 64 bytes at `p`, 3 readable ones behind it."""
-    var b = p.unsafe_load[width=64]()
-    var in_ascii = _set_bits[P.low](b)
-    if _set_bits[P.first](b) == in_ascii:
+    P: RunPlan, short: Bool = False
+](
+    p: Pointer[UInt8, _], tables: Pointer[UInt8, _], spill: UInt64, n: Int = 64
+) -> _WideBits:
+    """The block of 64 bytes at `p`, 3 readable ones behind it; `short`: the
+    1 to 64 bytes there, and none behind them."""
+    # A short block is the two halves of `_short_vec`. What its bytes are in
+    # front of is then asked of the bytes themselves, and the answer moved: no
+    # second vector is loaded, and no copy waited for.
+    var b: _B64
+    var w = 64
+    comptime if short:
+        var v = _short_vec(p, n)
+        b = v[0]
+        w = v[1]
+    else:
+        b = p.unsafe_load[width=64]()
+
+    @always_inline
+    def mask(m: _M64) {w, n} -> UInt64:
+        comptime if short:
+            return _spread(_mask64(m), w, n)
+        else:
+            return _mask64(m)
+
+    @always_inline
+    def ahead(k: Int) {p, b} -> _B64:
+        """The bytes `k` places on, or (`short`) these."""
+        comptime if short:
+            return b
+        else:
+            return p.unsafe_offset(k).unsafe_load[width=64]()
+
+    @always_inline
+    def back(m: _M64, k: Int) {w, n} -> UInt64:
+        """A mask of `ahead(k)` as one of the places in front."""
+        comptime if short:
+            return _spread(_mask64(m), w, n) >> UInt64(k)
+        else:
+            return _mask64(m)
+
+    @always_inline
+    def in_set[S: ByteSet]() {b, w, n} -> UInt64:
+        comptime if S.n == 0:
+            return 0
+        elif short:
+            return _spread(_set_bits[S](b), w, n)
+        else:
+            return _set_bits[S](b)
+
+    var in_ascii = in_set[P.low]()
+    if in_set[P.first]() == in_ascii:
         # The other characters are all of blocks the class is not in.
         return _WideBits(in_ascii, in_ascii | spill, 0)
-    var n1 = p.unsafe_offset(1).unsafe_load[width=64]()
+    var n1 = ahead(1)
     # Well-formed characters, by their lead byte.
-    var cont1 = _mask64((n1 & 0xC0).eq(0x80))
-    var lead2 = _mask64((b - 0xC2).lt(0xE0 - 0xC2)) & cont1
+    var cont1 = back((n1 & 0xC0).eq(0x80), 1)
+    var lead2 = mask((b - 0xC2).lt(0xE0 - 0xC2)) & cont1
     var lead3 = UInt64(0)
     var lead4 = UInt64(0)
-    if _mask64(b.ge(0xE0)) != 0:
-        var n2 = p.unsafe_offset(2).unsafe_load[width=64]()
-        var cont2 = _mask64((n2 & 0xC0).eq(0x80)) & cont1
+    # (Longer ones than the class has are not in it.)
+    if P.longest > 2 and mask(b.ge(0xE0)) != 0:
+        var cont2 = back((ahead(2) & 0xC0).eq(0x80), 2) & cont1
         # No overlong form (E0 80, F0 80), no surrogate (ED A0), nothing
         # above U+10FFFF (F4 90).
-        var low = _mask64(n1.lt(0xA0))
+        var low = back(n1.lt(0xA0), 1)
         lead3 = (
-            _mask64((b & 0xF0).eq(0xE0))
+            mask((b & 0xF0).eq(0xE0))
             & cont2
-            & ~(_mask64(b.eq(0xE0)) & low)
-            & (~_mask64(b.eq(0xED)) | low)
+            & ~(mask(b.eq(0xE0)) & low)
+            & (~mask(b.eq(0xED)) | low)
         )
-        lead4 = _mask64((b - 0xF0).lt(5))
+        if P.longest > 3:
+            lead4 = mask((b - 0xF0).lt(5))
         if lead4 != 0:
-            var n3 = p.unsafe_offset(3).unsafe_load[width=64]()
-            low = _mask64(n1.lt(0x90))
+            low = back(n1.lt(0x90), 1)
             lead4 &= (
                 cont2
-                & _mask64((n3 & 0xC0).eq(0x80))
-                & ~(_mask64(b.eq(0xF0)) & low)
-                & (~_mask64(b.eq(0xF4)) | low)
+                & back((ahead(3) & 0xC0).eq(0x80), 3)
+                & ~(mask(b.eq(0xF0)) & low)
+                & (~mask(b.eq(0xF4)) | low)
             )
     var leads = lead2 | lead3 | lead4
-    var hits = leads & _set_bits[P.full](b)
+    var hits = leads & in_set[P.full]()
     comptime if P.some.n > 0:
-        var open = leads & _set_bits[P.some](b)
+        var open = leads & in_set[P.some]()
         while open != 0:
             # One lead byte: all its characters in the block together.
             var lead = p[unsafe_offset=Int(count_trailing_zeros(open))]
-            var here = open & _mask64(b.eq(lead))
+            var here = open & mask(b.eq(lead))
             open &= ~here
 
             @always_inline
-            def rows(at: Int) {tables, n1} -> UInt64:
+            def rows(at: Int) {tables, n1} -> _M64:
                 var row = Pointer(to=tables[unsafe_offset=at]).unsafe_load[
                     width=NIBBLE_TABLE_SIZE
                 ]()
-                return _mask64(
-                    (
-                        nibble_lookup(row, n1 & 0xF)
-                        & nibble_lookup(_POW2_HI, (n1 >> 4) & 3)
-                    ).ne(0)
-                )
+                return (
+                    nibble_lookup(row, n1 & 0xF)
+                    & nibble_lookup(_POW2_HI, (n1 >> 4) & 3)
+                ).ne(0)
 
-            if lead < 0xE0:
-                hits |= here & rows(Int(lead & 0x1F) * 16)
+            if P.longest == 2 or lead < 0xE0:
+                hits |= here & back(rows(Int(lead & 0x1F) * 16), 1)
                 continue
             var at = (
                 _ROWS3 + Int(lead & 0xF) * 32 if lead
                 < 0xF0 else _ROWS4 + Int(lead & 7) * 32
             )
-            hits |= here & rows(at)
-            var single = here & rows(at + 16)
+            hits |= here & back(rows(at), 1)
+            var single = here & back(rows(at + 16), 1)
             while single != 0:
                 var i = Int(count_trailing_zeros(single))
                 var c = (Int(p[unsafe_offset=i + 1]) & 0x3F) << 6 | (
@@ -912,6 +961,14 @@ def _wide_mixed[
     )
 
 
+@no_inline
+def _wide_full[
+    P: RunPlan
+](p: Pointer[UInt8, _], tables: Pointer[UInt8, _], spill: UInt64) -> _WideBits:
+    """`_wide_mixed` of a whole block."""
+    return _wide_mixed[P](p, tables, spill)
+
+
 @always_inline
 def _wide_block[
     P: RunPlan
@@ -927,7 +984,7 @@ def _wide_block[
         if _mask64(b.ge(0x80)) == 0:
             var bits = _set_bits[P.low](b)
             return _WideBits(bits, bits | spill, 0)
-        return _wide_mixed[P](p, tables, spill)
+        return _wide_full[P](p, tables, spill)
     if n - base <= 64:
         var r = _block_bits[P.low, _HIGH_BYTES](input, base)
         if r[1] == 0:
@@ -941,17 +998,14 @@ def _wide_tail[
 ](
     p: Pointer[UInt8, _], n: Int, tables: Pointer[UInt8, _], spill: UInt64
 ) -> _WideBits:
-    """The last block: `n` < 67 bytes, copied to where 67 can be read. The
-    zeros behind them end every character that is cut off."""
+    """The last block: `n` < 67 bytes. More than 64 are copied to where 67
+    can be read: the zeros behind them end every character that is cut off."""
+    if n <= 64:
+        return _wide_mixed[P, short=True](p, tables, spill, n)
     var buf = Array[UInt8, 128](fill=0)
     var bp = buf.unsafe_ptr()
     unsafe_memcpy(dest=bp, src=p, count=n)
-    var r = _wide_mixed[P](Pointer(bp), tables, spill)
-    if n < 64:
-        var in_text = (UInt64(1) << UInt64(n)) - 1
-        r.starts &= in_text
-        r.bytes &= in_text
-    return r
+    return _wide_full[P](Pointer(bp), tables, spill)
 
 
 # --- A class and a literal ---------------------------------------------------
@@ -1632,7 +1686,7 @@ def _first_bytes(input: Span[Byte, _], at: Int, end: Int) -> UInt64:
     are part of a run, so all the others are continuation bytes."""
     var n = len(input)
     var p = Pointer(input.unsafe_ptr())
-    var bits = UInt64(0)
+    var bits: UInt64
 
     @always_inline
     def firsts(v: _B64) -> UInt64:
@@ -1645,11 +1699,8 @@ def _first_bytes(input: Span[Byte, _], at: Int, end: Int) -> UInt64:
             UInt64(at + 64 - n)
         )
     else:
-        for i in range(at, end):
-            bits |= UInt64((p[unsafe_offset=i] & 0xC0) != 0x80) << UInt64(
-                i - at
-            )
-        return bits
+        var v = _short_vec(p.unsafe_offset(at), end - at)
+        return _spread(firsts(v[0]), v[1], end - at)
     if end - at < 64:
         bits &= (UInt64(1) << UInt64(end - at)) - 1
     return bits
@@ -1792,7 +1843,11 @@ def run_next[
                 if _forward(input, start, end, P.lo) < 0:
                     continue
         elif P.wide and P.lo > 1:
-            if _forward(input, start, end, P.lo) < 0:
+            # So many bytes are so many characters.
+            if (
+                end - start < P.lo * P.longest
+                and _forward(input, start, end, P.lo) < 0
+            ):
                 continue
         return (start, end)
 
