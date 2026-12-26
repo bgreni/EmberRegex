@@ -97,6 +97,10 @@ comptime FP_ALT_GAIN = 0.75
 # better than it is estimated: `Sher[a-z]+|Hol[a-z]+` at 0.41 lost a quarter,
 # `Huck[a-z]+|Saw[a-z]+` at 0.35 won a half.
 comptime FP_ALT_GAIN_RARE = 0.4
+# Blocks that are not asked for the first tested offset alone, behind one that
+# had it. (For one byte the question is free: its compares are the first ones
+# of the whole test.)
+comptime FP_LEAD_REST = 7
 # How far ahead `_fp_far` looks for a byte before it takes it to be rare.
 comptime FP_FAR = 1024
 # Offsets one block of the candidate check covers.
@@ -1292,6 +1296,7 @@ def _fp_scan[
     var n = len(input)
     var pos = start
     var failed = 0
+    var unasked = 0
     comptime if fp.word_start:
         # No byte before it to look at.
         if pos == 0:
@@ -1323,9 +1328,18 @@ def _fp_scan[
         var m3 = m0
         while pos + 4 * W + last <= n:
             # The rarest offset alone, and the others only in a block that
-            # has it: one test per vector where it is rare, and a branch
-            # that is always taken where it is not.
-            if _fp_lead_any[W=W, fp=fp](input, pos):
+            # has it. Where one has, the next ones are not asked: a set like
+            # `[bf]` is in every block of prose and in none of some logs.
+            var led = unasked > 0
+            if led:
+                unasked -= 1
+            elif _fp_lead_any[W=W, fp=fp](input, pos):
+                led = True
+                comptime if fp.n > 1 and not (
+                    fp.exact and _set_plan(_slice4(fp.sets, 0)).n == 1
+                ):
+                    unasked = FP_LEAD_REST
+            if led:
                 m0 = _fp_hits[W=W, fp=fp, count=count](input, pos)
                 m1 = _fp_hits[W=W, fp=fp, count=count](input, pos + W)
                 m2 = _fp_hits[W=W, fp=fp, count=count](input, pos + 2 * W)
