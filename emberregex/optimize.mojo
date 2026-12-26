@@ -544,6 +544,24 @@ def _match_reachable_from[
     return False
 
 
+def _char_behind(nfa: NFA, start: Int) -> Int:
+    """The one byte that is consumed next from `start`, looking through
+    SAVEs, or -1."""
+    var n = len(nfa.states)
+    var sp = Raw(nfa.states.unsafe_ptr())
+    var s = start
+    while s >= 0 and s < n:
+        ref st = sp[unsafe_offset=s]
+        match st.kind:
+            case .char:
+                return Int(st.char_value) if st.char_value < 256 else -1
+            case .save:
+                s = st.out1
+            case _:
+                return -1
+    return -1
+
+
 def extract_required_byte(
     nfa: NFA,
     skip: SIMD[DType.uint8, BITMAP_WIDTH] = SIMD[DType.uint8, BITMAP_WIDTH](0),
@@ -557,9 +575,19 @@ def extract_required_byte(
     absent. Bytes in `skip` are not candidates (a caller's other scan
     already fails fast on them). Of several, the rarest in text
     (PROBE_RANKS): the likeliest one to be missing.
+
+    With a `skip` the caller has a literal prefix, no scan for a literal
+    further on, and looks for the byte with what follows it
+    (extract_required_next). A byte with one other always behind it then
+    counts as the pair: `<(\\w+)[^>]*/>` asks for the `/` of `/>`, not for
+    the `>`, which is rarer and which every tag has.
     """
     var num_states = len(nfa.states)
     var sp = Raw(nfa.states.unsafe_ptr())
+    var pairs = skip.reduce_or() != 0
+    var score_l = List[Int](unsafe_uninit_length=256)
+    var score = Raw(score_l.unsafe_ptr())
+    var ranks = PROBE_RANKS
     # Collect candidate bytes from CHAR states (skip non-ASCII codepoints)
     var seen = SIMD[DType.uint8, BITMAP_WIDTH](0)
     for i in range(num_states):
@@ -568,7 +596,18 @@ def extract_required_byte(
             case .char:
                 if st.char_value < 256:
                     var ch = Int(st.char_value)
-                    seen[ch >> 3] = seen[ch >> 3] | (UInt8(1) << UInt8(ch & 7))
+                    var bit = UInt8(1) << UInt8(ch & 7)
+                    var rank = Int(ranks[ch])
+                    if pairs:
+                        var next = _char_behind(nfa, st.out1)
+                        if next >= 0:
+                            rank += Int(ranks[next]) - PROBE_RANK_ALL
+                    # (Of the places a byte has, the least telling.)
+                    if seen[ch >> 3] & bit == 0 or (
+                        rank > score[unsafe_offset=ch]
+                    ):
+                        score[unsafe_offset=ch] = rank
+                    seen[ch >> 3] = seen[ch >> 3] | bit
             case _:
                 pass
     # Scratch for the per-candidate walks, shared: the visited mark of a
@@ -586,11 +625,13 @@ def extract_required_byte(
         if (seen[b >> 3] & ~skip[b >> 3] & (UInt8(1) << UInt8(b & 7))) != 0:
             left[unsafe_offset=count] = b
             count += 1
-    var ranks = PROBE_RANKS
     while count > 0:
         var at = 0
         for k in range(1, count):
-            if ranks[left[unsafe_offset=k]] < ranks[left[unsafe_offset=at]]:
+            if (
+                score[unsafe_offset=left[unsafe_offset=k]]
+                < score[unsafe_offset=left[unsafe_offset=at]]
+            ):
                 at = k
         var b = left[unsafe_offset=at]
         count -= 1
@@ -1694,6 +1735,10 @@ def _probe_ranks() -> SIMD[DType.int32, 256]:
 
 
 comptime PROBE_RANKS = _probe_ranks()
+# The rank that a byte in every place of the text would have. A rank is a
+# logarithm (`_byte_probs`, fingerprint.mojo), so two bytes in a row have the
+# sum of theirs less this one.
+comptime PROBE_RANK_ALL = 305
 
 
 def _probe_rank_table() -> List[Int]:
