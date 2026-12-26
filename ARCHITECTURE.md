@@ -919,7 +919,8 @@ that takes the reports as they come and may stop the scan; `scan` passes
 one that never does, and every use sits behind a `comptime if`. With several
 lanes, each takes a stretch of the input in turn, and the stretches grow from
 128 bytes by a factor of four: the lane that stops the scan early is not known
-beforehand. Where a report is only a candidate (a widened id, `min_length`)
+beforehand. The literal filters hand over their first four candidates by
+themselves (`IndexCursor.eager`) before they collect whole batches. Where a report is only a candidate (a widened id, `min_length`)
 the scan completes and the reverse walks and confirms stop.
 
 ### Streaming (`SetStream`)

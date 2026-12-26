@@ -2201,6 +2201,7 @@ struct _Starts[G: ReportGate, gate_o: MutOrigin, stack_o: MutOrigin](HitSink):
     pattern."""
 
     comptime STOPS = False
+    comptime EARLY = Self.G.EARLY
 
     var lit_uses: _Static
     var uses: _Static
@@ -2659,6 +2660,7 @@ struct RoseScan[shapes: IndexShapes, or_leave: Bool = False](Movable):
             safe = self.first.pos - 2 * ROSE_LEN
         if not self.second.done:
             safe = min(safe, self.second.pos - 2 * ROSE_LEN)
+        safe = max(safe, 0)  # (The first stretch is a few bytes.)
         if (
             safe == Int.max
             and count <= _FEW
@@ -2773,13 +2775,15 @@ def rose_scan_until[
     var scan = RoseScan[shapes, or_leave](index, blob)
     var limit = round
     comptime if G.EARLY:
+        # What the first bytes start may do.
+        scan.first.eager = True
+        scan.second.eager = True
+        scan.advance(input, 0, gate, out)
         limit = min(_FIRST_ROUND, round)
     elif or_leave:
         limit = min(_TRIAL_ROUND, round)
-    while True:
+    while not scan.over:
         scan.advance(input, limit, gate, out)
-        if scan.over:
-            break
         comptime if G.EARLY:
             limit = min(2 * limit, limit + round)
         elif or_leave:

@@ -1046,6 +1046,10 @@ comptime _BATCH = 512
 with its own branches, instead of one that mixes them."""
 
 
+comptime _EAGER_MOST = 4
+"""Candidates of an eager scan's first batch (`IndexCursor.eager`)."""
+
+
 comptime _FILL_MOST = 1 << 30
 """Bytes one fill goes at most: its candidates are Int32 offsets."""
 
@@ -1060,6 +1064,10 @@ struct IndexCursor(TrivialRegisterPassable):
     """More candidates than this in one batch, and the scan is off: the
     caller does something else (`crowded`)."""
     var crowded: Bool
+    var eager: Bool
+    """The first literal may do (`HitSink.EARLY`): the first few candidates
+    in the first chunk of the input are a batch by themselves. In a dense
+    text those behind them are some hundred for nothing."""
 
     def __init__(out self, segment: Int):
         self.segment = segment
@@ -1067,6 +1075,7 @@ struct IndexCursor(TrivialRegisterPassable):
         self.done = False
         self.most = Int.max
         self.crowded = False
+        self.eager = False
 
 
 @always_inline
@@ -1120,6 +1129,8 @@ trait HitSink:
 
     comptime STOPS: Bool
     """Ask `over` after every literal found."""
+    comptime EARLY: Bool
+    """Look at `IndexCursor.eager`."""
 
     def over(self) -> Bool:
         """Nothing more is wanted: the scan may end within a batch."""
@@ -1149,6 +1160,7 @@ struct HitList[stack_o: MutOrigin](HitSink):
     it begins with the first that do not fit into `stack` (`FEW_HITS`)."""
 
     comptime STOPS = False
+    comptime EARLY = False
 
     var heap: List[SetMatch]
     var to: Pointer[SetMatch, Self.stack_o]
@@ -1214,6 +1226,7 @@ struct _GateHits[G: ReportGate, gate_o: MutOrigin](HitSink):
     of a dense text has many, and the first may do."""
 
     comptime STOPS = True
+    comptime EARLY = True
 
     var gate: Pointer[Self.G, Self.gate_o]
     var list: List[SetMatch]
@@ -1341,7 +1354,12 @@ def _gram_fill[
         pos = s
     # A position reads the gram and the byte behind it.
     var last = min(n - 7 * s - 5, limit)
-    while pos <= last and count <= _BATCH - 8:
+    var room = _BATCH - 8
+    comptime if S.EARLY:
+        if cur.eager and base == 0:
+            # (As in `_window_fill`: the first candidates by themselves.)
+            room = 1
+    while pos <= last and count <= room:
         var q = pos + 4 * s
         var a = (
             look(pos) | look(pos + s) | look(pos + 2 * s) | look(pos + 3 * s)
@@ -1492,9 +1510,30 @@ def _window_fill[
             count += 1
             bits = clear_first_lane(bits)
 
+    @always_inline
+    def collect_few(c: _V) {mut count, imm cp, imm base} -> Int:
+        """The first candidates of the input, in its first chunk; where the
+        scan goes on, or 0 for none."""
+        var bits = lane_bits(c.ne(0))
+        var to = 0
+        while bits != 0 and count < _EAGER_MOST:
+            to = first_lane_index(bits) + 1
+            cp[unsafe_offset=count] = Int32(to - k - base)
+            count += 1
+            bits = clear_first_lane(bits)
+        return to if bits != 0 else (_W if count > 0 else 0)
+
     var pos = cur.pos
-    if pos > 0:
+    if pos >= _W:
         _ = ends(input.unsafe_offset(pos - _W).unsafe_load[width=_W]())
+    elif pos > 0:
+        # Behind the first few candidates (`collect_few`). What the first
+        # lanes carry in is not looked up and passes; the confirm looks.
+        p0 = _V(255)
+        p1 = p0
+        p2 = p0
+    # See `IndexCursor.eager`.
+    var first = 0
     var last = min(n - 4 * _W, limit)
     while pos <= last:
         var c0 = ends(input.unsafe_offset(pos).unsafe_load[width=_W]())
@@ -1502,6 +1541,11 @@ def _window_fill[
         var c2 = ends(input.unsafe_offset(pos + 2 * _W).unsafe_load[width=_W]())
         var c3 = ends(input.unsafe_offset(pos + 3 * _W).unsafe_load[width=_W]())
         if any_nonzero_lane[W=_W]((c0 | c1) | (c2 | c3)):
+            comptime if S.EARLY:
+                if cur.eager and pos == 0:
+                    first = collect_few(c0)
+                    if first > 0:
+                        break
             collect(pos, c0)
             collect(pos + _W, c1)
             collect(pos + 2 * _W, c2)
@@ -1510,7 +1554,13 @@ def _window_fill[
                 pos += 4 * _W
                 break
         pos += 4 * _W
-    if pos + 4 * _W > n and count <= _BATCH - 4 * _W:
+    comptime if S.EARLY:
+        if cur.eager and first == 0 and pos == 0 and _W < n <= 4 * _W:
+            first = collect_few(ends(input.unsafe_load[width=_W]()))
+            pos = _W
+    if first > 0:
+        pos = first
+    elif pos + 4 * _W > n and count <= _BATCH - 4 * _W:
         while pos + _W <= n:
             var c = ends(input.unsafe_offset(pos).unsafe_load[width=_W]())
             collect(pos, c)
@@ -1601,7 +1651,20 @@ def _window_fill_64[
             count += 1
             bits = clear_first_lane(bits)
 
+    @always_inline
+    def collect_few(c: _V) {mut count, imm cp, imm base} -> Int:
+        # (see `_window_fill`)
+        var bits = lane_bits(c.ne(0))
+        var to = 0
+        while bits != 0 and count < _EAGER_MOST:
+            to = first_lane_index(bits) + 1
+            cp[unsafe_offset=count] = Int32(to - 1 - base)
+            count += 1
+            bits = clear_first_lane(bits)
+        return to if bits != 0 else (_W if count > 0 else 0)
+
     var pos = cur.pos
+    var first = 0  # (see `_window_fill`)
     var last = min(n - 4 * _W - k + 1, limit)
     while pos <= last:
         var c0 = starts(pos)
@@ -1609,6 +1672,11 @@ def _window_fill_64[
         var c2 = starts(pos + 2 * _W)
         var c3 = starts(pos + 3 * _W)
         if any_nonzero_lane[W=_W]((c0 | c1) | (c2 | c3)):
+            comptime if S.EARLY:
+                if cur.eager and pos == 0:
+                    first = collect_few(c0)
+                    if first > 0:
+                        break
             collect(pos, c0)
             collect(pos + _W, c1)
             collect(pos + 2 * _W, c2)
@@ -1617,7 +1685,18 @@ def _window_fill_64[
                 pos += 4 * _W
                 break
         pos += 4 * _W
-    if pos + 4 * _W + k - 1 > n and count <= _BATCH - 4 * _W:
+    comptime if S.EARLY:
+        if (
+            cur.eager
+            and first == 0
+            and pos == 0
+            and _W + k - 1 < n < 4 * _W + k
+        ):
+            first = collect_few(starts(0))
+            pos = _W
+    if first > 0:
+        pos = first
+    elif pos + 4 * _W + k - 1 > n and count <= _BATCH - 4 * _W:
         while pos + _W + k - 1 <= n:
             collect(pos, starts(pos))
             pos += _W
@@ -1683,6 +1762,7 @@ def _segment_scan_until[
     var limit = len(input)
     comptime if S.STOPS:
         limit = _EARLY_FIRST
+        cur.eager = True
     while not cur.done:
         lit_index_fill[shape](blob, input, cur, limit, out)
         comptime if S.STOPS:

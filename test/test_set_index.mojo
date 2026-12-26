@@ -9,6 +9,7 @@ filler, so that one binary covers literal sets of every size and shape; the
 from emberregex.set_index import (
     FEW_HITS,
     HitList,
+    HitSink,
     IndexCursor,
     IndexShape,
     LitIndex,
@@ -55,6 +56,65 @@ def _pool(lits: List[_Lit]) -> LitPool:
             cells.append(lits[i].bytes[j] + (256 if lits[i].fold[j] else 0))
         pool.add(cells, i)
     return pool^
+
+
+struct _Eager(HitSink):
+    """The literals found, for a scan that wants the first ones early."""
+
+    comptime STOPS = False
+    comptime EARLY = True
+
+    var list: List[SetMatch]
+    var batches: Int
+
+    def __init__(out self):
+        self.list = List[SetMatch]()
+        self.batches = 0
+
+    def over(self) -> Bool:
+        return False
+
+    def reserve(mut self, more: Int):
+        pass
+
+    def put(mut self, id: Int, end: Int, holds: Bool):
+        if holds:
+            self.list.append(SetMatch(id, end))
+
+    def flush(mut self):
+        self.batches += 1
+
+
+def _fill_eager(
+    index: LitIndex, text: Span[Byte, _], dense: Bool = False
+) raises -> List[SetMatch]:
+    """The first few candidates come in a batch of their own, which `dense`,
+    a text full of them, shows."""
+    var blob = rebind[Pointer[Byte, ImmStaticOrigin]](
+        index.blob.as_bytes().unsafe_ptr()
+    )
+    var out = _Eager()
+    ref s = index.shapes[0]
+    var cur = IndexCursor(0)
+    cur.eager = True
+    while not cur.done:
+        comptime for g in range(1, 5):
+            comptime for plain in [False, True]:
+                if s.gram == g and s.plain == plain:
+                    comptime for step in range(1, MAX_STEP + 1):
+                        if not s.teddy and s.step == step:
+                            lit_index_fill[IndexShape(False, g, step, plain)](
+                                blob, text, cur, len(text), out
+                            )
+                    if s.teddy:
+                        lit_index_fill[IndexShape(True, g, 1, plain)](
+                            blob, text, cur, len(text), out
+                        )
+        if dense and out.batches == 1:
+            assert_true(0 < len(out.list) < 10)
+    assert_true(out.batches > 1 or not dense)
+    order_reports(out.list)
+    return out.list.copy()
 
 
 def _fill[
@@ -209,9 +269,17 @@ def test_against_brute_force() raises:
                 var label = String(k[0], " literals, round ", round, " n=", n)
                 _assert_same(_fill(index, part, 1 << 60), want, label)
                 _assert_same(_fill(index, part, 7), want, label + " in steps")
+                if len(index.shapes) == 1:
+                    _assert_same(
+                        _fill_eager(index, part), want, label + " eager"
+                    )
             _assert_same(
                 _fill(index, text, 100), _brute(lits, text), "the whole text"
             )
+            if len(index.shapes) == 1:
+                _assert_same(
+                    _fill_eager(index, text), _brute(lits, text), "eager"
+                )
             if round == 0:
                 # As a text past the 32 bits of an offset is filled.
                 var long = text.copy()
@@ -219,6 +287,17 @@ def test_against_brute_force() raises:
                 _assert_same(
                     _fill[64](index, long, 1 << 60), _brute(lits, long), "parts"
                 )
+    var one = List[_Lit]()
+    one.append(_Lit())
+    for c in "ab".as_bytes():
+        one[0].bytes.append(Int(c))
+        one[0].fold.append(False)
+    var dense = String("ab") * 400
+    _assert_same(
+        _fill_eager(build_lit_index(_pool(one)), dense.as_bytes(), True),
+        _brute(one, dense.as_bytes()),
+        "dense",
+    )
     assert_true(reports > 5000)
     assert_true(twice > 0)
     for step in range(1, MAX_STEP + 1):

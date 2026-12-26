@@ -2296,7 +2296,7 @@ struct RegexSet[
         elif Self._use_rose:
             comptime if G.EARLY and (Self._parts.valid or Self._has_residual):
                 return self._take_turns(input, gate)
-            comptime if Self._use_whole and not G.EARLY:
+            comptime if Self._use_whole:
                 if len(input) < ROSE_LEAST:
                     return dfas_scan_until[count=Self._DFA_COUNT](
                         Self._DFA.ptr(), input, gate
