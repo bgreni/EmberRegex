@@ -10,6 +10,7 @@ tests hold down is the work, against one scan for a byte over the same text.
 from std.testing import assert_equal, assert_false, assert_true, TestSuite
 from std.time import perf_counter_ns
 from emberregex import Regex
+from emberregex.gap import GapAt
 from emberregex.simd_scan import simd_find_byte
 from emberregex.simd_kernels import HAS_FAST_BYTE_SHUFFLE
 
@@ -81,6 +82,35 @@ def test_is_match_asks_for_the_second_part() raises:
     comptime Tail = Regex["(?s)foo.*bar"]
     assert_equal(Tail._part.valid, HAS_FAST_BYTE_SHUFFLE)
     _asks_first["(?s)foo.*bar"]("foo ba ")
+
+
+def test_plan_gives_way_to_a_scan_that_hops() raises:
+    # Without its plan this pattern goes from `=` to `=`, so the bytes that
+    # the plan skips earn it less than where a table steps through them: it
+    # gives up on a text with a candidate every 72 bytes, which a plan in
+    # front of a table is for.
+    comptime R = Regex["[a-z]+=\\d+"]
+    comptime if HAS_FAST_BYTE_SHUFFLE:
+        assert_true(R._use_gap)
+        assert_true(R._lf_pivot_direct)
+        var re = R()
+        var text = (
+            String(
+                "2024-01-02 12:00:01 ERROR db timeout, table=users id=7 host"
+                " web-1 of 12\n"
+            )
+            * 800
+        )
+        var input = text.as_bytes()
+        var gap = GapAt(True)
+        gap.begin()
+        var p = 0
+        var asked = 0
+        while gap.credit >= 0:
+            p = re._plan_candidate(input, p, gap, 32) + 1
+            assert_true(p > 0)
+            asked += 1
+        assert_true(asked < 100, String(asked))
 
 
 def main() raises:

@@ -581,8 +581,9 @@ it finds nothing), and in a long text only when the required byte is among the
 next `NEAR_REQUIRED` ones: an attempt may walk a long run, or spend its budget
 on one, before it misses that byte. Where the lane hops between occurrences of a rare pivot
 byte, the plan waits for `PLAN_MIN_REST_PIVOT` bytes. After that it
-pays from a credit (`GapAt.credit`): bytes skipped earn, candidates and the
-attempts at them cost, and below 0 the walk goes on for good as if there were
+pays from a credit (`GapAt.credit`): bytes skipped earn (a quarter of the
+others where that lane skips them with a vector scan too, `PLAN_HOP_SHIFT`),
+candidates and the attempts at them cost, and below 0 the walk goes on for good as if there were
 no plan. The question whether the required byte or literal is there at all
 is left until then on `PLAN_ASKS_FIRST` bytes or more, and at the same
 point a plan with a second anchor (`GapPlan.other`) asks once whether the

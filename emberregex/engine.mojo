@@ -1445,6 +1445,11 @@ comptime END_MIN_REST_SCAN = 1024
 comptime PLAN_ATTEMPT_COST = 32
 # ...and what the search for one costs by itself.
 comptime PLAN_FIND_COST = 24
+# What a skipped byte is worth to `GapAt.credit`, as a shift, where the lane
+# without the plan does not step through them: `[a-z]+=\d+` goes from `=` to
+# `=` a vector at a time (`Regex._lf_pivot_direct`), at a quarter of a table
+# step per byte or less.
+comptime PLAN_HOP_SHIFT = 2
 # Largest NFA `_attempts_linear` analyses, and the most alternation or
 # optional SPLITs it lets through (each can double an attempt's work).
 comptime LINEAR_MAX_STATES = 256
@@ -2264,6 +2269,13 @@ def _lane_plan_stops[
     comptime if R._use_fp or R._gap.bounded or R._gap.max_off >= 0:
         return _lf_start_states[pattern, flags]()
     return {-1}
+
+
+def _lane_plan_hop_shift[pattern: String, flags: RegexFlags]() -> Int:
+    comptime R = Regex[pattern, flags]
+    comptime if R._use_lf_lane and R._lf_pivot_direct:
+        return PLAN_HOP_SHIFT
+    return 0
 
 
 def _lane_plan_walks_on[pattern: String, flags: RegexFlags]() -> Bool:
@@ -3411,6 +3423,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     comptime _use_plan = _lane_use_plan[Self.pattern, Self.flags]()
     comptime _plan_min_rest = Self._plans.min_rest
     comptime _plan_scan_rest = Self._plans.scan_rest
+    comptime _plan_hop_shift = _lane_plan_hop_shift[Self.pattern, Self.flags]()
     # `_plan_scan` stops where nothing is alive, to go on at the plan's next
     # candidate: always for a fingerprint, for a gap when there are bytes
     # that end the way back from its anchor.
@@ -5598,7 +5611,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 return -1
             if p < -1:
                 p = pos
-        gap.earn(p - from_, cost)
+        gap.earn((p - from_) >> Self._plan_hop_shift, cost)
         if gap.credit < 0 and self._ask_required(input, p, gap):
             return -1
         return p
