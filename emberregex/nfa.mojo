@@ -674,6 +674,7 @@ def build_nfa(
     # searches go byte by byte anyway.
     nfa.byte_part = nfa.byte_part and nfa.is_unicode
 
+    _merge_loops(nfa)
     if ast.has_atomic:
         _lower_atomics(nfa)
     if len(ast.cond_groups) > 0:
@@ -2174,6 +2175,129 @@ def _takes_high_byte(nfa: NFA, first: Int) -> Bool:
             case _:
                 pass
     return False
+
+
+def _merge_loops(mut nfa: NFA):
+    """Two loops over one byte in a row, where one takes all the other can,
+    are one loop: `.*.*=`, `\\s*\\s+`, `.*(?:.*=.*)`. A backtracker otherwise
+    tries every way to divide a run between them, and a determinizer keeps
+    both alive.
+
+    The match stays the same because the pair's exits, each at the first time
+    it is tried, come in the order of the one loop that stays. That is the
+    second loop if it takes every byte of the first (however far the first
+    went, the second ends where it would alone), unless it is lazy behind a
+    greedy one; and the first if it takes every byte of the second (which
+    then has nothing left at its end), unless it is lazy before a greedy one.
+    A group between them is a SAVE, and keeps them apart."""
+    var n = len(nfa.states)
+    var sp = Raw(nfa.states.unsafe_ptr())
+
+    @always_inline
+    def loop(s: Int) {sp, n} -> Tuple[Int, Int, Bool]:
+        """(body, exit, greedy) of the loop at `s`; body -1 for none."""
+        if s < 0 or s >= n:
+            return (-1, -1, False)
+        ref st = sp[unsafe_offset=s]
+        match st.kind:
+            case .split:
+                pass
+            case _:
+                return (-1, -1, False)
+        var a = st.out1
+        var b = st.out2
+        if a < 0 or b < 0 or st.negated or st.backref_group >= 0:
+            return (-1, -1, False)
+        if (
+            sp[unsafe_offset=a].out1 == s
+            and sp[unsafe_offset=a].kind.is_consuming()
+        ):
+            return (a, b, True)
+        if (
+            sp[unsafe_offset=b].out1 == s
+            and sp[unsafe_offset=b].kind.is_consuming()
+        ):
+            return (b, a, False)
+        return (-1, -1, False)
+
+    var moved = False
+    # Where a state's edges go instead.
+    var to_l = List[Int]()
+    for s in range(n):
+        while True:
+            var one = loop(s)
+            if one[0] < 0 or one[1] == s:
+                break
+            var nxt = one[1]
+            var two = loop(nxt)
+            var plus = False
+            if two[0] < 0 and sp[unsafe_offset=nxt].kind.is_consuming():
+                # The first round of `x+` lies in front of its SPLIT.
+                two = loop(sp[unsafe_offset=nxt].out1)
+                plus = two[0] == nxt
+                if not plus:
+                    break
+            if two[0] < 0:
+                break
+            var a = _byte_set(nfa, one[0])
+            var b = _byte_set(nfa, two[0])
+            if (
+                not plus
+                and (b & ~a).reduce_or() == 0
+                and (one[2] or not two[2])
+            ):
+                if one[2]:
+                    sp[unsafe_offset=s].out2 = two[1]
+                else:
+                    sp[unsafe_offset=s].out1 = two[1]
+                continue
+            if (a & ~b).reduce_or() == 0 and (two[2] or not one[2]):
+                if not moved:
+                    moved = True
+                    to_l = List[Int](unsafe_uninit_length=n)
+                    for i in range(n):
+                        Raw(to_l.unsafe_ptr())[unsafe_offset=i] = i
+                Raw(to_l.unsafe_ptr())[unsafe_offset=s] = nxt
+            break
+    if not moved:
+        return
+    var to = Raw(to_l.unsafe_ptr())
+
+    @always_inline
+    def go(s: Int) {to} -> Int:
+        var t = s
+        while t >= 0 and to[unsafe_offset=t] != t:
+            t = to[unsafe_offset=t]
+        return t
+
+    for i in range(n):
+        ref st = sp[unsafe_offset=i]
+        st.out1 = go(st.out1)
+        st.out2 = go(st.out2)
+        st.sub_start = go(st.sub_start)
+    nfa.start = go(nfa.start)
+
+
+def _byte_set(nfa: NFA, s: Int) -> SIMD[DType.uint8, BITMAP_WIDTH]:
+    """Comptime: the bytes a consuming state takes."""
+    ref st = Raw(nfa.states.unsafe_ptr())[unsafe_offset=s]
+    var bits = SIMD[DType.uint8, BITMAP_WIDTH](0)
+    match st.kind:
+        case .char:
+            var c = Int(st.char_value)
+            if c < 256:
+                bits[c >> 3] = UInt8(1) << UInt8(c & 7)
+        case .charset:
+            ref cs = Raw(nfa.charsets.unsafe_ptr())[
+                unsafe_offset=st.charset_index
+            ]
+            bits = ~cs.bitmap if cs.negated else cs.bitmap
+        case .any:
+            bits = ~bits
+            bits[1] = 0xFB  # all but \n (10)
+        case _:
+            pass
+    return bits
 
 
 def _lower_atomics(mut nfa: NFA):

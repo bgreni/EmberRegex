@@ -2178,5 +2178,62 @@ def test_equal_classes_are_built_once() raises:
     assert_true(len(_nfa("(?u)[α-β](?i:[α-β])").charsets) > 1)
 
 
+def _reachable_loops(nfa: NFA) -> Int:
+    """SPLITs over one consuming state that the walk can get to."""
+    var seen = List[Bool](length=len(nfa.states), fill=False)
+    var stack: List[Int] = [nfa.start]
+    var n = 0
+    while len(stack) > 0:
+        var s = stack.pop()
+        if s < 0 or seen[s]:
+            continue
+        seen[s] = True
+        ref st = nfa.states[s]
+        stack.append(st.out1)
+        stack.append(st.out2)
+        if st.kind == NFAStateKind.split:
+            if _sbt_is_simple_body(nfa, s, st.out1) or _sbt_is_simple_body(
+                nfa, s, st.out2
+            ):
+                n += 1
+    return n
+
+
+def test_two_loops_in_a_row_are_one() raises:
+    """`_merge_loops`: every pair of loops finds what it finds with a group
+    between them, which keeps the two apart."""
+    var bodies: List[String] = ["a", ".", "[^a]"]
+    var quants: List[String] = ["*", "+", "*?", "+?"]
+    var texts: List[String] = [""]
+    var at = 0
+    while len(texts) < 1 + 2 + 4 + 8:
+        for c in "ab".codepoint_slices():
+            texts.append(texts[at] + c)
+        at += 1
+    var bufs = _VMBuffers(64, 2)
+    var one = 0
+    for x in bodies:
+        for y in bodies:
+            for q in quants:
+                for r in quants:
+                    for tail in ["", "b"]:
+                        var head = x + q
+                        var rest = y + r + String(tail)
+                        var merged = _nfa(head + rest)
+                        var loops = _reachable_loops(merged)
+                        assert_true(loops == 1 or loops == 2)
+                        one += 2 - loops
+                        var a = PikeVM[0](merged^)
+                        var b = PikeVM[2](_nfa(head + "()" + rest))
+                        for t in texts:
+                            var m = a.search_with_bufs(t, bufs)
+                            var w = b.search_with_bufs(t, bufs)
+                            assert_equal(m.start, w.start, head + rest)
+                            assert_equal(m.end, w.end, head + rest)
+    # Of the 16 pairs of quantifiers 14 over one class, 12 with the smaller
+    # class first and 6 with it behind; twice, for the two tails.
+    assert_equal(one, 2 * (3 * 14 + 12 + 6))
+
+
 def main() raises:
     TestSuite.discover_tests[__functions_in_module()]().run()

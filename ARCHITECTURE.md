@@ -302,6 +302,12 @@ line, checked with one Teddy scan. The upgrade is skipped for a single
 chain, and where the reverse-literal memmem runs anyway: a set scan over
 a miss would only repeat it.
 
+Two loops over one byte in a row, one of which takes every byte that the
+other can, are built as one (`_merge_loops`, nfa.mojo): `.*.*=`, `\s*\s+`,
+`.*(?:.*=.*)`. A backtracker otherwise tries every way to divide a run
+between them, and the match is the same: the pair's exits, each at the first
+time it is tried, come in the order of the loop that stays.
+
 **Atomic groups** (`(?>X)`; `X*+` is `(?>X*)`) are two state kinds around
 the body on the main graph: ATOMIC enters it, CUT ends it. A backtracker
 runs the body as a walk of its own up to the CUT, keeps the captures and the
