@@ -237,7 +237,7 @@ enum SbtGiveback(Writable):
 
 
 @fieldwise_init
-struct SbtLoopFilter(Copyable, Movable):
+struct SbtLoopFilter(Copyable, Movable, TrivialRegisterPassable):
     """Comptime analysis of one simple loop: how far its giveback can be
     skipped, and the byte sets the walkers test against."""
 
@@ -306,7 +306,7 @@ def sbt_loop_modes(nfa: NFA) -> List[SbtGiveback]:
 
 
 @fieldwise_init
-struct SbtCounted(Copyable, Movable):
+struct SbtCounted(Copyable, Movable, TrivialRegisterPassable):
     """Comptime description of a counted repetition (`x{n,m}`) whose body is
     a single consuming state, rooted at one NFA state.
 
@@ -435,7 +435,7 @@ def _sbt_counted_shape(nfa: NFA, state_idx: Int) -> SbtCounted:
     var none = SbtCounted(False, 0, 0, -1, -1, True)
     var n = len(nfa.states)
     if state_idx < 0 or state_idx >= n:
-        return none^
+        return none
     var k0 = nfa.states[state_idx].kind
 
     var body = -1
@@ -460,10 +460,10 @@ def _sbt_counted_shape(nfa: NFA, state_idx: Int) -> SbtCounted:
             lo += 1
             cur = nfa.states[cur].out1
     elif k0 != NFAStateKind.split:
-        return none^
+        return none
 
     if cur < 0 or cur >= n:
-        return none^
+        return none
 
     var hi = lo
     var greedy = True
@@ -532,14 +532,14 @@ def _sbt_counted_shape(nfa: NFA, state_idx: Int) -> SbtCounted:
     # to `exit`, so stopping part-way would send those skips to the wrong
     # continuation.
     if exit >= 0 and cur != exit:
-        return none^
+        return none
 
     if body < 0 or cur < 0 or cur >= n:
-        return none^
+        return none
     if hi == lo:
-        return none^
+        return none
     if not (lo >= 2 or (hi >= 0 and hi > lo + 1)):
-        return none^
+        return none
     return SbtCounted(True, lo, hi, body, cur, greedy)
 
 
@@ -947,7 +947,7 @@ comptime SBT_STACK_RESERVE = 512 * 1024
 
 
 @fieldwise_init
-struct SbtStackBounds(Copyable, Movable):
+struct SbtStackBounds(Copyable, Movable, TrivialRegisterPassable):
     """This thread's stack, low and high address. `low == 0` means the
     platform could not be asked."""
 
@@ -1099,7 +1099,7 @@ def sbt_stack_floor[
 
 
 @fieldwise_init
-struct SbtDepthPlan(Copyable, Movable):
+struct SbtDepthPlan(Copyable, Movable, TrivialRegisterPassable):
     """Where the walker has to watch the stack, decided at compile time."""
 
     var general_loop: Bool
@@ -1907,7 +1907,7 @@ comptime _SPS_LB_NE = _SPS_CHARSET + 96
 
 
 @fieldwise_init
-struct SbtInfo(Copyable, Movable):
+struct SbtInfo(Copyable, Movable, TrivialRegisterPassable):
     """One state's record of the per-state plan, decoded: the NFA state's
     own fields under their `NFAState` names, plus what each analysis says
     about it. `valid` is False for the all-zero record an out-of-range

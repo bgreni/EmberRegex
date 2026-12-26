@@ -113,7 +113,7 @@ def approx_nfa(base: NFA, k: Int, hamming: Bool) -> NFA:
             copy.save_slot = st.save_slot
             copy.anchor_type = st.anchor_type
             copy.report_id = st.report_id
-            var idx = out.add_state(copy^)
+            var idx = out.add_state(copy)
             body[layer][s] = idx
             entry[layer][s] = idx
 
@@ -219,7 +219,7 @@ def splice_nfa(mut dst: NFA, src: NFA) -> Int:
         copy.save_slot = st.save_slot
         copy.anchor_type = st.anchor_type
         copy.report_id = st.report_id
-        _ = dst.add_state(copy^)
+        _ = dst.add_state(copy)
     if not src.can_use_dfa:
         dst.can_use_dfa = False
     if src.has_lazy:

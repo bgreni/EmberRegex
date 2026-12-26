@@ -38,7 +38,7 @@ from .simd_scan import (
 
 
 @fieldwise_init
-struct _RarePlan(Copyable, Movable):
+struct _RarePlan(Copyable, Movable, TrivialRegisterPassable):
     """A byte offset at which every literal has one of at most three
     (rare) bytes: scan for those, back up by the offset, verify."""
 
@@ -85,7 +85,7 @@ def _alt_rare_plan(alt: LiteralAlt) -> _RarePlan:
                 v[k] = UInt8(bs[k])
             best = _RarePlan(True, j, len(bs), v)
             best_w = w
-    return best^
+    return best
 
 
 def _teddy_offsets(alt: LiteralAlt, W: Int) -> SIMD[DType.int32, 4]:

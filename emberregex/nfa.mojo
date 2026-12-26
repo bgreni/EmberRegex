@@ -146,7 +146,7 @@ def _kind_of_code(code: Int) -> NFAStateKind:
             abort(String("no NFAStateKind has code ", code))
 
 
-struct NFAState(Copyable, Movable):
+struct NFAState(Copyable, Movable, TrivialRegisterPassable):
     """A single state in the NFA."""
 
     var kind: NFAStateKind
@@ -198,13 +198,13 @@ struct NFAState(Copyable, Movable):
     def char_state(ch: UInt32) -> NFAState:
         var s = NFAState(NFAStateKind.char)
         s.char_value = ch
-        return s^
+        return s
 
     @staticmethod
     def charset_state(cs_idx: Int) -> NFAState:
         var s = NFAState(NFAStateKind.charset)
         s.charset_index = cs_idx
-        return s^
+        return s
 
     @staticmethod
     def any_state() -> NFAState:
@@ -216,7 +216,7 @@ struct NFAState(Copyable, Movable):
         s.out1 = out1
         s.out2 = out2
         s.greedy = greedy
-        return s^
+        return s
 
     @staticmethod
     def join_state(consumed: Int, empty: Int) -> NFAState:
@@ -228,7 +228,7 @@ struct NFAState(Copyable, Movable):
         which admits both edges and is therefore a sound superset."""
         var s = NFAState.split_state(consumed, empty)
         s.negated = True
-        return s^
+        return s
 
     @staticmethod
     def match_state() -> NFAState:
@@ -238,20 +238,20 @@ struct NFAState(Copyable, Movable):
     def save_state(slot: Int) -> NFAState:
         var s = NFAState(NFAStateKind.save)
         s.save_slot = slot
-        return s^
+        return s
 
     @staticmethod
     def anchor_state(anchor_type: AnchorKind) -> NFAState:
         var s = NFAState(NFAStateKind.anchor)
         s.anchor_type = anchor_type
-        return s^
+        return s
 
     @staticmethod
     def lookahead_state(sub_start: Int, negated: Bool) -> NFAState:
         var s = NFAState(NFAStateKind.lookahead)
         s.sub_start = sub_start
         s.negated = negated
-        return s^
+        return s
 
     @staticmethod
     def lookbehind_state(
@@ -262,13 +262,13 @@ struct NFAState(Copyable, Movable):
         s.negated = negated
         s.lookbehind_len = length
         s.lookbehind_max = longest
-        return s^
+        return s
 
     @staticmethod
     def backref_state(group: Int) -> NFAState:
         var s = NFAState(NFAStateKind.backref)
         s.backref_group = group
-        return s^
+        return s
 
 
 comptime _STATE_WORDS = size_of[NFAState]() // 8
@@ -594,7 +594,7 @@ struct NFA(Copyable):
 
     def add_state(mut self, var state: NFAState) -> Int:
         var idx = len(self.states)
-        self.states.append(state^)
+        self.states.append(state)
         return idx
 
     def patch(mut self, frag: NFAFragment, target: Int):
@@ -1477,7 +1477,7 @@ def _utf8_trie_fragment(
             if t != 0:
                 st.out1 = entry_p[unsafe_offset=t]
             var sidx = len(nfa.states)
-            nfa.states.append(st^)
+            nfa.states.append(st)
             if t == 0:
                 out_states.append(sidx)
             heads.append(sidx)
@@ -1558,7 +1558,7 @@ def _ucp_boundary_fragment(mut nfa: NFA, anchor: AnchorKind) -> NFAFragment:
         nfa.charsets.append(cs^)
     var state = NFAState.anchor_state(anchor)
     state.charset_index = words
-    var idx = nfa.add_state(state^)
+    var idx = nfa.add_state(state)
     nfa.can_use_dfa = False
     var frag = NFAFragment(idx)
     frag.add_out(idx, 1)
@@ -1933,7 +1933,7 @@ def _build_fragment(
             var br_state = NFAState.backref_state(node.group_index)
             br_state.icase = flags.ignorecase()
             br_state.icase_unicode = flags.ignorecase() and flags.unicode()
-            var br_idx = nfa.add_state(br_state^)
+            var br_idx = nfa.add_state(br_state)
             var frag = NFAFragment(br_idx)
             frag.add_out(br_idx, 1)
             return frag^
@@ -1957,7 +1957,7 @@ def _build_fragment(
             var st = NFAState(NFAStateKind.atomic)
             st.out1 = body.start
             st.sub_start = cut
-            var frag = NFAFragment(nfa.add_state(st^))
+            var frag = NFAFragment(nfa.add_state(st))
             frag.add_out(cut, 1)
             return frag^
 
@@ -1970,7 +1970,7 @@ def _build_fragment(
             var no = _build_fragment(nfa, ast, node.children[1], flags)
             var st = NFAState.split_state(yes.start, no.start)
             st.backref_group = node.group_index
-            var frag = NFAFragment(nfa.add_state(st^))
+            var frag = NFAFragment(nfa.add_state(st))
             for i in range(len(yes.outs)):
                 frag.add_out(yes.outs[i], yes.out_slots[i])
             for i in range(len(no.outs)):
@@ -2128,7 +2128,7 @@ def _lower_atomics(mut nfa: NFA):
         st.out1 = moved(st.out1)
         st.out2 = moved(st.out2)
         st.sub_start = moved(st.sub_start)
-        out.append(st^)
+        out.append(st)
     var start = moved(nfa.start)
     nfa.start = start
     nfa.states = out^
@@ -2375,13 +2375,13 @@ def _lower_conditionals(mut nfa: NFA, groups: List[Int]) raises:
         st.out1 = new_id[o1[p]] if o1[p] >= 0 else -1
         st.out2 = new_id[o2[p]] if o2[p] >= 0 else -1
         st.sub_start = new_id[sub[p]] if sub[p] >= 0 else -1
-        out.append(st^)
+        out.append(st)
     nfa.start = new_id[start]
     nfa.states = out^
 
 
 @fieldwise_init
-struct AstWidth(Copyable, Movable):
+struct AstWidth(Copyable, Movable, TrivialRegisterPassable):
     """How many BYTES a pattern node can match: at least `lo`, at most
     `hi`, or `hi == -1` when nothing bounds it."""
 
@@ -2484,7 +2484,7 @@ def _ast_width(
                 var c = _ast_width(nfa, ast, node.children[i], flags, depth)
                 w.lo = min(w.lo, c.lo)
                 w.hi = -1 if w.hi < 0 or c.hi < 0 else max(w.hi, c.hi)
-            return w^
+            return w
         case .quantifier:
             if node.quantifier_max == 0:
                 # {0} contributes nothing whatever its body's width is.
@@ -2902,7 +2902,7 @@ def _clone_copy(
             st.out2 += delta
         if st.sub_start >= t0 and st.sub_start < t1:
             st.sub_start += delta
-        nfa.states.append(st^)
+        nfa.states.append(st)
     var frag = NFAFragment(tmpl.start + delta)
     for k in range(len(tmpl.outs)):
         var o = tmpl.outs[k] + delta

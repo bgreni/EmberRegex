@@ -1120,7 +1120,7 @@ def _arm_reaches(nfa: NFA, arm: Int, target: Int) -> Bool:
 
 
 @fieldwise_init
-struct _SegRes(Copyable, Movable):
+struct _SegRes(Copyable, Movable, TrivialRegisterPassable):
     """Result of _seg_walk: the state it stopped at, min/max bytes
     consumed on the way (`maxb == -1` = unbounded), and the directly
     stepped states (for alternation join discovery)."""
@@ -1215,7 +1215,7 @@ def _seg_walk(
                         s = j.end
     if unbounded:
         res.maxb = -1
-    return res^
+    return res
 
 
 def _alt_join(
@@ -1846,7 +1846,7 @@ def _first_bytes_from(
     return bitmap
 
 
-struct FirstByteSet(Copyable, Movable):
+struct FirstByteSet(Copyable, Movable, TrivialRegisterPassable):
     """The bytes a state can consume FIRST, plus whether it can be left
     without consuming anything at all.
 

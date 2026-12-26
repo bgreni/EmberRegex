@@ -753,7 +753,7 @@ enum _SetTest:
 
 
 @fieldwise_init
-struct _SetPlan(Copyable, Movable):
+struct _SetPlan(Copyable, Movable, TrivialRegisterPassable):
     var test: _SetTest
     var n: Int
     var b: SIMD[DType.uint8, 4]
