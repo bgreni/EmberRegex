@@ -2126,6 +2126,146 @@ struct StartPlans(Copyable, Movable):
     """...the same for the plan's scan, behind the attempt close by."""
 
 
+# What the conditions between the lanes of `Regex` come to. Functions of the
+# pattern, and not expressions in the members of the same name, where each is
+# described: the compiler spells a member out in full wherever one that uses
+# it is named, so a chain of such expressions, each used in the next few,
+# costs every file that has a `Regex` a time that grows with the product of
+# their lengths. `v` keeps the evaluation lazy: behind an `and` that fails
+# nothing is built.
+
+
+def _lane_use_dfa_span[pattern: String, flags: RegexFlags]() -> Bool:
+    comptime R = Regex[pattern, flags]
+    comptime v = (
+        R._use_dfa_span_candidate
+        and R._lfdfa.valid
+        and R._rdfa.valid
+        and not (
+            R.nfa.has_word_boundary
+            and R._use_scan_filter
+            and not _edfa_has_region(R._lfdfa)
+        )
+    )
+    return v
+
+
+def _lane_use_rev_literal[pattern: String, flags: RegexFlags]() -> Bool:
+    comptime R = Regex[pattern, flags]
+    comptime v = (
+        R._use_lf_lane and not R._use_scan_filter and R._inner_lit.valid
+    )
+    return v
+
+
+def _lane_use_rev_inner[pattern: String, flags: RegexFlags]() -> Bool:
+    comptime R = Regex[pattern, flags]
+    comptime v = R._rev_inner_ok and R._prdfa.valid
+    return v
+
+
+def _lane_use_lf_lane[pattern: String, flags: RegexFlags]() -> Bool:
+    comptime R = Regex[pattern, flags]
+    comptime v = not R._use_runs and (
+        R._use_lf_dfa or R._use_dfa_span or R._use_lazy_lf
+    )
+    return v
+
+
+def _lane_ri_attempt[pattern: String, flags: RegexFlags]() -> Bool:
+    comptime R = Regex[pattern, flags]
+    comptime v = (R._use_dfa_span and R._use_rev_inner and R._attempts_linear)
+    return v
+
+
+def _lane_use_lf_sheng[pattern: String, flags: RegexFlags]() -> Bool:
+    comptime R = Regex[pattern, flags]
+    comptime v = (
+        R._use_lf_lane and sheng_viable(R._lfdfa) and HAS_FAST_BYTE_SHUFFLE
+    )
+    return v
+
+
+def _lane_lf_anchored_classic[pattern: String, flags: RegexFlags]() -> Bool:
+    comptime R = Regex[pattern, flags]
+    comptime v = (R._lf_end_is_dfa_end and not R._use_dfa_span)
+    return v
+
+
+def _lane_lf_anchored_sbt[pattern: String, flags: RegexFlags]() -> Bool:
+    comptime R = Regex[pattern, flags]
+    comptime v = R._use_dfa_span or (R.nfa.has_lazy and not R._sbt_general_loop)
+    return v
+
+
+def _lane_lf_sbt_first[pattern: String, flags: RegexFlags]() -> Bool:
+    comptime R = Regex[pattern, flags]
+    comptime v = (
+        R._use_lf_dfa
+        and R._lf_anchored_classic
+        and len(R.nfa.states) <= LF_TRY_MAX_STATES
+        and not R._sbt_general_loop
+        and not R._near_list
+        # `[a-z]+ing` walks a run and then all the ways back; behind `^` it
+        # does so once a line.
+        and (
+            not R._lead_loop[0]
+            or R._strategy.start_anchor == AnchorKind.bol_multiline
+        )
+    )
+    return v
+
+
+def _lane_near_ok[pattern: String, flags: RegexFlags]() -> Bool:
+    comptime R = Regex[pattern, flags]
+    comptime v = (
+        not R._use_runs
+        and R._use_lf_lane
+        and not R._use_lazy_lf
+        and (R._lf_anchored_sbt or R._short_walk)
+        and not R._refuses
+        and not (R._is_unicode and R._can_be_empty)
+    )
+    return v
+
+
+def _lane_lf_loops[pattern: String, flags: RegexFlags]() -> Bool:
+    comptime R = Regex[pattern, flags]
+    comptime v = (_SbtSt[R._pat, R._start].info.loop_rows > 0) if (
+        R._lf_anchored_sbt or R._lf_sbt_first or R._near_ok
+    ) else False
+    return v
+
+
+def _lane_use_end[pattern: String, flags: RegexFlags]() -> Bool:
+    comptime R = Regex[pattern, flags]
+    comptime v = R._erdfa.valid
+    return v
+
+
+def _lane_use_lazy_lf[pattern: String, flags: RegexFlags]() -> Bool:
+    comptime R = Regex[pattern, flags]
+    comptime v = (
+        R._use_lazy_dfa and not R._use_runs and lazy_lf_eligible(R.nfa)
+    )
+    return v
+
+
+def _lane_lf_pivot_direct[pattern: String, flags: RegexFlags]() -> Bool:
+    comptime R = Regex[pattern, flags]
+    comptime v = (
+        R._lf_pivot[0] >= 0
+        and R._lf_pivot[1] < 128
+        and R._lf_anchored_classic
+        and not R._use_scan_filter
+        and R._edfa.start_at_0 == R._edfa.start_other
+        and R._edfa.start_after_nl == R._edfa.start_other
+        and R._edfa.start_other
+        != R._edfa.accel.nib_states[max(R._lf_pivot[0], 0)]
+    )
+    return v
+
+
 def _start_plans[pattern: String, flags: RegexFlags]() -> StartPlans:
     """Comptime: the start plan of a `Regex`. A function of the pattern, not
     a few members of `Regex`: the compiler spells a member out in full
@@ -2799,16 +2939,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     # the slots (`_span_fill_slots`). Same `\b` scanner rule as above.
     # Mutually exclusive with `_use_lf_dfa` (captures vs. none); the
     # verbs read the two as one lane with a comptime slot-fill switch.
-    comptime _use_dfa_span = (
-        Self._use_dfa_span_candidate
-        and Self._lfdfa.valid
-        and Self._rdfa.valid
-        and not (
-            Self.nfa.has_word_boundary
-            and Self._use_scan_filter
-            and not _edfa_has_region(Self._lfdfa)
-        )
-    )
+    comptime _use_dfa_span = _lane_use_dfa_span[Self.pattern, Self.flags]()
     # The LazyDFA's search verbs run leftmost-first when the pattern has no
     # anchors or lookaround (lazy_lf.mojo): one unanchored forward walk
     # for the leftmost-first end and a reverse walk for the start, both
@@ -2817,9 +2948,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     # leftmost-first lane's verb loops; `_lf_next_match` dispatches.
     # Not where the class-run lane serves them, so that a `Regex` carries no
     # engine that nothing asks.
-    comptime _use_lazy_lf = (
-        Self._use_lazy_dfa and not Self._use_runs and lazy_lf_eligible(Self.nfa)
-    )
+    comptime _use_lazy_lf = _lane_use_lazy_lf[Self.pattern, Self.flags]()
     # A capture pattern whose tables overflow is the backtracker's. When its
     # attempts keep failing, the same lazy DFA tells it where the next match
     # starts (`_bt_far`). Whether the tables overflow is not asked for the
@@ -2869,9 +2998,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             -1
         )
     )
-    comptime _use_lf_lane = not Self._use_runs and (
-        Self._use_lf_dfa or Self._use_dfa_span or Self._use_lazy_lf
-    )
+    comptime _use_lf_lane = _lane_use_lf_lane[Self.pattern, Self.flags]()
     # One repeated class (class_runs.mojo) serves the search verbs without
     # an automaton. It comes first in each of their chains; the flags of
     # the lanes behind it are not read then, so no search table is built.
@@ -2892,11 +3019,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     # assertion (`ld: name.size() <= maxLength`). Only ever read where
     # `_use_lf_lane` holds.
     comptime _span_lane = Self._group_count > 0
-    comptime _use_lf_sheng = (
-        Self._use_lf_lane
-        and sheng_viable(Self._lfdfa)
-        and HAS_FAST_BYTE_SHUFFLE
-    )
+    comptime _use_lf_sheng = _lane_use_lf_sheng[Self.pattern, Self.flags]()
     # LazyDFA only backs DFA patterns whose CLASSIC comptime
     # determinization overflowed EDFA_STATE_CAP — and that Teddy didn't
     # claim. Lazy patterns never reach it (see _compute_strategy), and a
@@ -2959,16 +3082,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     # ...and its anchored attempts and scans begin at the byte before the
     # pivot (`_pivot_next_match`): one start state for every position, which
     # the pivot does not leave.
-    comptime _lf_pivot_direct = (
-        Self._lf_pivot[0] >= 0
-        and Self._lf_pivot[1] < 128
-        and Self._lf_anchored_classic
-        and not Self._use_scan_filter
-        and Self._edfa.start_at_0 == Self._edfa.start_other
-        and Self._edfa.start_after_nl == Self._edfa.start_other
-        and Self._edfa.start_other
-        != Self._edfa.accel.nib_states[max(Self._lf_pivot[0], 0)]
-    )
+    comptime _lf_pivot_direct = _lane_lf_pivot_direct[
+        Self.pattern, Self.flags
+    ]()
     comptime _match_suffix = _match_suffix_for_fastfail(
         Self.nfa,
         Self._strategy.use_sandwich_match,
@@ -3010,11 +3126,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     # chain elaborates the extraction only for LF-lane patterns without
     # a scanner.
     comptime _inner_lit = extract_inner_literal(Self.nfa, Self._cyclic)
-    comptime _use_rev_literal = (
-        Self._use_lf_lane
-        and not Self._use_scan_filter
-        and Self._inner_lit.valid
-    )
+    comptime _use_rev_literal = _lane_use_rev_literal[
+        Self.pattern, Self.flags
+    ]()
     # The inner literal as kernel comptime parameters; referenced only
     # where _use_rev_literal holds, so the invalid case (length 0) never
     # elaborates.
@@ -3039,7 +3153,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     comptime _prdfa = build_reverse_dfa(
         prefix_nfa(Self.nfa, Self._inner_lit.lit_state), Self._rev_inner_ok
     )
-    comptime _use_rev_inner = Self._rev_inner_ok and Self._prdfa.valid
+    comptime _use_rev_inner = _lane_use_rev_inner[Self.pattern, Self.flags]()
     comptime _PRDFA_TN = edfa_table_len(Self._prdfa.num_states)
     comptime _PRDFA_DT = edfa_id_dtype(Self._prdfa.num_states)
     comptime _PRDFA_TABLE_S = table_bytes[Self._PRDFA_DT](
@@ -3123,7 +3237,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     comptime _erdfa = build_reverse_dfa(
         Self.nfa, Self._end.kind != AnchorKind.none
     )
-    comptime _use_end = Self._erdfa.valid
+    comptime _use_end = _lane_use_end[Self.pattern, Self.flags]()
     comptime _end_min_rest = END_MIN_REST_SCAN if (
         Self._use_plan or Self._use_rev_literal or Self._lf_pivot[0] >= 0
     ) else END_MIN_REST
@@ -3198,9 +3312,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     # Leftmost-first lane, anchored-first attempt on the classic table
     # (see _lf_next_match): sound exactly when the classic table's
     # leftmost-longest end IS the leftmost-first end.
-    comptime _lf_anchored_classic = (
-        Self._lf_end_is_dfa_end and not Self._use_dfa_span
-    )
+    comptime _lf_anchored_classic = _lane_lf_anchored_classic[
+        Self.pattern, Self.flags
+    ]()
     # A first-byte class to aim those attempts with, where no better source
     # of candidates exists (`_lf_classic_attempts`).
     comptime _classic_class_scan = (
@@ -3266,31 +3380,15 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             and _SbtSt[Self._pat, Self._start].info.one_loop
         )
     )
-    comptime _lf_anchored_sbt = Self._use_dfa_span or (
-        Self.nfa.has_lazy and not Self._sbt_general_loop
-    )
+    comptime _lf_anchored_sbt = _lane_lf_anchored_sbt[
+        Self.pattern, Self.flags
+    ]()
     # The classic-table patterns that ask the backtracker first
     # (`_lf_try_sbt`). It decides a token in one or two cycles per byte
     # where a table step is five: each load waits for the one before.
-    comptime _lf_sbt_first = (
-        Self._use_lf_dfa
-        and Self._lf_anchored_classic
-        and len(Self.nfa.states) <= LF_TRY_MAX_STATES
-        and not Self._sbt_general_loop
-        and not Self._near_list
-        # `[a-z]+ing` walks a run and then all the ways back; behind `^` it
-        # does so once a line.
-        and (
-            not Self._lead_loop[0]
-            or Self._strategy.start_anchor == AnchorKind.bol_multiline
-        )
-    )
+    comptime _lf_sbt_first = _lane_lf_sbt_first[Self.pattern, Self.flags]()
     # Do the attempts that share a walk's memo read or write it?
-    comptime _lf_loops = (
-        _SbtSt[Self._pat, Self._start].info.loop_rows > 0
-    ) if (
-        Self._lf_anchored_sbt or Self._lf_sbt_first or Self._near_ok
-    ) else False
+    comptime _lf_loops = _lane_lf_loops[Self.pattern, Self.flags]()
     # Does the backtracker lane's walk look at its `SbtLoopMemo` (see
     # `_bt`)? False, and nothing elaborated, on the other lanes.
     comptime _bt_loops = False if (
@@ -3308,14 +3406,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     )
     # The verbs try the candidates close to where they start in place,
     # before the lane is entered (`_near_match`).
-    comptime _near_ok = (
-        not Self._use_runs
-        and Self._use_lf_lane
-        and not Self._use_lazy_lf
-        and (Self._lf_anchored_sbt or Self._short_walk)
-        and not Self._refuses
-        and not (Self._is_unicode and Self._can_be_empty)
-    )
+    comptime _near_ok = _lane_near_ok[Self.pattern, Self.flags]()
     # Every match begins at a run that leads to the pivot byte: from an
     # attempt that failed, `_near_match` goes to the next such run.
     comptime _near_hop = (
@@ -3370,9 +3461,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     )
     # The reverse-inner prefilter's start goes to that attempt directly
     # (capture lane; see `_lf_next_match`).
-    comptime _ri_attempt = (
-        Self._use_dfa_span and Self._use_rev_inner and Self._attempts_linear
-    )
+    comptime _ri_attempt = _lane_ri_attempt[Self.pattern, Self.flags]()
     # What is_match() can leave out of a match; read by that verb alone.
     comptime _im_plan = _exists_plan(Self.nfa, Self._cyclic)
     # Backtracker (state, pos) memoization is only sound when a subtree's
@@ -5879,10 +5968,10 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         VM's first thread to accept at `end` is Python's assignment. The
         VM and its buffers are built on the walk's first call and reused
         by every later span of the same walk."""
-        comptime if Self._use_dfa_span:
-            # `vm` is a `_LatePike` here: `_use_dfa_span` carries
-            # `_group_count > 0` — `_span_lane`, the condition in the
-            # field's type — as a conjunct, so this branch refines it.
+        comptime if Self._span_lane and Self._use_dfa_span:
+            # `vm` is a `_LatePike` here: `_span_lane`, which `_use_dfa_span`
+            # implies, is the condition in the field's type, and as a
+            # conjunct of this branch it refines it.
             ref vm = pike[].vm
             if not vm.built():
                 vm.build(materialize[Self.nfa](), keep_look=False)
