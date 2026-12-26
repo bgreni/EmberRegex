@@ -27,6 +27,7 @@ from .constants import (
     is_crlf_line_start,
 )
 from .nfa import (
+    runtime_nfa,
     apply_flags,
     _build_static_nfa,
     group_name_table,
@@ -474,8 +475,7 @@ def _sbt_stack_continue[
     `_sbt_run` site), elaborated only for such patterns — `_sbt_run`
     names it under `comptime if` — so no other pattern's binary pays for
     the runtime NFA copy or the engine."""
-    comptime nfa = _build_static_nfa(pattern)
-    var rt = materialize[nfa]()
+    var rt = runtime_nfa[pattern]()
     return heapbt_match[num_slots=num_slots](
         rt, input, state_idx, pos, slots, anchored_end, end_at, memo_addr
     )
@@ -3037,7 +3037,7 @@ struct MatchIter[
     def _hand_over(mut self) -> Self.Element:
         """Leaves the rest of the input to the Pike VM."""
         # One input for the whole walk: lookahead tables last it.
-        self._vm.build(materialize[Self._R.nfa](), keep_look=True)
+        self._vm.build(runtime_nfa[Self._R._pat](), keep_look=True)
         return self._pike_step()
 
     def _pike_step(mut self) -> Self.Element:
@@ -3696,7 +3696,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         # assert` either). `_simd_lit` and the `_SpanPike` fields do
         # refine and are read plainly.
         comptime if Self._use_lazy_dfa:
-            var nfa = materialize[Self.nfa]()
+            var nfa = runtime_nfa[Self._pat]()
             self._dfa_nfa = rebind_var[type_of(self._dfa_nfa)](nfa^)
             var dfa = LazyDFA()
             self._dfa = rebind_var[type_of(self._dfa)](dfa^)
@@ -4024,7 +4024,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         # The attempt itself, so that a pattern without a SPLIT counts too.
         left -= 1
         if left >= 0:
-            var rt = materialize[Self.nfa]()
+            var rt = runtime_nfa[Self._pat]()
             end = heapbt_match_limited[
                 num_slots=Self._num_slots, every_state=True
             ](
@@ -5776,7 +5776,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             assert start >= 0, "lazy reverse DFA lost the match start"
             return (start, end)
         except EngineGaveUp:
-            var nfa = materialize[Self.nfa]()
+            var nfa = runtime_nfa[Self._pat]()
             var num_states = len(nfa.states)
             var vm = PikeVM[Self._num_slots](nfa^)
             var bufs = _VMBuffers(num_states, Self._num_slots)
@@ -6006,7 +6006,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 from_ = char_end(input, start)
                 refused += 1
                 if refused > LF_MID_CHAR_REFUSALS:
-                    var nfa = materialize[Self.nfa]()
+                    var nfa = runtime_nfa[Self._pat]()
                     var num_states = len(nfa.states)
                     var vm = PikeVM[Self._num_slots](nfa^)
                     var bufs = _VMBuffers(num_states, Self._num_slots)
@@ -6160,7 +6160,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             # conjunct of this branch it refines it.
             ref vm = pike[].vm
             if not vm.built():
-                vm.build(materialize[Self.nfa](), keep_look=False)
+                vm.build(runtime_nfa[Self._pat](), keep_look=False)
             var result = vm.run(input, start, end_at=end)
             assert (
                 result.matched and result.end == end
@@ -9381,7 +9381,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             llf.asked += 1
             if llf.asked <= FAR_FAILS_COLD and far_at != FAR_NOW:
                 return self._bt_first_byte(input, n, pos)
-            nfa = materialize[Self.nfa]()
+            nfa = runtime_nfa[Self._pat]()
         try:
             var p = self._llf_candidate(input, n, pos)
             var read = llf.fwd.bytes
@@ -10034,7 +10034,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 if end >= 0:
                     return end
             except EngineGaveUp:
-                var nfa = materialize[Self.nfa]()
+                var nfa = runtime_nfa[Self._pat]()
                 var num_states = len(nfa.states)
                 var vm = PikeVM[Self._num_slots](nfa^)
                 var bufs = _VMBuffers(num_states, Self._num_slots)
@@ -10055,7 +10055,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         Self._num_slots
     ]:
         """PikeVM fallback for match when backtracker exhausts budget."""
-        var nfa = materialize[Self.nfa]()
+        var nfa = runtime_nfa[Self._pat]()
         var num_states = len(nfa.states)
         var vm = PikeVM[Self._num_slots](nfa^)
         var bufs = _VMBuffers(num_states, Self._num_slots)
@@ -10067,7 +10067,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         Self._num_slots
     ]:
         """`match_prefix` on the Pike VM."""
-        var nfa = materialize[Self.nfa]()
+        var nfa = runtime_nfa[Self._pat]()
         var num_states = len(nfa.states)
         var vm = PikeVM[Self._num_slots](nfa^)
         var bufs = _VMBuffers(num_states, Self._num_slots)
@@ -10089,7 +10089,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     ) -> MatchResult[Self._num_slots]:
         """PikeVM fallback for search when backtracker exhausts budget;
         `earliest`: for is_match(), see `_execute_with_bufs`."""
-        var nfa = materialize[Self.nfa]()
+        var nfa = runtime_nfa[Self._pat]()
         var num_states = len(nfa.states)
         var vm = PikeVM[Self._num_slots](nfa^)
         var bufs = _VMBuffers(num_states, Self._num_slots)
@@ -10134,7 +10134,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     ](self, input: Span[Byte, origin], start: Int, f: F):
         """`_pike_each`; `~p` for a `start` at `p` where an empty match does
         not count."""
-        var nfa = materialize[Self.nfa]()
+        var nfa = runtime_nfa[Self._pat]()
         var num_states = len(nfa.states)
         var vm = PikeVM[Self._num_slots](nfa^)
         var bufs = _VMBuffers(num_states, Self._num_slots)

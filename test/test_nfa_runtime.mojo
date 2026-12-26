@@ -51,6 +51,8 @@ from emberregex.nfa import (
     _nfa_has_backref,
     _utf8_trie_fragment,
     build_nfa,
+    nfa_pack,
+    nfa_unpack,
     sbt_fallback,
     split_cycle_flags,
 )
@@ -70,6 +72,7 @@ from emberregex.optimize import (
     loop_body_bitmap,
 )
 from emberregex.parser import Parser, parse
+from emberregex.set_nfa import build_union_nfa
 from emberregex.simd_kernels import HAS_FAST_BYTE_SHUFFLE
 from emberregex.utf8 import utf8_seq_table
 from std.testing import (
@@ -2077,6 +2080,76 @@ def test_which_loops_keep_a_memo_row() raises:
         # A set tries a pattern with a lookaround from many starts, so all
         # its rows serve again there; `loops_again` does not count that.
         assert_equal(again, c[3] if "(?=" in c[0] else c[4], c[0])
+
+
+def _assert_unpacks(nfa: NFA, what: String) raises:
+    var bytes = nfa_pack(nfa)
+    var got = nfa_unpack(
+        bytes.unsafe_ptr().unsafe_origin_cast[ImmStaticOrigin]()
+    )
+    # The pointer keeps nothing alive.
+    _ = bytes
+    assert_equal(len(got.states), len(nfa.states), what)
+    for i in range(len(nfa.states)):
+        ref a = nfa.states[i]
+        ref b = got.states[i]
+        assert_equal(b.kind, a.kind, what)
+        assert_equal(b.char_value, a.char_value, what)
+        assert_equal(b.charset_index, a.charset_index, what)
+        assert_equal(b.out1, a.out1, what)
+        assert_equal(b.out2, a.out2, what)
+        assert_equal(b.greedy, a.greedy, what)
+        assert_equal(b.save_slot, a.save_slot, what)
+        assert_equal(b.anchor_type.code(), a.anchor_type.code(), what)
+        assert_equal(b.sub_start, a.sub_start, what)
+        assert_equal(b.negated, a.negated, what)
+        assert_equal(b.lookbehind_len, a.lookbehind_len, what)
+        assert_equal(b.lookbehind_max, a.lookbehind_max, what)
+        assert_equal(b.backref_group, a.backref_group, what)
+        assert_equal(b.icase, a.icase, what)
+        assert_equal(b.icase_unicode, a.icase_unicode, what)
+        assert_equal(b.report_id, a.report_id, what)
+    assert_equal(len(got.charsets), len(nfa.charsets), what)
+    for i in range(len(nfa.charsets)):
+        assert_equal(_ranges(got, i), _ranges(nfa, i), what)
+        assert_equal(got.charsets[i].negated, nfa.charsets[i].negated, what)
+        assert_equal(
+            got.charsets[i].bitmap_valid, nfa.charsets[i].bitmap_valid, what
+        )
+        assert_true(got.charsets[i].bitmap == nfa.charsets[i].bitmap, what)
+    assert_equal(got.start, nfa.start, what)
+    assert_equal(got.group_count, nfa.group_count, what)
+    assert_equal(got.hidden_slots, nfa.hidden_slots, what)
+    assert_equal(
+        got.start_after_leading_anchor, nfa.start_after_leading_anchor, what
+    )
+    assert_equal(got.start_anchor.code(), nfa.start_anchor.code(), what)
+    assert_equal(got.has_lazy, nfa.has_lazy, what)
+    assert_equal(got.can_use_dfa, nfa.can_use_dfa, what)
+    assert_equal(got.has_word_boundary, nfa.has_word_boundary, what)
+    assert_equal(got.is_unicode, nfa.is_unicode, what)
+    assert_equal(got.byte_part, nfa.byte_part, what)
+    assert_equal(got.pattern_starts, nfa.pattern_starts, what)
+    assert_equal(got.confirm_ids, nfa.confirm_ids, what)
+    assert_equal(got.pattern_unicode, nfa.pattern_unicode, what)
+
+
+def test_an_nfa_comes_back_from_its_bytes() raises:
+    # `runtime_nfa`: every engine that runs on the NFA as data reads it.
+    for p in [
+        "",
+        "^ab*?[^c-e]$",
+        "(?m)^\\bx\\B(.)$",
+        "(?<=ab|c)(x)(?!y)(?<!z)(?=w)",
+        "(?i)(a)\\1(?-i:\\1)",
+        "(?iu)(é+)\\1[^ß-ÿ]",
+        "(?u)a.(?-u:\\xff)",
+        "(?>a|ab)+c",
+        "(a)?(?(1)b|c)",
+        "(*UTF8)(*UCP)\\b{start}\\w",
+    ]:
+        _assert_unpacks(_nfa(p), p)
+    _assert_unpacks(build_union_nfa(["a(?=b)c", "(?u)é.", "\\bx+$"]), "a union")
 
 
 def test_equal_classes_are_built_once() raises:

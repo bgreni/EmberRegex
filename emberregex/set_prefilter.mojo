@@ -82,6 +82,7 @@ from .nfa import (
     _nfa_has_backref,
     NFA,
     NFAStateKind,
+    runtime_nfa,
     sbt_fallback,
     split_cycle_flags,
 )
@@ -1113,7 +1114,7 @@ def _confirm_heap_limited[
     """`_confirm_stack_continue` for `confirm_span_limited`: `steps` is what
     the walk may do, and -1 once it did more."""
     comptime nfa = _build_static_nfa(pattern)
-    var rt = materialize[nfa]()
+    var rt = runtime_nfa[pattern]()
     return heapbt_match_limited[num_slots=NS, every_state=True](
         rt,
         input,
@@ -1144,7 +1145,7 @@ def _confirm_stack_continue[
     instantiation per pattern, elaborated only for such patterns
     (`confirm_span` names it under `comptime if`)."""
     comptime nfa = _build_static_nfa(pattern)
-    var rt = materialize[nfa]()
+    var rt = runtime_nfa[pattern]()
     return heapbt_match[num_slots=NS](
         rt,
         input,
@@ -1176,7 +1177,7 @@ def _confirm_pike_continue[
     `comptime if not unbudgeted`)."""
     comptime nfa = _build_static_nfa(pattern)
     comptime VS = 2 * nfa.group_count
-    var rt = materialize[nfa]()
+    var rt = runtime_nfa[pattern]()
     var num_states = len(rt.states)
     var vm = PikeVM[VS](rt^)
     var bufs = _VMBuffers(num_states, VS)

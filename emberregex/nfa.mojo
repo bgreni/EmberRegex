@@ -3518,3 +3518,212 @@ def _build_static_nfa(pattern: String, flags: Int = 0) -> NFA:
         return build_nfa(ast^, merged_flags)
     except e:
         abort(String("Regex: invalid pattern: ", e))
+
+
+comptime _NFA_HEAD = 16
+comptime _NFA_STATE = 5
+comptime _NFA_MORE = 6
+
+
+def _kind_byte(kind: NFAStateKind) -> Int:
+    """The enum as it is stored: written and read back by one compiler, so
+    neither the numbers nor a conversion with its error message matter."""
+    return Int(Pointer(to=kind).unsafe_bitcast[UInt8]()[])
+
+
+def _anchor_byte(kind: AnchorKind) -> Int:
+    return Int(Pointer(to=kind).unsafe_bitcast[UInt8]()[])
+
+
+def nfa_pack(nfa: NFA) -> String:
+    """Comptime: what a running engine reads of `nfa`, as the bytes of a
+    string literal. `nfa_unpack` makes the NFA of them. `materialize` of the
+    NFA itself is a store per field of every state in the program's code,
+    which LLVM takes time for that grows faster than their number (32 s in
+    one pass for the 10600 states of a URL pattern), and that at every place
+    which needs a runtime copy.
+
+    32-bit cells: the scalars and the lengths; per state its flags,
+    `char_value`, charset (or slot), `out1` and `out2`, and six more behind
+    them if it is one of the few that have them; the classes; the lists of
+    a union NFA."""
+    var n = len(nfa.states)
+    var ns = len(nfa.charsets)
+    var np = len(nfa.pattern_starts)
+    var nc = len(nfa.confirm_ids)
+    var nu = len(nfa.pattern_unicode)
+    var sets = Raw(nfa.charsets.unsafe_ptr())
+    var states = Raw(nfa.states.unsafe_ptr())
+    var cells = _NFA_HEAD + n * (_NFA_STATE + _NFA_MORE) + np + nc + nu
+    for i in range(ns):
+        cells += 10 + 2 * len(sets[unsafe_offset=i].ranges)
+    var out = filled_string(4 * cells, 0)
+    var p = Raw(out.unsafe_ptr_mut().unsafe_bitcast[Int32]())
+    p[unsafe_offset=0] = Int32(n)
+    p[unsafe_offset=1] = Int32(ns)
+    p[unsafe_offset=2] = Int32(np)
+    p[unsafe_offset=3] = Int32(nc)
+    p[unsafe_offset=4] = Int32(nu)
+    p[unsafe_offset=5] = Int32(nfa.start)
+    p[unsafe_offset=6] = Int32(nfa.group_count)
+    p[unsafe_offset=7] = Int32(nfa.hidden_slots)
+    p[unsafe_offset=8] = Int32(nfa.start_after_leading_anchor)
+    p[unsafe_offset=9] = Int32(_anchor_byte(nfa.start_anchor))
+    p[unsafe_offset=10] = Int32(Int(nfa.has_lazy))
+    p[unsafe_offset=11] = Int32(Int(nfa.can_use_dfa))
+    p[unsafe_offset=12] = Int32(Int(nfa.has_word_boundary))
+    p[unsafe_offset=13] = Int32(Int(nfa.is_unicode))
+    p[unsafe_offset=14] = Int32(Int(nfa.byte_part))
+    # The first cell of a state: four bytes. Nearly all are a CHAR or a
+    # CHARSET and have nothing to say but the kind.
+    var tag = SIMD[DType.uint8, 4](0)
+    var char_tag = Int32(_kind_byte(.char))
+    var set_tag = Int32(_kind_byte(.charset))
+    var at = Raw(p.p.unsafe_offset(_NFA_HEAD))
+    for i in range(n):
+        ref s = states[unsafe_offset=i]
+        at[unsafe_offset=1] = Int32(s.char_value)
+        at[unsafe_offset=2] = Int32(s.charset_index)
+        at[unsafe_offset=3] = Int32(s.out1)
+        at[unsafe_offset=4] = Int32(s.out2)
+        match s.kind:
+            case .char:
+                at[unsafe_offset=0] = char_tag
+                at = at.unsafe_offset(_NFA_STATE)
+                continue
+            case .charset:
+                at[unsafe_offset=0] = set_tag
+                at = at.unsafe_offset(_NFA_STATE)
+                continue
+            case _:
+                pass
+        tag[0] = UInt8(_kind_byte(s.kind))
+        tag[1] = UInt8(_anchor_byte(s.anchor_type))
+        tag[2] = UInt8(Int(s.greedy) + 2 * Int(s.negated))
+        tag[3] = UInt8(1 + 2 * Int(s.icase) + 4 * Int(s.icase_unicode))
+        at[unsafe_offset=0] = bitcast[DType.int32, 1](tag)
+        at[unsafe_offset=5] = Int32(s.save_slot)
+        at[unsafe_offset=6] = Int32(s.sub_start)
+        at[unsafe_offset=7] = Int32(s.lookbehind_len)
+        at[unsafe_offset=8] = Int32(s.lookbehind_max)
+        at[unsafe_offset=9] = Int32(s.backref_group)
+        at[unsafe_offset=10] = Int32(s.report_id)
+        at = at.unsafe_offset(_NFA_STATE + _NFA_MORE)
+    for i in range(ns):
+        ref cs = sets[unsafe_offset=i]
+        var ranges = Raw(cs.ranges.unsafe_ptr())
+        var nr = len(cs.ranges)
+        at[unsafe_offset=0] = Int32(nr)
+        at[unsafe_offset=1] = Int32(Int(cs.negated) + 2 * Int(cs.bitmap_valid))
+        at.p.unsafe_offset(2).unsafe_bitcast[UInt8]().unsafe_store(cs.bitmap)
+        at = at.unsafe_offset(10)
+        for r in range(nr):
+            at[unsafe_offset=2 * r] = Int32(ranges[unsafe_offset=r].lo)
+            at[unsafe_offset=2 * r + 1] = Int32(ranges[unsafe_offset=r].hi)
+        at = at.unsafe_offset(2 * nr)
+    for i in range(np):
+        at[unsafe_offset=i] = Int32(nfa.pattern_starts[i])
+    at = at.unsafe_offset(np)
+    for i in range(nc):
+        at[unsafe_offset=i] = Int32(nfa.confirm_ids[i])
+    at = at.unsafe_offset(nc)
+    for i in range(nu):
+        at[unsafe_offset=i] = Int32(Int(nfa.pattern_unicode[i]))
+    at = at.unsafe_offset(nu)
+    var used = Int(at.p) - Int(p.p)
+    return string_of(out.as_bytes()[:used])
+
+
+@no_inline
+def nfa_unpack(bytes: Pointer[Byte, ImmStaticOrigin], out nfa: NFA):
+    """The NFA behind the literal of `nfa_pack`, without what only the
+    analyses at compile time read (`run`, `box`, `class_repeat`, the spans
+    of shorthand classes)."""
+    var p = Raw(bytes.unsafe_bitcast[Int32]())
+    nfa = NFA()
+    var n = Int(p[unsafe_offset=0])
+    var ns = Int(p[unsafe_offset=1])
+    var np = Int(p[unsafe_offset=2])
+    var nc = Int(p[unsafe_offset=3])
+    var nu = Int(p[unsafe_offset=4])
+    nfa.start = Int(p[unsafe_offset=5])
+    nfa.group_count = Int(p[unsafe_offset=6])
+    nfa.hidden_slots = Int(p[unsafe_offset=7])
+    nfa.start_after_leading_anchor = Int(p[unsafe_offset=8])
+    nfa.start_anchor = p.p.unsafe_offset(9).unsafe_bitcast[AnchorKind]()[]
+    nfa.has_lazy = p[unsafe_offset=10] != 0
+    nfa.can_use_dfa = p[unsafe_offset=11] != 0
+    nfa.has_word_boundary = p[unsafe_offset=12] != 0
+    nfa.is_unicode = p[unsafe_offset=13] != 0
+    nfa.byte_part = p[unsafe_offset=14] != 0
+    var at = Raw(p.p.unsafe_offset(_NFA_HEAD))
+    nfa.states = List[NFAState](unsafe_uninit_length=n)
+    var states = Raw(nfa.states.unsafe_ptr())
+    for i in range(n):
+        var tag = at.p.unsafe_bitcast[UInt8]()
+        var s = NFAState(tag.unsafe_bitcast[NFAStateKind]()[])
+        s.char_value = UInt32(at[unsafe_offset=1])
+        s.charset_index = Int(at[unsafe_offset=2])
+        s.out1 = Int(at[unsafe_offset=3])
+        s.out2 = Int(at[unsafe_offset=4])
+        var bits = tag[unsafe_offset=3]
+        if bits != 0:
+            s.anchor_type = tag.unsafe_offset(1).unsafe_bitcast[AnchorKind]()[]
+            s.greedy = tag[unsafe_offset=2] & 1 != 0
+            s.negated = tag[unsafe_offset=2] & 2 != 0
+            s.icase = bits & 2 != 0
+            s.icase_unicode = bits & 4 != 0
+            s.save_slot = Int(at[unsafe_offset=5])
+            s.sub_start = Int(at[unsafe_offset=6])
+            s.lookbehind_len = Int(at[unsafe_offset=7])
+            s.lookbehind_max = Int(at[unsafe_offset=8])
+            s.backref_group = Int(at[unsafe_offset=9])
+            s.report_id = Int(at[unsafe_offset=10])
+            at = at.unsafe_offset(_NFA_MORE)
+        at = at.unsafe_offset(_NFA_STATE)
+        states[unsafe_offset=i] = s
+    for _ in range(ns):
+        var cs = CharSet()
+        var nr = Int(at[unsafe_offset=0])
+        cs.negated = at[unsafe_offset=1] & 1 != 0
+        cs.bitmap_valid = at[unsafe_offset=1] & 2 != 0
+        cs.bitmap = (
+            at.p.unsafe_offset(2)
+            .unsafe_bitcast[UInt8]()
+            .unsafe_load[width=BITMAP_WIDTH]()
+        )
+        at = at.unsafe_offset(10)
+        cs.ranges = List[CharRange](unsafe_uninit_length=nr)
+        for r in range(nr):
+            cs.ranges.unsafe_ptr()[unsafe_offset=r] = CharRange(
+                UInt32(at[unsafe_offset=2 * r]),
+                UInt32(at[unsafe_offset=2 * r + 1]),
+            )
+        at = at.unsafe_offset(2 * nr)
+        nfa.charsets.append(cs^)
+    nfa.pattern_starts = List[Int](unsafe_uninit_length=np)
+    for i in range(np):
+        nfa.pattern_starts.unsafe_ptr()[unsafe_offset=i] = Int(
+            at[unsafe_offset=i]
+        )
+    at = at.unsafe_offset(np)
+    nfa.confirm_ids = List[Int](unsafe_uninit_length=nc)
+    for i in range(nc):
+        nfa.confirm_ids.unsafe_ptr()[unsafe_offset=i] = Int(at[unsafe_offset=i])
+    at = at.unsafe_offset(nc)
+    nfa.pattern_unicode = List[Bool](unsafe_uninit_length=nu)
+    for i in range(nu):
+        nfa.pattern_unicode.unsafe_ptr()[unsafe_offset=i] = (
+            at[unsafe_offset=i] != 0
+        )
+
+
+@always_inline
+def nfa_bytes[pattern: String]() -> Pointer[Byte, ImmStaticOrigin]:
+    """The pattern's NFA as `nfa_unpack` reads it."""
+    return static_bytes[nfa_pack(_build_static_nfa(pattern))]().ptr()
+
+
+def runtime_nfa[pattern: String]() -> NFA:
+    """The pattern's NFA for an engine that runs on it as data."""
+    return nfa_unpack(nfa_bytes[pattern]())

@@ -50,7 +50,7 @@ from std.os import abort
 
 from .constants import CHAR_NEWLINE
 from .fallback import MatchLimitExceeded
-from .nfa import NFA, NFAStateKind
+from .nfa import NFA, NFAStateKind, nfa_pack, nfa_unpack
 from .static_bytes import int_arr, list_arr, static_bytes, table_bytes
 from .set_ac import (
     ac_rep_arr,
@@ -910,10 +910,10 @@ struct RegexSet[
         comptime assert Self._params_ok, "diagnosed in _validate_set_params"
         comptime assert Self._combos_ok, "diagnosed in _check_combos"
         comptime assert len(Self.nfa.states) > 0
-        self._nfa = materialize[Self.nfa]()
+        self._nfa = nfa_unpack(static_bytes[nfa_pack(Self.nfa)]().ptr())
         comptime if Self._use_res_pike:
             self._res_pike_nfa = rebind_var[type_of(self._res_pike_nfa)](
-                materialize[Self._res_nfa]()
+                nfa_unpack(static_bytes[nfa_pack(Self._res_nfa)]().ptr())
             )
         else:
             self._res_pike_nfa = rebind_var[type_of(self._res_pike_nfa)](None)
