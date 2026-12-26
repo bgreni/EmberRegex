@@ -19,7 +19,7 @@ from emberregex.backtrack import sbt_memo_rows_of
 from emberregex.engine import (
     _build_static_nfa,
     _lead_loop_class,
-    _lf_end_deterministic_list,
+    _lf_end_deterministic,
     _lf_end_single_loop,
 )
 from emberregex.executor import (
@@ -382,20 +382,20 @@ def test_pike_epsilon_chain_stays_off_the_native_stack() raises:
     assert_equal(saves.group_span(1)[1], 1)
 
 
-# --- Leftmost-first end analyses, reference (List) forms at runtime ---------
+# --- Leftmost-first end analyses at runtime ---------------------------------
 
 
 def _single_loop(p: String) -> Bool:
     var nfa = _build_static_nfa(p)
-    var cyclic = split_cycle_flags[fast=False](nfa)
+    var cyclic = split_cycle_flags(nfa)
     return _lf_end_single_loop(nfa, cyclic)
 
 
-def _det_list(p: String) -> Bool:
-    return _lf_end_deterministic_list(_build_static_nfa(p))
+def _deterministic(p: String) -> Bool:
+    return _lf_end_deterministic(_build_static_nfa(p))
 
 
-def test_lf_end_single_loop_reference() raises:
+def test_lf_end_single_loop() raises:
     assert_true(_single_loop("ab"))  # branch-free
     assert_true(_single_loop("a+b"))
     assert_true(_single_loop("a+()"))  # empty group: single-armed SPLIT
@@ -405,13 +405,15 @@ def test_lf_end_single_loop_reference() raises:
     assert_false(_single_loop("a+(b|c)"))  # alternation in the suffix
 
 
-def test_lf_end_deterministic_reference() raises:
-    assert_true(_det_list("a|b"))
-    assert_true(_det_list("(a)\\1|b"))  # backref seeds conservatively
-    assert_false(_det_list("a|."))  # ANY overlaps every first byte
-    assert_false(_det_list("(?=a)a|b"))  # assertion arm may end via epsilon
-    assert_false(_det_list("(?:a*|b)"))  # greedy arm can end via epsilon
-    assert_false(_det_list("a*?|b"))  # lazy SPLIT
+def test_lf_end_deterministic() raises:
+    assert_true(_deterministic("a|b"))
+    assert_true(_deterministic("(a)\\1|b"))  # backref seeds conservatively
+    assert_false(_deterministic("a|."))  # ANY overlaps every first byte
+    assert_false(
+        _deterministic("(?=a)a|b")
+    )  # assertion arm may end via epsilon
+    assert_false(_deterministic("(?:a*|b)"))  # greedy arm can end via epsilon
+    assert_false(_deterministic("a*?|b"))  # lazy SPLIT
 
 
 # --- Backtracker lane: budget raise and the Pike fallbacks ------------------

@@ -353,6 +353,33 @@ struct ASTNode(Copyable, Movable):
         node.charset_index = flags_remove.value  # repurposed: flags to remove
 
 
+struct GroupNames(Movable, Sized):
+    """The named groups, in the order they are opened. Not a `Dict`: every
+    program with a `Regex` compiles what the parser reaches, and std's hash
+    table is 4000 lines of IR."""
+
+    var names: List[String]
+    var groups: List[Int]
+
+    def __init__(out self):
+        self.names = List[String]()
+        self.groups = List[Int]()
+
+    def __len__(self) -> Int:
+        return len(self.names)
+
+    def add(mut self, var name: String, group: Int):
+        self.names.append(name^)
+        self.groups.append(group)
+
+    def find(self, name: String) -> Int:
+        """The group with this name, or -1."""
+        for i in range(len(self.names)):
+            if self.names[i] == name:
+                return self.groups[i]
+        return -1
+
+
 struct AST(Movable):
     """The complete AST for a parsed regex pattern.
 
@@ -364,7 +391,7 @@ struct AST(Movable):
     var charsets: List[CharSet]
     var root: Int
     var group_count: Int
-    var group_names: Dict[String, Int]
+    var group_names: GroupNames
     var flags: RegexFlags  # Inline flags extracted from the pattern (e.g. (?i), (?m), (?s))
     var open_refs: List[Int]
     """Groups with a backreference to them INSIDE them (`(a|b\\1)`): the
@@ -380,7 +407,7 @@ struct AST(Movable):
         self.charsets = List[CharSet]()
         self.root = -1
         self.group_count = 0
-        self.group_names = Dict[String, Int]()
+        self.group_names = GroupNames()
         self.flags = RegexFlags()
         self.open_refs = List[Int]()
         self.cond_groups = List[Int]()

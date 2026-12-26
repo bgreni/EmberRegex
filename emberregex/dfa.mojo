@@ -13,6 +13,7 @@ are kept in the state set and checked at newline positions and end of input.
 from .constants import CHAR_NEWLINE
 from .nfa import NFA, NFAStateKind
 from .fallback import EngineGaveUp
+from .lazy_lf import _Cache, sort_ids
 
 
 comptime DFA_STATE_CAP = 4096
@@ -69,7 +70,8 @@ struct LazyDFA(Copyable, Movable):
     """
 
     var states: List[_DFAState]
-    var state_map: Dict[String, Int]
+    var ids: _Cache
+    """The states' ids by their NFA states."""
     var _initialized: Bool
     var _init_start: Int  # initial state at position 0 (BOL + BOL_MULTILINE hold)
     var _init_after_nl: Int  # initial state after '\n' (only BOL_MULTILINE holds)
@@ -89,7 +91,7 @@ struct LazyDFA(Copyable, Movable):
 
     def __init__(out self):
         self.states = List[_DFAState]()
-        self.state_map = Dict[String, Int]()
+        self.ids = _Cache()
         self._initialized = False
         self._init_start = 0
         self._init_after_nl = 0
@@ -131,26 +133,23 @@ struct LazyDFA(Copyable, Movable):
         var init_match = _epsilon_closure(
             nfa, seeds^, init_states, at_start, after_newline
         )
-        var key = _state_key(init_states)
         var eol_end = _check_eol_match(nfa, init_states, at_end=True)
         var eol_nl = _check_eol_match(nfa, init_states, at_end=False)
-        return self._intern(key^, init_states^, init_match, eol_end, eol_nl)
+        return self._intern(init_states^, init_match, eol_end, eol_nl)
 
     def _intern(
         mut self,
-        var key: String,
         var nfa_states: List[Int],
         is_match: Bool,
         eol_end: Bool,
         eol_nl: Bool,
     ) -> Int:
-        """Look up a state set by key, appending it when it isn't cached."""
-        if case .some(hit) = self.state_map.get(key):
-            return hit
-        var idx = len(self.states)
+        """The id of a state set, appending it when it isn't cached."""
+        var idx = self.ids.intern(nfa_states, False, is_match, 0)
+        if idx < len(self.states):
+            return idx
         var dfa_state = _DFAState(nfa_states^, is_match, eol_end, eol_nl)
         self.states.append(dfa_state^)
-        self.state_map[key^] = idx
         self.states_since_clear += 1
         return idx
 
@@ -201,7 +200,7 @@ struct LazyDFA(Copyable, Movable):
         var cur_eol_nl = self.states.unsafe_get(current).eol_at_newline
 
         self.states.clear()
-        self.state_map.clear()
+        self.ids.reset()
         self.clear_count += 1
         self.states_since_clear = 0
         self._bytes_before_run = 0
@@ -211,10 +210,7 @@ struct LazyDFA(Copyable, Movable):
         # start position it tries, so they have to be live after a clear.
         self._build_init_states(nfa)
 
-        var key = _state_key(cur_states)
-        return self._intern(
-            key^, cur_states^, cur_is_match, cur_eol_end, cur_eol_nl
-        )
+        return self._intern(cur_states^, cur_is_match, cur_eol_end, cur_eol_nl)
 
     def full_match(
         mut self, nfa: NFA, input: String
@@ -481,9 +477,8 @@ struct LazyDFA(Copyable, Movable):
         var has_match = _epsilon_closure(
             nfa, next_nfa^, closed, at_start=False, after_newline=after_nl
         )
-        var key = _state_key(closed)
-
-        if case .some(hit) = self.state_map.get(key):
+        var hit = self.ids.lookup(closed)
+        if hit >= 0:
             self.states.unsafe_get(current).transitions.unsafe_get(
                 byte_idx
             ) = hit
@@ -502,7 +497,7 @@ struct LazyDFA(Copyable, Movable):
 
         var eol_end = _check_eol_match(nfa, closed, at_end=True)
         var eol_nl = _check_eol_match(nfa, closed, at_end=False)
-        var next_idx = self._intern(key^, closed^, has_match, eol_end, eol_nl)
+        var next_idx = self._intern(closed^, has_match, eol_end, eol_nl)
 
         self.states.unsafe_get(src).transitions.unsafe_get(byte_idx) = next_idx
         return next_idx
@@ -589,7 +584,7 @@ def _epsilon_closure(
                 # CHAR, CHARSET, ANY — consuming states
                 out.append(s)
 
-    sort(out)
+    sort_ids(out)
     return has_match
 
 
@@ -660,13 +655,3 @@ def _reaches_match(nfa: NFA, start: Int, at_end: Bool) -> Bool:
             case _:
                 pass
     return False
-
-
-def _state_key(states: List[Int]) -> String:
-    """Generate a string key from a sorted list of state indices."""
-    var result = String()
-    for i in range(len(states)):
-        if i > 0:
-            result += ","
-        result += String(states.unsafe_get(i))
-    return result^

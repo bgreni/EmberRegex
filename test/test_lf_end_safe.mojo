@@ -24,11 +24,7 @@ from std.testing import assert_false, assert_true, TestSuite
 
 def _safe(pattern: String) raises -> Bool:
     var nfa = _build_static_nfa(pattern)
-    # Runtime callers take the List versions: the SIMD ones are
-    # interpreter-only (see `split_cycle_flags`).
-    return _dfa_end_is_leftmost_first[fast=False](
-        nfa, split_cycle_flags[fast=False](nfa)
-    )
+    return _dfa_end_is_leftmost_first(nfa, split_cycle_flags(nfa))
 
 
 # --- Must be SAFE (longest end == first end) --------------------------------

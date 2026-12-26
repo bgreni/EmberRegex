@@ -6,8 +6,7 @@ these tests pin the EXACT Thompson lowering of each AST shape (state
 kinds, out1/out2 wiring, SPLIT greediness, SAVE slots, capability flags)
 and the analyses over it (`split_cycle_flags`,
 `_nfa_has_backref`, `_detect_start_anchor`) without adding a single
-comptime `Regex[...]` instantiation to the suite. Runtime callers pass
-`fast=False`: the SIMD-lane analyses are interpreter-only.
+comptime `Regex[...]` instantiation to the suite.
 
 State numbers are the builder's own (bottom-up, children before the
 node's SPLIT/SAVE states), so an assertion on `states[i]` pins the
@@ -172,7 +171,7 @@ def test_multiway_alternation_is_right_to_left_split_chain() raises:
     assert_false(nfa.has_lazy)
     assert_false(_nfa_has_backref(nfa))
     # An alternation is a branch, not a loop.
-    var cyc = split_cycle_flags[fast=False](nfa)
+    var cyc = split_cycle_flags(nfa)
     for i in range(6):
         assert_false(cyc[i])
 
@@ -445,7 +444,7 @@ def test_lazy_star_and_question_prefer_skip_arm() raises:
     _assert_state(star, 1, NFAStateKind.split, 2, 0)
     assert_false(star.states[1].greedy)
     assert_true(star.has_lazy)
-    var cyc = split_cycle_flags[fast=False](star)
+    var cyc = split_cycle_flags(star)
     assert_true(cyc[0])
     assert_true(cyc[1])
     assert_false(cyc[2])
@@ -466,7 +465,7 @@ def test_lazy_star_and_question_prefer_skip_arm() raises:
     _assert_state(q, 1, NFAStateKind.split, 2, 0)
     assert_false(q.states[1].greedy)
     assert_true(q.has_lazy)
-    var qcyc = split_cycle_flags[fast=False](q)
+    var qcyc = split_cycle_flags(q)
     assert_false(qcyc[0])
     assert_false(qcyc[1])
 
@@ -483,7 +482,7 @@ def test_plus_loops_body_back_to_split() raises:
     assert_true(plus.states[2].greedy)
     assert_equal(plus.states[3].kind, NFAStateKind.match)
     assert_false(plus.has_lazy)
-    var cyc = split_cycle_flags[fast=False](plus)
+    var cyc = split_cycle_flags(plus)
     assert_true(cyc[0])
     assert_true(cyc[1])
     assert_true(cyc[2])
@@ -497,7 +496,7 @@ def test_plus_loops_body_back_to_split() raises:
     _assert_state(lazy, 1, NFAStateKind.split, 2, 0)
     assert_false(lazy.states[1].greedy)
     assert_true(lazy.has_lazy)
-    assert_true(split_cycle_flags[fast=False](lazy)[1])
+    assert_true(split_cycle_flags(lazy)[1])
 
 
 def test_counted_repetition_lowering() raises:
@@ -518,7 +517,7 @@ def test_counted_repetition_lowering() raises:
     _assert_state(open_, 3, NFAStateKind.split, 2, 4)
     assert_true(open_.states[3].greedy)
     assert_equal(open_.states[4].kind, NFAStateKind.match)
-    var cyc = split_cycle_flags[fast=False](open_)
+    var cyc = split_cycle_flags(open_)
     assert_false(cyc[0])
     assert_false(cyc[1])
     assert_true(cyc[2])
@@ -537,7 +536,7 @@ def test_counted_repetition_lowering() raises:
     _assert_state(nest, 4, NFAStateKind.split, 3, 5)
     _assert_state(nest, 3, NFAStateKind.char, 5, -1)
     assert_equal(nest.states[5].kind, NFAStateKind.match)
-    var ncyc = split_cycle_flags[fast=False](nest)
+    var ncyc = split_cycle_flags(nest)
     assert_false(ncyc[2])
     assert_false(ncyc[4])
 
@@ -815,7 +814,7 @@ def test_atomic_body_that_writes_a_slot() raises:
         ("(?>a|a(?=(b))b)c", True),
     ]:
         var nfa = _nfa(c[0])
-        var plan = sbt_state_plan(nfa, split_cycle_flags[fast=False](nfa), True)
+        var plan = sbt_state_plan(nfa, split_cycle_flags(nfa), True)
         var seen = 0
         for s in range(len(nfa.states)):
             if nfa.states[s].kind != NFAStateKind.atomic:
@@ -1411,14 +1410,14 @@ def test_split_cycle_flags_self_edge_singletons() raises:
     s0.out1 = 0
     _ = loop1.add_state(s0^)
     _ = loop1.add_state(NFAState.match_state())
-    var c1 = split_cycle_flags[fast=False](loop1)
+    var c1 = split_cycle_flags(loop1)
     assert_true(c1[0])
     assert_false(c1[1])
 
     var loop2 = NFA()
     _ = loop2.add_state(NFAState.split_state(1, 0))
     _ = loop2.add_state(NFAState.match_state())
-    var c2 = split_cycle_flags[fast=False](loop2)
+    var c2 = split_cycle_flags(loop2)
     assert_true(c2[0])
     assert_false(c2[1])
 
@@ -1426,7 +1425,7 @@ def test_split_cycle_flags_self_edge_singletons() raises:
     var dangling = NFA()
     _ = dangling.add_state(NFAState.split_state(-1, 1))
     _ = dangling.add_state(NFAState.match_state())
-    var c3 = split_cycle_flags[fast=False](dangling)
+    var c3 = split_cycle_flags(dangling)
     assert_false(c3[0])
     assert_false(c3[1])
 
@@ -1569,7 +1568,7 @@ def test_bytes_an_arm_goes_on_at() raises:
     ]:
         var nfa = _nfa(c[0])
         assert_equal(nfa.states[nfa.start].kind, NFAStateKind.split)
-        var set = sbt_choices(nfa, split_cycle_flags[fast=False](nfa)).search[
+        var set = sbt_choices(nfa, split_cycle_flags(nfa)).search[
             nfa.states[nfa.start].out1
         ]
         for b in range(128):
@@ -1817,7 +1816,7 @@ def _check_state_plan(
     how many start a run the walker matches with one loop, by kind
     (uniform, literal, sets, lanes)."""
     var n = len(nfa.states)
-    var cyc = split_cycle_flags[fast=False](nfa)
+    var cyc = split_cycle_flags(nfa)
     var plan = sbt_state_plan(nfa, cyc, needs_guard)
     var ch = sbt_choices(nfa, cyc)
     var once = sbt_save_once_bytes(nfa, cyc)
@@ -1958,8 +1957,8 @@ def test_state_plan_records_match_the_reference_helpers() raises:
     var total = 0
     for i in range(len(cases)):
         var nfa = _nfa(cases[i][0])
-        var cyc = split_cycle_flags[fast=False](nfa)
-        var guarded = sbt_depth_plan[fast=False](nfa, cyc).needs_guard
+        var cyc = split_cycle_flags(nfa)
+        var guarded = sbt_depth_plan(nfa, cyc).needs_guard
         var got = _check_state_plan(nfa, guarded, cases[i][0])
         assert_equal(got[0], cases[i][1], cases[i][0])
         comptime if HAS_FAST_BYTE_SHUFFLE:
@@ -2022,8 +2021,8 @@ def test_which_loops_keep_a_memo_row() raises:
         ("(?:(?=a*b)c|d)*e", 1, 0, 1, 1),
     ]:
         var nfa = _nfa(c[0])
-        var cyc = split_cycle_flags[fast=False](nfa)
-        var guarded = sbt_depth_plan[fast=False](nfa, cyc).needs_guard
+        var cyc = split_cycle_flags(nfa)
+        var guarded = sbt_depth_plan(nfa, cyc).needs_guard
         var plan = sbt_state_plan(nfa, cyc, guarded)
         var loops = 0
         var round = 0

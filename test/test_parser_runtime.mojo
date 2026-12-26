@@ -423,8 +423,8 @@ def test_parse_backreferences() raises:
     assert_equal(a.nodes[br].group_index, 1)
     a = parse("(?P<first>a)(?P<second>b)\\g<second>\\g<first>")
     assert_equal(a.group_count, 2)
-    assert_equal(a.group_names["first"], 1)
-    assert_equal(a.group_names["second"], 2)
+    assert_equal(a.group_names.find("first"), 1)
+    assert_equal(a.group_names.find("second"), 2)
     assert_equal(a.nodes[_child(a, a.root, 2)].group_index, 2)
     assert_equal(a.nodes[_child(a, a.root, 3)].group_index, 1)
     assert_equal(
@@ -462,9 +462,9 @@ def test_parse_named_group_spellings() raises:
     # same name table, one numbering.
     var a = parse("(?<y>a)(?'m'b)(?P<d>c)")
     assert_equal(a.group_count, 3)
-    assert_equal(a.group_names["y"], 1)
-    assert_equal(a.group_names["m"], 2)
-    assert_equal(a.group_names["d"], 3)
+    assert_equal(a.group_names.find("y"), 1)
+    assert_equal(a.group_names.find("m"), 2)
+    assert_equal(a.group_names.find("d"), 3)
     for i in range(3):
         assert_equal(_kind(a, _child(a, a.root, i)), ASTNodeKind.group)
         assert_equal(a.nodes[_child(a, a.root, i)].group_index, i + 1)
@@ -1269,11 +1269,11 @@ def test_parse_groups() raises:
     assert_equal(a.nodes[_child(a, inner, 0)].group_index, 2)
     assert_equal(_kind(a, _child(a, inner, 1)), ASTNodeKind.literal)
     assert_equal(a.nodes[_child(a, inner, 2)].group_index, 3)
-    assert_equal(a.group_names["n"], 3)
+    assert_equal(a.group_names.find("n"), 3)
     assert_equal(len(a.group_names), 1)
     # Group-name characters: letters, digits, underscore.
     a = parse("(?P<Ab_9>x)")
-    assert_equal(a.group_names["Ab_9"], 1)
+    assert_equal(a.group_names.find("Ab_9"), 1)
     # One group per name: the second definition used to replace the
     # first without a word.
     assert_equal(

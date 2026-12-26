@@ -35,6 +35,7 @@ from .utf8 import (
 from .fallback import SbtFallback
 from .flags import RegexFlags
 from .parser import parse
+from .result import string_of
 from .static_bytes import filled_string
 from std.os import abort
 from std.sys import size_of
@@ -970,7 +971,7 @@ def _drop_hidden_slots(mut nfa: NFA, groups: List[Int]):
     nfa.hidden_slots = 0
 
 
-def _split_cycle_flags_list(nfa: NFA) -> List[Bool]:
+def split_cycle_flags(nfa: NFA) -> List[Bool]:
     """Comptime: per-state flag, True when the state lies on a directed
     cycle of the graph (SPLIT -> out1+out2, MATCH ->
     nothing, everything else -> out1).
@@ -982,100 +983,12 @@ def _split_cycle_flags_list(nfa: NFA) -> List[Bool]:
     per-split whole-graph walks cost minutes in the comptime interpreter.
     Identical comptime calls are memoized, so several callers asking for
     the same NFA's flags pay for one pass.
-    """
-    var n = len(nfa.states)
-    var idx = List[Int](fill=-1, length=n)  # discovery order, -1 = unvisited
-    var low = List[Int](fill=0, length=n)
-    var on = List[Bool](fill=False, length=n)  # on the Tarjan stack
-    var oncycle = List[Bool](fill=False, length=n)
-    var sstack = List[Int]()
-    var fs = List[Int]()  # DFS frame: state
-    var fc = List[Int]()  # DFS frame: next child cursor
-    var counter = 0
-    for root in range(n):
-        if idx[root] >= 0:
-            continue
-        idx[root] = counter
-        low[root] = counter
-        counter += 1
-        sstack.append(root)
-        on[root] = True
-        fs.append(root)
-        fc.append(0)
-        while len(fs) > 0:
-            var v = fs[len(fs) - 1]
-            var c = fc[len(fs) - 1]
-            var kind = nfa.states[v].kind
-            # Next child of v, or -2 when exhausted.
-            var child = -2
-            if kind == NFAStateKind.split:
-                if c == 0:
-                    child = nfa.states[v].out1
-                elif c == 1:
-                    child = nfa.states[v].out2
-            elif kind != NFAStateKind.match:
-                if c == 0:
-                    child = nfa.states[v].out1
-            if child == -2:
-                # Children done: pop v, fold lowlink into parent, close SCC.
-                _ = fs.pop()
-                _ = fc.pop()
-                if len(fs) > 0:
-                    var p = fs[len(fs) - 1]
-                    if low[v] < low[p]:
-                        low[p] = low[v]
-                if low[v] == idx[v]:
-                    var members = List[Int]()
-                    while True:
-                        var w = sstack.pop()
-                        on[w] = False
-                        members.append(w)
-                        if w == v:
-                            break
-                    if len(members) > 1:
-                        for m in members:
-                            oncycle[m] = True
-                    else:
-                        # Singleton: on a cycle only via a self-edge.
-                        var w = members[0]
-                        var k2 = nfa.states[w].kind
-                        if k2 != NFAStateKind.match:
-                            if nfa.states[w].out1 == w:
-                                oncycle[w] = True
-                            elif (
-                                k2 == NFAStateKind.split
-                                and nfa.states[w].out2 == w
-                            ):
-                                oncycle[w] = True
-                continue
-            fc[len(fc) - 1] = c + 1
-            if child < 0 or child >= n:
-                continue
-            if idx[child] < 0:
-                idx[child] = counter
-                low[child] = counter
-                counter += 1
-                sstack.append(child)
-                on[child] = True
-                fs.append(child)
-                fc.append(0)
-            elif on[child]:
-                if idx[child] < low[v]:
-                    low[v] = idx[child]
-    return oncycle^
 
-
-def _split_cycle_flags_ptr(nfa: NFA) -> List[Bool]:
-    """`_split_cycle_flags_list` with every array reached through a raw
-    pointer and the three stacks kept as buffers with their own tops —
-    the form the comptime interpreter runs.
-
-    There a pointer read or write is ~0.5 us at any size, where a List
-    element access is 26-50 us and a lane write into the SIMD form's
-    columns costs in proportion to the lane count (~12 us at 256 lanes,
-    ~150 at 4096): the ~4000 states of `(x)a{1,2000}b` took 6.7 s as
-    lanes. Each state is pushed once on the Tarjan stack and once on the
-    DFS stack, so `n` slots hold either.
+    Every array is reached through a raw pointer and the three stacks are
+    buffers with their own tops: in the interpreter a pointer read or write
+    is ~0.5 us at any size, where a List element access is 26-50 us. Each
+    state is pushed once on the Tarjan stack and once on the DFS stack, so
+    `n` slots hold either.
     """
     var n = len(nfa.states)
     var sp = nfa.states.unsafe_ptr()
@@ -1208,23 +1121,6 @@ def _nfa_has_atomic(nfa: NFA) -> Bool:
             case _:
                 pass
     return False
-
-
-def split_cycle_flags[fast: Bool = True](nfa: NFA) -> List[Bool]:
-    """Comptime: per-state flag, True when the state lies on a directed
-    cycle of the graph (SPLIT -> out1+out2, MATCH ->
-    nothing, everything else -> out1). One Tarjan SCC pass; see
-    `_split_cycle_flags_list` for the semantics.
-
-    `fast` (the default, what the comptime interpreter runs) selects
-    `_split_cycle_flags_ptr`, the same pass over raw pointers. A caller
-    that runs the analysis at runtime (tests that build NFAs natively)
-    passes `fast=False` and gets the List version, the reference.
-    """
-    comptime if not fast:
-        return _split_cycle_flags_list(nfa)
-    else:
-        return _split_cycle_flags_ptr(nfa)
 
 
 def _detect_start_anchor(mut nfa: NFA):
@@ -3311,9 +3207,9 @@ def apply_flags(pattern: String, flag_bits: Int) -> String:
         group = "(?" + letters + ")"
     return (
         ("(*UCP)" if flags.ucp() else "")
-        + String(unsafe_from_utf8=b[:pos])
+        + string_of(b[:pos])
         + group
-        + String(unsafe_from_utf8=b[pos:])
+        + string_of(b[pos:])
     )
 
 
@@ -3398,20 +3294,20 @@ def group_name_table(pattern: String, flags: Int = 0) -> String:
     try:
         var ast = parse(pattern if flags == 0 else apply_flags(pattern, flags))
         var total = 0
-        for e in ast.group_names.items():
-            total += 4 + e.key.byte_length()
+        ref names = ast.group_names
+        for i in range(len(names)):
+            total += 4 + names.names[i].byte_length()
         var out = filled_string(total, 0)
         var p = out.unsafe_ptr_mut()
         var w = 0
-        for e in ast.group_names.items():
-            var name = e.key.as_bytes()
+        for i in range(len(names)):
+            var name = names.names[i].as_bytes()
+            var group = names.groups[i]
             var n = len(name)
             Pointer(to=p[unsafe_offset=w]).unsafe_store(UInt8(n & 0xFF))
             Pointer(to=p[unsafe_offset=w + 1]).unsafe_store(UInt8(n >> 8))
-            Pointer(to=p[unsafe_offset=w + 2]).unsafe_store(
-                UInt8(e.value & 0xFF)
-            )
-            Pointer(to=p[unsafe_offset=w + 3]).unsafe_store(UInt8(e.value >> 8))
+            Pointer(to=p[unsafe_offset=w + 2]).unsafe_store(UInt8(group & 0xFF))
+            Pointer(to=p[unsafe_offset=w + 3]).unsafe_store(UInt8(group >> 8))
             for k in range(n):
                 Pointer(to=p[unsafe_offset=w + 4 + k]).unsafe_store(name[k])
             w += 4 + n

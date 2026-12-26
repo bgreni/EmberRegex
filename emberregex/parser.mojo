@@ -75,6 +75,7 @@ from .constants import (
     CHAR_r,
     CHAR_t,
 )
+from .result import string_of
 from .ast import AST, ASTNode, ASTNodeKind, AstAnchor
 from .charset import CharSet, CharRange
 from .utf8 import (
@@ -1071,9 +1072,7 @@ struct Parser[origin: Origin](Movable):
                         self.pos - 1,
                     )
                 raise _unsupported(
-                    String(
-                        unsafe_from_utf8=self.pattern[self.pos - 1 : close + 1]
-                    ),
+                    string_of(self.pattern[self.pos - 1 : close + 1]),
                     "a PCRE backtracking verb",
                     self.pos - 1,
                 )
@@ -1330,9 +1329,8 @@ struct Parser[origin: Origin](Movable):
                 self.cond_refs.append(name_at)
         else:
             var name = self._parse_group_name(term)
-            if case .some(idx) = self.ast.group_names.get(name):
-                group = idx
-            else:
+            group = self.ast.group_names.find(name)
+            if group < 0:
                 raise _regex_error(
                     "Unknown group name '" + name + "' in a conditional",
                     name_at,
@@ -1391,7 +1389,7 @@ struct Parser[origin: Origin](Movable):
             and self.pattern.unsafe_get(close) != CHAR_RPAREN
         ):
             close += 1
-        var text = String(unsafe_from_utf8=self.pattern[self.pos - 2 : close])
+        var text = string_of(self.pattern[self.pos - 2 : close])
         if close < len(self.pattern):
             text += ")"
         if self.pattern.unsafe_get(self.pos) == CHAR_R_UPPER:
@@ -1505,12 +1503,12 @@ struct Parser[origin: Origin](Movable):
         # Python's rule (and PCRE's without (?J)): one group per name. A
         # second definition used to replace the first silently, so
         # `\\g<name>` meant whichever came last.
-        if name in self.ast.group_names:
+        if self.ast.group_names.find(name) >= 0:
             raise _regex_error(
                 "Redefinition of group name '" + name + "'", name_pos
             )
         self.ast.group_count += 1
-        self.ast.group_names[name^] = self.ast.group_count
+        self.ast.group_names.add(name^, self.ast.group_count)
         return self.ast.group_count
 
     def _backreference(mut self, group_index: Int) -> Int:
@@ -1538,8 +1536,9 @@ struct Parser[origin: Origin](Movable):
         var name_pos = self.pos
         var name = self._parse_group_name(term)
         self._expect(term)
-        if case .some(idx) = self.ast.group_names.get(name):
-            return self._backreference(idx)
+        var group = self.ast.group_names.find(name)
+        if group >= 0:
+            return self._backreference(group)
         raise _regex_error(
             "Unknown group name '" + name + "' in " + form, name_pos
         )
@@ -1587,7 +1586,7 @@ struct Parser[origin: Origin](Movable):
         var n = self._parse_int()
         if term != 0:
             self._expect(term)
-        var written = String(unsafe_from_utf8=self.pattern[at : self.pos])
+        var written = string_of(self.pattern[at : self.pos])
         if relative:
             # group_count is the number of groups OPENED so far.
             if n < 1 or n > self.ast.group_count:
@@ -1628,7 +1627,7 @@ struct Parser[origin: Origin](Movable):
             self.pos += 1
         if self.pos == start:
             raise _regex_error("Empty group name", self.pos)
-        return String(unsafe_from_utf8=self.pattern[start : self.pos])
+        return string_of(self.pattern[start : self.pos])
 
     def _parse_escape(mut self) raises -> Int:
         """Parse a backslash escape sequence."""

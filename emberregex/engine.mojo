@@ -1111,9 +1111,7 @@ def _reaches_consuming_before_match(
     return False
 
 
-def _dfa_end_is_leftmost_first[
-    fast: Bool = True
-](nfa: NFA, cyclic: List[Bool]) -> Bool:
+def _dfa_end_is_leftmost_first(nfa: NFA, cyclic: List[Bool]) -> Bool:
     """Comptime: True when the DFA's leftmost-longest end always equals the
     backtracker's leftmost-first end, letting _lf_end_at skip its re-run
     (which also stops the per-NFA-state backtracker tree from being
@@ -1141,7 +1139,7 @@ def _dfa_end_is_leftmost_first[
         return False
     if _lf_end_single_loop(nfa, cyclic):
         return True
-    return _lf_end_deterministic[fast](nfa)
+    return _lf_end_deterministic(nfa)
 
 
 def _lf_end_single_loop(nfa: NFA, cyclic: List[Bool]) -> Bool:
@@ -1187,286 +1185,113 @@ def _lf_end_single_loop(nfa: NFA, cyclic: List[Bool]) -> Bool:
     return False
 
 
-def _lf_end_deterministic_list(nfa: NFA) -> Bool:
-    """`_lf_end_deterministic` over Lists — the reference semantics, and
-    the version NFAs past 4096 states take."""
-    var num_states = len(nfa.states)
-    # Per-state first-consumable-byte set and epsilon-reaches-MATCH flag.
-    var fb = List[SIMD[DType.uint8, BITMAP_WIDTH]]()
-    var rm = List[Bool]()
-    for _ in range(num_states):
-        fb.append(SIMD[DType.uint8, BITMAP_WIDTH](0))
-        rm.append(False)
-    # Seed the states whose value is fixed (consuming states carry their
-    # own byte set; MATCH is the end marker; the assertion/backref kinds
-    # are treated conservatively so any SPLIT reaching them is unsafe).
-    for i in range(num_states):
-        var k = nfa.states[i].kind
-        match k:
-            case .char:
-                var ch = Int(nfa.states[i].char_value)
-                if ch < 256:
-                    fb[i][ch >> 3] = fb[i][ch >> 3] | (
-                        UInt8(1) << UInt8(ch & 7)
-                    )
-                else:
-                    fb[i] = SIMD[DType.uint8, BITMAP_WIDTH](0xFF)
-            case .charset:
-                var cs_idx = nfa.states[i].charset_index
-                var bm = nfa.charsets[cs_idx].bitmap
-                if nfa.charsets[cs_idx].negated:
-                    bm = ~bm
-                fb[i] = bm
-            case .any:
-                fb[i] = SIMD[DType.uint8, BITMAP_WIDTH](0xFF)
-            case .match:
-                rm[i] = True
-            case .backref | .lookahead | .lookbehind:
-                fb[i] = SIMD[DType.uint8, BITMAP_WIDTH](0xFF)
-                rm[i] = True
-            case _:
-                pass
-    # Fixpoint: epsilon states (SPLIT/SAVE/ANCHOR) take the union of their
-    # successors. Monotonic (sets only grow), so it converges. The sweep
-    # alternates direction: the UTF-8 trie numbers a split's targets
-    # BELOW it (a forward sweep settles it in ~2 passes) while the `{n,m}`
-    # ladder patches each SPLIT's out2 to the NEXT split (higher index),
-    # so a forward-only sweep moved one hop per pass — thousands of
-    # passes over thousands of states for `a{1,2000}`.
-    var changed = True
-    var forward = True
-    while changed:
-        changed = False
-        for step in range(num_states):
-            var i = step if forward else num_states - 1 - step
-            var k = nfa.states[i].kind
-            var o1 = nfa.states[i].out1
-            var o2 = nfa.states[i].out2
-            var nb = SIMD[DType.uint8, BITMAP_WIDTH](0)
-            var nrm = False
-            match k:
-                case .split:
-                    if o1 >= 0 and o1 < num_states:
-                        nb = fb[o1]
-                        nrm = rm[o1]
-                    if o2 >= 0 and o2 < num_states:
-                        nb = nb | fb[o2]
-                        nrm = nrm or rm[o2]
-                case .save | .anchor:
-                    if o1 >= 0 and o1 < num_states:
-                        nb = fb[o1]
-                        nrm = rm[o1]
-                case _:
-                    continue
-            if (nb != fb[i]) or (nrm != rm[i]):
-                fb[i] = nb
-                rm[i] = nrm
-                changed = True
-        forward = not forward
-    # Every greedy two-armed SPLIT must branch deterministically.
-    for i in range(num_states):
-        if nfa.states[i].kind != NFAStateKind.split:
-            continue
-        var o2 = nfa.states[i].out2
-        if o2 == -1:
-            continue  # single-armed epsilon SPLIT
-        if not nfa.states[i].greedy:
-            return False
-        var o1 = nfa.states[i].out1
-        if o1 < 0 or o1 >= num_states or o2 >= num_states:
-            return False
-        if rm[o1]:
-            return False  # greedy arm can end via epsilon: may prefer shorter
-        if (fb[o1] & fb[o2]).reduce_or() != 0:
-            return False  # arms share a first byte: non-deterministic branch
-    return True
-
-
-@always_inline
-def _bm_word(bm: SIMD[DType.uint8, BITMAP_WIDTH], k: Int) -> UInt64:
-    """Bytes [8k, 8k+8) of a charset bitmap as one little-endian word."""
-    var w = UInt64(0)
-    for j in range(8):
-        w |= UInt64(bm[8 * k + j]) << UInt64(8 * j)
-    return w
-
-
-def _lf_end_deterministic_simd[W: Int](nfa: NFA) -> Bool:
-    """`_lf_end_deterministic` over SIMD lanes: the per-state first-byte
-    bitmaps are four `UInt64` columns and the may-match flags one more, so
-    the fixpoint sweeps read for free and write a lane only when a state's
-    entry changes (a lane read costs the comptime interpreter ~2.5 us at
-    any width, a lane write ~12 us at 256 lanes and ~150 at 4096, a List
-    element access through the List API 26-50 us).
-    """
-    var n = len(nfa.states)
-    comptime KSPLIT = Int32(NFAStateKind.split.code())
-    comptime KSAVE = Int32(NFAStateKind.save.code())
-    comptime KANCHOR = Int32(NFAStateKind.anchor.code())
-    var kind = SIMD[DType.int32, W](0)
-    var out1 = SIMD[DType.int32, W](-1)
-    var out2 = SIMD[DType.int32, W](-1)
-    var greedy = SIMD[DType.int32, W](0)
-    var f0 = SIMD[DType.uint64, W](0)
-    var f1 = SIMD[DType.uint64, W](0)
-    var f2 = SIMD[DType.uint64, W](0)
-    var f3 = SIMD[DType.uint64, W](0)
-    var rm = SIMD[DType.int32, W](0)
-    for i in range(n):
-        ref st = nfa.states[i]
-        var k = st.kind
-        kind[i] = Int32(k.code())
-        out1[i] = Int32(st.out1)
-        out2[i] = Int32(st.out2)
-        match k:
-            case .char:
-                var ch = Int(st.char_value)
-                if ch < 256:
-                    var bit = UInt64(1) << UInt64(ch & 63)
-                    var w = ch >> 6
-                    if w == 0:
-                        f0[i] = bit
-                    elif w == 1:
-                        f1[i] = bit
-                    elif w == 2:
-                        f2[i] = bit
-                    else:
-                        f3[i] = bit
-                else:
-                    f0[i] = ~UInt64(0)
-                    f1[i] = ~UInt64(0)
-                    f2[i] = ~UInt64(0)
-                    f3[i] = ~UInt64(0)
-            case .charset:
-                var cs_idx = st.charset_index
-                var bm = nfa.charsets[cs_idx].bitmap
-                if nfa.charsets[cs_idx].negated:
-                    bm = ~bm
-                f0[i] = _bm_word(bm, 0)
-                f1[i] = _bm_word(bm, 1)
-                f2[i] = _bm_word(bm, 2)
-                f3[i] = _bm_word(bm, 3)
-            case .any:
-                f0[i] = ~UInt64(0)
-                f1[i] = ~UInt64(0)
-                f2[i] = ~UInt64(0)
-                f3[i] = ~UInt64(0)
-            case .match:
-                rm[i] = 1
-            case .backref | .lookahead | .lookbehind:
-                f0[i] = ~UInt64(0)
-                f1[i] = ~UInt64(0)
-                f2[i] = ~UInt64(0)
-                f3[i] = ~UInt64(0)
-                rm[i] = 1
-            case .split:
-                if st.greedy:
-                    greedy[i] = 1
-            case _:
-                pass
-    var changed = True
-    var forward = True
-    while changed:
-        changed = False
-        for step in range(n):
-            var i = step if forward else n - 1 - step
-            var k = kind[i]
-            var o1 = Int(out1[i])
-            var o2 = Int(out2[i])
-            var n0 = UInt64(0)
-            var n1 = UInt64(0)
-            var n2 = UInt64(0)
-            var n3 = UInt64(0)
-            var nrm = Int32(0)
-            if k == KSPLIT:
-                if o1 >= 0 and o1 < n:
-                    n0 = f0[o1]
-                    n1 = f1[o1]
-                    n2 = f2[o1]
-                    n3 = f3[o1]
-                    nrm = rm[o1]
-                if o2 >= 0 and o2 < n:
-                    n0 |= f0[o2]
-                    n1 |= f1[o2]
-                    n2 |= f2[o2]
-                    n3 |= f3[o2]
-                    nrm |= rm[o2]
-            elif k == KSAVE or k == KANCHOR:
-                if o1 >= 0 and o1 < n:
-                    n0 = f0[o1]
-                    n1 = f1[o1]
-                    n2 = f2[o1]
-                    n3 = f3[o1]
-                    nrm = rm[o1]
-            else:
-                continue
-            if (
-                n0 != f0[i]
-                or n1 != f1[i]
-                or n2 != f2[i]
-                or n3 != f3[i]
-                or nrm != rm[i]
-            ):
-                f0[i] = n0
-                f1[i] = n1
-                f2[i] = n2
-                f3[i] = n3
-                rm[i] = nrm
-                changed = True
-        forward = not forward
-    for i in range(n):
-        if kind[i] != KSPLIT:
-            continue
-        var o2 = Int(out2[i])
-        if o2 == -1:
-            continue  # single-armed epsilon SPLIT
-        if greedy[i] == 0:
-            return False
-        var o1 = Int(out1[i])
-        if o1 < 0 or o1 >= n or o2 >= n:
-            return False
-        if rm[o1] != 0:
-            return False  # greedy arm can end via epsilon: may prefer shorter
-        if (
-            (f0[o1] & f0[o2])
-            | (f1[o1] & f1[o2])
-            | (f2[o1] & f2[o2])
-            | (f3[o1] & f3[o2])
-        ) != 0:
-            return False  # arms share a first byte: non-deterministic branch
-    return True
-
-
-def _lf_end_deterministic[fast: Bool = True](nfa: NFA) -> Bool:
+def _lf_end_deterministic(nfa: NFA) -> Bool:
     """Every greedy two-armed SPLIT branches on disjoint first bytes.
 
     Then at every choice point the next input byte selects at most one
     arm, so the higher-priority (leftmost-first) arm can never end sooner
     than the lower-priority one: leftmost-first == leftmost-longest. A
-    monotonic SIMD-bitset fixpoint gives, per state, the set of bytes
-    that can be FIRST-consumed from its epsilon-closure (`fb`) and
-    whether MATCH is reachable through epsilon alone (`rm`); the
-    per-SPLIT check is then two SIMD ops. Assumes `not nfa.has_lazy`.
-
-    `fast` selects the SIMD-lane implementation, which exists for the
-    comptime interpreter ONLY: compiled for the CPU, its 4096-lane locals
-    with dynamic lane writes cost LLVM ~45 s. A caller that runs the
-    analysis at runtime (tests that build NFAs natively) passes
-    `fast=False` and gets the List version.
+    monotonic fixpoint gives, per state, the set of bytes that can be
+    FIRST-consumed from its epsilon-closure and whether MATCH is reachable
+    through epsilon alone; the per-SPLIT check is then an AND of two sets.
+    Assumes `not nfa.has_lazy`.
     """
+    comptime SET = SIMD[DType.uint64, 4]
     var n = len(nfa.states)
-    comptime if not fast:
-        return _lf_end_deterministic_list(nfa)
-    if n <= 256:
-        return _lf_end_deterministic_simd[256](nfa)
-    elif n <= 1024:
-        return _lf_end_deterministic_simd[1024](nfa)
-    elif n <= 2048:
-        return _lf_end_deterministic_simd[2048](nfa)
-    elif n <= 4096:
-        return _lf_end_deterministic_simd[4096](nfa)
-    else:
-        return _lf_end_deterministic_list(nfa)
+    var sp = nfa.states.unsafe_ptr()
+    var fb_l = List[SET](unsafe_uninit_length=n + 1)
+    var rm_l = List[Bool](unsafe_uninit_length=n + 1)
+    var eps_l = List[Int](unsafe_uninit_length=n + 1)
+    var fb = fb_l.unsafe_ptr()
+    var rm = rm_l.unsafe_ptr()
+    var eps = eps_l.unsafe_ptr()
+    var ne = 0
+    # The states whose value is fixed: consuming ones carry their own byte
+    # set, MATCH is the end marker, and the assertion and backreference kinds
+    # are taken so that any SPLIT that reaches them is unsafe.
+    for i in range(n):
+        ref st = sp[unsafe_offset=i]
+        var set = SET(0)
+        var ends = False
+        match st.kind:
+            case .char:
+                var ch = Int(st.char_value)
+                if ch < 256:
+                    set[ch >> 6] = UInt64(1) << UInt64(ch & 63)
+                else:
+                    set = ~set
+            case .charset:
+                ref cs = nfa.charsets.unsafe_ptr()[
+                    unsafe_offset=st.charset_index
+                ]
+                set = bitcast[DType.uint64, 4](cs.bitmap)
+                if cs.negated:
+                    set = ~set
+            case .any:
+                set = ~set
+            case .match:
+                ends = True
+            case .backref | .lookahead | .lookbehind:
+                set = ~set
+                ends = True
+            case .split | .save | .anchor:
+                eps[unsafe_offset=ne] = i
+                ne += 1
+            case _:
+                pass
+        fb[unsafe_offset=i] = set
+        rm[unsafe_offset=i] = ends
+    # Fixpoint: epsilon states take the union of their successors. Monotonic
+    # (sets only grow), so it converges. The sweep alternates direction: the
+    # UTF-8 trie numbers a split's targets BELOW it (a forward sweep settles
+    # it in ~2 passes) while the `{n,m}` ladder patches each SPLIT's out2 to
+    # the NEXT split (higher index), so a forward-only sweep moved one hop
+    # per pass — thousands of passes over thousands of states for
+    # `a{1,2000}`.
+    var changed = True
+    var forward = True
+    while changed:
+        changed = False
+        for step in range(ne):
+            var i = eps[unsafe_offset=step if forward else ne - 1 - step]
+            ref st = sp[unsafe_offset=i]
+            var o1 = st.out1
+            # SPLITs only: any other state's `out2` is -1.
+            var o2 = st.out2
+            var set = SET(0)
+            var ends = False
+            if o1 >= 0 and o1 < n:
+                set = fb[unsafe_offset=o1]
+                ends = rm[unsafe_offset=o1]
+            if o2 >= 0 and o2 < n:
+                set |= fb[unsafe_offset=o2]
+                ends = ends or rm[unsafe_offset=o2]
+            if (
+                ends != rm[unsafe_offset=i]
+                or (set ^ fb[unsafe_offset=i]).reduce_or() != 0
+            ):
+                fb[unsafe_offset=i] = set
+                rm[unsafe_offset=i] = ends
+                changed = True
+        forward = not forward
+    for k in range(ne):
+        ref st = sp[unsafe_offset=eps[unsafe_offset=k]]
+        match st.kind:
+            case .split:
+                pass
+            case _:
+                continue
+        var o1 = st.out1
+        var o2 = st.out2
+        if o2 == -1:
+            continue  # single-armed epsilon SPLIT
+        if not st.greedy or o1 < 0 or o1 >= n or o2 >= n:
+            return False
+        if rm[unsafe_offset=o1]:
+            return False  # greedy arm can end via epsilon: may prefer shorter
+        if (fb[unsafe_offset=o1] & fb[unsafe_offset=o2]).reduce_or() != 0:
+            return False  # arms share a first byte: non-deterministic branch
+    return True
 
 
 # Fresh capture slots: `materialize[ALL_NEG_ONES[n]]()` sometimes gives

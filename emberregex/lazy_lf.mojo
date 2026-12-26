@@ -160,6 +160,26 @@ def _boundaries(cs: CharSet) -> SIMD[DType.uint64, 4]:
     )
 
 
+def sort_ids(mut ids: List[Int]):
+    """Sorts state numbers, in place: a few to a few thousand of them. A
+    shell sort, because std's `sort` is 3000 lines of IR (after inlining)
+    that every program with a `search()` compiled."""
+    var n = len(ids)
+    var p = ids.unsafe_ptr()
+    var gap = 1
+    while 3 * gap < n:
+        gap = 3 * gap + 1
+    while gap > 0:
+        for i in range(gap, n):
+            var x = p[unsafe_offset=i]
+            var j = i
+            while j >= gap and p[unsafe_offset=j - gap] > x:
+                p[unsafe_offset=j] = p[unsafe_offset=j - gap]
+                j -= gap
+            p[unsafe_offset=j] = x
+        gap //= 3
+
+
 struct _Cache(Copyable, Movable):
     """One direction's states: transitions by byte class, a flag per state,
     member lists in a flat pool, and the intern table."""
@@ -206,23 +226,26 @@ struct _Cache(Copyable, Movable):
         self.built = 0
         self.bytes = 0
 
-    def intern(
-        mut self, members: List[Int], restart: Bool, flag: Bool, ncls: Int
-    ) -> Int:
-        """The id of the state with these members (and restart bit),
-        adding it when new."""
+    @always_inline
+    def _hash(self, members: List[Int], restart: Bool) -> UInt64:
         var h: UInt64 = 0x9E3779B97F4A7C15 if restart else 0x2545F4914F6CDD1D
         for i in range(len(members)):
             h = (h ^ UInt64(members.unsafe_get(i))) * 0x100000001B3
-        h ^= h >> 29
-        if 4 * len(self.flag) >= len(self.table):
-            self._grow()
+        return h ^ (h >> 29)
+
+    @always_inline
+    def _find(
+        self, h: UInt64, members: List[Int], restart: Bool, mut slot: Int
+    ) -> Int:
+        """The id of the state with these members (and restart bit), whose
+        hash is `h`, or -1 and in `slot` where it goes. The table must have
+        room."""
         var mask = len(self.table) - 1
-        var slot = Int(h & UInt64(mask))
+        slot = Int(h & UInt64(mask))
         while True:
             var e = Int(self.table.unsafe_get(slot))
             if e == 0:
-                break
+                return -1
             var id = e - 1
             if (
                 self.hash.unsafe_get(id) == h
@@ -240,6 +263,26 @@ struct _Cache(Copyable, Movable):
                 if same:
                     return id
             slot = (slot + 1) & mask
+
+    def lookup(self, members: List[Int]) -> Int:
+        """The id of the state with these members, or -1."""
+        if len(self.table) == 0:
+            return -1
+        var slot = 0
+        return self._find(self._hash(members, False), members, False, slot)
+
+    def intern(
+        mut self, members: List[Int], restart: Bool, flag: Bool, ncls: Int
+    ) -> Int:
+        """The id of the state with these members (and restart bit),
+        adding it when new."""
+        var h = self._hash(members, restart)
+        if 4 * len(self.flag) >= len(self.table):
+            self._grow()
+        var slot = 0
+        var hit = self._find(h, members, restart, slot)
+        if hit >= 0:
+            return hit
         var id = len(self.flag)
         self.table.unsafe_get(slot) = Int32(id + 1)
         self.hash.append(h)
@@ -601,7 +644,7 @@ struct LazyLF(Copyable, Movable):
                 if self.mark.unsafe_get(p) != self.stamp:
                     self.mark.unsafe_get(p) = self.stamp
                     self.members.append(p)
-        sort(self.members)
+        sort_ids(self.members)
 
     def _r_accepts(self, nfa: NFA) -> Bool:
         for i in range(len(self.members)):

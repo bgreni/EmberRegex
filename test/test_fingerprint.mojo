@@ -304,9 +304,7 @@ def test_plans_hold_for_every_match() raises:
             var words = String(case_[1])
             var nfa = _build_static_nfa(pattern)
             var fp = build_fingerprint(nfa)
-            var gap = build_gap_plan(
-                nfa, split_cycle_flags[fast=False](nfa), True
-            )
+            var gap = build_gap_plan(nfa, split_cycle_flags(nfa), True)
             assert_true(fp.valid or gap.valid, pattern)
             var pool = words.as_bytes()
             var matches = 0

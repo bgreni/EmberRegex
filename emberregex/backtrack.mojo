@@ -1116,132 +1116,60 @@ struct SbtDepthPlan(Copyable, Movable):
     is why it is computed rather than assumed."""
 
 
-def _sbt_depth_plan_list(nfa: NFA, cyclic: List[Bool]) -> SbtDepthPlan:
-    """`sbt_depth_plan` over Lists — the reference semantics, and the
-    version runtime callers get (`fast=False`). `cyclic` is the caller's
-    `split_cycle_flags` result (see `sbt_depth_plan`)."""
-    var n = len(nfa.states)
-    # c0/c1: the (at most two) states `_sbt_try_match[i]` can call.
-    var c0 = List[Int](fill=-1, length=n)
-    var c1 = List[Int](fill=-1, length=n)
-    var gsplit = List[Bool](fill=False, length=n)
-    for i in range(n):
-        ref s = nfa.states[i]
-        var kind = s.kind
-        if kind == NFAStateKind.match:
-            continue
-        if kind == NFAStateKind.split:
-            # Greedy loops carry the body in out1, lazy ones in out2.
-            var b = s.out1 if s.greedy else s.out2
-            var simple = False
-            if b >= 0 and b < n and nfa.states[b].out1 == i:
-                simple = nfa.states[b].kind.is_consuming()
-            if simple:
-                # Iterative: the body is never called, only the exit.
-                c0[i] = s.out2 if s.greedy else s.out1
-            else:
-                # A join is never entered, so it holds no stack check:
-                # an edge of the state in front of it, not a cut point; nor
-                # does a SPLIT on no cycle.
-                gsplit[i] = not s.negated and cyclic[i]
-                c0[i] = s.out1
-                c1[i] = s.out2
-            continue
-        if kind == NFAStateKind.lookahead or kind == NFAStateKind.lookbehind:
-            c0[i] = s.sub_start
-            c1[i] = s.out1
-            continue
-        if kind == NFAStateKind.atomic:
-            # The body, then what is behind the CUT (or its join).
-            c0[i] = s.out1
-            c1[i] = nfa.states[s.sub_start].out1
-            continue
-        if kind == NFAStateKind.cut:
-            continue
-        c0[i] = s.out1
+def sbt_depth_plan(nfa: NFA, cyclic: List[Bool]) -> SbtDepthPlan:
+    """Comptime: whether the backtracker can recurse without bound on
+    `nfa`, and if so where the stack check has to go.
 
-    # The older predicate: a cyclic SPLIT the walker runs recursively.
-    var old = False
-    for i in range(n):
-        if gsplit[i] and nfa.states[i].out2 != -1:
-            old = True
-            break
+    The graph walked here is the **specialized call graph** — the edges
+    `_sbt_try_match[v]` can actually recurse along, not the NFA's — so
+    the answer is exact rather than an over-approximation:
 
-    # The loops walked as loops: a walk of the body returns at the loop's
-    # SPLIT, and the loop calls the exit from there.
-    # The body is covered as every state is, by the walk that begins there.
-    var iterates = False
-    if old:
-        var ch = sbt_choices(nfa, cyclic)
-        for i in range(n):
-            if ch.flags[i] & CH_LOOP != 0:
-                ref s = nfa.states[i]
-                c0[i] = s.out2 if s.greedy else s.out1
-                c1[i] = -1
-                iterates = True
+    - a simple greedy loop consumes its body ITERATIVELY and only ever
+      calls its exit (`out2`); a simple lazy loop likewise (`out1`).
+      That is why `a+`, `[a-z]*` and `.*?` are cycles in the NFA and not
+      in this graph, and why they pay nothing;
+    - MATCH and CUT call nothing; lookaround calls its sub-NFA then its
+      continuation, ATOMIC its body then what is behind its CUT;
+      everything else calls `out1`.
 
-    # Two iterative three-colour DFS passes over the call graph, rooted
-    # at every state so entry points other than `nfa.start` (a
-    # lookaround's sub-NFA, a caller starting mid-graph) are covered. A
-    # grey child is a back edge, which is a cycle. Pass 1 deletes the
-    # general-SPLIT states first.
-    var found = List[Bool](fill=False, length=2)
-    for p in range(2):
-        var cut = p == 1
-        if cut and not old and not found[0]:
-            break
-        var color = List[Int](fill=0, length=n)  # 0 white, 1 grey, 2 black
-        var fs = List[Int]()  # DFS frame: state
-        var fc = List[Int]()  # DFS frame: next child cursor
-        var hit = False
-        for root in range(n):
-            if hit:
-                break
-            if color[root] != 0:
-                continue
-            if cut and gsplit[root]:
-                color[root] = 2
-                continue
-            color[root] = 1
-            fs.append(root)
-            fc.append(0)
-            while len(fs) > 0:
-                var top = len(fs) - 1
-                var v = fs[top]
-                var k = fc[top]
-                if k > 1:
-                    color[v] = 2
-                    _ = fs.pop()
-                    _ = fc.pop()
-                    continue
-                fc[top] = k + 1
-                var child = c0[v] if k == 0 else c1[v]
-                if child < 0 or child >= n:
-                    continue
-                if cut and gsplit[child]:
-                    continue
-                if color[child] == 1:
-                    hit = True
-                    break
-                if color[child] == 0:
-                    color[child] = 1
-                    fs.append(child)
-                    fc.append(0)
-        found[p] = hit
+    The counted-repeat rewrite (`_sbt_counted_shape`) is deliberately
+    NOT modelled: it replaces a chain of states with a direct edge to
+    that chain's exit, so ignoring it can only leave edges in, never
+    take reachability out — the conservative direction — and it is
+    gated on this very analysis reporting no cycle.
 
-    if not old and not found[0]:
-        return SbtDepthPlan(False, False, True)
-    if iterates and not found[0]:
-        return SbtDepthPlan(True, False, True)
-    return SbtDepthPlan(True, True, not found[1])
+    `general_loop` is the older predicate (a cyclic SPLIT that is no
+    single-byte loop) OR'd with the call-graph answer; the memo lane and the
+    lane selection key off it. `needs_guard` is the same unless some of
+    those loops are walked as loops (`CH_LOOP`): then the call graph alone
+    says whether anything still recurses.
 
+    `splits_are_fvs` re-runs the same walk with the general-SPLIT states
+    deleted. False there means those states are NOT a feedback vertex
+    set and a check confined to them would miss a cycle, so the walker
+    checks on entry to every state instead.
 
-def _sbt_depth_plan_ptr(nfa: NFA, cyclic: List[Bool]) -> SbtDepthPlan:
-    """`_sbt_depth_plan_list` with every array reached through a raw
-    pointer and the DFS stack kept as a buffer with its own top — the form
-    the comptime interpreter runs (see `_split_cycle_flags_ptr` for what
-    it charges). A state enters the DFS stack once per pass, so `n` slots
-    hold it."""
+    **Cost.** Everything is one flat pass over lists. A comptime call
+    that takes the NFA copies it (~0.7 ms per 100 states), so calling
+    `_sbt_is_simple_body` from inside these walks would make the pass
+    quadratic in the NFA — on the ~2100-state `(?u)\\p{L}+` that crashed
+    the compiler outright. The body test is therefore written out here,
+    once per state, and must stay in step with `_sbt_is_simple_body`.
+
+    Every array is reached through a raw pointer and the DFS stack is a
+    buffer with its own top (see `split_cycle_flags` for what the
+    interpreter charges). A state enters it once per pass, so `n` slots
+    hold it.
+
+    `cyclic` is `split_cycle_flags(nfa)`, THREADED IN rather than
+    recomputed: calls made inside a comptime body are never memoized
+    (only decl-level `comptime x = f(args)` applies are), so computing
+    the flags here re-ran a full Tarjan pass for every distinct caller
+    of the plan. The single-pattern engine passes `Regex._cyclic` and
+    reads the plan once as `Regex._sbt_plan`; the walkers (`_sbt_run*`,
+    `_sbt_try_match`, `confirm_span`) obtain both through decl-level
+    applies on the memoized NFA, which hit the same cache entries.
+    """
     var n = len(nfa.states)
     var sp = nfa.states.unsafe_ptr()
     var cyc = cyclic.unsafe_ptr()
@@ -1276,7 +1204,9 @@ def _sbt_depth_plan_ptr(nfa: NFA, cyclic: List[Bool]) -> SbtDepthPlan:
                 # Iterative: the body is never called, only the exit.
                 c0[unsafe_offset=i] = s.out2 if s.greedy else s.out1
             else:
-                # Not a join.
+                # A join is never entered, so it holds no stack check:
+                # an edge of the state in front of it, not a cut point; nor
+                # does a SPLIT on no cycle.
                 gsplit[unsafe_offset=i] = not s.negated and cyc[unsafe_offset=i]
                 c0[unsafe_offset=i] = s.out1
                 c1[unsafe_offset=i] = s.out2
@@ -1286,6 +1216,7 @@ def _sbt_depth_plan_ptr(nfa: NFA, cyclic: List[Bool]) -> SbtDepthPlan:
             c1[unsafe_offset=i] = s.out1
             continue
         if kind == NFAStateKind.atomic:
+            # The body, then what is behind the CUT (or its join).
             c0[unsafe_offset=i] = s.out1
             c1[unsafe_offset=i] = sp[unsafe_offset=s.sub_start].out1
             continue
@@ -1300,7 +1231,9 @@ def _sbt_depth_plan_ptr(nfa: NFA, cyclic: List[Bool]) -> SbtDepthPlan:
             old = True
             break
 
-    # The loops walked as loops (see `_sbt_depth_plan_list`).
+    # The loops walked as loops: a walk of the body returns at the loop's
+    # SPLIT, and the loop calls the exit from there.
+    # The body is covered as every state is, by the walk that begins there.
     var iterates = False
     if old:
         var ch = sbt_choices(nfa, cyclic)
@@ -1313,7 +1246,9 @@ def _sbt_depth_plan_ptr(nfa: NFA, cyclic: List[Bool]) -> SbtDepthPlan:
                 iterates = True
 
     # Two iterative three-colour DFS passes over the call graph, rooted
-    # at every state (see `_sbt_depth_plan_list`). Pass 1 deletes the
+    # at every state so entry points other than `nfa.start` (a
+    # lookaround's sub-NFA, a caller starting mid-graph) are covered. A
+    # grey child is a back edge, which is a cycle. Pass 1 deletes the
     # general-SPLIT states first.
     var found0 = False
     var found1 = False
@@ -1373,73 +1308,11 @@ def _sbt_depth_plan_ptr(nfa: NFA, cyclic: List[Bool]) -> SbtDepthPlan:
     return SbtDepthPlan(True, True, not found1)
 
 
-def sbt_depth_plan[
-    fast: Bool = True
-](nfa: NFA, cyclic: List[Bool]) -> SbtDepthPlan:
-    """Comptime: whether the backtracker can recurse without bound on
-    `nfa`, and if so where the stack check has to go.
-
-    The graph walked here is the **specialized call graph** — the edges
-    `_sbt_try_match[v]` can actually recurse along, not the NFA's — so
-    the answer is exact rather than an over-approximation:
-
-    - a simple greedy loop consumes its body ITERATIVELY and only ever
-      calls its exit (`out2`); a simple lazy loop likewise (`out1`).
-      That is why `a+`, `[a-z]*` and `.*?` are cycles in the NFA and not
-      in this graph, and why they pay nothing;
-    - MATCH and CUT call nothing; lookaround calls its sub-NFA then its
-      continuation, ATOMIC its body then what is behind its CUT;
-      everything else calls `out1`.
-
-    The counted-repeat rewrite (`_sbt_counted_shape`) is deliberately
-    NOT modelled: it replaces a chain of states with a direct edge to
-    that chain's exit, so ignoring it can only leave edges in, never
-    take reachability out — the conservative direction — and it is
-    gated on this very analysis reporting no cycle.
-
-    `general_loop` is the older predicate (a cyclic SPLIT that is no
-    single-byte loop) OR'd with the call-graph answer; the memo lane and the
-    lane selection key off it. `needs_guard` is the same unless some of
-    those loops are walked as loops (`CH_LOOP`): then the call graph alone
-    says whether anything still recurses.
-
-    `splits_are_fvs` re-runs the same walk with the general-SPLIT states
-    deleted. False there means those states are NOT a feedback vertex
-    set and a check confined to them would miss a cycle, so the walker
-    checks on entry to every state instead.
-
-    **Cost.** Everything is one flat pass over lists. A comptime call
-    that takes the NFA copies it (~0.7 ms per 100 states), so calling
-    `_sbt_is_simple_body` from inside these walks would make the pass
-    quadratic in the NFA — on the ~2100-state `(?u)\\p{L}+` that crashed
-    the compiler outright. The body test is therefore written out here,
-    once per state, and must stay in step with `_sbt_is_simple_body`.
-
-    `fast` (the default, what the comptime interpreter runs) selects
-    `_sbt_depth_plan_ptr`, the same pass over raw pointers. A caller that
-    runs the analysis at runtime (tests that build NFAs natively) passes
-    `fast=False` and gets the List version, the reference.
-
-    `cyclic` is `split_cycle_flags(nfa)`, THREADED IN rather than
-    recomputed: calls made inside a comptime body are never memoized
-    (only decl-level `comptime x = f(args)` applies are), so computing
-    the flags here re-ran a full Tarjan pass for every distinct caller
-    of the plan. The single-pattern engine passes `Regex._cyclic` and
-    reads the plan once as `Regex._sbt_plan`; the walkers (`_sbt_run*`,
-    `_sbt_try_match`, `confirm_span`) obtain both through decl-level
-    applies on the memoized NFA, which hit the same cache entries.
-    """
-    comptime if not fast:
-        return _sbt_depth_plan_list(nfa, cyclic)
-    else:
-        return _sbt_depth_plan_ptr(nfa, cyclic)
-
-
-def sbt_depth_plan_of[fast: Bool = True](nfa: NFA) -> SbtDepthPlan:
+def sbt_depth_plan_of(nfa: NFA) -> SbtDepthPlan:
     """Convenience form that runs its own cycle pass. For tests and
     one-off callers only — production code threads the flags (see
     `sbt_depth_plan`) so the Tarjan pass runs once per pattern."""
-    return sbt_depth_plan[fast](nfa, split_cycle_flags[fast](nfa))
+    return sbt_depth_plan(nfa, split_cycle_flags(nfa))
 
 
 def _sbt_needs_depth_guard(nfa: NFA) -> Bool:

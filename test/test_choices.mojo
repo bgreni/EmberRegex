@@ -85,7 +85,7 @@ def test_sets_admit_every_byte_a_match_goes_on_at() raises:
         "(?>|b)a?",
     ]:
         var nfa = _nfa(p)
-        var ch = sbt_choices(nfa, split_cycle_flags[fast=False](nfa))
+        var ch = sbt_choices(nfa, split_cycle_flags(nfa))
         for s in _main_states(nfa):
             for text in texts:
                 var t = text.as_bytes()
@@ -145,7 +145,7 @@ def test_which_loops_and_alternations_are_taken_apart() raises:
         ),
     ]:
         var nfa = _nfa(c[0])
-        var cyc = split_cycle_flags[fast=False](nfa)
+        var cyc = split_cycle_flags(nfa)
         var ch = sbt_choices(nfa, cyc)
         var loops = 0
         var joins = 0
@@ -161,11 +161,7 @@ def test_which_loops_and_alternations_are_taken_apart() raises:
         assert_equal(loops, c[1], what)
         assert_equal(joins, c[2], what)
         assert_equal(commits, c[3], what)
-        for fast in [False, True]:
-            var plan = sbt_depth_plan[fast=False](
-                nfa, cyc
-            ) if not fast else sbt_depth_plan[fast=True](nfa, cyc)
-            assert_equal(plan.needs_guard, c[4], what)
+        assert_equal(sbt_depth_plan(nfa, cyc).needs_guard, c[4], what)
 
 
 def _nfa_with_flags(pattern: String) raises -> NFA:
@@ -198,7 +194,7 @@ def test_how_long_a_match_can_be() raises:
         ("x{70,}", MATCH_LEN_MAX, -1, False, 0),
     ]:
         var nfa = _nfa_with_flags(c[0])
-        var cyc = split_cycle_flags[fast=False](nfa)
+        var cyc = split_cycle_flags(nfa)
         var got = match_lengths(nfa, cyc)
         var what = String(c[0])
         assert_equal(got[0], c[1], what)

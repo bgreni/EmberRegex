@@ -500,7 +500,7 @@ def test_is_match_window() raises:
         var ast = parse(p)
         var flags = ast.flags
         var nfa = build_nfa(ast^, flags)
-        return _exists_plan(nfa, split_cycle_flags[fast=False](nfa))
+        return _exists_plan(nfa, split_cycle_flags(nfa))
 
     assert_equal(plan("ERROR.*"), (True, 5))
     assert_equal(plan("(\\d+)"), (True, 1))

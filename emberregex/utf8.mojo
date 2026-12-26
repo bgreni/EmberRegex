@@ -33,6 +33,7 @@ from .case_tables import (
     CASE_W,
 )
 from .constants import is_word_byte
+from .result import string_of
 from .static_bytes import filled_string, static_bytes, table_bytes
 
 # Largest codepoint encodable in n bytes.
@@ -426,7 +427,7 @@ def unicode_property_names() -> List[String]:
         var eq = 1
         while b[eq] != 0x3D:
             eq += 1
-        var name = String(unsafe_from_utf8=b[1:eq])
+        var name = string_of(b[1:eq])
         var ns = Int(b[0])
         if ns == 0x67:
             out.append("gc=" + name)
@@ -528,12 +529,10 @@ def unicode_property(name: String, mut ok: Bool) -> List[Int]:
         out = _property_unqualified(value, True, ok)
         if not ok and value.startswith("is"):
             out = _property_unqualified(
-                String(unsafe_from_utf8=value.as_bytes()[2:]), False, ok
+                string_of(value.as_bytes()[2:]), False, ok
             )
         if not ok and value.startswith("in"):
-            out = _unicode_table(
-                "b", String(unsafe_from_utf8=value.as_bytes()[2:]), ok
-            )
+            out = _unicode_table("b", string_of(value.as_bytes()[2:]), ok)
     if ok and negate:
         out = negate_ranges(out)
     return out^
