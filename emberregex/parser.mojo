@@ -2163,16 +2163,12 @@ struct Parser[origin: Origin](Movable):
         the node it made is taken back, so a property means in a class
         exactly what it means outside one — names, `\\P`, errors, and the
         byte-mode reading all come from that one place."""
-        var at = self.pos
         var had = len(self.ast.charsets)
         var node_idx = self._parse_escape()
-        if (
-            node_idx != len(self.ast.nodes) - 1
-            or self.ast.nodes[node_idx].kind != ASTNodeKind.char_class
-        ):
-            raise _regex_error(
-                "This escape is not a class of characters here", at
-            )
+        assert (
+            node_idx == len(self.ast.nodes) - 1
+            and self.ast.nodes[node_idx].kind == ASTNodeKind.char_class
+        ), "a class escape makes one class"
         var pcs = self.ast.charsets[
             self.ast.nodes[node_idx].charset_index
         ].copy()

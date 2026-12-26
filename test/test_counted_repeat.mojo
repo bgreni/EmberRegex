@@ -229,6 +229,7 @@ def test_walker_asks_directly_at_a_state_outside_the_plan() raises:
     assert_equal(_end_from_state_outside_plan["(a{2,5}?)b"]("aaaab"), 5)
     assert_equal(_end_from_state_outside_plan["(a{2,5}?)b"]("b"), -1)
     assert_equal(_end_from_state_outside_plan["(a{2,5}?)b"]("aaaaab"), -1)
+    assert_equal(_end_from_state_outside_plan["(a{2,5}?)b"]("aaa"), -1)
 
 
 def test_shape_refuses_input_depth_recursion() raises:

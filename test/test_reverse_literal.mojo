@@ -408,6 +408,25 @@ def test_learned_scan() raises:
         # of the match.
         behind += Int(want >= 0 and failed >= max(0, want - 12))
     assert_true(behind > 100)
+    # Nothing but the match, in each vector of a block of four.
+    var blank = List[Byte](fill=UInt8(ord(".")), length=6 * 64)
+    for at in range(len(blank) - 4):
+        for k in range(5):
+            blank[at + k] = lit[k]
+        for probe in range(5):
+            assert_equal(
+                _learned_scan(
+                    Span(blank),
+                    0,
+                    lit.unsafe_ptr(),
+                    folds.unsafe_ptr(),
+                    5,
+                    probe,
+                ),
+                at,
+            )
+        for k in range(5):
+            blank[at + k] = UInt8(ord("."))
 
     # The scans in front of it give up on such a text, and the search still
     # finds a match at any place behind that.

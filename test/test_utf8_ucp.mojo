@@ -26,6 +26,24 @@ def is_unicode_word_boundary(b: Span[Byte, _], n: Int, pos: Int) -> Bool:
     return (table >> unicode_word_sides(b, n, pos)) & 1 != 0
 
 
+def test_anchor_kinds_and_their_ucp_forms() raises:
+    # The same table under either name; what is no word anchor has neither.
+    for kind in [
+        AnchorKind.word_boundary,
+        AnchorKind.not_word_boundary,
+        AnchorKind.word_start,
+        AnchorKind.word_end,
+        AnchorKind.word_start_half,
+        AnchorKind.word_end_half,
+    ]:
+        assert_true(kind.under_ucp() != kind)
+        assert_equal(kind.under_ucp().word_table(), kind.word_table())
+        assert_true(kind.word_table() != 0)
+    for kind in [AnchorKind.none, AnchorKind.bol, AnchorKind.eol_crlf]:
+        assert_true(kind.under_ucp() == kind)
+        assert_equal(kind.word_table(), 0)
+
+
 def test_ucp_digits_and_spaces() raises:
     var digits = Regex["(*UCP)(*UTF8)\\d+"]()
     # ARABIC-INDIC THREE FOUR, then ASCII.

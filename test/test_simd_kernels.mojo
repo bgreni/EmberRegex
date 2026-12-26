@@ -319,6 +319,13 @@ def test_byte_scans_match_scalar() raises:
             if g1 != one or g3 != any3:
                 assert_equal(g1, one, String("byte len ", length, " @", start))
                 assert_equal(g3, any3, String("any len ", length, " @", start))
+    # One byte to find, in each vector of a block of four and behind them.
+    var blank = List[Byte](fill=UInt8(ord("a")), length=6 * W)
+    for at in range(6 * W):
+        blank[at] = UInt8(ord("y"))
+        assert_equal(simd_find_any[n=3, targets=T3](Span(blank), 0), at)
+        assert_equal(simd_find_byte(Span(blank), UInt8(ord("y")), 0), at)
+        blank[at] = UInt8(ord("a"))
 
 
 def test_class_scans_match_scalar() raises:

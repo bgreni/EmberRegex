@@ -301,8 +301,7 @@ struct PikeVM[num_slots: Int, looks: Bool = True](Copyable):
             stop = end_at
             pinned = True
         var num_states = bufs.num_states
-        if num_states == 0:
-            return MatchResult[Self.num_slots].no_match()
+        assert num_states > 0, "there is a MATCH"
 
         var ptr = Pointer(input.unsafe_ptr())
         bufs.reset()
@@ -832,10 +831,9 @@ struct PikeVM[num_slots: Int, looks: Bool = True](Copyable):
                         at.unsafe_set(st.out1, at[st.out1] + 1)
                 case .match:
                     accepts.append(s)
-                case .char | .charset | .any:
-                    consuming.append(s)
                 case _:
-                    pass
+                    assert st.kind.is_consuming(), "no pass looks further"
+                    consuming.append(s)
 
         ok.resize(n + 1, 0)
         var mark = List[Int](length=ns, fill=-1)
@@ -1471,23 +1469,21 @@ def _bt_check_anchor[
             | .word_end
             | .word_start_half
             | .word_end_half
-        ):
-            var left = pos > 0 and is_word_byte(input.unsafe_get(pos - 1))
-            var right = pos < input_len and is_word_byte(input.unsafe_get(pos))
-            var sides = 2 * Int(left) + Int(right)
-            return (anchor_type.word_table() >> sides) & 1 != 0
-        case (
-            .word_boundary_u
+            | .word_boundary_u
             | .not_word_boundary_u
             | .word_start_u
             | .word_end_u
             | .word_start_half_u
             | .word_end_half_u
+            | .none
         ):
-            assert False, "needs the NFA's word set: _nfa_anchor_holds"
-            return False
-        case .none:
-            return False
+            assert (
+                anchor_type.under_ucp() != anchor_type
+            ), "needs the NFA's word set: _nfa_anchor_holds"
+            var left = pos > 0 and is_word_byte(input.unsafe_get(pos - 1))
+            var right = pos < input_len and is_word_byte(input.unsafe_get(pos))
+            var sides = 2 * Int(left) + Int(right)
+            return (anchor_type.word_table() >> sides) & 1 != 0
 
 
 @always_inline

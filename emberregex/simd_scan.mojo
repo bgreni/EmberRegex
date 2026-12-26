@@ -975,27 +975,29 @@ def _rare_scan[
                     return r
         pos += W
 
+    comptime if not SHORT_PAIR:
+        # Too short for a chunk (the targets that left above aside).
+        if input_len < W + last_off:
+            return _rare_scan_hop[lit=lit, cl=cl](input, pos)
+
     # Tail (< W remaining candidates): one more chunk, overlapping the
     # last one and ending at the input's end, with the lanes before
     # `pos` masked off (they were already scanned).
-    if input_len >= W + last_off:
-        if pos + last_off >= input_len:
-            return -1
-        var base = input_len - last_off - W
-        var block_a = ptr.unsafe_offset(base + off_a).unsafe_load[width=W]()
-        var block_b = ptr.unsafe_offset(base + off_b).unsafe_load[width=W]()
-        var mask = (
-            probe_eq[caseless=ca, target=byte_a](block_a)
-            & probe_eq[caseless=cb, target=byte_b](block_b)
-            & iota[DType.uint8, W]().ge(UInt8(pos - base))
-        )
-        if not mask.reduce_or():
-            return -1
-        return _lit_first_verified_lane[
-            lit=lit, cl=cl, off_a=off_a, off_b=off_b
-        ](input, base, mask)
-
-    return _rare_scan_hop[lit=lit, cl=cl](input, pos)
+    if pos + last_off >= input_len:
+        return -1
+    var base = input_len - last_off - W
+    var block_a = ptr.unsafe_offset(base + off_a).unsafe_load[width=W]()
+    var block_b = ptr.unsafe_offset(base + off_b).unsafe_load[width=W]()
+    var mask = (
+        probe_eq[caseless=ca, target=byte_a](block_a)
+        & probe_eq[caseless=cb, target=byte_b](block_b)
+        & iota[DType.uint8, W]().ge(UInt8(pos - base))
+    )
+    if not mask.reduce_or():
+        return -1
+    return _lit_first_verified_lane[lit=lit, cl=cl, off_a=off_a, off_b=off_b](
+        input, base, mask
+    )
 
 
 @always_inline

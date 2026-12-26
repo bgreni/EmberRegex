@@ -706,6 +706,8 @@ def test_parse_quote_runs_in_classes() raises:
     _assert_class(a, a.root, [93, 95, 97], [45, 98])
     a = parse("[\\w\\E\\s]")
     _assert_class(a, a.root, [97, 32], [45, 33])
+    a = parse("(?u)[a\\Qé-\\E]")
+    _assert_class(a, _after_flags(a), [97, 0xE9, 45], [0xC3, 0xA9])
     # (?V1) sets read the marks too: no operator inside a run.
     a = parse("(?V1)[\\Qa&&]\\E]")
     _assert_class(a, _after_flags(a), [97, 38, 93], [98])
@@ -1464,6 +1466,13 @@ def test_parse_verbs() raises:
     # (*UCP) sets its own bit, in either order with (*UTF8) or (?u), and
     # is only valid in UTF-8 mode.
     var ucp = RegexFlags.UCP | RegexFlags.UNICODE
+    # What a case-insensitive class folds comes first, then what it does
+    # not: the digits, which the class marks as such.
+    var fold = parse("(*UTF8)(*UCP)(?i)[c\\d]")
+    ref cs = fold.charsets[len(fold.charsets) - 1]
+    assert_equal(cs.ranges[0].lo, 99)
+    assert_equal(cs.ranges[1].lo, 48)
+    assert_equal(cs.plain, [1, len(cs.ranges)])
     assert_equal(parse("(*UCP)(*UTF8)a").flags.value, ucp)
     assert_equal(parse("(*UTF8)(*UCP)a").flags.value, ucp)
     assert_equal(parse("(*UCP)(?u)a").flags.value, ucp)
@@ -1607,6 +1616,8 @@ def test_parse_utf8_literals() raises:
     var p = Parser(Span(raw))
     var t = p.parse()
     assert_equal(_lit(t, _after_flags(t)), 0xC3 & 0x1F)
+    # Behind the end there is a 0.
+    assert_equal(p._peek(), 0)
 
 
 def test_parse_utf8_class_members() raises:

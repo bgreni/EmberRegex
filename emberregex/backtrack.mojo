@@ -133,6 +133,8 @@ def _sbt_bitmap_check[
     a shift, a load, a mask and a bit test (`(\\d+)-(\\d+)-(\\d+)` 5.7 ->
     4.8 ns)."""
     if ch >= 256:
+        # (A byte never is. With the test LLVM orders the walks' branches
+        # better: a phone number of 17 bytes 7.1 ns, 7.7 without.)
         return negated
     comptime table = static_bytes[_sbt_byte_table(bitmap)]()
     var result = table.ptr()[unsafe_offset=Int(ch)] != 0
@@ -199,10 +201,7 @@ def _exit_is_eol_then_match(nfa: NFA, out2: Int) -> Bool:
         return False
     if not s.anchor_type.is_eol_kind():
         return False
-    var nxt = s.out1
-    if nxt < 0 or nxt >= len(nfa.states):
-        return False
-    return nfa.states[nxt].kind == NFAStateKind.match
+    return nfa.states[s.out1].kind == NFAStateKind.match
 
 
 def _sbt_is_simple_body(nfa: NFA, split_idx: Int, body_idx: Int) -> Bool:
@@ -461,9 +460,7 @@ def _sbt_counted_shape(nfa: NFA, state_idx: Int) -> SbtCounted:
             cur = nfa.states[cur].out1
     elif k0 != NFAStateKind.split:
         return none
-
-    if cur < 0 or cur >= n:
-        return none
+    assert cur >= 0 and cur < n, "a state that takes a byte leads on"
 
     var hi = lo
     var greedy = True
@@ -999,17 +996,15 @@ def sbt_stack_bounds() -> SbtStackBounds:
         var rc = external_call["pthread_getattr_np", Int32](
             me, Pointer(to=attr)
         )
-        if rc != 0:
-            return SbtStackBounds(0, 0)
         var lo: Int = 0
         var size: Int = 0
-        var rc2 = external_call["pthread_attr_getstack", Int32](
-            Pointer(to=attr), Pointer(to=lo), Pointer(to=size)
-        )
-        _ = external_call["pthread_attr_destroy", Int32](Pointer(to=attr))
-        if rc2 != 0 or lo <= 0 or size <= 0:
-            return SbtStackBounds(0, 0)
-        return SbtStackBounds(lo, lo + size)
+        if rc == 0:
+            rc = external_call["pthread_attr_getstack", Int32](
+                Pointer(to=attr), Pointer(to=lo), Pointer(to=size)
+            )
+            _ = external_call["pthread_attr_destroy", Int32](Pointer(to=attr))
+        var known = rc == 0 and lo > 0 and size > 0
+        return SbtStackBounds(lo, lo + size) if known else SbtStackBounds(0, 0)
     else:
         # Unknown platform: fall back to the relative rule alone, which
         # is what this engine did before the query existed.
@@ -1090,9 +1085,7 @@ def sbt_stack_floor[
             low = sbt_stack_bounds().low
         var floor = here - SBT_STACK_BUDGET
         if low > 0:
-            var hard = low + SBT_STACK_RESERVE
-            if hard > floor:
-                return hard
+            floor = max(floor, low + SBT_STACK_RESERVE)
         return floor
     else:
         return 0
@@ -2064,14 +2057,9 @@ def _sbt_same_body(nfa: NFA, a: Int, b: Int) -> Bool:
                     return (ca.bitmap ^ cb.bitmap).reduce_or() == 0
                 case _:
                     return False
-        case .any:
-            match sb.kind:
-                case .any:
-                    return True
-                case _:
-                    return False
         case _:
-            return False
+            assert sa.kind == NFAStateKind.any, "`a` takes a byte"
+            return sb.kind == NFAStateKind.any
 
 
 def _sbt_required_run(
@@ -2100,11 +2088,8 @@ def _sbt_required_run(
     var steps = 1
     while steps < n:
         var nxt = sp[unsafe_offset=last].out1
-        if nxt < 0 or nxt >= n:
-            break
-        if not _sbt_same_body(nfa, last, nxt):
-            break
-        if rn[unsafe_offset=nxt] != 0:
+        assert nxt >= 0 and nxt < n, "a state that takes a byte leads on"
+        if not _sbt_same_body(nfa, last, nxt) or rn[unsafe_offset=nxt] != 0:
             break
         last = nxt
         steps += 1
@@ -2112,12 +2097,7 @@ def _sbt_required_run(
     var after = sp[unsafe_offset=last].out1
     var cnt = 1
     var end = after
-    if (
-        after >= 0
-        and after < n
-        and rn[unsafe_offset=after] != 0
-        and _sbt_same_body(nfa, last, after)
-    ):
+    if rn[unsafe_offset=after] != 0 and _sbt_same_body(nfa, last, after):
         cnt = rn[unsafe_offset=after] + 1
         end = re[unsafe_offset=after]
     # The stretch is s -> ... -> last along out1, `steps` states: assign
@@ -2140,8 +2120,7 @@ def _sbt_counted_at(
     this one's answers to the walker, and test_nfa_runtime compares them
     state by state."""
     var n = len(nfa.states)
-    if state_idx < 0 or state_idx >= n:
-        return _sbt_counted_none()
+    assert state_idx >= 0 and state_idx < n, "a state"
     var sp = Raw(nfa.states.unsafe_ptr())
     var k0 = sp[unsafe_offset=state_idx].kind
 
@@ -2160,9 +2139,6 @@ def _sbt_counted_at(
                 pass
             case _:
                 return _sbt_counted_none()
-
-    if cur < 0 or cur >= n:
-        return _sbt_counted_none()
 
     var hi = lo
     var greedy = True
@@ -2461,8 +2437,7 @@ def sbt_state_plan(nfa: NFA, cyclic: List[Bool], needs_guard: Bool) -> String:
     records: one byte per state of a LITERAL run, one 32-byte set per
     state of a SETS run."""
     var n = len(nfa.states)
-    if n == 0:
-        return String("")
+    assert n > 0, "there is a MATCH"
     var sp = Raw(nfa.states.unsafe_ptr())
     var cp = Raw(nfa.charsets.unsafe_ptr())
     var once = sbt_save_once_bytes(nfa, cyclic)

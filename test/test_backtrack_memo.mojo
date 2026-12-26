@@ -25,7 +25,7 @@ from emberregex.backtrack import (
     sbt_memo_rows_of,
     sbt_saves_eagerly,
 )
-from emberregex.engine import _sbt_run
+from emberregex.engine import _sbt_memo_words, _sbt_run
 from emberregex.set_prefilter import (
     confirm_end_holds,
     confirm_guarded,
@@ -429,6 +429,53 @@ def test_memo_reused_for_same_length_dropped_for_another() raises:
     assert_equal(len(memo), 0)
 
 
+def test_loops_and_joins_mark_their_failures() raises:
+    # A loop that is walked as one and an alternation walked up to where its
+    # arms meet have no walk of their own per pass, so they mark by hand
+    # what failed. With a memo from the start, every attempt has to end as it
+    # does without: `\\w?\\w` comes back to the places `\\w` failed from.
+    comptime P = "(?:\\w|\\w?\\w)(?:(ab|cd)x)*c"
+    comptime R = Regex[P]
+    comptime ROWS = sbt_memo_rows_of(R.nfa)
+    assert_true(ROWS > 0)
+    var marked = 0
+    var found = 0
+    for lead in ["", "x", "xa", "ab"]:
+        for passes in range(4):
+            for tail in ["", "c", "a", "ab", "abc", "cd", "abd", "cdxc", "-"]:
+                var text = String(lead, "abxcdx" * passes, tail)
+                var b = text.as_bytes()
+                var memo = List[UInt64](
+                    fill=0, length=_sbt_memo_words(ROWS, len(b))
+                )
+                for pos in range(len(b) + 1):
+                    var with_memo = Array[Int, R._num_slots](fill=-1)
+                    var without = Array[Int, R._num_slots](fill=-1)
+                    var none = List[UInt64]()
+                    var end = _sbt_run[
+                        pattern=R.pattern,
+                        state_idx=R._start,
+                        num_slots=R._num_slots,
+                    ](b, pos, with_memo, memo)
+                    assert_equal(
+                        end,
+                        _sbt_run[
+                            pattern=R.pattern,
+                            state_idx=R._start,
+                            num_slots=R._num_slots,
+                        ](b, pos, without, none),
+                        text,
+                    )
+                    assert_equal(len(none), 0)
+                    found += Int(end >= 0)
+                    assert_equal(with_memo[0], without[0], text)
+                    assert_equal(with_memo[1], without[1], text)
+                for k in range(len(memo)):
+                    marked += Int(memo[k] != 0)
+    assert_true(found > 100)
+    assert_true(marked > 100)
+
+
 def test_backreference_gives_back_when_the_reference_overruns() raises:
     # `(a+)\1b` on "aab": the greedy group takes both `a`s and the
     # reference would run past the end of input, so the loop gives one
@@ -440,6 +487,17 @@ def test_backreference_gives_back_when_the_reference_overruns() raises:
     assert_equal(m.end, 3)
     assert_equal(m.group_str(text, 1), "a")
     assert_false(re.match("aaab").matched)
+
+
+def test_exit_that_starts_at_the_end_or_at_a_byte() raises:
+    # The end is not a byte to test the way on by: it is tried there first.
+    var re = Regex["(\\d+)(?:5x)?"]()
+    var m = re.match("1255")
+    assert_true(m.matched)
+    assert_equal(m.slots[1], 4)
+    m = re.match("12555x")
+    assert_equal(m.slots[1], 4)
+    assert_false(re.match("1255x5").matched)
 
 
 def _sbt_slots[p: String](input: String) raises -> List[Int]:
@@ -681,6 +739,25 @@ def test_linear_search_stays_off_the_pike_vm() raises:
         ](bytes, pos, slots, memo, loops_addr=loops.addr())
         loops.alive()
         assert_equal(end, -1)
+    # Where every attempt walks to the end of the text, it has to stop. (Not
+    # a longer text: at 1000 words the coverage build, which is -O0, runs out
+    # of stack in the first attempt.)
+    text = String("ab ") * 200
+    memo = List[UInt64]()
+    loops = SbtLoopMemo()
+    var stopped = -1
+    for k in range(2000):
+        var pos = 3 * (k % 200)
+        var slots = Array[Int, R._num_slots](fill=-1)
+        try:
+            _ = _sbt_run[
+                pattern=R.pattern, state_idx=R._start, num_slots=R._num_slots
+            ](text.as_bytes(), pos, slots, memo, loops_addr=loops.addr())
+        except:
+            stopped = k
+            break
+        loops.alive()
+    assert_true(stopped > 200)
 
 
 def test_set_confirm_starts_share_the_loop_memo() raises:
