@@ -21,17 +21,17 @@ one Linux x86 core; ~9 s of it is there for any small set):
     `[c-t]+[0-9]{1,2}[B-K]`, any ranges 10 s   16 s   42 s    -
     the mix of compile_dashboard.py     11 s   15 s   14 s   22 s
 
-Three lanes do not determinize the union: litset and ac (sets of
+Three lanes do not determinize the union: index and ac (sets of
 literals), and rose, which builds one small DFA per pattern that has a
 literal factor, plus one for the patterns that have none.
 
 Engine ladder, fastest first:
 
-  litset -> ac -> rose -> mdfa -> bitnfa -> pike
+  index -> ac -> rose -> mdfa -> bitnfa -> pike
 
-- **litset**: the whole set is plain literals — bucketed Teddy,
-  no automaton at all.
-- **ac**: still all literals, but more than LITSET_MAX of them — one
+- **index**: the whole set is plain literals — one filter and one hash
+  table for any number of them (set_index.mojo), no automaton at all.
+- **ac**: still all literals, but ones the index cannot tell apart — one
   Aho-Corasick automaton (set_ac.mojo), built linearly in the total
   literal length instead of determinized.
 - **rose**: every pattern (or most) has a required literal
@@ -47,7 +47,7 @@ Engine ladder, fastest first:
 `scan` is non-mutating by design — keep it that way.
 """
 
-from std.bit import count_trailing_zeros
+from std.bit import count_trailing_zeros, pop_count
 from std.builtin.globals import global_constant
 from std.math import max, min
 from std.os import abort
@@ -72,12 +72,13 @@ from .set_dfa import (
     mdfa_scan_until,
     mdfa_slices_arr,
 )
+from .set_index import (
+    IndexShapes,
+    build_literal_index,
+    index_scan_until,
+)
 from .set_literal import (
-    extract_literal_set,
     litset_masks,
-    litset_pack,
-    litset_scan_until,
-    litset_unpack,
 )
 from .set_nfa import build_union_nfa, build_union_subset_nfa, _union_any_unicode
 from .set_pike import (
@@ -472,20 +473,23 @@ struct _WantedIds[
     var input: Span[Byte, Self.origin]
     """The input the ends are in once `base` is added."""
     var base: Int
-    var seen: Array[Bool, Self.num_patterns]
+    var seen: Array[UInt64, (Self.num_patterns + 63) // 64]
+    """A bit per id. (An array of Bool is passed to an out-of-line engine
+    and handed back element by element.)"""
     var left: Int
     """How many more ids are wanted."""
 
     def __init__(out self, input: Span[Byte, Self.origin], all: Bool):
         self.input = input
         self.base = 0
-        self.seen = Array[Bool, Self.num_patterns](fill=False)
-        self.left = 0
-        ref t = global_constant[Self.sem]()
-        for id in range(Self.num_patterns):
-            var f = Int(t.unsafe_get(SEM_STRIDE * id + SEM_FLAG))
-            if (f & SetFlags.QUIET) == 0:
-                self.left += 1
+        self.seen = Array[UInt64, (Self.num_patterns + 63) // 64](fill=0)
+        self.left = Self.num_patterns
+        comptime if Self.has_sem:
+            ref t = global_constant[Self.sem]()
+            for id in range(Self.num_patterns):
+                var f = Int(t.unsafe_get(SEM_STRIDE * id + SEM_FLAG))
+                if (f & SetFlags.QUIET) != 0:
+                    self.left -= 1
         if not all:
             self.left = min(self.left, 1)
 
@@ -493,7 +497,7 @@ struct _WantedIds[
     def open(self, id: Int, end: Int) -> Bool:
         """Would a report of `id` at `end` (an offset into `input`) tell
         something new?"""
-        if self.seen.unsafe_get(id):
+        if not self.wants(id):
             return False
         comptime if Self.any_unicode:
             if global_constant[Self.unicode]().unsafe_get(id) and inside_char(
@@ -515,7 +519,7 @@ struct _WantedIds[
     @always_inline
     def take(mut self, id: Int) -> Bool:
         """Record `id`; True when no more ids are wanted."""
-        self.seen.unsafe_get(id) = True
+        self.seen.unsafe_get(id >> 6) |= UInt64(1) << UInt64(id & 63)
         self.left -= 1
         return self.left <= 0
 
@@ -526,12 +530,27 @@ struct _WantedIds[
         out.clear()
         return self.left <= 0
 
+    @always_inline
+    def wants(self, id: Int) -> Bool:
+        return (self.seen.unsafe_get(id >> 6) >> UInt64(id & 63)) & 1 == 0
 
-def _seen_ids[n: Int](seen: Array[Bool, n]) -> List[Int]:
-    var ids = List[Int]()
-    for id in range(n):
-        if seen[id]:
-            ids.append(id)
+    @always_inline
+    def offer(mut self, m: SetMatch) -> Bool:
+        if self.open(m.id, m.end + self.base):
+            _ = self.take(m.id)
+        return True
+
+
+def _seen_ids[words: Int](seen: Array[UInt64, words]) -> List[Int]:
+    var count = 0
+    for w in range(words):
+        count += Int(pop_count(seen.unsafe_get(w)))
+    var ids = List[Int](capacity=count)
+    for w in range(words):
+        var bits = seen.unsafe_get(w)
+        while bits != 0:
+            ids.append(64 * w + Int(count_trailing_zeros(bits)))
+            bits &= bits - 1
     return ids^
 
 
@@ -626,24 +645,19 @@ struct RegexSet[
     comptime _params_ok = _validate_set_params(
         Self.num_patterns, len(Self.flags), len(Self.ext)
     )
-    comptime _litset = extract_literal_set(Self.nfa, Self.num_patterns)
-    comptime _use_litset = Self._litset.valid and HAS_FAST_BYTE_SHUFFLE
-    # What the scan reads: `_litset` again, rebuilt from a literal so its
-    # per-literal, per-byte decl-level reads do not each pay for the union
-    # NFA behind `_litset` (see `litset_unpack`).
-    comptime _litset_rt = litset_unpack(
-        static_bytes[litset_pack(Self._litset)]()
+    comptime _index = build_literal_index(Self.nfa, Self.num_patterns)
+    comptime _use_index = Self._index.valid
+    comptime _INDEX = static_bytes[Self._index.blob]()
+    comptime _INDEX_SHAPES = IndexShapes(Self._index.shapes)
+    # --- Aho-Corasick lane: the literals the index refuses -------------------
+    # Hundreds that share every four bytes they have (`a{1,40}` spelled out,
+    # words over two letters). One automaton carries them with a linear build
+    # instead of a subset construction.
+    comptime _ac = build_ac(
+        Self.nfa,
+        Self.num_patterns,
+        not Self._use_index,
     )
-
-    # --- Aho-Corasick lane: literal sets past LITSET_MAX --------------------
-    # Teddy unrolls verification per literal, so it stops at 64 patterns;
-    # one AC automaton carries the rest with a linear build instead of a
-    # subset construction. Asking costs one visited-bounded walk of the
-    # union NFA's epsilon region — O(states), including for the epsilon
-    # cycles (`(?:a?)*x`) that a work-budget walk used to grind through
-    # before declining. Cheap first, so comptime `and` short-circuits
-    # this away entirely for a Teddy-claimed set.
-    comptime _ac = build_ac(Self.nfa, Self.num_patterns, not Self._use_litset)
     comptime _use_ac = Self._ac.valid
     comptime _ac_v = ac_view(Self._ac)
     comptime _AC_TABLE = static_bytes[Self._AC_TABLE_S]()
@@ -661,7 +675,7 @@ struct RegexSet[
     comptime _rose = build_rose(
         Self.patterns,
         Self.num_patterns,
-        not Self._use_litset and not Self._use_ac,
+        not Self._use_index and not Self._use_ac,
         Self.ext,
         Self._confirm_ids,
     )
@@ -747,7 +761,7 @@ struct RegexSet[
     comptime _mdfa = build_multi_dfa(
         Self.nfa,
         Self.nfa.can_use_dfa
-        and not Self._use_litset
+        and not Self._use_index
         and not Self._use_ac
         and not Self._use_rose,
     )
@@ -779,7 +793,7 @@ struct RegexSet[
     # order decides whether `build_bitnfa` above is elaborated. (`_use_res_pike`
     # already orders its guards this way.)
     comptime _use_bitnfa = (
-        not Self._use_litset
+        not Self._use_index
         and not Self._use_ac
         and not Self._use_rose
         and not Self._use_mdfa
@@ -802,7 +816,7 @@ struct RegexSet[
     )
 
     comptime _use_pike = (
-        not Self._use_litset
+        not Self._use_index
         and not Self._use_ac
         and not Self._use_rose
         and not Self._use_mdfa
@@ -2262,8 +2276,10 @@ struct RegexSet[
         """The engine ladder, stopping when `gate` has enough: what is
         left in the result is then still for `gate` to take, unsorted and
         with duplicates."""
-        comptime if Self._use_litset:
-            return litset_scan_until[ls=Self._litset_rt](input, gate)
+        comptime if Self._use_index:
+            return index_scan_until[shapes=Self._INDEX_SHAPES](
+                Self._INDEX.ptr(), input, gate
+            )
         elif Self._use_ac:
             return ac_scan_until[
                 v=Self._ac_v,

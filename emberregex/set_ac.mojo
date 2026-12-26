@@ -1,16 +1,15 @@
-"""Aho-Corasick lane: all-literal sets that outgrow the Teddy engine.
+"""Aho-Corasick lane: all-literal sets that the literal index refuses.
 
-The bucketed Teddy lane (set_literal.mojo) verifies every literal in a
-flagged bucket, comptime-unrolled, which is why it stops at
-`LITSET_MAX` = 64 patterns. Past that a literal set still deserves better
-than the general automata lanes: one Aho-Corasick automaton reports every
-literal in a single table walk, with build cost linear in the total
-literal length instead of the multi-accept DFA's subset construction.
+The index (set_index.mojo) looks a literal up by a few of its bytes, and
+refuses a set where more than `MAX_CHAIN` literals share all of theirs
+(`a`, `aa`, `aaa`, ...). One Aho-Corasick automaton reports every literal in
+a single table walk whatever they look like, with build cost linear in the
+total literal length.
 
 Construction (all at compile time):
 
 1. **Extract** the literal chains from the union NFA — the same walk the
-   Teddy lane uses (`extract_literal_chains`), with the wider caps.
+   index uses (`extract_literal_chains`).
 2. **Byte classes.** Only bytes that appear in some literal matter; every
    other byte shares class 0, which always leads back to the root. A
    caseless position's two bytes ({a, A}) collapse into ONE class when no
@@ -36,7 +35,7 @@ Construction (all at compile time):
 
 The report stream is the set contract by construction: ends are emitted
 in increasing position order, ids ascend within a position, and no
-(id, end) repeats — no sort pass, unlike the Teddy lane. Everything
+(id, end) repeats — no sort pass, unlike the index. Everything
 downstream (`scan_som`, `scan_spans`, SINGLEMATCH, combinations) is a
 filter over that stream, so it works here unchanged.
 
@@ -88,10 +87,8 @@ comptime AC_TABLE_CAP = 1 << 17
 """Table entries (states x classes). A symbol-length bound, not a memory
 one: the table travels as an `Array` comptime parameter and Mojo
 mangles parameter values into symbol names (~4 chars per element), which
-the linker refuses past a few MB (set_rose.mojo's RoseView note has the
-measurement). 131072 is exactly the largest table proven to link today —
-the multi-accept DFA at MDFA_STATE_CAP is 512 states x 256 bytes =
-131072 entries. Raising it needs a measured link at the new size, not
+the linker refuses past a few MB. 131072, 512 states x 256 bytes, is
+the largest table proven to link. Raising it needs a measured link at the new size, not
 arithmetic."""
 
 comptime AC_POOL_CAP = 16384
@@ -563,7 +560,7 @@ def _ac_emit[
         out.append(SetMatch(Int(pl.unsafe_get(off + i)), end))
 
 
-# `@always_inline` for the same reason as `mdfa_scan`: `v` is a
+# `@always_inline` because `v` is a
 # List-carrying value parameter and `table` a string literal, both
 # printed into an out-of-line instantiation's symbol name (macOS ld
 # asserts past its maximum symbol length). Inlined, no symbol is emitted.

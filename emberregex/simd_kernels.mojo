@@ -77,6 +77,12 @@ comptime HAS_FAST_BYTE_SHUFFLE = (
 # executes once per input byte.
 comptime HAS_WIDE_BYTE_SHUFFLE = CompilationTarget.has_neon()
 
+# `vpermb` (AVX-512 VBMI, Ice Lake and Zen 4 on) looks 64 bytes up in a table
+# of 64 by their low six bits, for the price of one pshufb.
+comptime HAS_TABLE_64 = simd_width_of[DType.uint8]() == 64 and (
+    CompilationTarget._has_feature["avx512vbmi"]()
+)
+
 # One tbl/pshufb produces 16 result bytes, so the index vector is one
 # 128-bit register no matter how wide the table is.
 comptime SHUFFLE_INDEX_LANES = 16
@@ -102,6 +108,19 @@ def nibble_lookup[
     out-of-range semantics are never exercised.
     """
     return table._dynamic_shuffle(indices)
+
+
+@always_inline
+def table_lookup_64(
+    table: SIMD[DType.uint8, 64], indices: SIMD[DType.uint8, 64]
+) -> SIMD[DType.uint8, 64]:
+    """Per-lane 64-entry lookup: out[i] = table[indices[i] & 63]. For
+    `HAS_TABLE_64` targets."""
+    return llvm_intrinsic[
+        "llvm.x86.avx512.permvar.qi.512",
+        SIMD[DType.uint8, 64],
+        has_side_effect=False,
+    ](table, indices)
 
 
 @always_inline

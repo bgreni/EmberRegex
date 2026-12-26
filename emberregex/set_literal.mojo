@@ -1,23 +1,16 @@
-"""Bucketed multi-literal set engine.
+"""Literals of a set: extraction, and the bucketed Teddy front end.
 
-Generalizes the single-pattern Teddy engine (teddy.mojo) to k literals:
-the candidate mask stays UInt8, but a bucket now holds a *list* of
-literal ids — Hyperscan's trick for k > 8. Literals sharing the same
-first-k byte profile are indistinguishable to the nibble masks, so they
-group together for free; remaining groups merge smallest-first until
-they fit 8 buckets. Bucket quality only affects throughput (false
-candidates to verify), never correctness.
+`extract_literal_chains` reads a set of plain literals off the union NFA for
+the two lanes that take one: the literal index (set_index.mojo) and, for what
+that one refuses, Aho-Corasick (set_ac.mojo).
 
-The scan emits every (id, end) report per the set contract: at each
-candidate position, every literal in the flagged buckets is verified
-and each hit appends a report. Reports leave the scan grouped by
-nondecreasing start; a final near-sorted insertion sort orders them by
-(end, id), then adjacent duplicates collapse (same-id arms of an
-in-pattern alternation are the only source — a literal has a fixed
-length, so one (id, end) pair maps to exactly one start per entry).
-
-Selection requires HAS_FAST_BYTE_SHUFFLE; other targets stay on the
-tagged Pike reference engine.
+The front end is the filter of the Rose lane (set_rose.mojo). It generalizes
+the single-pattern Teddy engine (teddy.mojo) to k literals: the candidate
+mask stays UInt8, but a bucket holds a *list* of literal ids. Literals
+sharing the same first-k byte profile are indistinguishable to the nibble
+masks, so they group together for free; remaining groups merge
+smallest-first until they fit 8 buckets. Bucket quality only affects
+throughput, never correctness.
 """
 
 from std.math import iota, max, min
@@ -25,29 +18,18 @@ from std.sys import simd_width_of
 
 from .nfa import NFA, NFAStateKind
 from .optimize import _charset_filter_byte
-from .set_pike import (
-    KeepScanning,
-    ReportGate,
-    SetMatch,
-    dedup_reports,
-    push_report,
-    sort_reports,
-)
 from .simd_kernels import NIBBLE_TABLE_SIZE, nibble_lookup
-from .static_bytes import pack_int_lists, table_bytes, unpack_int_lists
 from .simd_scan import (
     any_nonzero_lane,
     clear_first_lane,
     first_lane_index,
     lane_bits,
 )
-from .teddy import _lit_at
 
 comptime _NibbleTable = SIMD[DType.uint8, NIBBLE_TABLE_SIZE]
 
-# Verification is comptime-unrolled per literal, so the lane caps the
-# set size to keep codegen sane. Larger sets go to Aho-Corasick
-# (set_ac.mojo).
+# Verification of the Rose lane's factors is comptime-unrolled per literal,
+# which caps their number.
 comptime LITSET_MAX = 64
 
 comptime _NUM_BUCKETS = 8
@@ -83,93 +65,6 @@ struct LiteralSet(Copyable, Movable):
         self.min_len = 0
         self.buckets = List[List[Int]]()
         self.walk_pops = 0
-
-
-def litset_pack(ls: LiteralSet) -> String:
-    """Comptime: every field of `ls` as little-endian `Int64` cells, the
-    form `static_bytes` turns into a literal (see `litset_unpack`)."""
-    var c = List[Int]()
-    c.append(Int(ls.valid))
-    c.append(ls.min_len)
-    c.append(ls.walk_pops)
-    c.append(len(ls.ids))
-    for i in range(len(ls.ids)):
-        c.append(ls.ids[i])
-    pack_int_lists(c, ls.lits)
-    pack_int_lists(c, ls.buckets)
-    c.append(len(ls.caseless))
-    for i in range(len(ls.caseless)):
-        c.append(len(ls.caseless[i]))
-        for j in range(len(ls.caseless[i])):
-            c.append(Int(ls.caseless[i][j]))
-    return table_bytes[DType.int64](c, len(c))
-
-
-def litset_unpack(cells: StringLiteral) -> LiteralSet:
-    """Comptime: a field-for-field copy of the `LiteralSet` that
-    `litset_pack` flattened, for the scan to read.
-
-    `_litset_verify_at` unrolls per bucket, per literal and (in `_lit_at`)
-    per byte, each step a decl-level read, and such a read costs as much
-    as the heap of the evaluation that PRODUCED the value
-    (nfa_light.mojo): `extract_literal_set` takes the union NFA, so every
-    `lit[j]` paid for that NFA again — 20-55 ms each, 26 s of the 67 s the
-    comptime interpreter spent on test_set_bench_coverage. The copy is
-    rebuilt from a literal, in an evaluation with nothing else in its
-    heap. Use at decl level:
-
-        comptime ls = litset_unpack(static_bytes[litset_pack(ls_full)]())
-    """
-    return litset_unpack_from(cells.ptr().unsafe_bitcast[Int64]())
-
-
-def litset_unpack_from[
-    origin: Origin, //
-](p: Pointer[Int64, origin]) -> LiteralSet:
-    """The `LiteralSet` `litset_pack` flattened, rebuilt from its cells."""
-    var ls = LiteralSet()
-    ls.valid = p[unsafe_offset=0] != 0
-    ls.min_len = Int(p[unsafe_offset=1])
-    ls.walk_pops = Int(p[unsafe_offset=2])
-    var n_ids = Int(p[unsafe_offset=3])
-    var at = 4
-    ls.ids.reserve(n_ids)
-    for k in range(n_ids):
-        ls.ids.append(Int(p[unsafe_offset=at + k]))
-    at += n_ids
-    ls.lits = unpack_int_lists(p, at)
-    ls.buckets = unpack_int_lists(p, at)
-    var n_cl = Int(p[unsafe_offset=at])
-    at += 1
-    ls.caseless.reserve(n_cl)
-    for _ in range(n_cl):
-        var m = Int(p[unsafe_offset=at])
-        at += 1
-        var cl = List[Bool](capacity=m)
-        for j in range(m):
-            cl.append(p[unsafe_offset=at + j] != 0)
-        at += m
-        ls.caseless.append(cl^)
-    return ls^
-
-
-def extract_literal_set(nfa: NFA, num_patterns: Int) -> LiteralSet:
-    """Comptime: detect a union NFA whose every branch is a plain
-    literal chain, then assign Teddy buckets.
-
-    Teddy verification is comptime-unrolled per literal, so this lane
-    keeps the tight LITSET_MAX caps; the Aho-Corasick lane (set_ac.mojo)
-    reuses the same extraction with wider ones.
-    """
-    var result = extract_literal_chains(
-        nfa, num_patterns, LITSET_MAX, LITSET_MAX
-    )
-    if not result.valid:
-        return result^
-    result.buckets = _assign_buckets(
-        result.lits, result.caseless, result.min_len
-    )
-    return result^
 
 
 def extract_literal_chains(
@@ -675,80 +570,3 @@ def _folds(cl: List[Bool]) -> List[Int]:
     for c in cl:
         f.append(0x20 if c else 0)
     return f^
-
-
-@always_inline
-def _litset_verify_at[
-    origin: Origin, //, ls: LiteralSet
-](
-    input: Span[Byte, origin],
-    at: Int,
-    bucket_mask: UInt8,
-    mut out: List[SetMatch],
-):
-    """Verify every literal in the flagged buckets at `at`, appending a
-    report per hit."""
-    comptime for b in range(_NUM_BUCKETS):
-        comptime blits = ls.buckets[b].copy()
-        comptime if len(blits) > 0:
-            if (bucket_mask & (UInt8(1) << UInt8(b))) != 0:
-                comptime for t in range(len(blits)):
-                    comptime i = blits[t]
-                    comptime lit = ls.lits[i].copy()
-                    comptime fi = _folds(ls.caseless[i])
-                    comptime rid = ls.ids[i]
-                    comptime L = len(lit)
-                    if _lit_at[lit=lit, fold=fi](input, at):
-                        push_report(out, SetMatch(rid, at + L))
-
-
-# `@always_inline` for the same reason as `mdfa_scan` and the eager
-# walkers: `ls` is a List-carrying value parameter, and an out-of-line
-# instantiation prints it into its symbol name (a 1 MB symbol for the
-# bench's literal sets; macOS ld asserts past its maximum). Inlined, no
-# symbol is emitted; each caller has exactly one call.
-@always_inline
-def litset_scan[
-    origin: Origin, //, ls: LiteralSet
-](input: Span[Byte, origin]) -> List[SetMatch]:
-    """Scan the whole input, reporting every (id, end) per the set
-    contract. Non-mutating; buffers are local."""
-    var gate = KeepScanning()
-    return litset_scan_until[ls=ls](input, gate)
-
-
-@always_inline
-def litset_scan_until[
-    origin: Origin, G: ReportGate, //, ls: LiteralSet
-](input: Span[Byte, origin], mut gate: G) -> List[SetMatch]:
-    """`litset_scan`, stopping when `gate` has enough (`ReportGate`). With a
-    `gate` that can stop, the reports come unsorted and with duplicates;
-    what is left in the result is for the caller to hand to `gate`."""
-    var out = List[SetMatch]()
-    var inp = Span[Byte, ImmOrigin(origin)](input)
-
-    comptime if G.EARLY:
-
-        @always_inline
-        def verify_or_stop(
-            at: Int, bucket_mask: UInt8
-        ) {mut out, mut gate, imm inp} -> Bool:
-            _litset_verify_at[ls=ls](inp, at, bucket_mask, out)
-            return len(out) > 0 and gate.enough(out)
-
-        teddy_front_end_until[min_len=ls.min_len, masks=litset_masks(ls)](
-            inp, verify_or_stop
-        )
-    else:
-
-        @always_inline
-        def verify(at: Int, bucket_mask: UInt8) {mut out, imm inp}:
-            _litset_verify_at[ls=ls](inp, at, bucket_mask, out)
-
-        teddy_front_end[min_len=ls.min_len, masks=litset_masks(ls)](inp, verify)
-
-        sort_reports(out)
-        # Same-id arms of an in-pattern alternation (`ab|ab`-style) can hit
-        # at the same end.
-        dedup_reports(out)
-    return out^

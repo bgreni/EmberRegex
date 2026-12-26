@@ -1,0 +1,325 @@
+"""The literal index (set_index.mojo): hashed grams, Teddy windows and the
+confirm behind both, against a brute-force scan.
+
+The index is built at run time and walked by every instantiation of the
+filler, so that one binary covers literal sets of every size and shape; the
+`RegexSet` that would run them is pinned in test_set_phase1 and test_set_ac.
+"""
+
+from emberregex.set_index import (
+    FEW_HITS,
+    HitList,
+    IndexCursor,
+    IndexShape,
+    LitIndex,
+    LitPool,
+    MAX_STEP,
+    build_lit_index,
+    lit_index_fill,
+)
+from emberregex.set_pike import (
+    SetMatch,
+    merge_reports,
+    order_reports,
+    sort_reports,
+)
+from emberregex.simd_kernels import HAS_FAST_BYTE_SHUFFLE
+from std.testing import assert_equal, assert_false, assert_true, TestSuite
+
+
+struct _Rng(Movable):
+    var x: Int
+
+    def __init__(out self, seed: Int):
+        self.x = seed * 7919 + 1
+
+    def below(mut self, n: Int) -> Int:
+        self.x = (self.x * 1103515245 + 12345) & 0x7FFFFFFF
+        return (self.x >> 9) % n
+
+
+struct _Lit(Copyable, Movable):
+    var bytes: List[Int]
+    var fold: List[Bool]
+
+    def __init__(out self):
+        self.bytes = List[Int]()
+        self.fold = List[Bool]()
+
+
+def _pool(lits: List[_Lit]) -> LitPool:
+    var pool = LitPool()
+    for i in range(len(lits)):
+        var cells = List[Int]()
+        for j in range(len(lits[i].bytes)):
+            cells.append(lits[i].bytes[j] + (256 if lits[i].fold[j] else 0))
+        pool.add(cells, i)
+    return pool^
+
+
+def _fill[
+    most: Int = 1 << 30
+](index: LitIndex, text: Span[Byte, _], limit: Int) raises -> List[SetMatch]:
+    """A scan that stops after every `limit` bytes. A fill goes `most` bytes
+    and the block it is in, whatever the limit."""
+    var blob = rebind[Pointer[Byte, ImmStaticOrigin]](
+        index.blob.as_bytes().unsafe_ptr()
+    )
+    var stack = Array[SetMatch, FEW_HITS](uninitialized=True)
+    var out = HitList(stack.unsafe_ptr())
+    for k in range(len(index.shapes)):
+        var s = index.shapes[k]
+        var cur = IndexCursor(k)
+        while not cur.done:
+            var from_ = cur.pos
+            var until = from_ + limit
+            comptime for g in range(1, 5):
+                comptime for plain in [False, True]:
+                    if s.gram == g and s.plain == plain:
+                        comptime for step in range(1, MAX_STEP + 1):
+                            if not s.teddy and s.step == step:
+                                lit_index_fill[
+                                    IndexShape(False, g, step, plain), most
+                                ](blob, text, cur, until, out)
+                        if s.teddy:
+                            lit_index_fill[IndexShape(True, g, 1, plain), most](
+                                blob, text, cur, until, out
+                            )
+            assert_true(cur.pos - from_ <= most + 512)
+    var list = out.take()
+    order_reports(list)
+    return list^
+
+
+def _brute(lits: List[_Lit], text: Span[Byte, _]) -> List[SetMatch]:
+    var out = List[SetMatch]()
+    for end in range(len(text) + 1):
+        for i in range(len(lits)):
+            var n = len(lits[i].bytes)
+            if n > end:
+                continue
+            var same = True
+            for j in range(n):
+                var c = Int(text[end - n + j])
+                if lits[i].fold[j] and 65 <= c <= 90:
+                    c += 32
+                if c != lits[i].bytes[j]:
+                    same = False
+                    break
+            if same:
+                out.append(SetMatch(i, end))
+    return out^
+
+
+def _assert_same(
+    got: List[SetMatch], want: List[SetMatch], label: String
+) raises:
+    assert_equal(len(got), len(want), label)
+    for i in range(len(got)):
+        assert_true(got[i] == want[i], label)
+
+
+def _random_lits(
+    mut r: _Rng, count: Int, least: Int, most: Int, letters: Int, fold: Int
+) -> List[_Lit]:
+    """`fold`: 0 for none, 1 for some literals, 2 for all."""
+    var lits = List[_Lit]()
+    for _ in range(count):
+        var lit = _Lit()
+        var caseless = fold == 2 or fold == 1 and r.below(3) == 0
+        for _ in range(least + r.below(most - least + 1)):
+            lit.bytes.append(97 + r.below(letters))
+            lit.fold.append(caseless)
+        # A byte over 127 now and then, and one next to a letter's other
+        # case ('@' and '`' differ by the same bit).
+        if r.below(6) == 0:
+            var at = r.below(len(lit.bytes))
+            lit.bytes[at] = [0xC3, 0xFF, 0x40, 0x60, 0][r.below(5)]
+            lit.fold[at] = False
+        lits.append(lit^)
+    return lits^
+
+
+def _text_of(mut r: _Rng, lits: List[_Lit], n: Int, letters: Int) -> List[Byte]:
+    """Literals, whole or cut, in other cases, between loose bytes."""
+    var out = List[Byte]()
+    while len(out) < n:
+        if r.below(2) == 0:
+            for _ in range(r.below(9)):
+                out.append(Byte(97 + r.below(letters)))
+        else:
+            ref lit = lits[r.below(len(lits))]
+            var cut = len(lit.bytes) if r.below(4) else r.below(
+                len(lit.bytes) + 1
+            )
+            var upper = r.below(4) == 0
+            for j in range(cut):
+                var c = lit.bytes[j]
+                if upper and 97 <= c <= 122:
+                    c -= 32
+                out.append(Byte(c))
+    out.shrink(n)
+    return out^
+
+
+def test_against_brute_force() raises:
+    var r = _Rng(3)
+    # Which fillers ran: Teddy by gram, hashed grams by gram and step.
+    var teddy = List[Int](fill=0, length=5)
+    var gram = List[Int](fill=0, length=5 * (MAX_STEP + 1))
+    var twice = 0
+    var reports = 0
+    # count, shortest, longest, letters, fold
+    var kinds: List[Tuple[Int, Int, Int, Int, Int]] = [
+        (1, 1, 1, 26, 0),
+        (6, 1, 2, 20, 1),
+        (3, 3, 3, 26, 0),
+        (4, 2, 5, 26, 0),
+        (5, 4, 30, 26, 1),
+        (12, 5, 9, 26, 2),
+        (200, 2, 2, 26, 0),
+        (60, 3, 3, 26, 1),
+        (90, 4, 4, 26, 0),
+        (90, 5, 12, 26, 2),
+        (200, 6, 6, 20, 0),
+        (250, 7, 40, 26, 1),
+        (200, 8, 8, 26, 0),
+        (200, 9, 9, 26, 0),
+        (60, 1, 12, 26, 1),
+        (200, 2, 20, 26, 0),
+        (200, 3, 3, 26, 0),
+    ]
+    for round in range(4):
+        for k in kinds:
+            var lits = _random_lits(r, k[0], k[1], k[2], k[3], k[4])
+            var index = build_lit_index(_pool(lits))
+            assert_true(index.valid)
+            for s in index.shapes:
+                if s.teddy:
+                    teddy[s.gram] += 1
+                else:
+                    gram[s.gram * (MAX_STEP + 1) + s.step] += 1
+            twice += Int(len(index.shapes) == 2)
+            var text = _text_of(r, lits, 700, k[3])
+            for n in range(round, 131, 4):
+                # The last bytes of the buffer: a read past them is out.
+                var part = Span(text)[len(text) - n :]
+                var want = _brute(lits, part)
+                reports += len(want)
+                var label = String(k[0], " literals, round ", round, " n=", n)
+                _assert_same(_fill(index, part, 1 << 60), want, label)
+                _assert_same(_fill(index, part, 7), want, label + " in steps")
+            _assert_same(
+                _fill(index, text, 100), _brute(lits, text), "the whole text"
+            )
+            if round == 0:
+                # As a text past the 32 bits of an offset is filled.
+                var long = text.copy()
+                long.extend(text.copy())
+                _assert_same(
+                    _fill[64](index, long, 1 << 60), _brute(lits, long), "parts"
+                )
+    assert_true(reports > 5000)
+    assert_true(twice > 0)
+    for step in range(1, MAX_STEP + 1):
+        var seen = 0
+        for g in range(2, 5):
+            seen += gram[g * (MAX_STEP + 1) + step]
+        assert_true(seen > 0, String("no index of step ", step))
+    comptime if HAS_FAST_BYTE_SHUFFLE:
+        for g in range(1, 5):
+            assert_true(teddy[g] > 0, String("no Teddy of ", g, " bytes"))
+
+
+def _words(words: List[String]) -> LitPool:
+    var pool = LitPool()
+    for i in range(len(words)):
+        var cells = List[Int]()
+        for b in words[i].as_bytes():
+            cells.append(Int(b))
+        pool.add(cells, i)
+    return pool^
+
+
+def test_teddy_length() raises:
+    """Three bytes are enough for a few literals, and a quarter off the time a
+    miss takes; many need the fourth."""
+    comptime if HAS_FAST_BYTE_SHUFFLE:
+        var few = build_lit_index(
+            _words(["ERROR", "WARN", "FATAL", "panic:", "timeout"])
+        )
+        assert_equal(len(few.shapes), 1)
+        assert_true(few.shapes[0].teddy)
+        assert_equal(few.shapes[0].gram, 3)
+        # fmt: off
+        var many = build_lit_index(_words([
+            "the ", "ther", "tion", "ing ", "atio", "that", "ther", "ence",
+            "ment", "here", "inte", "ered", "ered", "ever", "rest", "test",
+            "nter", "ions", "ance", "ting", "tere", "hers", "enti", "sion",
+            "rate", "ates", "ists", "ness", "ones", "ened", "ened", "ents",
+        ]))
+        # fmt: on
+        assert_equal(len(many.shapes), 1)
+        assert_true(many.shapes[0].teddy)
+        assert_equal(many.shapes[0].gram, 4)
+
+
+def test_what_is_refused() raises:
+    # Literals that no bytes tell apart: a hash chain may not hold them all.
+    var same = List[_Lit]()
+    for n in range(1, 41):
+        var lit = _Lit()
+        for _ in range(n):
+            lit.bytes.append(97)
+            lit.fold.append(False)
+        same.append(lit^)
+    assert_false(build_lit_index(_pool(same)).valid)
+    assert_false(build_lit_index(LitPool()).valid)
+    # Two hundred that end alike are found by their beginnings.
+    var r = _Rng(11)
+    var tails = _random_lits(r, 200, 4, 4, 26, 0)
+    for i in range(200):
+        for _ in range(12):
+            tails[i].bytes.append(101)
+            tails[i].fold.append(False)
+    var index = build_lit_index(_pool(tails))
+    assert_true(index.valid)
+    var text = _text_of(r, tails, 3000, 26)
+    _assert_same(_fill(index, text, 1 << 60), _brute(tails, text), "tails")
+
+
+def test_reports_are_sorted_and_merged() raises:
+    # Reports arrive nearly in order: runs that are, blocks that are not,
+    # and duplicates.
+    var r = _Rng(29)
+    for n in [0, 1, 2, 3, 17, 64, 200, 3000]:
+        for far in [1, 4, 40, 4000]:
+            for ids in [1, 3, 1000]:
+                var a = List[SetMatch]()
+                var b = List[SetMatch]()
+                for i in range(n):
+                    var m = SetMatch(r.below(ids), 5 + i // 2 + r.below(far))
+                    a.append(m)
+                    if r.below(3) == 0:
+                        b.append(m)
+                    if r.below(3) == 0:
+                        b.append(SetMatch(r.below(ids), r.below(n)))
+                var want = List[SetMatch]()
+                for m in a:
+                    want.append(m)
+                for m in b:
+                    want.append(m)
+                sort_reports(want)
+                var once = List[SetMatch]()
+                for m in want:
+                    if len(once) == 0 or not once[len(once) - 1] == m:
+                        once.append(m)
+                order_reports(a)
+                order_reports(b)
+                _assert_same(
+                    merge_reports(a^, b), once, String(n, " far ", far)
+                )
+
+
+def main() raises:
+    TestSuite.discover_tests[__functions_in_module()]().run()

@@ -86,7 +86,7 @@ def assert_reports(
 def test_mdfa_lane_builds() raises:
     comptime a_mdfa = _mdfa_builds[["ERROR", "WARN", "timeout", "\\d+ms"]]()
     comptime A = RegexSet[["ERROR", "WARN", "timeout", "\\d+ms"]]
-    comptime a_lit = A._use_litset
+    comptime a_lit = A._use_index
     assert_true(a_mdfa)
     assert_false(a_lit)
     # Lazy quantifiers are semantics-free for all-match reporting. No

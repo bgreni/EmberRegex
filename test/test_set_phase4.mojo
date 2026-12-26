@@ -103,11 +103,11 @@ comptime LOG_PATS: List[String] = [
 def test_rose_lane_covers_the_whole_log_set() raises:
     comptime S = RegexSet[LOG_PATS]
     comptime use_rose = S._use_rose
-    comptime use_litset = S._use_litset
+    comptime use_index = S._use_index
     comptime use_mdfa = S._use_mdfa
     comptime has_residual = S._has_residual
     assert_true(use_rose)
-    assert_false(use_litset)
+    assert_false(use_index)
     assert_false(use_mdfa)  # the whole-set DFA is never built
     # ALL 8 decompose. `\d+ms` has no literal at a fixed distance from
     # the match start, but phase 4.5's variable-offset extraction picks
@@ -237,9 +237,9 @@ def test_caseless_factors() raises:
     # lowercase byte and the Teddy masks admit both cases.
     comptime S = RegexSet[CASELESS_PATS]
     comptime use_rose = S._use_rose
-    comptime use_litset = S._use_litset
+    comptime use_index = S._use_index
     # A caseless literal set is still a pure literal set: Teddy owns it.
-    assert_true(use_litset)
+    assert_true(use_index)
     assert_false(use_rose)
     # Force the Rose shape by giving one pattern a non-literal tail.
     comptime T: List[String] = ["(?i)error[0-9]", "(?i)warning"]
@@ -386,9 +386,9 @@ def test_thin_coverage_declines_the_lane() raises:
 
 def test_pure_literal_sets_stay_on_teddy() raises:
     comptime S = RegexSet[["cat", "dog", "bird"]]
-    comptime use_litset = S._use_litset
+    comptime use_index = S._use_index
     comptime use_rose = S._use_rose
-    assert_true(use_litset)
+    assert_true(use_index)
     assert_false(use_rose)
 
 

@@ -70,7 +70,6 @@ from emberregex.optimize import (
     loop_body_bitmap,
 )
 from emberregex.parser import Parser, parse
-from emberregex.set_literal import LiteralSet, litset_pack, litset_unpack_from
 from emberregex.simd_kernels import (
     AccelKind,
     AccelSet,
@@ -1708,9 +1707,8 @@ def _assert_same_lists(
 
 
 def test_light_copies_of_the_literal_structs_round_trip() raises:
-    # The Teddy walkers, the literal-set scan and the multi-DFA skip read
-    # these copies instead of the originals (`literal_alt_unpack`,
-    # `litset_unpack`, `accel_unpack`), so a field the pack drops would
+    # The Teddy walkers read these copies instead of the originals
+    # (`literal_alt_unpack`, `accel_unpack`), so a field the pack drops would
     # change generated code silently. Hand-built, with ragged shapes no
     # extractor produces, so every length is carried by its own cell.
     var alt = LiteralAlt()
@@ -1733,30 +1731,6 @@ def test_light_copies_of_the_literal_structs_round_trip() raises:
     assert_equal(alt3.valid, False)
     assert_equal(len(alt3.lits), 0)
     assert_equal(len(alt3.fold), 0)
-
-    var ls = LiteralSet()
-    ls.valid = True
-    ls.min_len = 2
-    ls.walk_pops = 17
-    ls.lits = [[97, 98], [120, 121, 122], [113, 113]]
-    ls.caseless = [[True, False], [False, False, True]]
-    ls.ids = [4, 0, 4, 9]
-    ls.buckets = [[0, 2], [], [1], [], [], [], [], []]
-    var lcells = litset_pack(ls)
-    var ls2 = litset_unpack_from(lcells.unsafe_ptr().unsafe_bitcast[Int64]())
-    assert_equal(ls2.valid, True)
-    assert_equal(ls2.min_len, 2)
-    assert_equal(ls2.walk_pops, 17)
-    _assert_same_lists(ls.lits, ls2.lits, "ls.lits")
-    _assert_same_lists(ls.buckets, ls2.buckets, "ls.buckets")
-    assert_equal(len(ls2.ids), 4)
-    for i in range(4):
-        assert_equal(ls2.ids[i], ls.ids[i])
-    assert_equal(len(ls2.caseless), 2)
-    for i in range(2):
-        assert_equal(len(ls2.caseless[i]), len(ls.caseless[i]))
-        for j in range(len(ls.caseless[i])):
-            assert_equal(ls2.caseless[i][j], ls.caseless[i][j])
 
     # Two direct-compare states (one and two exits) and one nibble state
     # of each kind: every list of the set is non-empty.

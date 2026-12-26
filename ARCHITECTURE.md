@@ -702,32 +702,31 @@ and lookaround" below.
 ### The engine ladder
 
 ```
-litset ──▶ ac ──▶ rose ──▶ mdfa ──▶ bitnfa ──▶ pike
+index ──▶ ac ──▶ rose ──▶ mdfa ──▶ bitnfa ──▶ pike
 ```
 
 | Lane | When | File |
 | --- | --- | --- |
-| **litset** | every pattern is a plain literal | `set_literal.mojo` |
-| **ac** | all literals, but more than `LITSET_MAX` of them | `set_ac.mojo` |
+| **index** | every pattern is a plain literal | `set_index.mojo` |
+| **ac** | literals the index cannot tell apart | `set_ac.mojo` |
 | **rose** | patterns carry required literal factors | `set_rose.mojo` |
 | **mdfa** | general, determinizes within `MDFA_STATE_CAP` | `set_dfa.mojo` |
 | **bitnfa** | determinization blew up, or EOL-consuming continuations | `set_bitnfa.mojo` |
 | **pike** | word boundaries, or anything above failed | `set_pike.mojo` |
 
-**litset** — bucketed Teddy. The candidate mask stays `UInt8` but a bucket
-holds a *list* of literal ids, which is Hyperscan's trick for k > 8. No
-automaton at all, just shuffles.
+**index** — finds every occurrence of any number of literals. A filter lets
+few positions through, and a hash table says which literals to compare there,
+in one masked 8-byte load each. Two filters: up to four Teddy masks over eight
+buckets (nibble tables, or 64-entry tables under AVX-512 VBMI), or a table of hashed 2-4 byte grams looked at in steps of up to six
+bytes (Wu-Manber). An estimate over the byte frequencies picks one, and for
+each literal its rarest window, not its prefix; a set may get two segments,
+short literals apart from long ones. All of it is data in one string literal,
+so 1000 literals compile to the same code as ten.
 
-**ac** — Aho-Corasick. Teddy unrolls verification per literal, so it
-stops at 64 patterns; past that a comptime trie over byte classes, with
+**ac** — Aho-Corasick, for literals of which more than `MAX_CHAIN` share all
+their bytes (`a`, `aa`, `aaa`, …): a comptime trie over byte classes with
 failure links resolved and output links folded into each state's report
-slice, walks the input one table lookup per byte and reports every
-literal ending at each position with no failure-link chasing. Build cost
-is linear in the total literal length — no determinization — and the
-root state is SIMD-accelerated to the next possible first byte. Caseless
-literals collapse their case pairs into single byte classes when nothing
-in the set needs the two bytes distinguished; otherwise the position
-expands into alternative trie paths, capped.
+slice, one table lookup per byte.
 
 **rose** — literal decomposition, Hyperscan's real performance move. Each
 pattern is walked at comptime for a literal run that every match must
@@ -867,7 +866,7 @@ Four constraints shape the code more than anything else:
 
 - **Determinization cost is superlinear in the comptime interpreter.**
   `tools/compile_dashboard.py` tracks it. Lanes that avoid determinization
-  (litset, rose, bitnfa) are worth real throughput to reach.
+  (index, rose, bitnfa) are worth real throughput to reach.
 - **Comptime parameter values are mangled into symbol names.** A function
   carrying a baked database as a comptime parameter, that the inliner does
   *not* fold, emits a symbol containing the whole database — and the linker

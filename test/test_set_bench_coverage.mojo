@@ -272,8 +272,8 @@ def test_bench_teddy64_dense() raises:
 
 def test_bench_ac_256_sparse_64k() raises:
     comptime S = RegexSet[AC256_PATS]
-    comptime uses_ac = S._use_ac
-    assert_true(uses_ac)
+    comptime uses_index = S._use_index
+    assert_true(uses_index)
     var got = _check_against_brute[AC256_PATS](
         make_ac_sparse_haystack(HAYSTACK_LEN_64K), "ac256 sparse 64k"
     )

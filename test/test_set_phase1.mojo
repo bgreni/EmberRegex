@@ -7,10 +7,9 @@ SIMD chunk boundaries.
 """
 
 from emberregex import SetMatch, RegexSet
-from emberregex.set_literal import extract_literal_set
+from emberregex.set_literal import extract_literal_chains
 from emberregex.set_nfa import build_union_nfa
 from emberregex.set_pike import set_pike_scan
-from emberregex.simd_kernels import HAS_FAST_BYTE_SHUFFLE
 from std.sys import simd_width_of
 from std.testing import assert_equal, assert_false, assert_true, TestSuite
 
@@ -40,35 +39,33 @@ def assert_reports(
 
 def test_literal_lane_selected() raises:
     comptime A = RegexSet[["cat", "dog", "bird"]]
-    comptime a_valid = A._litset.valid
+    comptime a_valid = A._use_index
     assert_true(a_valid)
-    comptime if HAS_FAST_BYTE_SHUFFLE:
-        assert_true(A._use_litset)
     # Caseless literals stay on the lane.
     comptime B = RegexSet[["(?i)foo", "bar"]]
-    comptime b_valid = B._litset.valid
+    comptime b_valid = B._use_index
     assert_true(b_valid)
 
 
 def test_literal_lane_refused_for_non_literal_sets() raises:
     comptime A = RegexSet[["cat", "d[ou]g"]]
-    comptime a_valid = A._litset.valid
+    comptime a_valid = A._use_index
     assert_false(a_valid)
     comptime B = RegexSet[["foo", "ba+r"]]
-    comptime b_valid = B._litset.valid
+    comptime b_valid = B._use_index
     assert_false(b_valid)
     comptime C = RegexSet[["^cat", "dog"]]
-    comptime c_valid = C._litset.valid
+    comptime c_valid = C._use_index
     assert_false(c_valid)
     comptime D = RegexSet[["\\d+ms", "ERROR"]]
-    comptime d_valid = D._litset.valid
+    comptime d_valid = D._use_index
     assert_false(d_valid)
 
 
 def test_inner_alternation_entries() raises:
     # `ab|cd` contributes two entries sharing report id 0.
     comptime S = RegexSet[["ab|cd", "ef"]]
-    comptime ls = extract_literal_set(S.nfa, S.num_patterns)
+    comptime ls = extract_literal_chains(S.nfa, S.num_patterns, 64, 64)
     assert_true(ls.valid)
     comptime n_entries = len(ls.lits)
     assert_equal(n_entries, 3)
@@ -80,7 +77,7 @@ def test_quantifier_decomposed_entries() raises:
     # unrolls into a single chain. Pin the lane and the reports so a
     # future tightening of head expansion shows up here.
     comptime S = RegexSet[["a?bc"]]
-    comptime ls = extract_literal_set(S.nfa, S.num_patterns)
+    comptime ls = extract_literal_chains(S.nfa, S.num_patterns, 64, 64)
     assert_true(ls.valid)
     comptime n_entries = len(ls.lits)
     assert_equal(n_entries, 2)
@@ -90,7 +87,7 @@ def test_quantifier_decomposed_entries() raises:
     assert_reports(db.scan("xbc"), [SetMatch(0, 3)], "a?bc on xbc")
 
     comptime R = RegexSet[["a{2}b"]]
-    comptime rls = extract_literal_set(R.nfa, R.num_patterns)
+    comptime rls = extract_literal_chains(R.nfa, R.num_patterns, 64, 64)
     assert_true(rls.valid)
     var rdb = RegexSet[["a{2}b"]]()
     assert_reports(rdb.scan("aaab"), [SetMatch(0, 4)], "a{2}b")

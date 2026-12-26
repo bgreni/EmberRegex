@@ -7,7 +7,7 @@ the difference between adjacent rows is that stage's cost:
 
     baseline   nothing (import + main only)
     nfa        union NFA construction
-    +litset    Teddy literal extraction
+    +index     literal extraction and the literal index
     +rose      literal decomposition + confirm automata
     +mdfa      subset construction (the known dominant cost)
     +bitnfa    LimEx bit-parallel NFA
@@ -67,7 +67,7 @@ SETS = {
 PRELUDE = """\
 from emberregex import RegexSet
 from emberregex.set_nfa import build_union_subset_nfa
-from emberregex.set_literal import extract_literal_set
+from emberregex.set_index import build_literal_index
 from emberregex.set_rose import build_rose
 from emberregex.set_dfa import build_multi_dfa
 from emberregex.set_bitnfa import build_bitnfa
@@ -94,8 +94,8 @@ STAGES = [
     ("baseline", "", "print(N)"),
     ("nfa", _U, "print(UNFA.start)"),
     (
-        "litset",
-        _U + "\ncomptime LS = extract_literal_set(UNFA, N)",
+        "index",
+        _U + "\ncomptime LS = build_literal_index(UNFA, N)",
         "print(UNFA.start, LS.valid)",
     ),
     (
@@ -207,7 +207,7 @@ def main():
                 if tag == "nfa":
                     prev = t
     print(
-        "\nDeltas for litset/rose/mdfa/bitnfa/rdfa are vs the `nfa` row,"
+        "\nDeltas for index/rose/mdfa/bitnfa/rdfa are vs the `nfa` row,"
         " since each\nbuilds the union NFA first. `full` includes table"
         " materialization and\nevery lane, so it is not the sum of the parts."
     )

@@ -18,6 +18,7 @@ time, so this engine has no capability gaps against the pattern surface
 the union builder accepts.
 """
 
+from std.math import max
 from std.sys.intrinsics import unlikely
 
 from .constants import CHAR_NEWLINE
@@ -85,6 +86,15 @@ trait ReportGate:
         in `out` is a real one of the engine's patterns."""
         ...
 
+    def wants(self, id: Int) -> Bool:
+        """Can a further report of pattern `id` tell anything new?"""
+        ...
+
+    def offer(mut self, m: SetMatch) -> Bool:
+        """Take a report at once, instead of from the list. False when it
+        has to go into the list."""
+        ...
+
 
 struct KeepScanning(ReportGate, TrivialRegisterPassable):
     comptime EARLY = False
@@ -93,6 +103,14 @@ struct KeepScanning(ReportGate, TrivialRegisterPassable):
         pass
 
     def enough(mut self, mut out: List[SetMatch]) -> Bool:
+        return False
+
+    @always_inline
+    def wants(self, id: Int) -> Bool:
+        return True
+
+    @always_inline
+    def offer(mut self, m: SetMatch) -> Bool:
         return False
 
 
@@ -164,6 +182,123 @@ def dedup_reports(mut r: List[SetMatch]):
         last = m
         w += 1
     r.resize(w, SetMatch(0, 0))
+
+
+@always_inline
+def _report_key(m: SetMatch) -> UInt64:
+    """`m` as a number: contract order is its order. For ids under 2^20
+    (each is a pattern in a comptime list) and texts under 16 TB."""
+    return (UInt64(m.end) << 20) | UInt64(m.id)
+
+
+@always_inline
+def _key_report(key: UInt64) -> SetMatch:
+    return SetMatch(Int(key & 0xFFFFF), Int(key >> 20))
+
+
+def merge_reports(var a: List[SetMatch], b: List[SetMatch]) -> List[SetMatch]:
+    """Merge two contract-ordered report lists, collapsing duplicates."""
+    var na = len(a)
+    var nb = len(b)
+    if nb == 0:
+        return a^
+    # From the back, into the room behind `a`.
+    if a.capacity() < na + nb:
+        a.reserve(na + nb)
+    a.resize(unsafe_uninit_length=na + nb)
+    var pa = a.unsafe_ptr()
+    var pb = b.unsafe_ptr()
+    var i = na - 1
+    var j = nb - 1
+    var k = na + nb - 1
+    while i >= 0 and j >= 0:
+        # Which side is next is a coin toss: arithmetic on one number per
+        # report, so that no branch depends on it.
+        var x = _report_key(pa[unsafe_offset=i])
+        var y = _report_key(pb[unsafe_offset=j])
+        pa[unsafe_offset=k] = _key_report(max(x, y))
+        k -= 1
+        i -= Int(x >= y)
+        j -= Int(y >= x)
+    while j >= 0:
+        pa[unsafe_offset=k] = pb[unsafe_offset=j]
+        k -= 1
+        j -= 1
+    if k > i:
+        # Duplicates left a gap.
+        var to = i + 1
+        for at in range(k + 1, na + nb):
+            pa[unsafe_offset=to] = pa[unsafe_offset=at]
+            to += 1
+        a.shrink(to)
+    return a^
+
+
+def order_reports(mut r: List[SetMatch]):
+    """Put reports in contract order, (end, id) ascending, without
+    duplicates. For lists made of many sorted stretches, as the lanes that
+    confirm pattern by pattern leave them: O(n log n) at worst, where
+    `sort_reports` is quadratic, and one look when there is nothing to do.
+    """
+    var n = len(r)
+    var p = r.unsafe_ptr()
+    # A report a few places out of order is moved there; one that is further
+    # off starts a new run.
+    var runs = List[Int]()
+    var at = 1
+    var base = 0
+    var clean = True
+    while at < n:
+        var m = p[unsafe_offset=at]
+        var last = p[unsafe_offset=at - 1]
+        if last.end < m.end or (last.end == m.end and last.id < m.id):
+            at += 1
+            continue
+        clean = False
+        var j = at - 1
+        var stop = max(base, at - 16)
+        while j >= stop and not _before(p[unsafe_offset=j], m):
+            j -= 1
+        if j < stop and stop > base:
+            if len(runs) == 0:
+                runs.append(0)
+            runs.append(at)
+            base = at
+        else:
+            for k in range(at, j + 1, -1):
+                p[unsafe_offset=k] = p[unsafe_offset=k - 1]
+            p[unsafe_offset=j + 1] = m
+        at += 1
+    if clean:
+        return
+    if len(runs) > 0:
+        runs.append(n)
+        var other = List[SetMatch](unsafe_uninit_length=n)
+        while len(runs) > 2:
+            var merged: List[Int] = [0]
+            var from_ = r.unsafe_ptr()
+            var to = other.unsafe_ptr()
+            for k in range(0, len(runs) - 1, 2):
+                var a = runs[k]
+                var mid = runs[k + 1]
+                var end = runs[k + 2] if k + 2 < len(runs) else mid
+                var b = mid
+                for w in range(runs[k], end):
+                    if b >= end or (
+                        a < mid
+                        and _before(
+                            from_[unsafe_offset=a], from_[unsafe_offset=b]
+                        )
+                    ):
+                        to[unsafe_offset=w] = from_[unsafe_offset=a]
+                        a += 1
+                    else:
+                        to[unsafe_offset=w] = from_[unsafe_offset=b]
+                        b += 1
+                merged.append(end)
+            swap(r, other)
+            runs = merged^
+    dedup_reports(r)
 
 
 def _set_add_state[

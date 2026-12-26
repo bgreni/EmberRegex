@@ -19,6 +19,12 @@ struct StopAtFirst(ReportGate, TrivialRegisterPassable):
     def enough(mut self, mut out: List[SetMatch]) -> Bool:
         return len(out) > 0
 
+    def wants(self, id: Int) -> Bool:
+        return True
+
+    def offer(mut self, m: SetMatch) -> Bool:
+        return False
+
 
 def _assert_reduces_scan[
     patterns: List[String],
@@ -62,28 +68,30 @@ def _assert_stops[
 
 def test_literal_lane() raises:
     comptime P: List[String] = ["cat", "dog", "bird"]
-    comptime lane = RegexSet[P]._use_litset
+    comptime lane = RegexSet[P]._use_index
     assert_true(lane)
     var far = String("x") * 200
     _assert_reduces_scan[P](
         ["", "ca", "a cat", "dog cat dog", far + "bird", far + "do" + far],
         "literal",
     )
-    _assert_stops[P](String("cat dog ") * 40, "literal")
+    _assert_stops[P](String("cat dog ") * 400, "literal")
 
 
 def test_aho_corasick_lane() raises:
-    comptime P = _numbered("k", 70)
+    comptime P = _runs(41)
     comptime lane = RegexSet[P]._use_ac
     assert_true(lane)
-    _assert_reduces_scan[P](["", "k7", "k17 k3x k69x", "xk5xx"], "ac")
-    _assert_stops[P](String("k7x ") * 40, "ac")
+    _assert_reduces_scan[P](["", "k", "kk xk kkkk", "xx"], "ac")
+    _assert_stops[P](String("kk x ") * 400, "ac")
 
 
-def _numbered(prefix: String, n: Int) -> List[String]:
+def _runs(n: Int) -> List[String]:
+    """What the literal index refuses: too many literals with the same
+    bytes in them."""
     var out = List[String]()
     for i in range(n):
-        out.append(String(prefix, i, "x"))
+        out.append(String("k") * (i + 1))
     return out^
 
 

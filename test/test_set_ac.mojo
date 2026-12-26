@@ -1,12 +1,12 @@
 """Aho-Corasick lane tests (set_ac.mojo).
 
-The lane owns all-literal sets that outgrow the bucketed Teddy engine
-(more than LITSET_MAX patterns). Three layers, mirroring the phase-1
-tests one rung down the ladder:
+The lane owns the literal sets that the literal index refuses: those where
+more literals than one hash chain may hold share all their bytes. Three
+layers:
 
-1. **Lane selection pins** — a 100-literal set must land on AC, a
-   64-literal set must stay on Teddy, and a caseless literal past the
-   expansion cap must decline the lane entirely.
+1. **Lane selection pins**: literals that are all one byte repeated must
+   land on AC and 100 ordinary ones on the index, and a caseless literal
+   past the expansion cap must decline the lane entirely.
 2. **Contract behaviour** — overlapping literals (`he`/`she`/`hers`/
    `his`) exercise the failure-link output merge that is the whole point
    of the automaton: every (id, end) reported, ascending id at a shared
@@ -33,7 +33,6 @@ from emberregex.set_literal import extract_literal_chains
 from emberregex.set_nfa import build_union_nfa
 from emberregex.set_pike import set_pike_scan
 from emberregex.set_semantics import SetFlags
-from emberregex.simd_kernels import HAS_FAST_BYTE_SHUFFLE
 from std.testing import assert_equal, assert_false, assert_true, TestSuite
 
 
@@ -61,7 +60,7 @@ def ac_direct_scan[
     origin: Origin, //, patterns: List[String]
 ](input: Span[Byte, origin]) -> List[SetMatch]:
     """Run the AC lane directly, bypassing engine selection — small sets
-    would otherwise be claimed by Teddy."""
+    would otherwise be claimed by the index."""
     comptime S = RegexSet[patterns]
     comptime A = build_ac(S.nfa, S.num_patterns, True)
     comptime V = ac_view(A)
@@ -125,9 +124,9 @@ comptime LITS_1000 = make_lits(1000, 97, 4)
 
 
 def _differential[
-    patterns: List[String]
+    patterns: List[String], ac: Bool = True
 ](alphabet: List[Byte], label: String, seeds: List[Int]) raises:
-    """LCG sweep across chunk-boundary-adjacent lengths (the accelerated
+    """Both literal engines (selection takes the index). LCG sweep across chunk-boundary-adjacent lengths (the accelerated
     root scan advances a SIMD width at a time, so the seams live near 0,
     W and 2W).
 
@@ -148,36 +147,36 @@ def _differential[
             assert_reports(
                 got, expected, String(label, " seed=", seed, " n=", n)
             )
+            comptime if ac:
+                assert_reports(
+                    ac_direct_scan[patterns](Span(data)),
+                    expected,
+                    String(label, " ac seed=", seed, " n=", n),
+                )
 
 
 # --- Lane selection ---------------------------------------------------------
 
 
-def test_ac_lane_selected_past_litset_max() raises:
+def test_ac_lane_takes_what_the_index_refuses() raises:
     comptime S = RegexSet[LITS_100]
-    comptime use_litset = S._use_litset
-    comptime use_ac = S._use_ac
-    comptime use_rose = S._use_rose
-    assert_false(use_litset)
-    assert_true(use_ac)
-    assert_false(use_rose)
-
-
-def test_litset_still_owns_sixty_four() raises:
-    comptime T = RegexSet[make_lits(64, 5, 5)]
+    comptime s_index = S._use_index
+    comptime s_ac = S._use_ac
+    assert_true(s_index)
+    assert_false(s_ac)
+    comptime T = RegexSet[_suffix_chain(41)]
+    comptime t_index = T._use_index
     comptime t_ac = T._use_ac
-    comptime if HAS_FAST_BYTE_SHUFFLE:
-        comptime t_litset = T._use_litset
-        assert_true(t_litset)
-        assert_false(t_ac)
-
-
-def test_ac_declines_non_literal_sets() raises:
-    # One non-literal pattern past LITSET_MAX sinks the whole lane.
-    comptime PATS = with_extra(make_lits(64, 11, 5), "x[0-9]y")
-    comptime S = RegexSet[PATS]
-    comptime use_ac = S._use_ac
-    assert_false(use_ac)
+    comptime t_dfa = T._use_mdfa
+    assert_false(t_index)
+    assert_true(t_ac)
+    assert_false(t_dfa)
+    var db = T()
+    var data = List[Byte](length=100, fill=97)
+    data[50] = 98
+    assert_reports(
+        db.scan(Span(data)), set_pike_scan(db._nfa, Span(data)), "a's"
+    )
 
 
 def test_ac_declines_deeply_caseless_literals() raises:
@@ -209,9 +208,8 @@ def test_ac_declines_deeply_caseless_literals() raises:
 
 def test_ac_max_is_pinned() raises:
     assert_equal(AC_MAX, 4096)
-    # The table cap is the largest table PROVEN to link: the multi-accept
-    # DFA at MDFA_STATE_CAP is 512 x 256 = 131072 entries. Raising it
-    # needs a measured link, not arithmetic.
+    # 512 states of 256 bytes. Raising it needs a measured link, not
+    # arithmetic.
     assert_equal(AC_TABLE_CAP, 131072)
     assert_equal(AC_POOL_CAP, 16384)
 
@@ -434,7 +432,7 @@ def test_differential_200() raises:
 
 
 def test_differential_1000() raises:
-    _differential[LITS_1000](alpha8(), "lits1000", [11])
+    _differential[LITS_1000, ac=False](alpha8(), "lits1000", [11])
 
 
 def test_differential_high_byte_alphabet() raises:

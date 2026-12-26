@@ -53,6 +53,7 @@ import collections
 import os
 import random
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -346,6 +347,16 @@ class Member:
         self.ext = list(ext or NO_EXT)
 
 
+class TooSlow(Exception):
+    """The reference backtracks: some members take it for ever on the long
+    inputs."""
+
+
+def _give_up(signum, frame):
+    raise TooSlow
+
+
+REFERENCE_SECONDS = 20  # per input
 _compiled = {}
 
 
@@ -454,10 +465,10 @@ class Case:
             members.append(member(rng, "ucp"))
         if lane == "literal":
             members = [literal_member(rng) for _ in range(rng.choice([2, 3, 5]))]
-        elif lane == "ac":  # more literals than Teddy takes
+        elif lane == "ac":  # no bytes tell more than 16 of them apart
             words = set()
-            while len(words) < 66:
-                words.add(literal(rng, rng.choice([3, 4, 5])))
+            while len(words) < 40:
+                words.add("a" * (len(words) + 1))
             members = [plain(w) for w in sorted(words)]
             members += [literal_member(rng) for _ in range(3)]
         elif lane == "rose":
@@ -479,14 +490,14 @@ class Case:
         if rng.random() < 0.08:
             self.flags = [0] * len(members)
             self.flags[rng.randrange(len(members))] = rng.choice([1, 2])
-        self.inputs = [""] + [self.text(rng, lane) for _ in range(16)]
+        self.inputs = [""] + [self.text(rng, lane, i > 13) for i in range(16)]
         self.windows = []
         for s in self.inputs:
             n = len(raw(s))
             self.windows.append((rng.randint(0, n),
                                  rng.choice([n, n, rng.randint(0, n), 10**9])))
 
-    def text(self, rng, lane):
+    def text(self, rng, lane, long=False):
         letters = list("aabbc\n")
         if {m.kind for m in self.members} & {"utf", "ucp", "ucpb"}:
             letters += ["é", "é"]
@@ -498,7 +509,7 @@ class Case:
             # A mark is a word character, a superscript is not; U+001F is
             # no space.
             letters += rng.sample(["\u0301", "\u00b2", "\u203f", "\x1f", "\u0967"], 2)
-        if "pike" in lane:
+        if "pike" in lane or rng.random() < 0.2:
             letters.append(" ")
         if "crlf" in {m.kind for m in self.members}:
             letters += ["\r", "\r", "\r\n"]
@@ -508,10 +519,12 @@ class Case:
             letters += ["A", "B"]
         words = []
         if lane.startswith("rose"):
-            words = ["foo", "fooa", "bar1", "baz", "FOO1", "fofoa", "ab" * 6 + "c"]
+            words = ["foo", "fooa", "bar1", "baz", "FOO1", "fofoa", "quux", "a" + "c" * 9]
         elif lane == "bit":
             words = ["ab" * 6, "aabbabab" * 2]
         size, s = rng.choice([1, 2, 3, 4, 5, 6, 8, 9, 12, 17]), ""
+        if long:  # what the lanes take that short inputs do not start
+            size = rng.randint(150, 330)
         while len(s) < size:
             s += rng.choice(words if words and rng.random() < 0.35 else letters)
         return s
@@ -608,10 +621,10 @@ def run[ps: List[String], fl: List[Int], ex: List[Int]](
     var db = D()
     var lane = String("lane:")
     comptime for k in range(9):
-        comptime on = [D._use_litset, D._use_ac, D._use_rose, D._use_res_mdfa,
+        comptime on = [D._use_index, D._use_ac, D._use_rose, D._use_res_mdfa,
             D._use_res_bitnfa, D._use_res_pike, D._use_mdfa, D._use_bitnfa,
             D._use_pike][k]
-        comptime name = ["literal", "ac", "rose", "+mdfa", "+bit", "+pike",
+        comptime name = ["index", "ac", "rose", "+mdfa", "+bit", "+pike",
             "mdfa", "bit", "pike"][k]
         comptime if on:
             lane += name
@@ -725,23 +738,31 @@ def main():
         elif len(f) >= 3:
             got[int(f[0]), int(f[1]), f[2]] = f[3] if len(f) > 3 else ""
 
-    checks = missing = matched = skipped = raised = 0
+    checks = missing = matched = skipped = raised = slow = 0
+    signal.signal(signal.SIGALRM, _give_up)
     bad = collections.Counter()
     for n, c in enumerate(cases):
         for i, s in enumerate(c.inputs):
-            want = c.answers(s, 0)
+            signal.alarm(REFERENCE_SECONDS)
+            try:
+                want = c.answers(s, 0)
+                data = raw(s)
+                pos, end = c.windows[i]
+                end = min(end, len(data))
+                inside = [p for p in (pos, end)
+                          if p < len(data) and data[p] & 0xC0 == 0x80]
+                if inside and {m.kind for m in c.members} & set(TEXT_KINDS):
+                    skipped += 1  # a window edge inside a codepoint
+                else:
+                    part = Case.answers(c, data[:end].decode("utf-8", "surrogateescape"), pos if pos <= end
+                                        else len(data) + 1)
+                    want.update({"w-" + k: v for k, v in part.items()})
+            except TooSlow:
+                slow += 1
+                continue
+            finally:
+                signal.alarm(0)
             matched += want["is"] == "True"
-            data = raw(s)
-            pos, end = c.windows[i]
-            end = min(end, len(data))
-            inside = [p for p in (pos, end)
-                      if p < len(data) and data[p] & 0xC0 == 0x80]
-            if inside and {m.kind for m in c.members} & set(TEXT_KINDS):
-                skipped += 1  # a window edge inside a codepoint
-            else:
-                part = Case.answers(c, data[:end].decode("utf-8", "surrogateescape"), pos if pos <= end
-                                    else len(data) + 1)
-                want.update({"w-" + k: v for k, v in part.items()})
             if args.tries:
                 want["try"] = "ok"
                 raised += int(got.get((n, i, "raised"), 0))
@@ -765,6 +786,8 @@ def main():
           " skipped, %d answers missing, %d wrong %s" % (
               args.seed, args.nsets, checks, matched, skipped, missing,
               sum(bad.values()), dict(bad) or ""))
+    if slow:
+        print("%d inputs too slow for the reference" % slow)
     if args.tries:
         print("%d calls of the try_ verbs raised" % raised)
     print("lanes:", dict(collections.Counter(lanes.values())))

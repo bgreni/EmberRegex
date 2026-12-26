@@ -1,10 +1,8 @@
 """RegexSet benchmark suite (MULTIPATTERN_PLAN.md phases 1-4).
 
 Sparse and dense haystacks per lane:
-- set_teddy_*: bucketed multi-literal engine (8 and 64 literals)
-- set_ac_*:    Aho-Corasick, the lane for literal sets past LITSET_MAX
-               (256 literals — too many for Teddy's unrolled verify, too
-               many states for the multi-accept DFA to determinize)
+- set_teddy_*, set_ac_*: literal sets of 8, 64 and 256 (one engine, the
+               literal index; the names are older than it)
 - set_rose_*:  literal decomposition — Teddy front end + per-pattern
                confirm DFAs, with the residual union on the lane below
 - set_mdfa_*:  multi-accept eager DFA (the phase-2 baseline; called
@@ -113,9 +111,7 @@ comptime TEDDY64_PATS = make_teddy64_pats()
 def make_ac256_pats() -> List[String]:
     """256 distinct 5-byte literals: k000z .. k255z (comptime helper).
 
-    Past LITSET_MAX (64), so Teddy declines; the trie is ~800 nodes,
-    which the multi-accept DFA cannot determinize inside
-    MDFA_STATE_CAP. That is exactly the gap the AC lane fills.
+    They differ only in the digits, which is where the index looks.
     """
     var pats = List[String]()
     for i in range(256):
@@ -199,7 +195,7 @@ def mdfa_direct_scan[
 
 
 # ---------------------------------------------------------------------------
-# Teddy lane
+# Literal index, up to 64 literals
 # ---------------------------------------------------------------------------
 
 
@@ -268,7 +264,7 @@ def bench_set_teddy64_dense(mut b: Bench) raises:
 
 
 # ---------------------------------------------------------------------------
-# Aho-Corasick lane (literal sets past LITSET_MAX)
+# Literal index, 256 literals
 # ---------------------------------------------------------------------------
 
 
