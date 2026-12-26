@@ -83,7 +83,9 @@ def test_capture_patterns_ask_it_after_failures() raises:
     var hit = "ab" * 6 + "a" + "b" * 12 + "c"
     # Python: re.finditer(..., text) -> [(400, 426), (430, 456)], groups
     # ((411, 412), (424, 425), (425, 426)) and 30 further on.
-    var text = "ab. " * 100 + hit + ". ." + " " + hit + " ba" * 700
+    var text = "ab. " * 100 + hit + ". ." + " " + hit
+    # Starts that the start plan has to let through, and that all fail.
+    text += (" " + "a" * 8 + "b" * 13 + "c") * 60
     var re = R()
     assert_equal(re.count(text, 0, 300), 0)
     assert_equal(len(rebind[NFA](re._dfa_nfa).states), 0)
@@ -97,7 +99,7 @@ def test_capture_patterns_ask_it_after_failures() raises:
         assert_equal((ms[1].slots[4], ms[1].slots[5]), (455, 456))
     assert_true(len(rebind[NFA](re._dfa_nfa).states) > 0)
     # One run that spends the backtracker's budget; the match is behind it.
-    var run = "ab" * 3000 + "."
+    var run = "ab" * 3000 + "b" * 12 + "c."
     for verb in range(4):
         var cold = R()
         var at = -1
@@ -109,8 +111,8 @@ def test_capture_patterns_ask_it_after_failures() raises:
             for m in cold.iter(run + hit):
                 at = m.start
         elif cold.is_match(run + hit) and not cold.is_match(run):
-            at = 6001
-        assert_equal(at, 6001)
+            at = 6014
+        assert_equal(at, 6014)
         assert_true(len(rebind[NFA](cold._dfa_nfa).states) > 0)
 
 

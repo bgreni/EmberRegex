@@ -6,6 +6,9 @@ masked off as a rule and changes no answer, so neither an answer check nor
 `GuardPages` holds a text with such a page right behind it, or right in
 front of it. A test here reads one byte too many: the process dies."""
 
+from emberregex.fingerprint import build_fingerprint, fingerprint_find
+from emberregex.gap import GapAt, build_gap_plan, gap_seek
+from emberregex.nfa import _build_static_nfa, split_cycle_flags
 from emberregex.simd_scan import (
     _learned_scan,
     simd_find_byte,
@@ -14,7 +17,7 @@ from emberregex.simd_scan import (
 from emberregex.static_bytes import list_arr
 from std.ffi import external_call
 from std.sys.info import CompilationTarget
-from std.testing import assert_equal, TestSuite
+from std.testing import assert_equal, assert_true, TestSuite
 
 # A multiple of every page size in use (4 KB, 16 KB on Apple silicon).
 comptime GUARD_PAGE = 16384
@@ -142,6 +145,62 @@ def test_literal_scans() raises:
                         want = i
                         break
                 assert_equal(simd_find_byte(s, 0x3F, start), want)
+
+
+def _start_scans[
+    pattern: String, word_start: Bool, gap: Bool
+](pieces: List[String]) raises:
+    """The pattern's start scan against guard pages, and in the middle of a
+    buffer whose other bytes could be part of a match."""
+    comptime nfa = _build_static_nfa(pattern)
+    comptime fp = build_fingerprint(nfa, word_start, not gap)
+    comptime plan = build_gap_plan(nfa, split_cycle_flags(nfa), gap)
+    # (Neither exists without a byte shuffle.)
+    comptime if plan.valid if gap else fp.valid:
+        var pages = GuardPages()
+        var texts = Texts(12)
+        var hits = 0
+        for n in scan_lengths():
+            for _ in range(4):
+                var text = texts.make(pieces, n)
+                var around = List[Byte](length=n + 512, fill=0x41)
+                for i in range(n):
+                    around[256 + i] = text[i]
+                for front in [False, True]:
+                    var s = pages.hold(text, front)
+                    var start = texts.draw(min(n, 70) + 1)
+                    var got: Int
+                    var want: Int
+                    comptime if gap:
+                        var a = GapAt()
+                        var b = GapAt()
+                        got = gap_seek[plan=plan](s, start, a)
+                        want = gap_seek[plan=plan](
+                            Span(around)[256 : 256 + n], start, b
+                        )
+                    else:
+                        got = fingerprint_find[fp=fp](s, start)
+                        want = fingerprint_find[fp=fp](
+                            Span(around)[256 : 256 + n], start
+                        )
+                    assert_equal(got, want, pattern)
+                    hits += Int(got >= 0)
+        assert_true(hits > 50, pattern)
+
+
+def test_start_scans() raises:
+    """Those of fingerprint.mojo and gap.mojo. A scan for the start of a word
+    reads the byte in front of each start too: with a text of one chunk and
+    the offsets of its sets, that was the byte in front of the text."""
+    _start_scans["\\b\\d{3}-\\d{2}-\\d{4}\\b", True, False](
+        ["123-45-6789", " ", "12-", "7", "x"]
+    )
+    _start_scans["\\b[A-Z][a-z]\\d", True, False]([" Ab1", "Cd", "e5", "F"])
+    _start_scans["[A-Z][0-9][A-Z] ?[0-9][A-Z][0-9]", False, False](
+        ["K1A 0C9", "M5V3L9", "K1A ", "0C", "x"]
+    )
+    _start_scans["[a-c]+xyz", False, True](["ab", "xyz", "xy", "z ", "."])
+    _start_scans["[a-d ]{2,9}Q[0-9]", False, True](["ab ", "Q", "7", "d-"])
 
 
 def main() raises:

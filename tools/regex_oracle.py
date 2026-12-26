@@ -40,7 +40,7 @@ quantified in every spelling; the other grammar profiles have a few; best
 with `--allbytes`), `nl` / `nlc` / `nlmix` (nullable loop bodies), `cata` / `cata2`
 / `lookcata` (budget and stack exhaustion, Pike fallback), `real` /
 `idiom` / `idiomcap` (real-world shapes), `lanes2` / `sandwich` /
-`run` / `shortlit` / `longlit` / `wbm` / `capbt` / `bigalt` / `look` (one lane or
+`run` / `lead` / `shortlit` / `longlit` / `scan` / `ends` / `wbm` / `capbt` / `bigalt` / `look` (one lane or
 one hazard each), `parts` ((?u) patterns with parts in byte mode, over
 whole, truncated and stray sequences; Python gets the pattern spelled out
 in bytes, and its matches go through the rule of tools/byte_parts.py), and the hand-written tables `misc` / `edge` / `bytes`
@@ -525,7 +525,7 @@ def multibyte(n, rng, p=0.45):
     for some of the sets a quantifier repeats. `b` is another spelling."""
     if n.k == "lit" and rng.random() < p:
         ch = rng.choice(CHARS)
-        return Node("lit", ch, rng.choice([None] * 7 + ["\\" + ch, "\\Q%s\\E" % ch, ch + "(?#c)", "\\x{%x}" % ord(ch), "\\u%04x" % ord(ch)]))
+        return Node("lit", ch, rng.choice([None] * 7 + ["\\" + ch, "\\Q%s\\E" % ch, ch + "(?#c)", "\\x{%x}" % ord(ch), ("\\u%04x" if ord(ch) < 0x10000 else "\\U%08x") % ord(ch)]))
     if n.k == "rep" and n.a.k in ("lit", "set") and rng.random() < p:
         return Node("rep", multibyte(Node("lit", "a"), rng, 1), n.b, n.c, n.d)
     if n.k in ("alt", "cat"):
@@ -1404,6 +1404,32 @@ def t_run(ctx):
     return Node("cat", parts) if len(parts) > 1 else parts[0]
 
 
+def t_lead(ctx):
+    """What no table runs, with a literal behind a gap of any length."""
+    rng = ctx.rng
+    lit = [Node("lit", c) for c in rng.choice(["ab", "ba", "aba", "1b", "foo", "a,", ", ", "bb"])]
+    gap = lambda: rng.choice([
+        cls_loop(ctx), cls_loop(ctx), mk_set(ctx), mk_lit(ctx),
+        Node("rep", Node("grp", Node("alt", [mk_lit(ctx, 1), cls_loop(ctx)]), "non"), *rng.choice([(0, 3), (0, None), (1, 2)]), False),
+        Node("grp", Node("alt", [lit_word(ctx, 1, 3), mk_set(ctx), Node("empty")]), "non"),
+    ])
+    parts = [_cap(ctx, gap) if rng.random() < 0.2 else gap() for _ in range(rng.choice([1, 1, 2, 2, 3, 6]))] + lit
+    if rng.random() < 0.6:
+        parts.append(gap())
+    if ctx.ngroups and rng.random() < 0.5:
+        ctx.has_backref = True
+        parts.insert(rng.randrange(1, len(parts) + 1), Node("ref", ctx.ngroups))
+        if parts[0].k != "grp" or parts[0].b != "cap":
+            # In front of its group a reference never matches.
+            parts.append(parts.pop(next(i for i, x in enumerate(parts) if x.k == "ref")))
+    else:
+        ctx.has_look = True
+        side = rng.random() < 0.5
+        look = Node("look", mk_set(ctx) if rng.random() < 0.6 else mk_lit(ctx, 1), not side, rng.random() < 0.6)
+        parts.insert(0 if side else rng.randrange(len(parts) + 1), look)
+    return Node("cat", parts)
+
+
 def t_wbm(ctx):
     """`\\b` / `(?m)^` led patterns: the walk's restart stops are split by
     look-behind context."""
@@ -1704,7 +1730,108 @@ EDGE = [
     ("(?m)(?P<x>(^))a\\2?", ["a", "x\na", "xa"], "ax\n"),
 ]
 
+SCAN_SETS = ["\\d", "[a-f0-9]", "[A-Z]", "[a-c]", "[xyz]", "\\w", "[^a-c]", "[ .-]"]
+
+
+def t_scan(ctx):
+    """What the start scanners are for: a fixed sequence of classes and
+    bytes, alone, in an alternation, or behind a loop; a loop that ends in a
+    literal; a required literal behind a gap; a pattern tied to the end; some
+    with a backreference or a lookaround."""
+    rng = ctx.rng
+
+    def seq(lo, hi):
+        out = []
+        for _ in range(rng.randint(lo, hi)):
+            x = Node("lit", rng.choice("abx-:/.T")) if rng.random() < 0.45 else Node("set", rng.choice(SCAN_SETS))
+            if rng.random() < 0.3:
+                x = Node("rep", x, rng.randint(1, 4), None, False)
+                x.c = x.b if rng.random() < 0.7 else x.b + rng.randint(1, 3)
+            out.append(x)
+        return Node("cat", out)
+
+    def loop(sets, lo=1):
+        return Node("rep", Node("set", rng.choice(sets)), lo, None, rng.random() < 0.15)
+
+    words = ["\\w", "[a-z]", "[a-zA-Z0-9_]", "[a-c]", "[^ ]", "\\S"]
+    r = rng.random()
+    if r < 0.3:
+        body = seq(3, 8)
+    elif r < 0.5:
+        body = Node("alt", [seq(2, 6) for _ in range(rng.randint(2, 9))])
+    elif r < 0.7:
+        body = Node("cat", [loop(words, rng.randint(0, 1)), lit_word(ctx, 1, 3)] + ([loop(words, 0)] if rng.random() < 0.3 else []))
+    elif r < 0.8:
+        body = Node("cat", [lit_word(ctx, 1, 3), loop([".", "[^a]", "\\w"], 0), lit_word(ctx, 1, 3)])
+    elif r < 0.9:
+        body = Node("cat", [seq(1, 2), loop(words + ["[ \\t]"])] if rng.random() < 0.5 else [loop(words + ["[ \\t]"])])
+        return Node("cat", [body, Node("anc", "$")])
+    else:
+        body = Node("cat", [Node("rep", Node("set", "[a-z]"), rng.randint(1, 3), rng.choice([None, 5, 7]), False), seq(1, 3)])
+    r = rng.random()
+    if body.k == "alt" and r < 0.7:
+        body = Node("grp", body, "non")
+    if r < 0.2:
+        ctx.ngroups += 1
+        ctx.closed.append(ctx.ngroups)
+        body = Node("grp", body, "cap", ctx.ngroups)
+    parts = [body]
+    if rng.random() < 0.3:
+        parts.insert(0, Node("anc", "\\b"))
+    # What no DFA runs: the scans must see it for what it is.
+    if ctx.closed and rng.random() < 0.4:
+        parts.append(Node("ref", ctx.closed[-1]))
+    if rng.random() < 0.15:
+        ahead = rng.random() < 0.6
+        parts.insert(rng.randint(0, len(parts)), Node("look", seq(1, 2) if ahead else Node("set", rng.choice(SCAN_SETS)), ahead, rng.random() < 0.4))
+    if rng.random() < 0.3:
+        parts.append(Node("anc", rng.choice(["\\b", "$"])))
+    return Node("cat", parts)
+
+
+def t_ends(ctx):
+    """Patterns tied to the end of the input or of a line: what a search
+    from there must refuse or answer as the forward engines do."""
+    rng = ctx.rng
+    sets = ["[ \\t]", "[a-c]", "\\w", "\\d", "[^a-c]", "[^ \\n]", ".", "\\s", "\\S"]
+
+    def piece():
+        x = Node("lit", rng.choice("abc x;~~`")) if rng.random() < 0.3 else Node("set", rng.choice(sets))
+        r = rng.random()
+        if r < 0.6:
+            lo = rng.randint(0, 2)
+            x = Node("rep", x, lo, rng.choice([None, None, lo + 2]), rng.random() < 0.25)
+        return x
+
+    def seq():
+        return Node("cat", [piece() for _ in range(rng.randint(1, 3))])
+
+    body = seq() if rng.random() < 0.7 else Node("grp", Node("alt", [seq() for _ in range(rng.randint(2, 3))]), "non")
+    parts = [body]
+    if rng.random() < 0.3:
+        ctx.ngroups += 1
+        ctx.closed.append(ctx.ngroups)
+        parts = [Node("grp", body, "cap", ctx.ngroups)]
+        if rng.random() < 0.4:
+            parts.append(Node("ref", ctx.ngroups))
+    if rng.random() < 0.2:
+        parts.insert(0, Node("anc", rng.choice(["\\b", "^"])))
+    if rng.random() < 0.15:
+        parts.append(piece())
+    if rng.random() < 0.15:
+        ahead = rng.random() < 0.5
+        parts.insert(rng.randint(0, len(parts)), Node("look", Node("set", rng.choice(sets)), ahead, rng.random() < 0.5))
+    if rng.random() < 0.15:
+        parts.append(Node("anc", "\\b"))
+    parts.append(Node("anc", rng.choice(["$", "$", "$", "$", "\\z"])))
+    if rng.random() < 0.1:
+        return Node("alt", [Node("cat", parts), Node("cat", [piece(), Node("anc", rng.choice(["$", "\\z"]))])])
+    return Node("cat", parts)
+
+
 TEMPLATES = {
+    "scan": t_scan,
+    "ends": t_ends,
     "misc": t_raw_from(MISC),
     "edge": t_raw_from(EDGE),
     "bytes": t_raw_from(BYTES),
@@ -1722,6 +1849,7 @@ TEMPLATES = {
     "real": t_raw_from(REAL),
     "nl": t_nl,
     "run": t_run,
+    "lead": t_lead,
     "pure": t_pure_literal,
     "prefix": t_prefix,
     "inner": t_inner,
@@ -1740,6 +1868,8 @@ TEMPLATES = {
 }
 
 PROFILES = {
+    "ends": dict(tw=dict(ends=1), p_i=0.05, p_s=0.15, p_m=0.6, maxlen=400),
+    "scan": dict(tw=dict(scan=1), p_i=0.12, p_s=0.1, p_m=0.12, maxlen=300),
     "parts": dict(tw=dict(parts=1)),
     "misc": dict(tw=dict(misc=1), p_i=0.0, p_s=0.0, p_m=0.0, raw=True),
     "edge": dict(tw=dict(edge=1), p_i=0.0, p_s=0.0, p_m=0.0, raw=True),
@@ -1754,6 +1884,7 @@ PROFILES = {
     "cata2": dict(tw=dict(cata2=1), p_i=0.0, p_s=0.0, p_m=0.0, raw_gen=True),
     "shortlit": dict(tw=dict(inner=10, pivot=6, sandwich=4, prefix=4, idiom=6), p_i=0.1, p_s=0.05, p_m=0.08, short=True),
     "run": dict(tw=dict(run=1), p_i=0.1, p_s=0.1, p_m=0.05),
+    "lead": dict(tw=dict(lead=1), p_i=0.15, p_s=0.1, p_m=0.05),
     "sandwich": dict(tw=dict(sandwich=1), p_i=0.1, p_s=0.0, p_m=0.1),
     "lanes2": dict(
         tw=dict(sandwich=10, pivot=12, teddy=10, onepass=10, overflow=10, inner=12, pure=5, backref=5, anchor=4, ladder=4),

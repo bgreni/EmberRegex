@@ -29,7 +29,7 @@ def test_explain_format_capture_lane() raises:
     comptime R = Regex["(\\d+)-(\\d+)"]
     assert_true(R._use_dfa_span)
     assert_false(R._use_onepass)
-    assert_true(R._lf_pivot[0] >= 0)
+    assert_true(R._use_fp and R._lf_pivot[0] >= 0)
     comptime sheng = (" (Sheng, 16 lanes)" if R._use_lf_sheng else "")
     assert_equal(
         R.explain(),
@@ -46,7 +46,7 @@ def test_explain_format_capture_lane() raises:
             sheng,
             "\n",
             "search fallback: Pike VM\n",
-            "prefilter: pivot byte\n",
+            "prefilter: fingerprint, pivot byte\n",
             'required byte: "-"\n',
             "start anchor: none\n",
             "dfa states: classic=4 leftmost-first=4 reverse=4\n",

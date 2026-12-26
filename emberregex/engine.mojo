@@ -52,6 +52,7 @@ from .template import (
 from .fallback import EngineGaveUp, MatchLimitExceeded, SbtFallback
 from .flags import RegexFlags
 from .optimize import (
+    InnerLiteral,
     extract_alt_prefix,
     extract_filter_prefix,
     extract_inner_literal,
@@ -87,6 +88,24 @@ from .simd_scan import (
     simd_find_then,
 )
 from std.math import exp
+from std.memory import bitcast
+from .gap import (
+    GAP_NOT_BEGUN,
+    GAP_ASK_REST,
+    GapAt,
+    GapPlan,
+    build_gap_plan,
+    gap_part_absent,
+    gap_seek,
+)
+from .fingerprint import (
+    BYTE_PROBS,
+    Fingerprint,
+    NOT_IN_WORD,
+    bits_prob,
+    build_fingerprint,
+    fingerprint_find,
+)
 from std.sys import simd_width_of
 from .charset import BITMAP_WIDTH
 from .class_runs import (
@@ -798,6 +817,43 @@ def _attempts_linear(
 comptime LF_STOP_MAX_WEIGHT = 3.0
 
 
+def _plan_rival(
+    prefix: List[UInt8],
+    caseless: List[Bool],
+    pivot: Int,
+    lit: InnerLiteral,
+    first: SIMD[DType.uint8, BITMAP_WIDTH],
+    word_start: Bool,
+) -> Float64:
+    """Comptime: how often, per byte of text, the best scan a pattern has
+    without a fingerprint would stop: for its first byte (`word_start`: at
+    the start of a word), its pivot byte, or the two rarest bytes of its
+    required literal. Each of those tests less than a fingerprint does, so
+    that one has to stop half as often."""
+
+    def share(b: Int, cl: Bool) -> Float64:
+        return BYTE_PROBS[b] + (BYTE_PROBS[b - 32] if cl else 0.0)
+
+    var d = bits_prob(bitcast[DType.uint64, 4](first))
+    if word_start:
+        d *= NOT_IN_WORD
+    if len(prefix) == 1:
+        d = share(Int(prefix[0]), caseless[0])
+    if pivot >= 0:
+        d = min(d, share(pivot, False))
+    if lit.valid:
+        if len(lit.bytes) == 1:
+            d = min(d, share(Int(lit.bytes[0]), lit.caseless[0]))
+        else:
+            var at = select_probe_offsets(lit.bytes, lit.caseless)
+            d = min(
+                d,
+                share(Int(lit.bytes[at[0]]), lit.caseless[at[0]])
+                * share(Int(lit.bytes[at[1]]), lit.caseless[at[1]]),
+            )
+    return 0.5 * d
+
+
 def _byte_set_weight(bitmap: SIMD[DType.uint8, BITMAP_WIDTH]) -> Float64:
     """Comptime: estimated frequency of the bitmap's bytes in text, the
     sum of exp((rank - 255) / 25) over PROBE_RANKS (as Teddy's rare-byte
@@ -1476,6 +1532,30 @@ comptime LF_CLASSIC_WASTE_BASE = 16
 # Attempts of that length one call makes behind the pivot prefilter
 # (Regex._pivot_next_match) before the unanchored scan takes over.
 comptime LF_PIVOT_ATTEMPTS = 2
+
+# A start plan (Regex._use_plan) is asked only with this many bytes to go:
+# on fewer, the scans it stands in front of have the answer before its
+# tables are loaded. The second number is for a pattern that most bytes can
+# begin (`\w+ \d+`): those scans go a byte at a time there.
+comptime PLAN_MIN_REST = 256
+comptime PLAN_MIN_REST_COMMON = 96
+# ...and with this many where the lane behind it hops between occurrences of
+# a rare byte (PLAN_RARE_PIVOT), which needs a longer text to be beaten.
+comptime PLAN_MIN_REST_PIVOT = 2048
+comptime PLAN_RARE_PIVOT = 0.0125
+# ...and first a match is tried for right there, at the first of this many
+# bytes that can begin one (Regex._plan_near).
+comptime PLAN_NEAR = 8
+# With this many bytes to go or more, a verb leaves what it would ask first,
+# whether the byte or the literal that every match contains is there at all,
+# to the plan, which asks when its candidates have stopped paying: over a
+# long text that question is another scan as long as the plan's.
+comptime PLAN_ASKS_FIRST = 2048
+# What an attempt with the search for its candidate costs beside its steps,
+# in table steps: see `GapAt.credit`.
+comptime PLAN_ATTEMPT_COST = 32
+# ...and what the search for one costs by itself.
+comptime PLAN_FIND_COST = 24
 # Largest NFA `_attempts_linear` analyses, and the most alternation or
 # optional SPLITs it lets through (each can double an attempt's work).
 comptime LINEAR_MAX_STATES = 256
@@ -1959,6 +2039,119 @@ def _llf_step[
     return Int(tb.unsafe_offset(c + s).unsafe_bitcast[Int32]()[])
 
 
+@fieldwise_init
+struct StartPlans(Copyable, Movable):
+    """What `_start_plans` chose for a pattern. Free of pointers."""
+
+    var fp: Fingerprint
+    var use_fp: Bool
+    var gap: GapPlan
+    var use_gap: Bool
+    var part: GapPlan
+    """See `Regex._part_absent`."""
+    var min_rest: Int
+    """See PLAN_MIN_REST."""
+    var scan_rest: Int
+    """...the same for the plan's scan, behind the attempt close by."""
+
+
+def _start_plans[pattern: String, flags: RegexFlags]() -> StartPlans:
+    """Comptime: the start plan of a `Regex`. A function of the pattern, not
+    a few members of `Regex`: the compiler spells a member out in full
+    wherever one that uses it is named, and these use most of the others
+    (0.5 s per file)."""
+    comptime R = Regex[pattern, flags]
+    comptime ok = (
+        not R._use_runs
+        and not R._strategy.use_simd_literal
+        and not R._strategy.use_teddy
+        and R._strategy.start_anchor != AnchorKind.bol
+        and R._strategy.start_anchor != AnchorKind.bol_crlf
+        and (R._use_lf_lane or not R._use_lazy_dfa)
+    )
+    var first = bits_prob(bitcast[DType.uint64, 4](R._first_byte_bitmap))
+    var min_rest = PLAN_MIN_REST
+    comptime if not R._use_rev_literal:
+        if first >= 0.25:
+            min_rest = PLAN_MIN_REST_COMMON
+    var scan_rest = min_rest
+    comptime if R._use_lf_lane and R._lf_pivot[0] >= 0:
+        if BYTE_PROBS[max(R._lf_pivot[1], 0)] < PLAN_RARE_PIVOT:
+            scan_rest = PLAN_MIN_REST_PIVOT
+            min_rest = scan_rest
+    # The fingerprint (fingerprint.mojo): the byte sets of a few offsets of
+    # the match, tested together. For patterns that no literal scan claims,
+    # or only one for a literal that is found more often (`_plan_rival`):
+    # the pivot byte, the required literal, a prefix of one byte.
+    comptime fp = build_fingerprint(
+        R.nfa,
+        R._use_word_start,
+        ok
+        and R._strategy.start_anchor != AnchorKind.bol_multiline
+        and not R._strategy.use_teddy_prefix
+        and R._strategy.fprefix_len < 2,
+    )
+    comptime use_fp = fp.valid and fp.density < _plan_rival(
+        R._fpre.bytes,
+        R._fpre.caseless,
+        R._lf_pivot[1] if R._use_lf_lane and not R._use_lazy_lf else -1,
+        R._inner_lit if R._use_lf_lane else R._bt_lit,
+        R._first_byte_bitmap,
+        R._use_word_start,
+    )
+    # The gap plan (gap.mojo): the start looked for from the rarest part
+    # every match passes, back to where that part's prefix can begin. For
+    # patterns that no scan for their beginning claims, unless the reverse
+    # automaton of the required literal has the start, or the pivot byte is
+    # as rare. (That byte by itself is an anchor as good for a pattern that
+    # no attempt can be made at, whose scan the plan leaves for good.)
+    comptime gap = build_gap_plan(
+        R.nfa,
+        R._cyclic,
+        ok
+        and not R._use_scan_filter
+        and not use_fp
+        and not R._use_lazy_lf
+        and (R._use_lf_lane or not (R._bt_by_line or R._use_bt_window))
+        and not R._use_rev_inner,
+    )
+    var most = 0.5 * first
+    comptime if R._use_lf_lane and R._lf_pivot[0] >= 0:
+        most = BYTE_PROBS[max(R._lf_pivot[1], 0)]
+        comptime if R._lf_anchored_classic or R._lf_anchored_sbt:
+            most *= 0.25
+        else:
+            most *= 1.1
+    # A pattern with a scan for its beginning, or for its pivot byte, that
+    # must also contain something rare further in (`/\\*.*?\\*/`): once
+    # that is not in the rest of the input, nothing matches there.
+    var use_gap = gap.valid and gap.fp.density < most
+    var part = GapPlan()
+    comptime if (R._use_lf_dfa or R._use_dfa_span) and (
+        R._use_scan_filter or R._lf_pivot_direct
+    ) and R._strategy.start_anchor != AnchorKind.bol and not use_fp:
+        if not use_gap:
+            comptime made = build_gap_plan(
+                R.nfa,
+                R._cyclic,
+                True,
+                R._lf_pivot[1] if R._lf_pivot_direct else -1,
+                absent=True,
+                # (Its scan has seen the prefix.)
+                past=max(1, R._strategy.fprefix_len),
+            )
+            part = materialize[made]()
+    return StartPlans(
+        materialize[fp](),
+        use_fp,
+        materialize[gap](),
+        use_gap,
+        part^,
+        min_rest,
+        scan_rest,
+    )
+
+
 struct _SpanPike[num_slots: Int, span: Bool](Movable):
     """The capture lane's per-walk span-confirm state, declared by the
     verbs and reached through `_LFWalk.pike` — a pointer, never the
@@ -1978,16 +2171,25 @@ struct _SpanPike[num_slots: Int, span: Bool](Movable):
     pattern's loops (`SbtLoopMemo`). Set up only when there are such
     attempts and loops (`Regex._lf_loops`): eight stores that a search
     from one table walk would feel (`^(?:ab|cd)` on a miss 2.9 -> 3.7 ns).
+
+    `gap` — how the walk's start plan stands (`GapAt`); set up only for a
+    pattern that has one (`Regex._tracks_gap`).
     """
 
     var sbt_ok: Bool
+    # Here for the pointer: passed by value (as any `mut` argument is) it
+    # cost every match of every pattern 60 instructions.
+    var gap: GapAt
     var loops: SbtLoopMemo
     var vm: List[PikeVM[Self.num_slots]] if Self.span else NoneType
     var bufs: List[_VMBuffers] if Self.span else NoneType
 
     @always_inline
-    def __init__(out self, loops: Bool = True):
+    def __init__(
+        out self, loops: Bool = True, tracks: Bool = True, later: Bool = False
+    ):
         self.sbt_ok = True
+        self.gap = GapAt(tracks, later)
         self.loops = SbtLoopMemo(loops)
         comptime if Self.span:
             # Empty Lists: no allocation until the first give-up (an
@@ -2122,7 +2324,9 @@ struct MatchIter[
         self._retried = False
         self._accel = True
         self._pike = _SpanPike[Self._R._num_slots, Self._R._span_lane](
-            Self._R._lf_loops
+            Self._R._lf_loops,
+            Self._R._tracks_gap,
+            Self._R._use_plan,
         )
         self._memo = List[UInt64]()
         self._loops = SbtLoopMemo()
@@ -2237,8 +2441,12 @@ struct MatchIter[
                 else:
                     var pos = self._pos
                     while pos <= len(input):
-                        pos = re._bt_candidate(
-                            input, len(input), pos, self._far_at
+                        pos = re._bt_next(
+                            input,
+                            len(input),
+                            pos,
+                            self._pike.gap,
+                            self._far_at,
                         )
                         if pos < 0:
                             break
@@ -2246,6 +2454,8 @@ struct MatchIter[
                             input, pos, slots, self._memo, self._loops
                         )
                         if end >= 0:
+                            comptime if Self._R._use_plan:
+                                self._pike.gap.matched()
                             return Self.Element(
                                 matched=True, start=pos, end=end, slots=slots^
                             )
@@ -2263,6 +2473,9 @@ struct MatchIter[
                             # As `_far_each`.
                             self._retried = True
                             self._far_at = FAR_NOW
+                            comptime if Self._R._use_plan:
+                                # Its next candidate may be the same start.
+                                self._pike.gap.credit = -1
                             self._memo = List[UInt64]()
                             self._loops = SbtLoopMemo()
                             return self._step_again()
@@ -2705,6 +2918,61 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         Self._prdfa.flags, 0
     )
     comptime _PRDFA_TABLE = static_bytes[Self._PRDFA_TABLE_S]()
+    # --- Start plans ---
+    # Two more sources of candidates, for the shapes that the scans above
+    # serve badly: no literal in front, or one far less telling than what
+    # follows. A plan stands IN FRONT of the lane the pattern has anyway
+    # (`_plan_next_match`, `_bt_next`) and takes nothing from it: a call
+    # with fewer than `_plan_min_rest` bytes to go, and every call after a
+    # walk's credit is spent (`GapAt.credit`), runs that lane as if there
+    # were no plan. Which one: `_start_plans`.
+    comptime _plans = _start_plans[Self.pattern, Self.flags]()
+    comptime _fp = Self._plans.fp
+    comptime _use_fp = Self._plans.use_fp
+    comptime _gap = Self._plans.gap
+    comptime _use_gap = Self._plans.use_gap
+    comptime _part = Self._plans.part
+    comptime _use_plan = Self._use_fp or Self._use_gap
+    comptime _plan_min_rest = Self._plans.min_rest
+    comptime _plan_scan_rest = Self._plans.scan_rest
+    # `_plan_scan` stops where nothing is alive, to go on at the plan's next
+    # candidate: always for a fingerprint, for a gap when there are bytes
+    # that end the way back from its anchor.
+    comptime _plan_stops = SIMD[DType.int32, 4](
+        Int32(Self._lfdfa.start_other),
+        Int32(Self._lfdfa.start_after_nl),
+        Int32(Self._lfdfa.start_at_0),
+        Int32(Self._lfdfa.start_other_word),
+    ) if Self._use_fp or Self._gap.bounded or (
+        Self._gap.max_off >= 0
+    ) else SIMD[
+        DType.int32, 4
+    ](
+        -1
+    )
+    # Where the credit runs out the call goes on with the unanchored walk and
+    # its vector skips, when the lane behind the plan scans for the first byte
+    # only: `[A-Z][0-9][A-Z]` in a text of such bytes stops that scan at every
+    # other one. (A pivot byte or a literal it does have the better scan for.)
+    comptime _plan_walks_on = (
+        Self._use_lf_lane
+        and not Self._use_lazy_lf
+        and not Self._use_scan_filter
+        and not Self._use_rev_literal
+        and Self._lf_pivot[0] < 0
+    )
+    # Capture-free patterns with a fingerprint: attempts on the classic
+    # table, one candidate after the other.
+    comptime _fp_attempts = (
+        Self._use_fp
+        and Self._use_lf_dfa
+        and (Self._lf_anchored_classic or not Self._lf_anchored_sbt)
+    )
+    comptime _fp_window = LF_CLASSIC_WINDOW if (
+        Self._fp.min_len <= LF_CLASSIC_WINDOW // 2
+    ) else Self._fp.min_len + LF_CLASSIC_WINDOW
+    # A walk has a `GapAt` to keep from one match to the next.
+    comptime _tracks_gap = Self._use_plan or Self._part.valid
     # Backtracker lane: a required literal at a SMALL bounded offset window
     # [min, max] (a single rare byte counts: `[a-q][^u-z]{13}x`) makes the
     # candidate starts `max(pos, L - max)` for each occurrence L — the
@@ -3031,7 +3299,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
 
     @always_inline
     def _lf_find_end[
-        origin: Origin, //, earliest: Bool = False
+        origin: Origin, //, earliest: Bool = False, plain: Bool = False
     ](self, input: Span[Byte, origin], pos: Int, mut accel: Bool) -> Int:
         """Leftmost-first match END at or after `pos`, or -1. `accel` is
         the walk's acceleration verdict (see `_LFWalk.accel`). `earliest`:
@@ -3044,8 +3312,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         only the neighbourhoods of candidates, as Rust regex's lazy DFA
         does when it re-enters its start state (a `(?iu)` Cyrillic literal
         otherwise walks every byte of the text — its start state exits on
-        the D0/D1 lead bytes, too dense to accelerate)."""
-        comptime if Self._lf_restart_stops[0] >= 0:
+        the D0/D1 lead bytes, too dense to accelerate). `plain`: it does
+        not."""
+        comptime if Self._lf_restart_stops[0] >= 0 and not plain:
             var s = pos
             var n = len(input)
             while True:
@@ -3528,6 +3797,62 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             # below take their candidates from it (`_ri_attempt`).
             var lit_pos = lit_hint
             var by_lit = False
+            # The start plan goes on where the attempt below fails, and has
+            # said that it is to be made at `p`.
+            var pending = False
+            var placed = False
+            comptime if Self._lf_sbt_first and Self._use_plan:
+                # Only behind a match: a verb's loop is a tokenizer then.
+                if pos > 0 and walk.credit > 0:
+                    var r = self._lf_try_sbt(
+                        input,
+                        pos,
+                        walk,
+                        slots,
+                        once=self._plan_worth(input, pos),
+                    )
+                    if r[1] >= 0 or r[0] < 0:
+                        return r
+                    p = r[0]
+                    if lit_pos < p + Self._inner_lit.min_offset:
+                        lit_pos = -1
+            comptime if Self._use_plan:
+                if (
+                    Self._lf_anchored_sbt
+                    and walk.speculate
+                    and walk.pike[].gap.near == 1
+                ):
+                    # The last match was right behind the one before it: the
+                    # lane first, as if it had no plan.
+                    pending = True
+                elif (
+                    Self._lf_anchored_sbt
+                    and self._plan_worth(input, pos)
+                    and walk.pike[].gap.credit == GAP_NOT_BEGUN
+                    and not self._plan_first(input, pos)
+                    and walk.speculate
+                    and (
+                        fill or Self._attempts_linear or not Self._use_dfa_span
+                    )
+                ):
+                    # ...and so the first time: a match is very often there.
+                    walk.pike[].gap.near = 1
+                    pending = True
+                elif self._plan_worth(input, p) and walk.pike[].gap.credit >= 0:
+                    var r = self._plan_lane(input, p, walk, slots, fill)
+                    if r[0] > -2:
+                        return r
+                    p = r[1]
+                    placed = r[0] == -3
+                    pending = placed
+                    # Nothing starts before `p`; from there on the lane goes
+                    # on as if the plan had not been asked.
+                    comptime if Self._use_rev_literal:
+                        if placed and not Self._use_rev_inner:
+                            # (Any value that leaves `p` where it is.)
+                            lit_pos = p + Self._inner_lit.min_offset
+                        elif lit_pos < p + Self._inner_lit.min_offset:
+                            lit_pos = -1
             comptime if Self._use_rev_literal:
                 # Required-literal prefilter (Rust regex's ReverseSuffix
                 # / ReverseInner): every match at or after `p` contains
@@ -3640,14 +3965,17 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                             flags=Self._PRDFA_FLAGS,
                         ](input, lit_pos, floor)
             var s0 = p
-            if not by_lit:
+            if not (by_lit or placed):
                 comptime if Self._lf_pivot_direct:
                     return self._pivot_next_match(input, p, walk, slots)
                 s0 = self._lf_candidate(input, input_len, p)
                 if s0 < 0:
                     return (-1, -1)
-            comptime if Self._lf_sbt_first:
-                # Only behind a match: a verb's loop is a tokenizer then.
+                comptime if Self._part.valid:
+                    if self._part_absent(input, s0, walk.pike[].gap):
+                        return (-1, -1)
+            comptime if Self._lf_sbt_first and not Self._use_plan:
+                # Only behind a match, as above.
                 if pos > 0 and walk.credit > 0:
                     var r = self._lf_try_sbt(input, s0, walk, slots)
                     if r[1] >= 0 or r[0] < 0:
@@ -3723,6 +4051,17 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                             break
                         if s0 >= input_len:
                             return (-1, -1)
+                        comptime if Self._use_plan:
+                            if pending:
+                                by_lit = False
+                                var r = self._plan_go_on(
+                                    input, s0, walk, slots, fill
+                                )
+                                if r[0] > -2:
+                                    return r
+                                pending = r[0] == -3
+                                s0 = r[1]
+                                continue
                         comptime if Self._ri_attempt:
                             if by_lit:
                                 var st = self._ri_next(input, lit_pos)
@@ -3826,6 +4165,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         var c = pivot_first_run[d=Self._edfa](input, pos)
         if c[0] < 0:
             return (-1, -1)
+        comptime if Self._part.valid:
+            if self._part_absent(input, c[0], walk.pike[].gap):
+                return (-1, -1)
         var end = self._edfa_match_at(input, c[1] - 1)
         if end >= 0:
             return (c[0], end)
@@ -3857,15 +4199,25 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         pos: Int,
         mut walk: _LFWalk[Self._num_slots, Self._span_lane, wo],
         mut slots: Array[Int, Self._num_slots],
+        once: Bool = False,
     ) -> Tuple[Int, Int]:
         """The backtracker at the candidates from `pos` on, while `walk` has
         credit: a match, (-1, -1) when there is none, or (s, -1) when the
-        credit ran out and nothing starts before `s`."""
+        credit ran out and nothing starts before `s`. `once`: a start plan
+        is next, so only one attempt, at a candidate close by."""
         comptime BY_CLASS = Self._classic_class_scan and (
             Self._strategy.start_anchor != AnchorKind.bol_multiline
         )
         var input_len = len(input)
         var s0 = pos
+        comptime if Self._use_plan and Self._strategy.first_byte_useful:
+            if once:
+                # (There are PLAN_MIN_REST bytes.)
+                var last = pos + PLAN_NEAR
+                while not self._first_byte_hit(input.unsafe_get(s0)):
+                    s0 += 1
+                    if s0 == last:
+                        return (pos, -1)
         while True:
             comptime if BY_CLASS:
                 s0 = self._next_candidate_pos(input, input_len, s0)
@@ -3882,11 +4234,14 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             if s0 >= input_len:
                 return (-1, -1)
             s0 = self._bt_fail_next(input, s0)
+            walk.credit -= LF_TRY_BUDGET - budget + LF_TRY_CHARGE
+            comptime if Self._use_plan:
+                if once:
+                    return (s0, -1)
             comptime if not BY_CLASS:
                 s0 = self._lf_candidate(input, input_len, s0)
                 if s0 < 0:
                     return (-1, -1)
-            walk.credit -= LF_TRY_BUDGET - budget + LF_TRY_CHARGE
             if walk.credit <= 0:
                 return (s0, -1)
 
@@ -3937,6 +4292,528 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             walk.accel,
             s0 if walk.starts else -1,
         )
+
+    @always_inline
+    def _plan_worth[
+        origin: Origin, //
+    ](self, input: Span[Byte, origin], pos: Int) -> Bool:
+        """Is there enough input behind `pos` for the start plan?"""
+        return len(input) - pos >= Self._plan_min_rest
+
+    @always_inline
+    def _plan_near[
+        origin: Origin, //
+    ](self, input: Span[Byte, origin], pos: Int, mut gap: GapAt) -> Int:
+        """Right behind the last match, or where the verb begins: the first
+        of PLAN_NEAR bytes that can begin a match, else -1. A match is very
+        often there, and one attempt then costs less than the plan's first
+        look at the text. There are PLAN_MIN_REST bytes."""
+        if not gap.near_now():
+            return -1
+        comptime if Self._strategy.start_anchor == AnchorKind.bol_multiline:
+            # `$` left the last match in front of its newline; a blank line,
+            # which `^\\s*x` can begin at, is a start of its own.
+            var p = pos
+            if p > 0 and input.unsafe_get(p - 1) != CHAR_NEWLINE:
+                if input.unsafe_get(p) != CHAR_NEWLINE:
+                    return -1
+                p += 1
+            if self._first_byte_hit(input.unsafe_get(p)):
+                gap.near = 1
+                return p
+        elif Self._strategy.first_byte_useful:
+            for p in range(pos, pos + PLAN_NEAR):
+                if not self._first_byte_hit(input.unsafe_get(p)):
+                    continue
+                comptime if Self._use_word_start:
+                    comptime wm = build_class_masks(_word_bytes())
+                    if p > 0 and _class_contains[wm[0], wm[1], wm[2]](
+                        input.unsafe_get(p - 1)
+                    ):
+                        continue
+                gap.near = 1
+                return p
+        return -1
+
+    @always_inline
+    def _plan_attempt[
+        origin: Origin, //, earliest: Bool = False
+    ](self, input: Span[Byte, origin], s: Int) -> Int:
+        """`edfa_attempt_at` over `_fp_window` bytes. `earliest`: any match
+        end will do."""
+        comptime if Self._strategy.use_sheng:
+            return edfa_attempt_at[
+                d=Self._edfa,
+                table=Self._SHENG_MASKS,
+                flags=Self._EDFA_FLAGS,
+                cap=Self._SHENG_CAP,
+                window=Self._fp_window,
+                earliest=earliest,
+            ](input, s)
+        else:
+            return edfa_attempt_at[
+                d=Self._edfa,
+                table=Self._EDFA_TABLE,
+                flags=Self._EDFA_FLAGS,
+                cap=0,
+                window=Self._fp_window,
+                earliest=earliest,
+            ](input, s)
+
+    @always_inline
+    def _plan_near_match[
+        origin: Origin, wo: MutOrigin, //, earliest: Bool = False
+    ](
+        self,
+        input: Span[Byte, origin],
+        pos: Int,
+        mut walk: _LFWalk[Self._num_slots, Self._span_lane, wo],
+        mut slots: Array[Int, Self._num_slots],
+        mut from_: Int,
+    ) -> Tuple[Int, Int]:
+        """The match at `_plan_near`'s position, or (-1, -1) and in `from_`
+        where the plan is to look from."""
+        from_ = pos
+        comptime if (
+            Self._fp_attempts
+            or Self._lf_anchored_classic
+            or Self._lf_anchored_sbt
+        ):
+            walk.pike[].gap.near = 0
+            var near = self._plan_near(input, pos, walk.pike[].gap)
+            if near >= 0:
+                var end = self._plan_attempt[
+                    earliest or not Self._lf_anchored_classic
+                ](input, near)
+                comptime if not (Self._lf_anchored_classic or earliest):
+                    if end >= 0:
+                        end = self._lf_find_end(input, near, walk.accel)
+                if end >= 0:
+                    walk.pike[].gap.matched()
+                    return (near, end)
+                _ = walk.pike[].gap.near_now()
+                # (An attempt that was not finished says nothing.)
+                from_ = near + Int(end != EDFA_UNDECIDED)
+        return (-1, -1)
+
+    @no_inline
+    def _plan_lane[
+        origin: Origin, wo: MutOrigin, //
+    ](
+        self,
+        input: Span[Byte, origin],
+        pos: Int,
+        mut walk: _LFWalk[Self._num_slots, Self._span_lane, wo],
+        mut slots: Array[Int, Self._num_slots],
+        fill: Bool,
+    ) -> Tuple[Int, Int]:
+        """What stands in front of `_lf_next_match`: the attempt close by,
+        and the start plan. (-2, p): nothing starts before `p`, and the lane
+        goes on from there. (-3, p): it is to make an attempt at `p`, and to
+        call `_plan_go_on` should that fail. Out of line, so that a short
+        text, on which the plan is not asked, does not pay for its frame.
+
+        The plan itself never calls the backtracker. With a second caller
+        its walk is no longer inlined into the lane, 4 ns on
+        `(\\d+)-(\\d+)` over 16 bytes."""
+        walk.pike[].gap.begin()
+        var p = pos
+        comptime if Self._lf_anchored_sbt:
+            if walk.speculate and (
+                fill or Self._attempts_linear or not Self._use_dfa_span
+            ):
+                # (The attempt that this follows was a match, if it was made.)
+                walk.pike[].gap.matched()
+                p = self._plan_near(input, pos, walk.pike[].gap)
+                if p >= 0:
+                    if not self._plan_first(input, pos) or walk.pike[].gap.seen:
+                        return (-3, p)
+                    # Nobody has asked for the required byte, and the
+                    # backtracker may walk far before it misses it.
+                    var end = self._plan_attempt[True](input, p)
+                    if end >= 0:
+                        walk.pike[].gap.seen = True
+                        return (-3, p)
+                    if end == EDFA_UNDECIDED:
+                        if self._ask_required(input, p, walk.pike[].gap):
+                            return (-1, -1)
+                        walk.pike[].gap.seen = True
+                        return (-3, p)
+                    _ = walk.pike[].gap.near_now()
+                    p = self._bt_fail_next(input, p)
+                else:
+                    p = pos
+            if len(input) - p >= Self._plan_scan_rest:
+                return self._plan_next_match(input, p, walk, slots, fill)
+            return (-2, p)
+        var near = self._plan_near_match(input, pos, walk, slots, p)
+        if near[0] >= 0:
+            return near
+        if len(input) - p >= Self._plan_scan_rest:
+            return self._plan_next_match(input, p, walk, slots, fill)
+        return (-2, p)
+
+    @no_inline
+    def _plan_go_on[
+        origin: Origin, wo: MutOrigin, //
+    ](
+        self,
+        input: Span[Byte, origin],
+        failed: Int,
+        mut walk: _LFWalk[Self._num_slots, Self._span_lane, wo],
+        mut slots: Array[Int, Self._num_slots],
+        fill: Bool,
+    ) -> Tuple[Int, Int]:
+        """`_plan_lane` behind the failed attempt at `failed`."""
+        walk.pike[].gap.begin()
+        _ = walk.pike[].gap.near_now()
+        var p = self._bt_fail_next(input, failed)
+        if (
+            len(input) - p >= Self._plan_scan_rest
+            and walk.pike[].gap.credit >= 0
+        ):
+            return self._plan_next_match(input, p, walk, slots, fill)
+        return (-2, p)
+
+    @no_inline
+    def _plan_next_match[
+        origin: Origin, wo: MutOrigin, //, earliest: Bool = False
+    ](
+        self,
+        input: Span[Byte, origin],
+        pos: Int,
+        mut walk: _LFWalk[Self._num_slots, Self._span_lane, wo],
+        mut slots: Array[Int, Self._num_slots],
+        fill: Bool,
+    ) -> Tuple[Int, Int]:
+        """`_lf_next_match` from the start plan's candidates (`_use_plan`):
+        the match, (-1, -1) when there is none, (-2, p) when the lane
+        behind it is to go on from `p`, nothing beginning before that, or
+        (-3, p) when a match begins there (see `_plan_lane`). It is where the
+        credit is spent (`GapAt.credit`): every candidate is paid for in
+        table steps, with those of the attempt that failed at it, and every
+        byte passed over earns one, so what the plan adds to a text full of
+        candidates is bounded by the credit it starts with and the bytes it
+        skipped. `earliest`: any match end will do.
+
+        A capture-free pattern with a fingerprint makes attempts on the
+        classic table, one candidate after the other. The unanchored scan
+        would do the same work at each, but it cannot go back to the
+        scanner while any later start is alive, and in `[a-q][^u-z]{80}x`
+        one always is. Another pattern goes on with `_plan_scan` where the
+        attempts decide nothing."""
+        var r = self._plan_attempts[earliest=earliest](
+            input, pos, walk, slots, fill
+        )
+        comptime if Self._plan_walks_on:
+            if r[0] == -2 and walk.pike[].gap.credit < 0:
+                # The credit went in this call.
+                var end = self._lf_find_end[earliest=earliest, plain=True](
+                    input, r[1], walk.accel
+                )
+                if end < 0:
+                    return (-1, -1)
+                return self._plan_found[earliest=earliest](
+                    input, r[1], end, walk, slots, fill
+                )
+        return r
+
+    @always_inline
+    def _plan_found[
+        origin: Origin, wo: MutOrigin, //, earliest: Bool
+    ](
+        self,
+        input: Span[Byte, origin],
+        first: Int,
+        end: Int,
+        mut walk: _LFWalk[Self._num_slots, Self._span_lane, wo],
+        mut slots: Array[Int, Self._num_slots],
+        fill: Bool,
+    ) -> Tuple[Int, Int]:
+        """The match that an unanchored walk from `first` ended at `end`."""
+        comptime if earliest:
+            return (first, end)
+        else:
+            var start = rdfa_find_start[
+                d=Self._rdfa,
+                table=Self._RDFA_TABLE,
+                flags=Self._RDFA_FLAGS,
+            ](input, end, first)
+            assert start >= 0, "reverse DFA lost the match start"
+            comptime if Self._use_dfa_span:
+                if fill:
+                    comptime if Self._lf_anchored_sbt:
+                        # The lane's attempt there fills them.
+                        return (-3, start)
+                    else:
+                        self._span_fill_slots(
+                            input, start, end, slots, walk.pike
+                        )
+            return (start, end)
+
+    @always_inline
+    def _plan_attempts[
+        origin: Origin, wo: MutOrigin, //, earliest: Bool
+    ](
+        self,
+        input: Span[Byte, origin],
+        pos: Int,
+        mut walk: _LFWalk[Self._num_slots, Self._span_lane, wo],
+        mut slots: Array[Int, Self._num_slots],
+        fill: Bool,
+    ) -> Tuple[Int, Int]:
+        """`_plan_next_match` as far as the plan goes."""
+        var s = self._plan_candidate(
+            input, pos, walk.pike[].gap, PLAN_FIND_COST
+        )
+        if s < 0:
+            return (-1, -1)
+        if walk.pike[].gap.credit < 0:
+            return (-2, s)
+        comptime if Self._fp_attempts:
+            while True:
+                var end = self._plan_attempt[
+                    earliest or not Self._lf_anchored_classic
+                ](input, s)
+                if end == EDFA_UNDECIDED:
+                    # A long one is for the engines that skip, once what
+                    # every match contains is known to be there.
+                    if self._ask_required(input, s, walk.pike[].gap):
+                        return (-1, -1)
+                    walk.pike[].gap.earn(0, Self._fp_window)
+                    return (-2, s)
+                if end >= 0:
+                    comptime if not (Self._lf_anchored_classic or earliest):
+                        # A match starts at `s` and none earlier: the scan
+                        # from `s` ends the leftmost-first one there.
+                        end = self._lf_find_end(input, s, walk.accel)
+                        assert end >= 0, "the attempt found a match"
+                    return (s, end)
+                # (-2 - end: where the attempt stopped.)
+                s = self._plan_candidate(
+                    input,
+                    s + 1,
+                    walk.pike[].gap,
+                    -2 - end - s + PLAN_ATTEMPT_COST,
+                )
+                if s < 0:
+                    return (-1, -1)
+                if walk.pike[].gap.credit < 0:
+                    return (-2, s)
+        else:
+            comptime if Self._lf_anchored_sbt:
+                # The classic table says where a match begins, and the lane's
+                # attempt finds it (see `_plan_lane`).
+                while True:
+                    var end = self._plan_attempt[True](input, s)
+                    if end >= 0:
+                        walk.pike[].gap.seen = True
+                        return (s, end) if earliest else (-3, s)
+                    if end == EDFA_UNDECIDED:
+                        break
+                    s = self._plan_candidate(
+                        input,
+                        self._bt_fail_next(input, s),
+                        walk.pike[].gap,
+                        -2 - end - s + PLAN_ATTEMPT_COST,
+                    )
+                    if s < 0:
+                        return (-1, -1)
+                    if walk.pike[].gap.credit < 0:
+                        return (-2, s)
+            elif Self._lf_anchored_classic and not earliest:
+                var end = self._edfa_match_at(input, s)
+                if end >= 0:
+                    return (s, end)
+                s = self._plan_candidate(
+                    input,
+                    _scan_bump[Self._scan_step](input, s),
+                    walk.pike[].gap,
+                    PLAN_ATTEMPT_COST,
+                )
+                if s < 0:
+                    return (-1, -1)
+                if walk.pike[].gap.credit < 0:
+                    return (-2, s)
+            if self._plan_first(input, s) and self._ask_required(
+                input, s, walk.pike[].gap
+            ):
+                return (-1, -1)
+            var end = self._plan_scan[earliest=earliest](
+                input, s, walk.pike[].gap
+            )
+            if end < 0:
+                return (-1, -1)
+            # Not from where the last walk began: one that is back in its start
+            # state may still have a match begun earlier in it. In
+            # `\w+(?:\.\w+)*@` everything goes behind a dot that goes at the
+            # start.
+            return self._plan_found[earliest=earliest](
+                input, s, end, walk, slots, fill
+            )
+
+    @always_inline
+    def _plan_scan[
+        origin: Origin, //, earliest: Bool
+    ](self, input: Span[Byte, origin], first: Int, mut gap: GapAt) -> Int:
+        """`_lf_find_end` from the candidate `first` on, for a pattern with
+        a start plan: where the walk is back in its start state it goes on
+        at the plan's next candidate, until the credit is spent."""
+        var s = first
+        var accel = True
+        comptime if Self._plan_stops[0] < 0:
+            return self._lf_find_end[earliest=earliest](input, s, accel)
+        else:
+            while True:
+                var r: Int
+                comptime if Self._use_lf_sheng:
+                    r = edfa_match_at_adaptive[
+                        d=Self._lfdfa,
+                        table=Self._LF_SHENG_MASKS,
+                        flags=Self._LFDFA_FLAGS,
+                        cap=Self._LF_SHENG_CAP,
+                        stops=Self._plan_stops,
+                        earliest=earliest,
+                    ](input, s, accel)
+                else:
+                    r = edfa_match_at_adaptive[
+                        d=Self._lfdfa,
+                        table=Self._LFDFA_TABLE,
+                        flags=Self._LFDFA_FLAGS,
+                        stops=Self._plan_stops,
+                        earliest=earliest,
+                    ](input, s, accel)
+                if r >= -1:
+                    return r
+                s = self._plan_candidate(input, -2 - r, gap, PLAN_ATTEMPT_COST)
+                if s < 0:
+                    return -1
+                if gap.credit < 0:
+                    return self._lf_find_end[
+                        earliest=earliest, plain=Self._plan_walks_on
+                    ](input, s, accel)
+
+    @no_inline
+    def _plan_is_match[
+        origin: Origin, //
+    ](mut self, input: Span[Byte, origin], start: Int) -> Int:
+        """The start plan's part of `_lf_is_match`: -2 when there is a
+        match, -1 when there is none, else where the lane goes on from."""
+        var pike = _SpanPike[Self._num_slots, Self._span_lane](
+            Self._lf_loops, True
+        )
+        var walk = _LFWalk(Pointer(to=pike))
+        var slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
+        var p = start
+        if (
+            self._plan_near_match[earliest=True](input, start, walk, slots, p)[
+                0
+            ]
+            >= 0
+        ):
+            return -2
+        var r = self._plan_next_match[earliest=True](
+            input, p, walk, slots, False
+        )
+        if r[0] == -2:
+            return r[1]
+        return -2 if r[0] >= 0 else -1
+
+    @no_inline
+    def _plan_candidate[
+        origin: Origin, //
+    ](
+        self,
+        input: Span[Byte, origin],
+        pos: Int,
+        mut gap: GapAt,
+        cost: Int,
+    ) -> Int:
+        """The first position >= `pos` where the start plan lets a match
+        begin, or -1. `cost` is what `pos` cost, with the search from it
+        (`GapAt.credit`). When the credit is spent the answer is a position
+        that no match begins before, for the scans without the plan; or -1
+        too, when something else that every match has is missing: those scans
+        do not ask."""
+        var p: Int
+        var from_ = pos
+        comptime if Self._use_fp:
+            p = fingerprint_find[fp=Self._fp, concede=True](input, pos)
+            if p == -1:
+                return -1
+            if p < -1:
+                # Too many of its candidates fail its own check.
+                gap.credit = -1
+                p = -2 - p
+        else:
+            p = self._gap_candidate(input, pos, gap, from_)
+            if p == -1:
+                return -1
+            if p < -1:
+                p = pos
+        gap.earn(p - from_, cost)
+        if gap.credit < 0 and self._ask_required(input, p, gap):
+            return -1
+        return p
+
+    @always_inline
+    def _gap_candidate[
+        origin: Origin, //
+    ](
+        self,
+        input: Span[Byte, origin],
+        pos: Int,
+        mut gap: GapAt,
+        mut from_: Int,
+    ) -> Int:
+        """`gap_seek`, and from its answer on the first position that also
+        has a byte a match can begin with, or a line's start under `(?m)^`,
+        with the next anchor when that lies too close to this one. -2, with
+        the credit spent, when the anchors fail their own check too often.
+        `from_`: where the scan without the plan would go from `pos` for
+        nothing."""
+        var p = pos
+        while True:
+            p = gap_seek[plan=Self._gap](input, p, gap)
+            if p < 0:
+                return p
+            comptime if Self._strategy.start_anchor == AnchorKind.bol_multiline:
+                if p != 0 and input.unsafe_get(p - 1) != CHAR_NEWLINE:
+                    p = _line_start_after[crlf=False](input, p)
+                    if p < 0:
+                        return -1
+                if p + Self._gap.min_off <= gap.anchor:
+                    # Nothing is earned with the rest of a line: that scan
+                    # goes from one start to the next too.
+                    if pos != 0 and input.unsafe_get(pos - 1) != CHAR_NEWLINE:
+                        from_ = _line_start_after[crlf=False](input, pos)
+                    return p
+            elif Self._strategy.first_byte_useful:
+                # (There is a byte at `p`: the anchor is behind it.)
+                if not self._first_byte_hit(input.unsafe_get(p)):
+                    p = self._next_candidate_pos(input, len(input), p)
+                    if p >= len(input):
+                        return -1
+            if p + Self._gap.min_off <= gap.anchor:
+                return p
+
+    @always_inline
+    def _part_absent[
+        origin: Origin, //
+    ](self, input: Span[Byte, origin], pos: Int, mut gap: GapAt) -> Bool:
+        """`gap_part_absent` of `_part`, when it is time to ask."""
+        return (
+            len(input) - pos >= GAP_ASK_REST
+            and pos >= gap.lo
+            and gap.anchor < pos + Self._part.min_off
+            and self._part_ask(input, pos, gap)
+        )
+
+    @no_inline
+    def _part_ask[
+        origin: Origin, //
+    ](self, input: Span[Byte, origin], pos: Int, mut gap: GapAt) -> Bool:
+        return gap_part_absent[plan=Self._part](input, pos, gap)
 
     @no_inline
     def _lf_retry_candidate[
@@ -3992,11 +4869,12 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         that stops paying raises out of either walk, and the call is
         re-run on the Pike VM from `pos`."""
         var input_len = len(input)
-        var p = self._llf_candidate(input, input_len, pos)
+        var gap = GapAt(Self._use_plan)
+        var p = self._llf_next(input, input_len, pos, gap)
         if p < 0:
             return (-1, -1)
         try:
-            var fe = self._llf_find_end(input, p)
+            var fe = self._llf_find_end(input, p, gap)
             var end = fe[0]
             if end < 0:
                 return (-1, -1)
@@ -4031,11 +4909,30 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         else:
             return pos
 
+    @always_inline
+    def _llf_next[
+        origin: Origin, //
+    ](
+        self,
+        input: Span[Byte, origin],
+        input_len: Int,
+        pos: Int,
+        mut gap: GapAt,
+    ) -> Int:
+        """`_llf_candidate` behind the fingerprint, while that pays."""
+        comptime if Self._use_fp:
+            if gap.credit >= 0 and self._plan_worth(input, pos):
+                var c = self._plan_candidate(input, pos, gap, PLAN_ATTEMPT_COST)
+                if c < 0 or gap.credit >= 0:
+                    return c
+                return self._llf_candidate(input, input_len, c)
+        return self._llf_candidate(input, input_len, pos)
+
     def _llf_find_end[
         origin: Origin, //, earliest: Bool = False
-    ](mut self, input: Span[Byte, origin], p: Int) raises EngineGaveUp -> Tuple[
-        Int, Int
-    ]:
+    ](
+        mut self, input: Span[Byte, origin], p: Int, mut gap: GapAt
+    ) raises EngineGaveUp -> Tuple[Int, Int]:
         """Leftmost-first end of the first match starting at or after `p`
         (a candidate), or -1: one unanchored walk of the forward lazy
         DFA. In the bare restart state nothing is live, so the walk jumps
@@ -4111,12 +5008,16 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                         # that is now live. The match starts on it, not
                         # at the truncated bytes before it.
                         tstart = q - 1
-                comptime if Self._use_scan_filter or Self._strategy.first_byte_useful:
+                comptime if (
+                    Self._use_scan_filter
+                    or Self._use_fp
+                    or Self._strategy.first_byte_useful
+                ):
                     if (t & LLF_START_TAG) != 0:
                         # Bare restart state: nothing live, so no match
                         # can begin before the next candidate.
                         llf.f_end(q)
-                        var c = self._llf_candidate(input, input_len, q)
+                        var c = self._llf_next(input, input_len, q, gap)
                         if c < 0 or c >= input_len:
                             return (last, tstart)
                         comptime if not Self._llf_start_from_walk:
@@ -4770,7 +5671,8 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 # A greedy loop over one class.
                 return end
             elif Self._use_lazy_lf and not Self._lf_end_is_dfa_end:
-                return self._llf_find_end(input, start)[0]
+                var gap = GapAt(Self._use_plan)
+                return self._llf_find_end(input, start, gap)[0]
             else:
                 return self._lf_end_at(input, start, end)
 
@@ -4831,7 +5733,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 return MatchResult[Self._num_slots].no_match()
             input = whole[: w[1]]
         comptime if not Self._use_runs:
-            if self._required_byte_absent(input, start_pos):
+            if self._verb_absent(input, start_pos):
                 return MatchResult[Self._num_slots].no_match()
         comptime if Self._use_runs:
             var cur = RunCursor()
@@ -4862,24 +5764,27 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 # 10-byte line, the memmem 60 of them. On a hit the
                 # position goes down as `lit_hint`, so the lookup is not
                 # repeated (repeating it cost 4-6 ns per short-input hit).
-                lit_hint = simd_find_literal_rare[
-                    lit=Self._IL_LIT,
-                    cl=Self._IL_CL,
-                    off_a=Self._IL_PROBES[0],
-                    off_b=Self._IL_PROBES[1],
-                    alt=Self._IL_PROBES[2],
-                ](
-                    input,
-                    start_pos + Self._inner_lit.min_offset,
-                )
-                if lit_hint < 0:
-                    return MatchResult[Self._num_slots].no_match()
+                if not self._plan_first(input, start_pos):
+                    lit_hint = simd_find_literal_rare[
+                        lit=Self._IL_LIT,
+                        cl=Self._IL_CL,
+                        off_a=Self._IL_PROBES[0],
+                        off_b=Self._IL_PROBES[1],
+                        alt=Self._IL_PROBES[2],
+                    ](
+                        input,
+                        start_pos + Self._inner_lit.min_offset,
+                    )
+                    if lit_hint < 0:
+                        return MatchResult[Self._num_slots].no_match()
             # The same two-line prologue opens every leftmost-first lane
             # verb: the walk's state lives in the verb's frame and the
             # walk carries a pointer to it — see `_LFWalk`'s docstring
             # for why it is shaped this way.
             var pike = _SpanPike[Self._num_slots, Self._span_lane](
-                Self._lf_loops
+                Self._lf_loops,
+                Self._tracks_gap,
+                Self._use_plan,
             )
             var walk = _LFWalk(Pointer(to=pike))
             var slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
@@ -4968,10 +5873,11 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         # One (state, pos) memo for this whole walk — see _sbt_run.
         var sbt_memo = List[UInt64]()
         var sbt_loops = SbtLoopMemo()
+        var gap = GapAt(Self._use_plan, True)
         var pos = start_pos
         var far_at = 0
         while pos <= input_len:
-            pos = self._bt_candidate(input, input_len, pos, far_at)
+            pos = self._bt_next(input, input_len, pos, gap, far_at)
             if pos < 0:
                 return MatchResult[Self._num_slots].no_match()
             var slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
@@ -5218,7 +6124,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             if start > input_len:
                 return
         else:
-            if start > input_len or self._required_byte_absent(input, start):
+            if start > input_len or self._verb_absent(input, start):
                 return
         var pos = start
         var behind = -1
@@ -5247,7 +6153,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         elif Self._use_lf_lane:
             # Per-walk state in this frame, see `_LFWalk`.
             var pike = _SpanPike[Self._num_slots, Self._span_lane](
-                Self._lf_loops
+                Self._lf_loops,
+                Self._tracks_gap,
+                Self._use_plan,
             )
             var walk = _LFWalk(Pointer(to=pike))
             comptime if ends_only and not Self._can_be_empty:
@@ -5303,6 +6211,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             comptime if limited and Self._use_bt_far:
                 # Its steps are not counted.
                 far_at = FAR_OFF
+            var gap = GapAt(Self._use_plan, True)
             try:
                 while pos <= input_len:
                     var slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
@@ -5319,7 +6228,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                         # `_search_general`'s loop, folded into this one:
                         # as a step returning a tuple it cost 5-10% on
                         # short inputs.
-                        pos = self._bt_candidate(input, input_len, pos, far_at)
+                        pos = self._bt_next(input, input_len, pos, gap, far_at)
                         if pos < 0:
                             return
                         end = self._bt[limited=limited](
@@ -5333,6 +6242,8 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                         if end < 0:
                             pos = self._bt_failed(input, pos, far_at)
                             continue
+                        comptime if Self._use_plan:
+                            gap.matched()
                     if Self._skip_empty(
                         input, end == pos, end, pos, behind, start
                     ):
@@ -5514,7 +6425,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         elif Self._strategy.use_simd_literal:
             return self._lit_find(input, self._simd_lit, start) >= 0
         elif Self._use_lf_lane:
-            if self._required_byte_absent(input, start):
+            if self._verb_absent(input, start):
                 return False
             return self._lf_is_match(input, start)
         elif Self._strategy.use_teddy or Self._use_lazy_dfa:
@@ -5526,14 +6437,14 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                     >= 0
                 )
             else:
-                if self._required_byte_absent(input, start):
+                if self._verb_absent(input, start):
                     return False
                 try:
                     return self._dfa_next[want_end=False](input, start)[0] >= 0
                 except EngineGaveUp:
                     return self._pike_search(input, start, True).matched
         else:
-            if self._required_byte_absent(input, start):
+            if self._verb_absent(input, start):
                 return False
             try:
                 return self._bt_is_match(input, start)
@@ -5581,10 +6492,11 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             var n = len(input)
             var sbt_memo = List[UInt64]()
             var slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
+            var gap = GapAt(Self._use_plan, True)
             var pos = start
             var far_at = 0
             while pos <= n:
-                pos = self._bt_candidate(input, n, pos, far_at)
+                pos = self._bt_next(input, n, pos, gap, far_at)
                 if pos < 0:
                     return False
                 # Not a slice: its bounds check costs a store and a load.
@@ -5614,6 +6526,13 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         One case asks `_lf_next_match` instead (with `fill`, see
         `_count_in`): a UTF-8 pattern with an empty match beside a `\\B`
         has to refuse those inside a character (see `_lf_scan_match`)."""
+        var from_ = start
+        comptime if Self._use_plan and not Self._use_lazy_lf:
+            if len(input) - start >= Self._plan_scan_rest:
+                # The verdict, or where to go on from.
+                from_ = self._plan_is_match(input, start)
+                if from_ < 0:
+                    return from_ == -2
         var lit_pos = -1
         comptime if (
             Self._use_rev_literal
@@ -5628,7 +6547,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 off_a=Self._IL_PROBES[0],
                 off_b=Self._IL_PROBES[1],
                 alt=Self._IL_PROBES[2],
-            ](input, start + Self._inner_lit.min_offset)
+            ](input, from_ + Self._inner_lit.min_offset)
             if lit_pos < 0:
                 return False
         comptime if (
@@ -5637,7 +6556,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             and _min_match_len(Self.nfa, 1) == 0
         ):
             var pike = _SpanPike[Self._num_slots, Self._span_lane](
-                Self._lf_loops
+                Self._lf_loops,
+                Self._tracks_gap,
+                Self._use_plan,
             )
             var walk = _LFWalk(Pointer(to=pike))
             var slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
@@ -5648,21 +6569,22 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 rng = self._lf_unrefused(input, start, rng, walk, slots)
             return rng[0] >= 0
         elif Self._use_lazy_lf:
-            var p = self._llf_candidate(input, len(input), start)
+            var gap = GapAt(Self._use_plan)
+            var p = self._llf_next(input, len(input), start, gap)
             if p < 0:
                 return False
             try:
-                return self._llf_find_end[earliest=True](input, p)[0] >= 0
+                return self._llf_find_end[earliest=True](input, p, gap)[0] >= 0
             except EngineGaveUp:
                 return self._pike_search(input, start, True).matched
         else:
-            var p = start
+            var p = from_
             var accel = True
             comptime if Self._strategy.start_anchor == AnchorKind.bol:
                 if start > 0:
                     return False
             elif Self._use_rev_inner:
-                p = self._ri_is_match(input, start, lit_pos)
+                p = self._ri_is_match(input, p, lit_pos)
                 if p < 0:
                     return p == -2
             else:
@@ -6139,7 +7061,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         var w = _window(len(input), pos, endpos)
         var cut = input[: w[1]]
         var start = w[0]
-        if start <= w[1] and self._required_byte_absent(cut, start):
+        if start <= w[1] and self._verb_absent(cut, start):
             start = w[1] + 1
         return MatchIter[Self.pattern, Self.flags, origin_of(self), origin](
             Pointer(to=self), cut, start
@@ -7068,6 +7990,50 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 alt=probes[2],
             ](input, start)
 
+    @no_inline
+    def _ask_required[
+        origin: Origin, //
+    ](self, input: Span[Byte, origin], start: Int, mut gap: GapAt) -> Bool:
+        """Is something else that every match has not in the input from
+        `start` on: the required byte, or the gap plan's second anchor?
+        Asked once per walk, where the plan's candidates have stopped paying
+        or one of them leads far: lines that all have the one part, and none
+        the other."""
+        if gap.asked:
+            return False
+        gap.asked = True
+        if self._required_byte_absent(input, start):
+            return True
+        comptime if Self._use_gap and Self._gap.other.valid:
+            return (
+                fingerprint_find[fp=Self._gap.other](
+                    input, start + Self._gap.other_off - 1
+                )
+                < 0
+            )
+        else:
+            return False
+
+    @always_inline
+    def _plan_first[
+        origin: Origin, //
+    ](self, input: Span[Byte, origin], start: Int) -> Bool:
+        """Does the start plan go before the question whether what every
+        match contains is there? See PLAN_ASKS_FIRST."""
+        comptime if Self._use_plan:
+            return len(input) - start >= PLAN_ASKS_FIRST
+        else:
+            return False
+
+    @always_inline
+    def _verb_absent[
+        origin: Origin, //
+    ](self, input: Span[Byte, origin], start: Int) -> Bool:
+        """`_required_byte_absent`, asked where a verb begins."""
+        return not self._plan_first(
+            input, start
+        ) and self._required_byte_absent(input, start)
+
     @always_inline
     def _required_byte_absent[
         origin: Origin, //
@@ -7136,6 +8102,55 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         var byte_idx = Int(b) >> 3
         var bit_idx = UInt8(Int(b) & 7)
         return (Self._first_byte_bitmap[byte_idx] & (UInt8(1) << bit_idx)) != 0
+
+    @no_inline
+    def _bt_plan_next[
+        origin: Origin, go: MutOrigin, //
+    ](
+        mut self,
+        input: Span[Byte, origin],
+        pos: Int,
+        gap_at: Pointer[GapAt, go],
+        mut far_at: Int,
+    ) -> Int:
+        """`_bt_next` where the start plan is asked. Out of line, with the
+        walk's `GapAt` behind a pointer: a short text pays for neither."""
+        ref gap = gap_at[]
+        gap.begin()
+        if gap.seen or not self._plan_first(input, pos):
+            if gap.near_now():
+                # The lane's own candidate first, however far: a match is
+                # very often there, found at the price it always had.
+                gap.near = 1
+                return self._bt_candidate(input, len(input), pos, far_at)
+        var c = self._plan_candidate(input, pos, gap, PLAN_ATTEMPT_COST // 4)
+        if c >= 0 and not gap.seen and self._plan_first(input, pos):
+            # An attempt may walk far before it misses what is not there.
+            gap.seen = True
+            if self._ask_required(input, c, gap):
+                return -1
+        if c < 0 or gap.credit >= 0:
+            return c
+        return self._bt_candidate(input, len(input), c, far_at)
+
+    @always_inline
+    def _bt_next[
+        origin: Origin, //
+    ](
+        mut self,
+        input: Span[Byte, origin],
+        input_len: Int,
+        pos: Int,
+        mut gap: GapAt,
+        mut far_at: Int,
+    ) -> Int:
+        """`_bt_candidate` behind the pattern's start plan, while that pays.
+        A candidate is one more start the backtracker steps through either
+        way, so it costs a quarter of an attempt on a table."""
+        comptime if Self._use_plan:
+            if self._plan_worth(input, pos) and gap.credit >= 0:
+                return self._bt_plan_next(input, pos, Pointer(to=gap), far_at)
+        return self._bt_candidate(input, input_len, pos, far_at)
 
     @always_inline
     def _bt_candidate[
@@ -7210,7 +8225,8 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         try:
             var p = self._llf_candidate(input, n, pos)
             var read = llf.fwd.bytes
-            var end = self._llf_find_end(input, p)[0]
+            var gap = GapAt(Self._use_plan)
+            var end = self._llf_find_end(input, p, gap)[0]
             if end < 0:
                 return -1
             read = rebind[LazyLF](self._llf).fwd.bytes - read
@@ -7623,6 +8639,16 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         ):
             # The literal scan is the engine; a `^` pattern is tried at
             # offset 0 only.
+            pass
+        elif Self._use_fp:
+            prefilter.append("fingerprint")
+        elif Self._use_gap:
+            prefilter.append("gap before a rare part")
+        # ...and the scan of the lane behind it.
+        comptime if (
+            Self._strategy.use_simd_literal
+            or Self._strategy.start_anchor == AnchorKind.bol
+        ):
             pass
         elif Self._use_lazy_lf:
             comptime if Self._use_scan_filter:

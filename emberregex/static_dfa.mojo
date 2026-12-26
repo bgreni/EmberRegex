@@ -3369,17 +3369,24 @@ def edfa_attempt_at[
     flags: Array[UInt8, ns],
     cap: Int,
     window: Int,
+    earliest: Bool = False,
 ](input: Span[Byte, origin], start: Int) -> Int:
     """`edfa_match_at` for a speculative anchored attempt: at most
     `window` bytes, on the plain loop. The match end; `-2 - stop` when
     nothing matches at `start`, `stop` being where the walk ended; or
-    EDFA_UNDECIDED."""
+    EDFA_UNDECIDED. `earliest`: the end of the shortest match will do."""
     var cur = d.start_at_0
     if start > 0:
         cur = _edfa_start_after[d](input.unsafe_get(start - 1))
     var accel_ok = False
     return _edfa_walk_from[
-        d=d, table=table, flags=flags, accel=False, cap=cap, window=window
+        d=d,
+        table=table,
+        flags=flags,
+        accel=False,
+        cap=cap,
+        window=window,
+        earliest=earliest,
     ](
         input,
         start,

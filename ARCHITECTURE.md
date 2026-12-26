@@ -557,7 +557,27 @@ one turns out common in the input, memchr's packed pair), an alternation
 of literals at the start drives a Teddy scan, required-byte and
 first-byte bitmaps drive shufti/truffle skips, and the `[class]+ P …`
 shape gets a pivot-anchored search that hops between occurrences of a
-rare byte. On the backtracker lane three more apply. A required literal
+rare byte.
+
+In front of these, a pattern without a literal prefix may have a start plan
+(`_use_plan`): the byte sets of its first offsets, up to four tested together
+(`fingerprint.mojo`), or the rarest part that every match runs through, from
+which the start is bounded by the bytes that cannot stand between
+(`gap.mojo`), whichever is estimated rarer than the scans above. A plan takes
+nothing from the lane behind it. With fewer than `PLAN_MIN_REST` bytes to go
+it is not asked, and with more an attempt is made first at the first
+candidate within `PLAN_NEAR` bytes, or on the backtracker lane at that lane's
+own first candidate (`GapAt.near_now`; a list verb leaves that out as long as
+it finds nothing). Where the lane hops between occurrences of a rare pivot
+byte, the plan waits for `PLAN_MIN_REST_PIVOT` bytes. After that it
+pays from a credit (`GapAt.credit`): bytes skipped earn, candidates and the
+attempts at them cost, and below 0 the walk goes on for good as if there were
+no plan. The question whether the required byte or literal is there at all
+is left until then on `PLAN_ASKS_FIRST` bytes or more, and at the same
+point a plan with a second anchor (`GapPlan.other`) asks once whether the
+input has that one: lines that all have the first part and lack a later one.
+
+On the backtracker lane three more apply. A required literal
 at a bounded offset narrows the candidates to a window before each
 occurrence (`_use_bt_window`). A pattern led by `\b` and a word byte only
 tries word starts (`_use_word_start`). And after a failed attempt, a

@@ -1,0 +1,630 @@
+"""The gap prefilter: the start of a match looked for from what must
+follow it.
+
+`[a-z]+ing`, `(?m)^[ \\t]*#.*?coding[:=]` and `[a-z]+[0-9]` begin with
+something that is everywhere, but every match runs through one part that
+is not. `build_gap_plan` finds the states each match has to pass
+(dominators of MATCH), takes the one whose bytes, with those behind it,
+are rarest (the anchor, tested by a `Fingerprint` of its own) and collects
+which bytes can stand between the start of a match and the anchor. So
+
+- no anchor at or after `pos + min_off`: no match from `pos` on;
+- the first one at L: no match starts before L - `max_off`, nor at or
+  before the last byte ahead of L that the part before the anchor cannot
+  contain. For `[a-z]+ing` that is where the word begins, for a `.*` the
+  line.
+
+Rust's reverse-suffix and reverse-inner searches walk a reverse automaton
+from the literal, and have to fall back when the walks overlap. The byte
+set gives a start that is only a lower bound, in one backward scan, is as
+good where the text has such bytes often enough, and works for engines
+without a reverse automaton."""
+
+from .nfa import NFA, NFAStateKind
+from .fingerprint import (
+    ByteBits,
+    Fingerprint,
+    _collect_offsets,
+    _fingerprint_of,
+    _set_members,
+    _state_set,
+    bits_prob,
+    fingerprint_find,
+)
+from .simd_kernels import (
+    HAS_FAST_BYTE_SHUFFLE,
+    build_class_masks,
+    rfind_in_class,
+)
+
+# Offsets behind the anchor's first byte that its fingerprint may use.
+comptime GAP_SPAN = 24
+# Anchors compared in full.
+comptime GAP_TRIES = 4
+# More estimated anchors per byte than this are no filter.
+comptime GAP_MAX_DENSITY = 0.08
+# Share of the bytes in text that end the search for a start, at least.
+comptime GAP_MIN_OUTSIDE = 0.004
+# What counts against an anchor that does not limit where a match starts.
+comptime GAP_OPEN_COST = 1e6
+# See `gap_part_absent`.
+comptime GAP_ASK = 256
+comptime GAP_ASK_REST = 512
+# See `GapAt.credit`: at the start, and at most.
+comptime GAP_CREDIT = 128
+comptime GAP_CREDIT_MAX = 4096
+# `GapAt.credit` of a walk that has not asked its plan yet.
+comptime GAP_NOT_BEGUN = Int.max
+# Longest bounded gap, in bytes, that is followed to its end.
+comptime GAP_LEVELS = 64
+
+
+@fieldwise_init
+struct GapPlan(Copyable, Movable):
+    """The plan, free of pointers."""
+
+    var valid: Bool
+    var fp: Fingerprint
+    """The anchor, one byte ahead of it included: a hit at h is an anchor
+    at h + 1."""
+    var min_off: Int
+    """A match has at least this many bytes ahead of the anchor (>= 1)..."""
+    var max_off: Int
+    """...and at most this many, or -1."""
+    var inside: ByteBits
+    """The bytes the part ahead of the anchor can contain."""
+    var bounded: Bool
+    """`inside` leaves out bytes that text has."""
+    var other: Fingerprint
+    """The second best anchor, or an invalid one. Asked for once the first
+    has stopped paying: lines that look right and lack one delimiter."""
+    var other_off: Int
+    """`min_off` of that one."""
+
+    def __init__(out self):
+        self = Self(
+            False,
+            Fingerprint(),
+            0,
+            -1,
+            ByteBits(~UInt64(0)),
+            False,
+            Fingerprint(),
+            0,
+        )
+
+
+def build_gap_plan(
+    nfa: NFA,
+    cyclic: List[Bool],
+    enabled: Bool,
+    taken: Int = -1,
+    absent: Bool = False,
+    past: Int = 1,
+) -> GapPlan:
+    """Comptime: the pattern's gap plan, or an invalid one: when no state
+    that every match passes, other than the first, is rare enough. `taken`:
+    a byte another scan looks for already, whose state is no anchor.
+    `absent`: the plan is for `gap_part_absent`, which does not ask where a
+    match starts, and without `taken` only for a part of several bytes: one
+    byte is what the required byte is for. `past`: the anchor has at least this many bytes ahead of
+    it."""
+    var plan = GapPlan()
+    var n = len(nfa.states)
+    if not enabled or not HAS_FAST_BYTE_SHUFFLE or n == 0:
+        return plan^
+    var sp = nfa.states.unsafe_ptr()
+    var cyc = cyclic.unsafe_ptr()
+
+    # A path from the start to MATCH with as few bytes as possible:
+    # breadth first over the bytes, depth first over what takes none.
+    var parent_l = List[Int](unsafe_uninit_length=n + 1)
+    var parent = parent_l.unsafe_ptr()
+    var level_l = List[Int](unsafe_uninit_length=n + 1)
+    var level = level_l.unsafe_ptr()
+    for i in range(n):
+        parent[unsafe_offset=i] = -2
+    var stack_l = List[Int](unsafe_uninit_length=4 * n + 4)
+    var stack = stack_l.unsafe_ptr()
+    var queue_l = List[Int](unsafe_uninit_length=2 * n + 2)
+    var queue = queue_l.unsafe_ptr()
+    var q_from_l = List[Int](unsafe_uninit_length=2 * n + 2)
+    var q_from = q_from_l.unsafe_ptr()
+    var from_l = List[Int](unsafe_uninit_length=4 * n + 4)
+    var frm = from_l.unsafe_ptr()
+    var head = 0
+    var tail = 1
+    queue[unsafe_offset=0] = nfa.start
+    q_from[unsafe_offset=0] = -1
+    var goal = -1
+    while head < tail and goal < 0:
+        var q0 = q_from[unsafe_offset=head]
+        var lv = 0 if q0 < 0 else level[unsafe_offset=q0] + 1
+        var top = 1
+        stack[unsafe_offset=0] = queue[unsafe_offset=head]
+        frm[unsafe_offset=0] = q0
+        head += 1
+        while top > 0:
+            top -= 1
+            var s = stack[unsafe_offset=top]
+            if s < 0 or s >= n or parent[unsafe_offset=s] != -2:
+                continue
+            parent[unsafe_offset=s] = frm[unsafe_offset=top]
+            level[unsafe_offset=s] = lv
+            ref st = sp[unsafe_offset=s]
+            match st.kind:
+                case .char | .charset | .any:
+                    queue[unsafe_offset=tail] = st.out1
+                    q_from[unsafe_offset=tail] = s
+                    tail += 1
+                case .match:
+                    goal = s
+                    break
+                case .split:
+                    stack[unsafe_offset=top] = st.out2
+                    frm[unsafe_offset=top] = s
+                    stack[unsafe_offset=top + 1] = st.out1
+                    frm[unsafe_offset=top + 1] = s
+                    top += 2
+                case _:
+                    stack[unsafe_offset=top] = st.out1
+                    frm[unsafe_offset=top] = s
+                    top += 1
+    if goal < 0:
+        return plan^
+    # The path front to back, and each state's place on it.
+    var place_l = List[Int](unsafe_uninit_length=n + 1)
+    var place = place_l.unsafe_ptr()
+    for i in range(n):
+        place[unsafe_offset=i] = -1
+    var path = queue_l^
+    var pp = path.unsafe_ptr()
+    var k = 0
+    var at = goal
+    while at >= 0:
+        pp[unsafe_offset=k] = at
+        k += 1
+        at = parent[unsafe_offset=at]
+    for i in range(k // 2):
+        var t = pp[unsafe_offset=i]
+        pp[unsafe_offset=i] = pp[unsafe_offset=k - 1 - i]
+        pp[unsafe_offset=k - 1 - i] = t
+    for i in range(k):
+        place[unsafe_offset=pp[unsafe_offset=i]] = i
+
+    # Every state between: what is reached from the path before place i
+    # without passing it. When nothing gets beyond i, place i is on every
+    # path. `inside`: what those states consume.
+    var seen_l = List[Bool](unsafe_uninit_length=n + 1)
+    var seen = seen_l.unsafe_ptr()
+    for i in range(n):
+        seen[unsafe_offset=i] = False
+    var far = 0
+    var inside = ByteBits(0)
+    var loops = False
+    var best_l = List[Int](unsafe_uninit_length=GAP_TRIES)
+    var best = best_l.unsafe_ptr()
+    var best_p = SIMD[DType.float64, 4](1e30)
+    var best_inside = List[ByteBits](unsafe_uninit_length=GAP_TRIES)
+    var best_loops = SIMD[DType.bool, 4](fill=False)
+    var found = 0
+    # The chain the walk is in: anchors that follow each other byte for
+    # byte, which the fingerprint of the first one tests together. It is
+    # worth what its two rarest sets are.
+    var chain = 0
+    var chain_at = -1
+    var chain_low = SIMD[DType.float64, 2](1.0)
+    var chain_inside = ByteBits(0)
+    var chain_loops = False
+    # Consuming states met since the last anchor, itself included.
+    var met = 0
+
+    @always_inline
+    def close() {
+        mut best_p,
+        mut best_loops,
+        mut best_inside,
+        mut found,
+        mut chain,
+        imm,
+    } -> None:
+        """Keeps the chain if it is one of the best."""
+        if chain == 0:
+            return
+        var short = absent and taken < 0 and chain < 2
+        chain = 0
+        if short:
+            return
+        var worst = 0
+        if found < GAP_TRIES:
+            worst = found
+            found += 1
+        else:
+            for j in range(1, GAP_TRIES):
+                if best_p[j] > best_p[worst]:
+                    worst = j
+        # (The second set's share is an estimate: no less than 0.05.)
+        var p = chain_low[0] * max(chain_low[1], 0.05)
+        if p < best_p[worst]:
+            best[unsafe_offset=worst] = chain_at
+            best_p[worst] = p
+            best_inside.unsafe_ptr()[unsafe_offset=worst] = chain_inside
+            best_loops[worst] = chain_loops
+
+    for i in range(k - 1):
+        var v = pp[unsafe_offset=i]
+        if sp[unsafe_offset=v].kind.is_consuming():
+            if far > i or met != 1 or chain == GAP_SPAN:
+                close()
+            if (
+                far <= i
+                and level[unsafe_offset=v] >= past
+                and not (
+                    sp[unsafe_offset=v].kind == NFAStateKind.char
+                    and Int(sp[unsafe_offset=v].char_value) == taken
+                )
+            ):
+                var p = bits_prob(_state_set(nfa, v))
+                if chain == 0:
+                    chain_at = v
+                    chain_low = SIMD[DType.float64, 2](1.0)
+                    chain_inside = inside
+                    chain_loops = loops
+                chain += 1
+                if p < chain_low[0]:
+                    chain_low[1] = chain_low[0]
+                    chain_low[0] = p
+                elif p < chain_low[1]:
+                    chain_low[1] = p
+            else:
+                close()
+            met = 0
+        # From here on, past the state.
+        var top = 1
+        stack[unsafe_offset=0] = v
+        while top > 0:
+            top -= 1
+            var s = stack[unsafe_offset=top]
+            if s < 0 or s >= n:
+                continue
+            var pl = place[unsafe_offset=s]
+            if pl > i:
+                far = max(far, pl)
+                continue
+            if seen[unsafe_offset=s]:
+                # A way back into a loop ends a chain.
+                met += 1
+                continue
+            seen[unsafe_offset=s] = True
+            loops = loops or cyc[unsafe_offset=s]
+            ref st = sp[unsafe_offset=s]
+            match st.kind:
+                case .match:
+                    # Reached beside the path: nothing further is on
+                    # every path.
+                    far = n + 1
+                case .char | .charset | .any:
+                    inside |= _state_set(nfa, s)
+                    met += 1
+                    stack[unsafe_offset=top] = st.out1
+                    top += 1
+                case .split:
+                    stack[unsafe_offset=top] = st.out2
+                    stack[unsafe_offset=top + 1] = st.out1
+                    top += 2
+                case .backref:
+                    inside = ByteBits(~UInt64(0))
+                    loops = True
+                    met = 2
+                    stack[unsafe_offset=top] = st.out1
+                    top += 1
+                case _:
+                    stack[unsafe_offset=top] = st.out1
+                    top += 1
+        if far > k:
+            break
+    close()
+
+    var chosen = -1
+    var least = 1e30
+    var costs = SIMD[DType.float64, 4](1e30)
+    var length = 0
+    for j in range(found):
+        var fp = _fingerprint_of(
+            _collect_offsets(nfa, best[unsafe_offset=j], ByteBits(0), GAP_SPAN),
+            False,
+            1,
+            1.0,
+        )
+        # An anchor that leaves the start open only says that there is no
+        # match, or none yet: every start up to it has to be tried.
+        var cost = fp.full
+        if (
+            not absent
+            and best_loops[j]
+            and (
+                bits_prob(~best_inside.unsafe_ptr()[unsafe_offset=j])
+                <= GAP_MIN_OUTSIDE
+            )
+        ):
+            cost *= GAP_OPEN_COST
+        if not fp.valid:
+            continue
+        costs[j] = fp.full
+        if cost < least:
+            chosen = j
+            least = cost
+            length = fp.last(fp.n) + 1
+    if chosen < 0:
+        return GapPlan()
+    var v = best[unsafe_offset=chosen]
+    plan.fp = _fingerprint_of(
+        _collect_offsets(nfa, v, _bytes_before(nfa, v), GAP_SPAN),
+        False,
+        2,
+        GAP_MAX_DENSITY,
+    )
+    if not plan.fp.valid or (absent and taken < 0 and plan.fp.n < 2):
+        return GapPlan()
+    # The other: the best of those that share no byte with it.
+    var second = -1
+    var from_ = level[unsafe_offset=v]
+    for j in range(found):
+        var lv = level[unsafe_offset=best[unsafe_offset=j]]
+        if lv >= from_ + length and (second < 0 or costs[j] < costs[second]):
+            second = j
+    if second >= 0 and not absent:
+        var v2 = best[unsafe_offset=second]
+        plan.other = _fingerprint_of(
+            _collect_offsets(nfa, v2, _bytes_before(nfa, v2), GAP_SPAN),
+            False,
+            2,
+            GAP_MAX_DENSITY,
+        )
+        plan.other_off = level[unsafe_offset=v2]
+    plan.valid = True
+    plan.min_off = level[unsafe_offset=v]
+    plan.inside = best_inside.unsafe_ptr()[unsafe_offset=chosen]
+    plan.max_off = -1 if best_loops[chosen] else _longest_gap(nfa, v)
+    plan.bounded = bits_prob(~plan.inside) > GAP_MIN_OUTSIDE
+    return plan^
+
+
+def _bytes_before(nfa: NFA, v: Int) -> ByteBits:
+    """Comptime: the bytes that can stand right ahead of state `v`."""
+    var n = len(nfa.states)
+    var sp = nfa.states.unsafe_ptr()
+    var leads_l = List[Bool](unsafe_uninit_length=n + 1)
+    var leads = leads_l.unsafe_ptr()
+    for i in range(n):
+        leads[unsafe_offset=i] = i == v
+    # Thompson's states are numbered inside out, so that a pass or two
+    # settles which of them reach `v` without a byte.
+    var again = True
+    while again:
+        again = False
+        for i in range(n - 1, -1, -1):
+            if leads[unsafe_offset=i]:
+                continue
+            ref st = sp[unsafe_offset=i]
+            var o = st.out1
+            var yes = False
+            match st.kind:
+                case .char | .charset | .any | .match:
+                    pass
+                case .split:
+                    var o2 = st.out2
+                    yes = (o >= 0 and o < n and leads[unsafe_offset=o]) or (
+                        o2 >= 0 and o2 < n and leads[unsafe_offset=o2]
+                    )
+                case _:
+                    yes = o >= 0 and o < n and leads[unsafe_offset=o]
+            if yes:
+                leads[unsafe_offset=i] = True
+                again = True
+    var out = ByteBits(0)
+    for i in range(n):
+        ref st = sp[unsafe_offset=i]
+        match st.kind:
+            case .char | .charset | .any:
+                var o = st.out1
+                if o >= 0 and o < n and leads[unsafe_offset=o]:
+                    out |= _state_set(nfa, i)
+            case .backref:
+                if leads[unsafe_offset=i]:
+                    return ByteBits(~UInt64(0))
+            case _:
+                pass
+    return out
+
+
+def _longest_gap(nfa: NFA, v: Int) -> Int:
+    """Comptime: the most bytes a path from the start to `v` takes, or -1
+    past GAP_LEVELS. There is no loop on the way."""
+    var n = len(nfa.states)
+    var sp = nfa.states.unsafe_ptr()
+    var stamp_l = List[Int](unsafe_uninit_length=n + 1)
+    var stamp = stamp_l.unsafe_ptr()
+    for i in range(n):
+        stamp[unsafe_offset=i] = -1
+    # What the current level starts from, on top of what the next one does.
+    var work_l = List[Int](unsafe_uninit_length=4 * n + 4)
+    var stack = work_l.unsafe_ptr()
+    var next_l = List[Int](unsafe_uninit_length=n + 1)
+    var nxt = next_l.unsafe_ptr()
+    var longest = 0
+    var top = 1
+    stack[unsafe_offset=0] = nfa.start
+    for lv in range(GAP_LEVELS + 1):
+        var count = 0
+        while top > 0:
+            top -= 1
+            var s = stack[unsafe_offset=top]
+            if s == v:
+                longest = lv
+                continue
+            if s < 0 or s >= n or stamp[unsafe_offset=s] == lv:
+                continue
+            stamp[unsafe_offset=s] = lv
+            ref st = sp[unsafe_offset=s]
+            match st.kind:
+                case .char | .charset | .any:
+                    nxt[unsafe_offset=count] = st.out1
+                    count += 1
+                case .match:
+                    pass
+                case .split:
+                    stack[unsafe_offset=top] = st.out2
+                    stack[unsafe_offset=top + 1] = st.out1
+                    top += 2
+                case _:
+                    stack[unsafe_offset=top] = st.out1
+                    top += 1
+        if count == 0:
+            return longest
+        for i in range(count):
+            stack[unsafe_offset=i] = nxt[unsafe_offset=i]
+        top = count
+    return -1
+
+
+# --- The scan ---------------------------------------------------------------
+
+
+struct GapAt(TrivialRegisterPassable):
+    """The anchor a scan is at, kept from one call to the next: the part
+    between a start and its anchor is then looked at once, however many
+    starts are tried there."""
+
+    var anchor: Int
+    var lo: Int
+    """No match that begins behind the caller's position begins before."""
+    var ask: Int
+    """See `gap_part_absent`."""
+    var asked: Bool
+    """`Regex._ask_required` has had its turn in this walk."""
+    var seen: Bool
+    """What every match contains is there: asked for, or in a match."""
+    var credit: Int
+    """Whether the candidates of a fingerprint or a gap plan still pay, in
+    steps of the scan without them: a scan earns the bytes it skips and
+    pays for each candidate and what it leads to (`earn`). Below 0 the
+    walk goes on without them, for good: where every other word is a
+    candidate it is then as fast as it was before."""
+
+    var near: Int
+    """Whether the first candidate behind the last match is the next one
+    (`Regex._plan_near`): 0 to be asked, 1 tried, 2 not any more."""
+    var near_skip: Int
+    """Matches still to pass without that question, which costs one attempt
+    where they lie far apart: `near_backoff` of them behind each that it
+    did not find, up to 63, and half as many behind each that it did."""
+    var near_backoff: Int
+
+    @always_inline
+    def __init__(out self, tracks: Bool = True, later: Bool = False):
+        """`tracks`: the pattern has a plan that uses this; nothing is
+        written otherwise. `later`: `begin` is called before anything but
+        `credit` is read."""
+        __mlir_op.`lit.ownership.mark_initialized`(__get_mvalue_as_litref(self))
+        if not tracks:
+            return
+        self.near = 0
+        self.credit = GAP_NOT_BEGUN
+        if not later:
+            self.begin()
+
+    @always_inline
+    def begin(mut self):
+        """The rest of the set-up, once per walk: a short text, on which the
+        plan is not asked, does not pay for it."""
+        if self.credit != GAP_NOT_BEGUN:
+            return
+        self.anchor = -1
+        self.lo = 0
+        self.ask = GAP_ASK
+        self.asked = False
+        self.seen = False
+        self.credit = GAP_CREDIT
+        self.near_skip = 0
+        self.near_backoff = 0
+
+    @always_inline
+    def earn(mut self, skipped: Int, cost: Int):
+        if self.credit >= 0:
+            self.credit = min(self.credit + skipped - cost, GAP_CREDIT_MAX)
+
+    @always_inline
+    def near_now(mut self) -> Bool:
+        """Is it time to look right behind the last match?"""
+        if self.near != 0:
+            if self.near == 1:
+                self.near = 2
+                self.near_backoff = min(2 * self.near_backoff + 1, 63)
+                self.near_skip = self.near_backoff
+            return False
+        if self.near_skip != 0:
+            self.near_skip -= 1
+            self.near = 2
+            return False
+        return True
+
+    @always_inline
+    def matched(mut self):
+        if self.near == 1:
+            self.near_backoff >>= 1
+        self.near = 0
+
+
+@always_inline
+def gap_seek[
+    origin: Origin, //, plan: GapPlan
+](input: Span[Byte, origin], pos: Int, mut at: GapAt) -> Int:
+    """The first position >= `pos` where the gap plan lets a match begin,
+    or -1; -2, with the credit spent, when the anchors fail their own check
+    too often to be a filter. `at` belongs to the scan, whose positions only
+    grow."""
+    if at.anchor < pos + plan.min_off:
+        var h = fingerprint_find[fp=plan.fp, concede=True](
+            input, pos + plan.min_off - 1
+        )
+        if h < -1:
+            at.credit = -1
+            return -2
+        if h < 0:
+            return -1
+        at.anchor = h + 1
+        at.lo = pos
+        comptime if plan.max_off >= 0:
+            at.lo = max(at.lo, at.anchor - plan.max_off)
+        comptime if plan.bounded:
+            comptime km = build_class_masks(_set_members(~plan.inside))
+            at.lo = rfind_in_class[kind=km[0], t0=km[1], t1=km[2]](
+                input, at.anchor, at.lo
+            )
+    return max(pos, at.lo)
+
+
+@always_inline
+def gap_part_absent[
+    origin: Origin, //, plan: GapPlan
+](input: Span[Byte, origin], pos: Int, mut at: GapAt) -> Bool:
+    """For a pattern whose candidates come from another scan: True when the
+    anchor that every match beginning at or after `pos` contains is not in
+    the input any more. Asked while the scan is past the last anchor found
+    and past `at.lo`, and with GAP_ASK_REST bytes or more to go, so that a
+    match that is close does not wait for it: all these scans of a walk
+    together read the input once. Each answer that the part is there moves
+    `at.lo` twice as far on as the one before, from GAP_ASK bytes: where
+    every candidate matches, asking costs next to nothing."""
+    var h = fingerprint_find[fp=plan.fp, concede=True](
+        input, pos + plan.min_off - 1
+    )
+    if h < -1:
+        # No way to tell: not asked again.
+        at.lo = Int.max
+        return False
+    at.anchor = h + 1
+    at.lo = pos + at.ask
+    at.ask *= 2
+    return h < 0
