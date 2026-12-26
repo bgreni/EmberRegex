@@ -192,16 +192,14 @@ def _fill_sets(nfa: NFA, mut ch: SbtChoices) -> Bool:
             var s = eps[unsafe_offset=i if r & 1 == 0 else ne - 1 - i]
             ref st = sp[unsafe_offset=s]
             var o1 = st.out1
-            if o1 < 0 or o1 >= n:
-                return False
+            assert 0 <= o1 < n, "a way on that leads nowhere"
             var u = fu[unsafe_offset=o1]
             var p = fp[unsafe_offset=o1]
             var f = fl[unsafe_offset=o1] & (CH_AT_END | CH_SURE)
             match st.kind:
                 case .split:
                     var o2 = st.out2
-                    if o2 >= n:
-                        return False
+                    assert o2 < n, "a way on that leads nowhere"
                     if o2 >= 0:
                         u |= fu[unsafe_offset=o2]
                         p |= fp[unsafe_offset=o2]
@@ -231,8 +229,7 @@ def _fill_sets(nfa: NFA, mut ch: SbtChoices) -> Bool:
                 case .lookahead:
                     f &= ~CH_SURE
                     var b = st.sub_start
-                    if b < 0 or b >= n:
-                        return False
+                    assert 0 <= b < n, "a lookahead without a body"
                     if not st.negated:
                         u &= fu[unsafe_offset=b]
                         p &= fu[unsafe_offset=b]
@@ -347,8 +344,7 @@ def _region(
         var s = stk[unsafe_offset=top]
         if s == stop:
             continue
-        if s < 0 or s >= n:
-            return 0
+        assert 0 <= s < n, "a way on that leads nowhere"
         if seen[unsafe_offset=s] == mark:
             continue
         seen[unsafe_offset=s] = mark
@@ -538,9 +534,8 @@ def _commit(nfa: NFA, mut ch: SbtChoices):
             elif fl[unsafe_offset=d] & CH_EXCL_SEARCH != 0:
                 continue
             elif fl[unsafe_offset=d] & CH_LOOP != 0:
+                # A greedy one: a lazy loop is one only by CH_EXCL_SEARCH.
                 stop = d
-                if not st.greedy:
-                    from_ = st.out2
             elif jn[unsafe_offset=d] >= 0:
                 stop = jn[unsafe_offset=d]
             if (stop >= 0) != (settled == 1):
@@ -855,8 +850,6 @@ def match_lengths(nfa: NFA, cyclic: List[Bool]) -> Tuple[Int, Int]:
             top += 1
             continue
         top -= 1
-        if seen[unsafe_offset=s] == 3:
-            continue
         seen[unsafe_offset=s] = 3
         var len = -1
         if o1 >= 0:

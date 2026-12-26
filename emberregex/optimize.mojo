@@ -547,10 +547,10 @@ def _match_reachable_from[
 def _char_behind(nfa: NFA, start: Int) -> Int:
     """The one byte that is consumed next from `start`, looking through
     SAVEs, or -1."""
-    var n = len(nfa.states)
     var sp = Raw(nfa.states.unsafe_ptr())
     var s = start
-    while s >= 0 and s < n:
+    while True:
+        assert 0 <= s < len(nfa.states), "a way on that leads nowhere"
         ref st = sp[unsafe_offset=s]
         match st.kind:
             case .char:
@@ -559,7 +559,6 @@ def _char_behind(nfa: NFA, start: Int) -> Int:
                 s = st.out1
             case _:
                 return -1
-    return -1
 
 
 def extract_required_byte(
@@ -677,8 +676,7 @@ def extract_required_next(
     while top > 0:
         top -= 1
         var s = stack[unsafe_offset=top]
-        if s < 0 or s >= n:
-            return (0, res)
+        assert 0 <= s < n, "a way on that leads nowhere"
         if seen[unsafe_offset=s]:
             continue
         seen[unsafe_offset=s] = True
@@ -695,8 +693,7 @@ def extract_required_next(
                 top += 1
             case .char:
                 var ch = Int(st.char_value)
-                if ch >= 256:
-                    return (0, res)
+                assert ch < 256, "a CHAR state takes a byte"
                 after[ch >> 3] = after[ch >> 3] | (UInt8(1) << UInt8(ch & 7))
             case .charset:
                 ref cs = cp[unsafe_offset=st.charset_index]
@@ -807,8 +804,7 @@ def extract_required_literals(nfa: NFA, byte: Int) -> LiteralAlt:
             return LiteralAlt()
         res.fold.append(List[Int](length=len(lit), fill=0))
         res.lits.append(lit^)
-    if len(res.lits) == 0:
-        return res^
+    assert len(res.lits) > 0, "the required byte is no state's"
     res.min_len = CAP
     for l in res.lits:
         res.min_len = min(res.min_len, len(l))
@@ -1961,9 +1957,6 @@ def first_byte_bitmap_of(nfa: NFA, state_idx: Int) -> FirstByteSet:
 
     while len(stack) > 0:
         var s = stack.pop()
-        if s < 0 or s >= len(nfa.states):
-            # Dangling out-edge: nothing can be proven about this state.
-            return _unknown_first_bytes()
         if visited[s]:
             continue
         visited[s] = True
@@ -2061,9 +2054,7 @@ def loop_body_bitmap(
     match kind:
         case .char:
             var ch = Int(nfa.states[state_idx].char_value)
-            if ch >= 256:
-                # Cannot equal any input byte; matches nothing.
-                return SIMD[DType.uint8, BITMAP_WIDTH](0)
+            assert ch < 256, "a CHAR state takes a byte"
             var m = SIMD[DType.uint8, BITMAP_WIDTH](0)
             m[ch >> 3] = UInt8(1) << UInt8(ch & 7)
             return m

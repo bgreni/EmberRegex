@@ -264,12 +264,11 @@ def _state_set(nfa: NFA, s: Int) -> ByteBits:
             ]
             var v = bitcast[DType.uint64, 4](cs.bitmap)
             return ~v if cs.negated else v
-        case .any:
+        case _:
+            assert st.kind.is_consuming(), "a state that takes no byte"
             var v = ByteBits(~UInt64(0))
             v[0] = ~(UInt64(1) << 10)
             return v
-        case _:
-            return ByteBits(0)
 
 
 struct _Offsets(Movable):
@@ -347,8 +346,6 @@ def _collect_offsets(
     every branch."""
     res = _Offsets()
     var n = len(nfa.states)
-    if n == 0:
-        return
     var sp = Raw(nfa.states.unsafe_ptr())
     var stamp_l = List[Int](unsafe_uninit_length=n + 1)
     var stamp = Raw(stamp_l.unsafe_ptr())

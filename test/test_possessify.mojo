@@ -19,7 +19,7 @@ These tests pin three things:
 from emberregex import Regex
 from emberregex.backtrack import SbtGiveback, sbt_loop_modes
 from emberregex.charset import BITMAP_WIDTH
-from emberregex.nfa import NFA, NFAStateKind
+from emberregex.nfa import NFA, NFAStateKind, _build_static_nfa
 from emberregex.optimize import first_byte_bitmap_of, loop_body_bitmap
 from std.testing import assert_true, assert_false, assert_equal, TestSuite
 
@@ -32,7 +32,7 @@ def _has_byte(bitmap: SIMD[DType.uint8, BITMAP_WIDTH], b: Int) -> Bool:
 
 
 def _state_of_kind(nfa: NFA, kind: NFAStateKind) -> Int:
-    """Comptime: index of the first state of `kind`, or -1."""
+    """Index of the first state of `kind`, or -1."""
     for i in range(len(nfa.states)):
         if nfa.states[i].kind == kind:
             return i
@@ -43,8 +43,8 @@ def _state_of_kind(nfa: NFA, kind: NFAStateKind) -> Int:
 
 
 def test_first_bytes_literal() raises:
-    comptime N = Regex["abc"].nfa
-    comptime fb = first_byte_bitmap_of(N, N.start)
+    var N = _build_static_nfa("abc")
+    var fb = first_byte_bitmap_of(N, N.start)
     assert_false(fb.can_be_empty)
     assert_true(_has_byte(fb.bitmap, ord("a")))
     assert_false(_has_byte(fb.bitmap, ord("b")))
@@ -53,8 +53,8 @@ def test_first_bytes_literal() raises:
 def test_first_bytes_walks_split_save_and_anchor() raises:
     # SPLIT (both arms), SAVE and ANCHOR are zero-width: the walk passes
     # through them and collects the first byte of every branch.
-    comptime N = Regex["^(?:(a)|b)c"].nfa
-    comptime fb = first_byte_bitmap_of(N, N.start)
+    var N = _build_static_nfa("^(?:(a)|b)c")
+    var fb = first_byte_bitmap_of(N, N.start)
     assert_false(fb.can_be_empty)
     assert_true(_has_byte(fb.bitmap, ord("a")))
     assert_true(_has_byte(fb.bitmap, ord("b")))
@@ -62,24 +62,24 @@ def test_first_bytes_walks_split_save_and_anchor() raises:
 
 
 def test_first_bytes_optional_prefix() raises:
-    comptime N = Regex["a?b"].nfa
-    comptime fb = first_byte_bitmap_of(N, N.start)
+    var N = _build_static_nfa("a?b")
+    var fb = first_byte_bitmap_of(N, N.start)
     assert_false(fb.can_be_empty)
     assert_true(_has_byte(fb.bitmap, ord("a")))
     assert_true(_has_byte(fb.bitmap, ord("b")))
 
 
 def test_first_bytes_any_excludes_newline() raises:
-    comptime N = Regex[".x"].nfa
-    comptime fb = first_byte_bitmap_of(N, N.start)
+    var N = _build_static_nfa(".x")
+    var fb = first_byte_bitmap_of(N, N.start)
     assert_false(fb.can_be_empty)
     assert_true(_has_byte(fb.bitmap, ord("q")))
     assert_false(_has_byte(fb.bitmap, ord("\n")))
 
 
 def test_first_bytes_negated_charset() raises:
-    comptime N = Regex["[^a]b"].nfa
-    comptime fb = first_byte_bitmap_of(N, N.start)
+    var N = _build_static_nfa("[^a]b")
+    var fb = first_byte_bitmap_of(N, N.start)
     assert_false(fb.can_be_empty)
     assert_false(_has_byte(fb.bitmap, ord("a")))
     assert_true(_has_byte(fb.bitmap, ord("z")))
@@ -87,63 +87,63 @@ def test_first_bytes_negated_charset() raises:
 
 def test_first_bytes_can_be_empty_on_match() raises:
     # `a*` reaches MATCH without consuming.
-    comptime N = Regex["a*"].nfa
-    comptime fb = first_byte_bitmap_of(N, N.start)
+    var N = _build_static_nfa("a*")
+    var fb = first_byte_bitmap_of(N, N.start)
     assert_true(fb.can_be_empty)
 
 
 def test_first_bytes_can_be_empty_on_eol() raises:
     # `$` is zero-width, so MATCH is reachable without consuming: the
     # analysis must not claim "the next byte must be 'b'".
-    comptime N = Regex["(?:b|$)"].nfa
-    comptime fb = first_byte_bitmap_of(N, N.start)
+    var N = _build_static_nfa("(?:b|$)")
+    var fb = first_byte_bitmap_of(N, N.start)
     assert_true(fb.can_be_empty)
 
 
 def test_first_bytes_can_be_empty_on_lookaround() raises:
-    comptime NA = Regex["(?=a)ab"].nfa
-    comptime ahead = first_byte_bitmap_of(NA, NA.start).can_be_empty
+    var NA = _build_static_nfa("(?=a)ab")
+    var ahead = first_byte_bitmap_of(NA, NA.start).can_be_empty
     assert_true(ahead)
-    comptime NB = Regex["(?<=a)b"].nfa
-    comptime behind = first_byte_bitmap_of(NB, NB.start).can_be_empty
+    var NB = _build_static_nfa("(?<=a)b")
+    var behind = first_byte_bitmap_of(NB, NB.start).can_be_empty
     assert_true(behind)
 
 
 def test_first_bytes_can_be_empty_on_backref() raises:
-    comptime N = Regex["(a)\\1b"].nfa
-    comptime bi = _state_of_kind(N, NFAStateKind.backref)
+    var N = _build_static_nfa("(a)\\1b")
+    var bi = _state_of_kind(N, NFAStateKind.backref)
     assert_true(bi >= 0)
     # A backreference to an empty/unset group consumes nothing.
-    comptime br = first_byte_bitmap_of(N, bi).can_be_empty
+    var br = first_byte_bitmap_of(N, bi).can_be_empty
     assert_true(br)
 
 
 def test_first_bytes_word_boundary_passes_through() raises:
     # `\b` is zero-width but cannot itself accept — the byte after it still
     # has to come from `c`.
-    comptime N = Regex["\\bc"].nfa
-    comptime fb = first_byte_bitmap_of(N, N.start)
+    var N = _build_static_nfa("(?:|\\b)c")
+    var fb = first_byte_bitmap_of(N, N.start)
     assert_false(fb.can_be_empty)
     assert_true(_has_byte(fb.bitmap, ord("c")))
     assert_false(_has_byte(fb.bitmap, ord("d")))
 
 
 def test_loop_body_bitmap_kinds() raises:
-    comptime ND = Regex["(\\d+)x"].nfa
-    comptime cs = _state_of_kind(ND, NFAStateKind.charset)
-    comptime dbits = loop_body_bitmap(ND, cs)
+    var ND = _build_static_nfa("(\\d+)x")
+    var cs = _state_of_kind(ND, NFAStateKind.charset)
+    var dbits = loop_body_bitmap(ND, cs)
     assert_true(_has_byte(dbits, ord("5")))
     assert_false(_has_byte(dbits, ord("x")))
 
-    comptime NC = Regex["(a+)b"].nfa
-    comptime ch = _state_of_kind(NC, NFAStateKind.char)
-    comptime cbits = loop_body_bitmap(NC, ch)
+    var NC = _build_static_nfa("(a+)b")
+    var ch = _state_of_kind(NC, NFAStateKind.char)
+    var cbits = loop_body_bitmap(NC, ch)
     assert_true(_has_byte(cbits, ord("a")))
     assert_false(_has_byte(cbits, ord("b")))
 
-    comptime NA = Regex["(.+)>"].nfa
-    comptime an = _state_of_kind(NA, NFAStateKind.any)
-    comptime abits = loop_body_bitmap(NA, an)
+    var NA = _build_static_nfa("(.+)>")
+    var an = _state_of_kind(NA, NFAStateKind.any)
+    var abits = loop_body_bitmap(NA, an)
     assert_true(_has_byte(abits, ord(">")))
     assert_false(_has_byte(abits, ord("\n")))
 

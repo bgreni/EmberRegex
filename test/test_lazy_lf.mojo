@@ -11,6 +11,7 @@ from emberregex import Regex
 from emberregex.executor import PikeVM, _VMBuffers
 from emberregex.lazy_lf import (
     LazyLF,
+    LLF_FRESH_TAG,
     LLF_ID_MASK,
     LLF_JUMP_PROBATION,
     LLF_MATCH_TAG,
@@ -114,6 +115,52 @@ def test_capture_patterns_ask_it_after_failures() raises:
             at = 6014
         assert_equal(at, 6014)
         assert_true(len(rebind[NFA](cold._dfa_nfa).states) > 0)
+    # Behind it the matches are close together, with starts that fail in
+    # between: the attempts have their turn again. One verb wants the first
+    # match alone.
+    var near = run + hit + " " + "abab " * 40 + hit + "." + hit
+    var last = 6014 + 27 + 200
+    var again = R()
+    var spans = again.spans(near)
+    assert_equal(len(spans), 3)
+    assert_equal(spans[0], (6014, 6040))
+    assert_equal(spans[1], (last, last + 26))
+    assert_equal(spans[2], (last + 27, last + 53))
+    var other = R()
+    var once = other.replace(near, "-", 1)
+    assert_equal(once.byte_length(), near.byte_length() - 25)
+    # A match so long that the walk to its end is no shorter than an attempt.
+    var long = ". " + "ab" * 3000 + "a" + "b" * 12 + "c" + "." + hit
+    var third = R()
+    var both = third.spans(long)
+    assert_equal(len(both), 2)
+    assert_equal(both[0], (2, 6016))
+    assert_equal(both[1], (6017, 6043))
+    var fourth = R()
+    assert_equal(fourth.search(long).span(), (2, 6016))
+
+
+def test_start_finder_gives_up_too() raises:
+    # Text without a pattern to it: 2^16 sets of states, more than the cache
+    # holds, and few bytes for each. The Pike VM finishes the search.
+    comptime R = Regex["(a|b)*a(a|b){16}(c)"]
+    comptime assert R._use_bt_far
+    var seed = UInt64(3)
+    var text = List[Byte](capacity=200_100)
+    for _ in range(200_000):
+        seed = seed * 6364136223846793005 + 1442695040888963407
+        text.append(UInt8(97 + Int(seed >> 63)))
+    text.append(UInt8(ord(".")))
+    for b in ("a" + "b" * 16 + "c").as_bytes():
+        text.append(b)
+    var re = R()
+    assert_equal(re.search(text).span(), (200_001, 200_019))
+    var cold = R()
+    var spans = cold.spans(text)
+    assert_equal(len(spans), 1)
+    assert_equal(spans[0], (200_001, 200_019))
+    assert_true(re.is_match(text))
+    assert_false(re.is_match(text, 0, 200_000))
 
 
 def test_prefilter_jumps_between_candidates() raises:
@@ -233,6 +280,27 @@ def test_start_from_the_walk_skips_a_truncated_sequence() raises:
     assert_equal(sp[0][1], 4)
     assert_equal(sp[1][0], 5)
     assert_equal(sp[1][1], 11)
+    # The cache says at which byte that was, when it is asked to: where a
+    # character is cut short with no match behind it, and the byte that does
+    # so begins one.
+    var nfa = _build_static_nfa("(?u)[а-яa-c]{2,3}|x")
+    raw = [0xD0, 0xB4, 0xD0, 0xD0, 0xB5, 0x61, 0xD0, 0x62, 0xD0, 0x78, 0xD0]
+    raw.append(0x2E)
+    raw.append(0x63)
+    for track in [False, True]:
+        var lf = LazyLF(track_fresh=track)
+        lf.ensure_init(nfa)
+        var cur = lf.f_start
+        var fresh = List[Int]()
+        for i in range(len(raw)):
+            var t = lf.f_step(nfa, cur, raw[i], i)
+            if t < 0:
+                cur = lf.f_start
+                continue
+            if t & LLF_FRESH_TAG != 0:
+                fresh.append(i)
+            cur = (t & LLF_ID_MASK) // (lf.ncls * LLF_ROW_BYTES)
+        assert_equal(fresh, [3, 9] if track else List[Int]())
 
 
 def _walk(

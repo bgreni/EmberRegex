@@ -787,9 +787,9 @@ def _class_run_shape(ast: AST, var flags: RegexFlags) -> ClassRunShape:
                 break
             case _:
                 return out
-    if groups != ast.group_count:
-        return out
-    if out.tail_n > 0 and (out.hi >= 0 or not greedy or atomic):
+    if groups != ast.group_count or (
+        out.tail_n > 0 and (out.hi >= 0 or not greedy or atomic)
+    ):
         return out
     if out.right != RunEdge.free:
         if atomic and out.hi >= 0:
@@ -802,35 +802,19 @@ def _class_run_shape(ast: AST, var flags: RegexFlags) -> ClassRunShape:
     return out
 
 
-def _bare(ast: AST, n: Int) -> Int:
-    """`n` without the groups around it that capture nothing."""
-    var nodes = Raw(ast.nodes.unsafe_ptr())
-    var m = n
-    while True:
-        ref nd = nodes[unsafe_offset=m]
-        match nd.kind:
-            case .group if nd.group_index < 0:
-                pass
-            case .concat if len(nd.children) == 1:
-                pass
-            case _:
-                return m
-        m = nd.children[0]
-
-
 def _endless(ast: AST, n: Int, lo: Int) -> Int:
     """What `n` repeats at least `lo` times, without an upper bound; -1 when
     it is no such loop. Possessive or not."""
     ref nd = Raw(ast.nodes.unsafe_ptr())[unsafe_offset=n]
     if nd.kind == ASTNodeKind.atomic:
-        return _endless(ast, _bare(ast, nd.children[0]), lo)
+        return _endless(ast, nd.children[0], lo)
     if (
         nd.kind != ASTNodeKind.quantifier
         or nd.quantifier_max >= 0
         or nd.quantifier_min != lo
     ):
         return -1
-    return _bare(ast, nd.children[0])
+    return nd.children[0]
 
 
 def _escape(ast: AST, n: Int, parts: Int) -> Int:
@@ -925,10 +909,7 @@ def _box_shape(ast: AST, var flags: RegexFlags) -> BoxShape:
         ref tail = nodes[unsafe_offset=more].children
         var again = _endless(ast, tail[2], 0)
         out.valid = (
-            leaf(c, 1)
-            and leaf(_bare(ast, tail[1]), 3)
-            and again >= 0
-            and leaf(again, 4)
+            leaf(c, 1) and leaf(tail[1], 3) and again >= 0 and leaf(again, 4)
         )
         out.flags = flags.value
         return out
@@ -964,8 +945,8 @@ def _box_shape(ast: AST, var flags: RegexFlags) -> BoxShape:
             case .alternation if counted and out.lo <= 1:
                 if len(nd.children) != 2:
                     return out
-                var one = _bare(ast, nd.children[0])
-                var two = _bare(ast, nd.children[1])
+                var one = nd.children[0]
+                var two = nd.children[1]
                 if nodes[unsafe_offset=one].kind == ASTNodeKind.concat:
                     swap(one, two)
                 n = _endless(ast, one, 1)
@@ -973,7 +954,7 @@ def _box_shape(ast: AST, var flags: RegexFlags) -> BoxShape:
                     n = one
                 out.esc = _escape(ast, two, 2)
                 if out.esc < 0 or not leaf(
-                    _bare(ast, nodes[unsafe_offset=two].children[1]), 3
+                    nodes[unsafe_offset=two].children[1], 3
                 ):
                     return out
                 break
@@ -2451,8 +2432,7 @@ def _atomic_first_bytes(
     while top > 0:
         top -= 1
         var s = stack[unsafe_offset=top]
-        if s < 0 or s >= n:
-            return none
+        assert 0 <= s < n, "a way on that leads nowhere"
         if stamp[unsafe_offset=s] == mark:
             continue
         stamp[unsafe_offset=s] = mark
@@ -2460,8 +2440,7 @@ def _atomic_first_bytes(
         match st.kind:
             case .char:
                 var c = Int(st.char_value)
-                if c > 255:
-                    return none
+                assert c < 256, "a CHAR state takes a byte"
                 bits[c >> 3] = bits[c >> 3] | (UInt8(1) << UInt8(c & 7))
             case .charset:
                 ref cs = cp[unsafe_offset=st.charset_index]
@@ -2823,9 +2802,8 @@ def _ast_width(
                 depth >= 8
                 or node.group_index in ast.open_refs
                 or (flags.unicode() and flags.ignorecase())
+                or ast.root < 0
             ):
-                return AstWidth(0, -1)
-            if ast.root < 0:
                 return AstWidth(0, -1)
             var g = _find_group_flags(
                 ast, ast.root, ast.flags, node.group_index

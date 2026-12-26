@@ -11,6 +11,11 @@ from emberregex.fingerprint import (
     FP_MAX_DENSITY,
     FP_VERIFY,
     Fingerprint,
+    _set_bound,
+    _set_hit,
+    _set_plan,
+    _set_rank,
+    _SetTest,
     alt_fingerprint,
     build_fingerprint,
     fingerprint_cost,
@@ -25,7 +30,12 @@ from emberregex.gap import (
 )
 from emberregex.nfa import _build_static_nfa, split_cycle_flags
 from emberregex.optimize import extract_alt_prefix
-from emberregex.simd_kernels import HAS_FAST_BYTE_SHUFFLE
+from emberregex.simd_kernels import (
+    ByteBits,
+    HAS_FAST_BYTE_SHUFFLE,
+    bits_between,
+    bits_of,
+)
 from std.testing import assert_equal, assert_false, assert_true, TestSuite
 
 
@@ -40,8 +50,8 @@ def _sweep[
     word_start: Bool,
     exact: Bool,
 ](alphabet: StaticString, planted: List[String]) raises:
-    """Every length 0..190, starts across it, against the heap walk at each
-    position the scan passed over."""
+    """Every length 0..190 and some of several blocks, starts across it,
+    against the heap walk at each position the scan passed over."""
     comptime nfa_c = _build_static_nfa(pattern)
     comptime fp = build_fingerprint(nfa_c, word_start, not gap)
     comptime plan = build_gap_plan(nfa_c, split_cycle_flags(nfa_c), gap)
@@ -52,7 +62,8 @@ def _sweep[
         var ab = alphabet.as_bytes()
         var seed = UInt64(20261225)
         var found = 0
-        for n in range(191):
+        for k in range(200):
+            var n = k if k < 191 else 90 * (k - 188) + k % 7
             for _ in range(4):
                 # Exactly `n` bytes on the heap.
                 var text = List[Byte](capacity=n)
@@ -284,6 +295,73 @@ def test_gaps() raises:
     )
 
 
+def _check_set[set: ByteBits](test: _SetTest) raises:
+    comptime p = _set_plan(set)
+    assert_true(p.test == test)
+    for b in range(0, 256, 16):
+        var v = SIMD[DType.uint8, 16](0)
+        for i in range(16):
+            v[i] = UInt8(b + i)
+        var hit = _set_hit[W=16, set=set](v)
+        var near = _set_rank[W=16, set=set](v).le(
+            SIMD[DType.uint8, 16](_set_bound(set))
+        )
+        for i in range(16):
+            var c = b + i
+            var want = (set[c >> 6] >> UInt64(c & 63)) & 1 != 0
+            assert_equal(hit[i], want, String(c))
+            assert_equal(near[i], want or test == _SetTest.shuffle)
+
+
+def test_set_tests() raises:
+    """Every way to test a vector for a byte set, on all 256 bytes."""
+    comptime if HAS_FAST_BYTE_SHUFFLE:
+        _check_set[bits_of([45, 120, 200])](.bytes)
+        _check_set[bits_of([75, 107])](.folded)
+        _check_set[bits_between(ord("0"), ord("9"))](.range)
+        _check_set[
+            bits_between(ord("A"), ord("Z")) | bits_between(ord("a"), ord("z"))
+        ](.folded_range)
+        # Not letters, although 32 apart.
+        _check_set[bits_between(60, 70) | bits_between(92, 102)](.shuffle)
+
+
+def test_what_a_plan_starts_from() raises:
+    """Anchors behind an optional part, more of them than are kept, plans
+    for a pattern that has the start from another scan, and none at all."""
+
+    def show(p: String, absent: Bool = False, on: Bool = True) raises -> String:
+        var nfa = _build_static_nfa(p)
+        var cyc = split_cycle_flags(nfa)
+        var plan = build_gap_plan(nfa, cyc, on, absent=absent)
+        if not plan.valid:
+            return "no"
+        var out = String(plan.min_off, "..", plan.max_off)
+        if plan.other.valid:
+            out += String(" and ", plan.other_off)
+        return out^
+
+    comptime if HAS_FAST_BYTE_SHUFFLE:
+        # A loop ahead of the anchor: no longest way to it. The second one
+        # is behind twenty `a` at the least.
+        assert_equal(show("(a+){20}[xy]"), "2..-1 and 20")
+        assert_equal(show("\\wq+z"), "1..1")
+        # Of the ways ahead of it the longest counts, while it is short.
+        assert_equal(show("(a|b|ab){1,4}x"), "1..8")
+        assert_equal(show("(a|b|ab){1,40}x"), "1..-1")
+        assert_equal(show("\\>ab(?=c)z"), "1..1")
+        # One byte is left to the search for the required byte.
+        assert_equal(show("(?m)\\S[=B]", True), "no")
+        assert_equal(show("(?m)\\S[=B]c", True), "1..1")
+        assert_equal(show("[a-c]+xyz", False, False), "no")
+    # An empty match: no byte to look for.
+    for p in ["(?m)^$", "(?:b|\\w|)(?=ab)$"]:
+        assert_false(build_fingerprint(_build_static_nfa(p)).valid, p)
+    assert_false(
+        build_fingerprint(_build_static_nfa("a-b"), False, False).valid
+    )
+
+
 def test_gap_in_stretches() raises:
     """A word and then blanks: the way back from the anchor goes over the
     blanks and stops where the word begins, unless a loop leads from the
@@ -340,6 +418,16 @@ def test_concedes() raises:
             ),
             -1,
         )
+        # Nor does a gap plan's scan go on with such a one, and it is not
+        # asked whether the part is there.
+        comptime nfa = _build_static_nfa("[a-z ]*[0-9]{12}[a-z][0-9]{3}")
+        comptime plan = build_gap_plan(nfa, split_cycle_flags(nfa), True)
+        var at = GapAt()
+        assert_equal(gap_seek[plan=plan](text.as_bytes(), 0, at), -2)
+        assert_true(at.credit < 0)
+        at = GapAt()
+        assert_false(gap_part_absent[plan=plan](text.as_bytes(), 0, at))
+        assert_equal(at.lo, Int.max)
 
 
 def test_second_anchor() raises:

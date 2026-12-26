@@ -163,8 +163,7 @@ struct _Ways(Copyable, Movable):
 
     def __init__[o: MutOrigin](out self, part: Raw[_Stretch, o], parts: Int):
         self = Self()
-        if parts == 0:
-            return
+        assert parts > 0, "an anchor with nothing ahead of it"
         var all = part[unsafe_offset=parts - 1].upto
         self.far[0] = all
         var tail = ByteBits(0)
@@ -267,8 +266,7 @@ def build_gap_plan(
                     stack[unsafe_offset=top] = st.out1
                     frm[unsafe_offset=top] = s
                     top += 1
-    if goal < 0:
-        return plan
+    assert goal >= 0, "no way to a match"
     # The path front to back, and each state's place on it.
     var place_l = List[Int](unsafe_uninit_length=n + 1)
     var place = Raw(place_l.unsafe_ptr())
@@ -440,9 +438,8 @@ def build_gap_plan(
             ref st = sp[unsafe_offset=s]
             match st.kind:
                 case .match:
-                    # Reached beside the path: nothing further is on
-                    # every path.
-                    far = n + 1
+                    # There is one, and it ends the path.
+                    pass
                 case .char | .charset | .any:
                     part[unsafe_offset=parts - 1].take(_state_set(nfa, s))
                     met += 1
@@ -461,8 +458,6 @@ def build_gap_plan(
                 case _:
                     stack[unsafe_offset=top] = st.out1
                     top += 1
-        if far > k:
-            break
     close()
 
     var full = SIMD[DType.float64, 4](1e30)
@@ -477,8 +472,7 @@ def build_gap_plan(
             1,
             1.0,
         )
-        if not fp.valid:
-            continue
+        assert fp.valid, "a consuming state without a byte"
         # An anchor that leaves the start open only says that there is no
         # match, or none yet: every start up to it has to be tried.
         var cost = fp.full

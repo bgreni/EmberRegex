@@ -96,6 +96,7 @@ def test_byte_kernels_agree_with_pike() raises:
     # Lines of many blocks, which a search passes without a look at the class.
     var lines: List[String] = ["a", "a ", " ", "\n", "\nab"]
     _against_pike["(?m)^\\w+"](lines)
+    _against_pike["(?m)^\\w"](lines)
     _against_pike["(?m)^.{2,70}"](lines)
 
 
@@ -238,6 +239,7 @@ def test_shapes() raises:
             shape("(?m)^[^\\n]+$"), "RunEdge.line 1,-1 RunEdge.line False"
         )
         assert_equal(shape("x{3}"), "RunEdge.free 3,3 RunEdge.free False")
+        assert_equal(shape("(?s)."), "RunEdge.free 1,1 RunEdge.free False")
         assert_equal(shape("(?i)x"), "RunEdge.free 1,1 RunEdge.free False")
         assert_equal(
             shape("(*UTF8)(*UCP)\\b\\w+\\b"),
@@ -252,6 +254,10 @@ def test_shapes() raises:
         assert_equal(shape("<(.*?)>"), "box 0 1 1")
         assert_equal(shape("([\"'](?:([^\"']++))[\"'])"), "box 1 2 2")
         assert_equal(shape("(?u)<[a-z]*>"), "box 0 1 0")
+        # Parts that take nothing, and parts in groups that capture nothing.
+        assert_equal(shape("<(?:(?:)[^>]*)>"), "box 0 1 0")
+        assert_equal(shape("<[^>^]*+(?:\\^.[^>^]*)*+>"), "box 0 1 0 94")
+        assert_equal(shape("(?R)(.+)"), "RunEdge.free 1,-1 RunEdge.free False")
         assert_equal(shape("'((?:[^'^]|(?:\\^.))+?)'"), "box 1 1 1 94")
         assert_equal(shape('(?>"[^"\\\\]*+(?:\\\\.[^\\\\"]*)*+")'), "no")
     for p in [
@@ -293,6 +299,16 @@ def test_shapes() raises:
         "<(?>.*?)>",
         "<[^>]{0,9}>",
         "<([^>])*>",
+        # Part of a loop, or of an atomic group, or one of three ways.
+        "<(?:(?:[^>^])*+(?:\\^.)*)*>",
+        "<((?>\\^.|[^>])*)>",
+        "<(?:[^>^]|\\^.|x)*>",
+        # No byte, or no character, or a byte that is none.
+        "<\\r*?[^\\s\\S]",
+        "[^\\x00-\\xff]{2}",
+        "<(?:[^>\\xe9]|\\xe9.)*>",
+        "<[^>^]*(?:\\x{65e5}[^>^]*)*>",
+        "(?u)日[^x]*>",
         "(<)[^>]*>",
         "(?u)<[^>]*>",
         "(?u)«[a-z]*>",
@@ -332,6 +348,13 @@ def test_verbs_on_the_lane() raises:
     assert_equal(re.replace("ab c de", "<\\1>"), "<ab> c <de>")
     assert_equal(len(re.split("ab c de", keep_groups=True)), 5)
     assert_false(re.is_match("a b c"))
+    assert_false(re.is_match("a"))
+    assert_true(re.is_match("ab"))
+    assert_true(re.is_match("a b cd"))
+    # Nothing, at the end of a block and behind some that a scan skips.
+    for n in [0, 64, 640, 2048]:
+        assert_equal(re.count(" " * n), 0)
+        assert_equal(re.count("ab" + " " * n, 2), 0)
     var ends = List[Int]()
     for m in re.iter("ab c de"):
         ends.append(m.group_span(1)[1])

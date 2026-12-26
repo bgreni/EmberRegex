@@ -26,6 +26,7 @@ from emberregex.backtrack import (
     SBT_RUN_UNIFORM,
     _SP_STRIDE,
     _exit_is_eol_then_match,
+    _sbt_chain_meets,
     _sbt_counted_shape,
     _sbt_is_simple_body,
     _sbt_required_run,
@@ -69,6 +70,7 @@ from emberregex.optimize import (
     leading_repeat,
     literal_alt_pack,
     literal_alt_unpack_from,
+    first_byte_bitmap_of,
     loop_body_bitmap,
 )
 from emberregex.parser import Parser, parse
@@ -1525,6 +1527,8 @@ def test_bytes_behind_the_required_byte() raises:
         assert_equal(got[0], len(want), c[0])
         for k in range(got[0]):
             assert_equal(got[1][k], want[k], c[0])
+    # No byte that every match has.
+    assert_equal(extract_required_next(_nfa("a*"), -1)[0], 0)
 
 
 def test_first_bytes_of_a_pattern() raises:
@@ -1549,8 +1553,13 @@ def test_first_bytes_of_a_pattern() raises:
         for b in range(128):
             var listed = chr(b) in c[1] or c[1] == "*"
             assert_equal((got[b >> 3] >> UInt8(b & 7)) & 1 == 1, listed, c[0])
-    # A state that consumes nothing is no loop body.
-    assert_equal(loop_body_bitmap(_nfa("\\b"), 0).reduce_or(), 0)
+    # A state that consumes nothing is no loop body, nor is one that is not
+    # there, about which nothing is known.
+    var edge = _nfa("\\b")
+    for s in [0, -1, 99]:
+        assert_equal(loop_body_bitmap(edge, s).reduce_or(), 0)
+    for s in [-1, 99]:
+        assert_true(first_byte_bitmap_of(edge, s).can_be_empty)
 
 
 def test_equal_bytes_a_match_starts_with() raises:
@@ -1857,6 +1866,10 @@ def _check_state_plan(
     var ch = sbt_choices(nfa, cyc)
     var once = sbt_save_once_bytes(nfa, cyc)
     var lb = sbt_last_bytes(nfa)
+    var meets = List[Bool](length=n, fill=False)
+    for s in range(n):
+        if ch.join[s] >= 0:
+            meets[ch.join[s]] = True
     assert_true(plan.byte_length() >= n * _SP_STRIDE, what)
     var counted = 0
     var runs: List[Int] = [0, 0, 0, 0, 0]
@@ -1898,6 +1911,9 @@ def _check_state_plan(
         # wherever the plan claims to know it.
         var c = _sbt_counted_shape(nfa, s)
         var cok = c.ok and not needs_guard
+        if cok and _sbt_chain_meets(nfa, s, c.exit, meets):
+            # An alternation's arms are walked up to a state of the chain.
+            cok = False
         if info.cnt_known:
             assert_equal(info.counted.ok, cok, what)
             if cok:
@@ -1989,6 +2005,10 @@ def test_state_plan_records_match_the_reference_helpers() raises:
         ("(x)a*[^b]", 0, 0, 0, 0, 0),
         ("(x)[a-c]*b", 0, 0, 0, 0, 0),
         ("(x)a*(?:|\\b)b", 0, 0, 0, 0, 0),
+        # An arm of the alternation is walked up to a state of the chain.
+        ("(?m)\\A(?:A|a)a+\\z", 0, 0, 0, 0, 0),
+        ("(?:(?>ab|a)c)*(?:(?:a-)*b)*", 0, 0, 0, 0, 0),
+        ("(?:[ab][cd]){12}(?:x|y)", 0, 0, 0, 0, 9),
     ]
     var total = 0
     for i in range(len(cases)):

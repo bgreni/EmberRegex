@@ -87,6 +87,9 @@ def test_sets_admit_every_byte_a_match_goes_on_at() raises:
         "(?:a?b?){2}1??",
         "(?mR)a*$",
         "(?>|b)a?",
+        "(a?)1(?:\\1)+b?",
+        "(?>ab|a)+1",
+        "(?:(?:(?=a)|(?=b))a-?)*1",
     ]:
         var nfa = _nfa(p)
         var ch = sbt_choices(nfa, split_cycle_flags(nfa))
@@ -139,6 +142,23 @@ def test_which_loops_and_alternations_are_taken_apart() raises:
         ("(a+)a(b)", 0, 0, 1, False),
         ("(?=(a))(b)", 0, 0, 0, False),
         ("(?:a-|b(?!\\d))*(?!\\w)", 1, 1, 0, False),
+        # One loop's end is where the next one starts.
+        ("(?:(?:(?:a-)+b)+c)+?d", 3, 0, 0, False),
+        # The two ways never meet: a `$` ends one of them for good.
+        ("(?m)^(?<=($|a){0,2}+)*", 0, 3, 0, False),
+        # The first `?` is settled by its byte. Behind the second one the way
+        # on can fail where there is no pin.
+        ("\\s?ab\\s?\\b", 0, 1, 0, False),
+        # Sixteen choices in one pass are too many to look at,
+        (
+            String("(?:", "(?:a-|b-|1-)" * 16, ")*x"),
+            0,
+            32,
+            0,
+            True,
+        ),
+        # and so many ways not to take a byte are never settled.
+        (String("(?:", "(?:a|b?)(?:1|a?)(?:-|b?)" * 3, ")*"), 0, 0, 0, True),
         # A chain of ways longer than the rounds the sets settle in.
         (
             "(?:a-|b-|c-|d-|e-|f-|g-|h-|i-|j-|k-|l-|m-|n-|o-|p-|q)",
@@ -168,6 +188,17 @@ def test_which_loops_and_alternations_are_taken_apart() raises:
         assert_equal(sbt_depth_plan(nfa, cyc).needs_guard, c[4], what)
 
 
+def test_what_is_not_settled_is_not_used() raises:
+    # Any byte may follow, and nothing is decided or written for good.
+    var nfa = _nfa(String("(?:", "(?:a|b?)(?:1|a?)(?:-|b?)" * 3, ")*"))
+    var ch = sbt_choices(nfa, split_cycle_flags(nfa))
+    for s in range(len(nfa.states)):
+        assert_equal(ch.flags[s], CH_AT_END)
+        assert_equal(ch.join[s], -1)
+        assert_true(_has(ch.search[s], 0) and _has(ch.pinned[s], 255))
+    assert_true(not ch.one_way and not ch.one_loop)
+
+
 def _nfa_with_flags(pattern: String) raises -> NFA:
     var ast = parse(pattern)
     var flags = ast.flags
@@ -189,6 +220,7 @@ def test_how_long_a_match_can_be() raises:
         ("(?:|a|bcd)", 0, 3, False, 0),
         ("(?=abc)a", 1, 1, False, 2),
         ("(a|bc)\\1", 1, -1, False, 2),
+        ("(.)(?:-(\\1))?", 1, -1, False, 2),
         ("\\d{1,3}\\d{3}", 4, 6, False, 1),
         ("\\d{1,3}\\d{3}[a-z]{2,4}[a-f]", 7, 11, False, 2),
         ("(?:a|b|c|d)x", 2, 2, False, 0),
@@ -207,6 +239,10 @@ def test_how_long_a_match_can_be() raises:
         var ch = sbt_choices(nfa, cyc)
         assert_equal(ch.one_way, c[4] == 0, what)
         assert_equal(ch.one_loop, c[4] == 1, what)
+    # No way to a match.
+    var none = _nfa("ab")
+    none.states[none.states[none.start].out1].out1 = none.start
+    assert_equal(match_lengths(none, split_cycle_flags(none)), (0, -1))
 
 
 def test_only_empty() raises:

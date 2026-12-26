@@ -147,13 +147,8 @@ def _bit(b: Int) -> SIMD[DType.uint64, 4]:
 def _boundaries(cs: CharSet) -> SIMD[DType.uint64, 4]:
     """The bytes that are in the set where the one before is not, or the other
     way round; bit 0 says nothing."""
-    var words = SIMD[DType.uint64, 4](0)
-    if cs.bitmap_valid:
-        words = bitcast[DType.uint64, 4](cs.bitmap)
-    else:
-        for b in range(256):
-            if cs.contains(UInt32(b)):
-                words |= _bit(b)
+    assert cs.bitmap_valid, "a consuming state's set has no bitmap"
+    var words = bitcast[DType.uint64, 4](cs.bitmap)
     var last = words >> 63
     return words ^ (
         (words << 1) | SIMD[DType.uint64, 4](0, last[0], last[1], last[2])
@@ -289,21 +284,18 @@ struct _Cache(Copyable, Movable):
                 and self.restart.unsafe_get(id) == restart
             ):
                 var o = self.off.unsafe_get(id)
-                var same = True
-                for i in range(len(members)):
-                    if Int(self.pool.unsafe_get(o + i)) != members.unsafe_get(
-                        i
-                    ):
-                        same = False
-                        break
-                if same:
+                var i = 0
+                while i < len(members) and (
+                    Int(self.pool.unsafe_get(o + i)) == members.unsafe_get(i)
+                ):
+                    i += 1
+                if i == len(members):
                     return id
             slot = (slot + 1) & mask
 
     def lookup(self, members: List[Int]) -> Int:
-        """The id of the state with these members, or -1."""
-        if len(self.table) == 0:
-            return -1
+        """The id of the state with these members, or -1. The cache holds
+        one state at least."""
         var slot = 0
         return self._find(self._hash(members, False), members, False, slot)
 
