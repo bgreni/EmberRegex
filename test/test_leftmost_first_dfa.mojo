@@ -435,6 +435,9 @@ def test_short_token_attempts() raises:
     # LF_TOKEN_NEAR bytes on at most, and less often the more steps it spent
     # for nothing: (start, end, where to go on, matches without another).
     assert_true(T._near_tokens and not S._near_tokens)
+    # Where one byte can be a match, that is the only attempt.
+    comptime One = Regex["[0-9](?:\\.[0-9])?"]
+    assert_true(One._near_tokens and not One._lf_sbt_first)
 
     def token(input: String, var pos: Int) raises -> List[Int]:
         var re = T()

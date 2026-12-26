@@ -1158,6 +1158,21 @@ def _tries_first(nfa: NFA) -> Bool:
     return window and code <= LLF_TRY_MAX_CODE
 
 
+def _has_wide_loop(nfa: NFA, cyclic: List[Bool]) -> Bool:
+    """Comptime: does a loop take the bytes that most text is made of
+    (LLF_TRY_WIDE)?"""
+    var sp = Raw(nfa.states.unsafe_ptr())
+    var cp = Raw(cyclic.unsafe_ptr())
+    for i in range(len(nfa.states)):
+        if (
+            cp[unsafe_offset=i]
+            and sp[unsafe_offset=i].kind.is_consuming()
+            and bits_prob(_state_set(nfa, i)) >= LLF_TRY_WIDE
+        ):
+            return True
+    return False
+
+
 def _same_bytes(nfa: NFA, a: Int, b: Int) -> Bool:
     """Comptime: are `a` and `b` consuming states over one byte set?"""
     if b < 0 or b >= len(nfa.states):
@@ -2228,6 +2243,15 @@ def _lane_lf_sbt_first[pattern: String, flags: RegexFlags]() -> Bool:
         and len(R.nfa.states) <= LF_TRY_MAX_STATES
         and not R._sbt_general_loop
         and not R._near_list
+        # The verb's loop has made the attempt where a match lies close. A
+        # second place for it takes the walk out of line in both, and where
+        # every number is a match the table reads it as fast as that call. (Not
+        # the lines of `>[^\\n]*\\n|\\n`, which the walk skips through.)
+        and not (
+            R._near_tokens
+            and R._lengths[0] <= 1
+            and not _has_wide_loop(R.nfa, R._cyclic)
+        )
         # `[a-z]+ing` walks a run and then all the ways back; behind `^` it
         # does so once a line.
         and (

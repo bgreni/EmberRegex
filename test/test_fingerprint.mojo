@@ -3,7 +3,7 @@ the pattern matches at, or answers "none" ahead of one; and the verbs that
 run on them and on the reverse walk of end_anchor.mojo."""
 
 from emberregex import Regex
-from emberregex.engine import PREFIX_NEAR
+from emberregex.engine import _has_wide_loop, PREFIX_NEAR
 from emberregex.end_anchor import build_end_plan
 from emberregex.executor import heapbt_match
 from emberregex.fingerprint import (
@@ -237,6 +237,17 @@ def test_in_place_of_teddy() raises:
         assert_false(re.search(text, at + 1).matched)
         # A literal in Teddy's part that the check turns down.
         assert_equal(re.search("agggcccc" + text).start, at + 8)
+
+
+def test_wide_loops() raises:
+    """Whose matches are long: those keep the lane's own first attempt."""
+    for p, want in [
+        (">[^\\n]*\\n|\\n", True),
+        ("[-+]?\\d+(?:\\.\\d+)?%?", False),
+        ("[^,]x|a", False),
+    ]:
+        var nfa = _build_static_nfa(p)
+        assert_equal(_has_wide_loop(nfa, split_cycle_flags(nfa)), want, p)
 
 
 def test_word_start() raises:

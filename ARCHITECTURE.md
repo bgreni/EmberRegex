@@ -347,7 +347,9 @@ The verbs that list matches do the same in their own loop, one attempt at the
 first byte that can start a match among the `LF_TOKEN_NEAR` (4) behind the last
 one (`Regex._near_token`), because the call of the lane costs as much as a
 short token. `_NearGate` leaves it out for longer the more steps a failed
-attempt took.
+attempt took. A pattern that one byte can match (a number) has only this
+attempt and no `_lf_sbt_first`: two places for the walk take it out of line in
+both.
 
 Capture groups do not keep a pattern off these tables — SAVE states are
 epsilon to every determinizer — only backreferences and lookaround do. A
