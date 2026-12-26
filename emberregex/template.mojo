@@ -23,6 +23,7 @@ from .nfa import group_table_find
 from .result import string_of
 from std.collections import Array
 from std.os import abort
+from std.sys.intrinsics import likely
 
 
 enum TemplateError(Copyable, Equatable, Movable):
@@ -135,6 +136,44 @@ def expand_template[
     parse_template(t, num_slots // 2, names, piece, fail)
 
 
+# `append_piece` copies this many bytes at a time, and longer pieces than the
+# other of them as String does.
+comptime PIECE = 64
+comptime PIECE_MIN = 16
+comptime PIECE_MAX = 512
+
+
+@always_inline
+def append_piece[
+    origin: Origin, //
+](mut output: String, input: Span[Byte, origin], start: Int, end: Int):
+    """`output += input[start:end]`. With `PIECE` bytes to read behind the piece
+    and to write behind it in the output, it is copied in whole loads and
+    stores, and what the last one carries too much is written over by the next
+    piece: a copy by length costs a call, and a branch that pieces of different
+    lengths mispredict."""
+    var n = end - start
+    if end + PIECE <= len(input) and n <= PIECE_MAX and n > PIECE_MIN:
+        # (The pointer first: it makes a shared buffer the output's own, and
+        # that one's capacity counts.)
+        var to = output.unsafe_ptr_mut()
+        var at = output.byte_length()
+        if at + n + PIECE <= output.capacity_bytes():
+            var src = Pointer(input.unsafe_ptr()).unsafe_offset(start)
+            var dst = to.unsafe_offset(at).unsafe_bitcast[UInt8]()
+            var k = 0
+            while True:
+                dst.unsafe_offset(k).unsafe_store(
+                    src.unsafe_offset(k).unsafe_load[width=PIECE]()
+                )
+                k += PIECE
+                if likely(k >= n):
+                    break
+            output.resize(unsafe_uninit_length=at + n)
+            return
+    output += StringSpan(unsafe_from_utf8=input[start:end])
+
+
 @always_inline
 def append_group[
     origin: Origin, num_slots: Int, //
@@ -155,7 +194,7 @@ def append_group[
         e = slots[2 * group - 1]
         if s < 0 or e < 0:
             return
-    output += StringSpan(unsafe_from_utf8=input[s:e])
+    append_piece(output, input, s, e)
 
 
 @always_inline

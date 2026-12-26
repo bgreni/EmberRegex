@@ -47,6 +47,7 @@ from .utf8 import char_end, inside_char, next_boundary
 from .template import (
     Template,
     append_group,
+    append_piece,
     expand_template,
     static_template,
     template_error,
@@ -9492,7 +9493,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             if not m.matched:
                 break
             if m.start > prev_end:
-                output += StringSpan(unsafe_from_utf8=input[prev_end : m.start])
+                append_piece(output, input, prev_end, m.start)
             prev_end = m.end
             output += f(m)
             left -= 1
@@ -9588,7 +9589,8 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             slots: Array[Int, Self._num_slots],
         ) {var input, imm replacement, var literal}:
             if literal:
-                out += replacement
+                if replacement.byte_length() > 0:
+                    out += replacement
             else:
                 expand_template(
                     out,
@@ -9649,7 +9651,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             ):
                 output = String(capacity_bytes=len(input) + REPLACE_ROOM)
             if start > prev_end:
-                output += StringSpan(unsafe_from_utf8=input[prev_end:start])
+                append_piece(output, input, prev_end, start)
             emit(output, start, end, slots)
             # An empty match consumed nothing: the byte at `start` still
             # belongs to the text up to the next match (Python re.sub:
