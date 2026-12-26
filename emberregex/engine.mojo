@@ -9315,7 +9315,12 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             var lit_pos: Int
             comptime if Self._BTL_N == 1:
                 comptime b0 = Self._BTL_LIT[0]
-                lit_pos = simd_find_byte(input, b0, from_)
+                comptime if Self._BTL_CL[0]:
+                    lit_pos = simd_find_any[n=2, targets={b0, b0 ^ 0x20, 0, 0}](
+                        input, from_
+                    )
+                else:
+                    lit_pos = simd_find_byte(input, b0, from_)
             else:
                 lit_pos = simd_find_literal_rare[
                     lit=Self._BTL_LIT,

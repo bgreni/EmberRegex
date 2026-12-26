@@ -719,6 +719,11 @@ def test_backtracker_literal_window() raises:
     assert_true(T._use_bt_window)
     _agree["(?=\\w)(\\w{2,4})ab"]("xxab abab ababab", "window")
     _agree["(?=\\w)(\\w{2,4})ab"]("ab xab xxxxxab", "short and long runs")
+    # One byte in either case.
+    comptime U = Regex["(?is)(?<!b).a"]
+    assert_true(U._use_bt_window)
+    _agree["(?is)(?<!b).a"]("\tAab-A", "the upper-case one is first")
+    _agree["(?is)(?<!b).a"]("-" * 70 + "bAxA", "past a vector")
 
 
 def test_matches_at_edges_and_adjacent() raises:
