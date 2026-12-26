@@ -1,0 +1,74 @@
+"""Long texts that lack what every match contains, or whose candidates fail.
+
+An attempt at a match may walk a long run, or spend its whole budget on one,
+before it misses a byte that is nowhere in the text. So the search verbs ask
+for that byte first, close by or in all of the text, and leave attempts that
+keep failing to the start plan.
+Every engine gives the right answer here whatever it asks first: what these
+tests hold down is the work, against one scan for a byte over the same text.
+"""
+from std.testing import assert_equal, assert_false, assert_true, TestSuite
+from std.time import perf_counter_ns
+from emberregex import Regex
+from emberregex.simd_scan import simd_find_byte
+from emberregex.simd_kernels import HAS_FAST_BYTE_SHUFFLE
+
+comptime SIZE = 128 * 1024
+# In scans for one byte. The verbs take 1 to 3, and took 25 at the least
+# where they did not ask.
+comptime MOST = 14
+
+
+def _asks_first[pattern: String](unit: String) raises:
+    """search(), is_match() and count() on SIZE bytes of `unit`, without a
+    match."""
+    comptime if not HAS_FAST_BYTE_SHUFFLE:
+        return  # No pattern has a start plan there.
+    var re = Regex[pattern]()
+    var text = unit * (SIZE // unit.byte_length())
+    var input = text.as_bytes()
+    var best = [1 << 62, 1 << 62, 1 << 62, 1 << 62]
+    for _ in range(9):
+        var t0 = perf_counter_ns()
+        assert_equal(simd_find_byte(input, 0, 0), -1)
+        var t1 = perf_counter_ns()
+        assert_false(re.search(input).matched)
+        var t2 = perf_counter_ns()
+        assert_false(re.is_match(input))
+        var t3 = perf_counter_ns()
+        assert_equal(re.count(input), 0)
+        var t4 = perf_counter_ns()
+        best[0] = min(best[0], Int(t1 - t0))
+        best[1] = min(best[1], Int(t2 - t1))
+        best[2] = min(best[2], Int(t3 - t2))
+        best[3] = min(best[3], Int(t4 - t3))
+    for k in range(1, 4):
+        assert_true(
+            best[k] < MOST * best[0],
+            String(
+                pattern,
+                [" ", " search ", " is_match ", " count "][k],
+                best[k],
+                " ns, one scan ",
+                best[0],
+                " ns",
+            ),
+        )
+
+
+def test_required_byte_before_the_first_attempt() raises:
+    # The backtracker behind a start plan: the attempt at the first position
+    # spends its budget on the run (4 ms).
+    comptime Loop = Regex["(?:\\w|-)+ (?!q)\\d#"]
+    assert_equal(Loop._use_plan, HAS_FAST_BYTE_SHUFFLE)
+    assert_false(Loop._use_lf_lane)
+    _asks_first["(?:\\w|-)+ (?!q)\\d#"]("ab")
+    # The attempt that search() makes before it enters the table lane.
+    comptime Line = Regex["(?m)^(\\d+),(\\w+)"]
+    assert_true(Line._near_ok)
+    assert_equal(Line._use_plan, HAS_FAST_BYTE_SHUFFLE)
+    _asks_first["(?m)^(\\d+),(\\w+)"]("1")
+
+
+def main() raises:
+    TestSuite.discover_tests[__functions_in_module()]().run()

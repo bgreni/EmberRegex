@@ -1387,6 +1387,9 @@ comptime NEAR_CHARGE_RESCAN = 24
 # A literal that every match contains, this far behind the first position or
 # further, is where the lane starts: no more attempts in front of it.
 comptime NEAR_LITERAL = 24
+# In a text with a start plan it makes its attempt only when what every match
+# contains is this close (`Regex._required_near`).
+comptime NEAR_REQUIRED = 1024
 # In a longer input than this the first attempt waits for the answer to
 # whether what every match contains is there: it may walk a long run.
 comptime NEAR_ASK_FIRST = 64
@@ -2814,7 +2817,7 @@ struct MatchIter[
         self._credit = LF_TRY_CREDIT
         self._far_at = 0
         self._retried = False
-        self._near = _NearGate()
+        self._near = re[]._near_gate(input, pos)
         self._accel = True
         self._pike = _SpanPike[Self._R._num_slots, Self._R._span_lane](
             Self._R._lf_loops,
@@ -4112,9 +4115,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         next faster than any candidate scan. With a pivot byte (`\\w+=`)
         the next candidate is the run that leads to one. The list verbs
         stop behind NEAR_BYTES: `_NearGate` is to hear that nothing is
-        near. Where a start plan answers without looking for what every
-        match contains (`_plan_first`), or the pattern is tried from the
-        end, there is one attempt or none."""
+        near. Where a start plan is to answer (`_plan_first`) there is one
+        attempt at most (`_required_near`), and none where the pattern is
+        tried from the end."""
         var n = len(input)
         comptime if Self._strategy.start_anchor == AnchorKind.bol:
             if pos > 0:
@@ -4126,6 +4129,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         var ask = first
         var work = NEAR_WORK_SCAN if Self._near_scan else NEAR_WORK
         if first and self._plan_first(input, pos):
+            # The one attempt may walk a long run for nothing.
+            if not self._required_near(input, pos):
+                return (-1, -1)
             ask = False
             work = 0
         comptime FB = Self._first_byte_bitmap
@@ -7132,7 +7138,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             var walk = _LFWalk(Pointer(to=pike))
             comptime if ends_only and not Self._can_be_empty:
                 walk.starts = False
-            var near = _NearGate()
+            var near = self._near_gate(input, start)
             while pos <= input_len:
                 var slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
                 var rng = (-1, -1)
@@ -9071,6 +9077,32 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             return False
 
     @always_inline
+    def _required_near[
+        origin: Origin, //
+    ](self, input: Span[Byte, origin], start: Int) -> Bool:
+        """Is what every match contains in the next NEAR_REQUIRED bytes? If
+        not, a long text (`_plan_first`) has no match close by worth an
+        attempt, which may walk that far and further before it fails: the
+        start plan goes first. (Asking the whole text here would be a second
+        scan as long as the plan's: 2x for a UUID at the end of 256 KB.)"""
+        return not self._required_byte_absent(
+            input[: min(len(input), start + NEAR_REQUIRED)], start
+        )
+
+    @always_inline
+    def _near_gate[
+        origin: Origin, //
+    ](self, input: Span[Byte, origin], start: Int) -> _NearGate:
+        """A list verb's gate for `_near_match` when it begins at `start`."""
+        var gate = _NearGate()
+        comptime if Self._near_list and Self._use_plan:
+            if self._plan_first(input, start) and not (
+                self._required_near(input, start)
+            ):
+                gate.answer(False)
+        return gate^
+
+    @always_inline
     def _verb_absent[
         origin: Origin, //
     ](self, input: Span[Byte, origin], start: Int) -> Bool:
@@ -9164,9 +9196,17 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         gap.begin()
         if gap.near_now():
             # The lane's own candidate first, however far: a match is very
-            # often there, found at the price it always had.
-            gap.near = 1
-            return self._bt_candidate(input, len(input), pos, far_at)
+            # often there, found at the price it always had. In a long text
+            # nobody has asked for the required byte yet, and an attempt may
+            # spend its whole budget on a run before it misses it.
+            if (
+                gap.seen
+                or not self._plan_first(input, pos)
+                or self._required_near(input, pos)
+            ):
+                gap.seen = True
+                gap.near = 1
+                return self._bt_candidate(input, len(input), pos, far_at)
         var c = self._plan_candidate(input, pos, gap, PLAN_ATTEMPT_COST // 4)
         if c >= 0 and not gap.seen and self._plan_first(input, pos):
             # An attempt may walk far before it misses what is not there.

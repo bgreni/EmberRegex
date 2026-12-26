@@ -575,7 +575,9 @@ nothing from the lane behind it. With fewer than `PLAN_MIN_REST` bytes to go
 it is not asked, and with more an attempt is made first at the first
 candidate within `PLAN_NEAR` bytes, or on the backtracker lane at that lane's
 own first candidate (`GapAt.near_now`; a list verb leaves that out as long as
-it finds nothing). Where the lane hops between occurrences of a rare pivot
+it finds nothing), and in a long text only when the required byte is among the
+next `NEAR_REQUIRED` ones: an attempt may walk a long run, or spend its budget
+on one, before it misses that byte. Where the lane hops between occurrences of a rare pivot
 byte, the plan waits for `PLAN_MIN_REST_PIVOT` bytes. After that it
 pays from a credit (`GapAt.credit`): bytes skipped earn, candidates and the
 attempts at them cost, and below 0 the walk goes on for good as if there were
