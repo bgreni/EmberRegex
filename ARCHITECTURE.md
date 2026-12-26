@@ -601,6 +601,10 @@ begins. The part may be an alternation (`.{0,2}(?:Tom|Finn)`), and may stand
 where a match begins in one of the pattern's own branches. In what is left
 between the bound and the part the starts are looked for with the first
 offsets' byte sets, when those say more than the first byte does (`_gap_fp`).
+Byte sets that are common in themselves are a plan, too, where the check of the
+offsets behind them leaves few starts (`fingerprint_cost`:
+`(?:[A-Z][a-z]+\s*){10,100}`). A scan whose candidates keep failing goes on from
+the next occurrence of a byte that they lack (`_fp_far`, `_learned_scan`).
 The patterns that no table can run (lookaround, backreferences, `\b`
 under `(*UCP)`) get these plans, too, from fewer bytes on
 (`PLAN_MIN_REST_BT`). A plan takes

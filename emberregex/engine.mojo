@@ -109,13 +109,13 @@ from .words import WordPlan, Words, words_find, word_from
 from .constants import is_word_byte
 from .fingerprint import (
     BYTE_PROBS,
-    FP_MAX_BUCKETS,
-    FP_MAX_DENSITY,
     Fingerprint,
     NOT_IN_WORD,
     _state_set,
     bits_prob,
+    FP_MAX_BUCKETS,
     alt_fingerprint,
+    fingerprint_cost,
     _fp_verify,
     build_fingerprint,
     fingerprint_find,
@@ -2774,13 +2774,13 @@ def _lane_fp_on[pattern: String, flags: RegexFlags]() -> Bool:
 
 def _lane_fp_ok[pattern: String, flags: RegexFlags]() -> Bool:
     comptime R = Regex[pattern, flags]
-    comptime if R._fp.valid and R._fp.density <= (
-        FP_MAX_DENSITY if R._fp.exact else FP_MAX_BUCKETS
-    ):
+    # (A candidate of the lazy automaton costs more than the scan for it.)
+    comptime COST = fingerprint_cost(R._fp) * (0.5 if R._use_lazy_lf else 1.0)
+    comptime if COST < 1.0:
         comptime PIVOT = R._lf_pivot[
             1
         ] if R._use_lf_lane and not R._use_lazy_lf else -1
-        comptime if R._fp.density < _plan_rival(
+        comptime if COST < _plan_rival(
             R._fpre.bytes,
             R._fpre.caseless,
             PIVOT,
@@ -2855,7 +2855,16 @@ def _start_plans[pattern: String, flags: RegexFlags]() -> StartPlans:
     var use_gap = (
         R._gap.valid
         and R._gap.fp.density < most
-        and (not R._fp_ok or R._gap.fp.density * 64 < R._fp.density)
+        and (
+            not R._fp_ok
+            or R._gap.fp.density * 64 < R._fp.density
+            # One that says little without its check is asked for less often
+            # only if that says more than the anchor does.
+            or (
+                R._fp.density > FP_MAX_BUCKETS
+                and R._gap.fp.density < 0.7 * R._fp.checked
+            )
+        )
     )
     return StartPlans(
         R._fp_ok and not use_gap,

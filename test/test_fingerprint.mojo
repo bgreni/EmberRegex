@@ -8,10 +8,12 @@ from emberregex.end_anchor import build_end_plan
 from emberregex.executor import heapbt_match
 from emberregex.fingerprint import (
     _fp_far,
+    FP_MAX_DENSITY,
     FP_VERIFY,
     Fingerprint,
     alt_fingerprint,
     build_fingerprint,
+    fingerprint_cost,
     fingerprint_find,
 )
 from emberregex.gap import (
@@ -148,6 +150,40 @@ def test_far_byte() raises:
                 at = _fp_far[fp=late](text.as_bytes(), at + 1)
                 assert_equal(at, w)
             assert_equal(_fp_far[fp=late](text.as_bytes(), at + 1), -1)
+
+
+def test_checked_plan() raises:
+    """An offset that is not rare is a plan where the check behind it says
+    enough (`fingerprint_cost`), and gives way to an anchor that says more."""
+    comptime if HAS_FAST_BYTE_SHUFFLE:
+        var takes: List[Tuple[String, Bool]] = [
+            ("(?:[A-Z][a-z]+\\s*){10,100}", True),
+            ("(?:[A-Z][a-z]+ ){5,}", True),
+            # Of two bytes, or of any but one: the check decides nothing.
+            ("[A-Z]+[a-z]", False),
+            ("[A-Z][^.]{30,}\\.", False),
+        ]
+        for pattern, want in takes:
+            var fp = build_fingerprint(_build_static_nfa(pattern))
+            assert_true(fp.density > FP_MAX_DENSITY, pattern)
+            assert_equal(fingerprint_cost(fp) < 1.0, want, pattern)
+    comptime L = Regex["(?:[A-Z][a-z]+\\s*){10,100}"]
+    comptime G = Regex["[A-Z][a-z]+(?: [A-Z][a-z]+){3}"]
+    comptime if HAS_FAST_BYTE_SHUFFLE:
+        assert_true(L._use_lazy_lf and L._use_fp)
+        assert_true(G._use_gap and not G._use_fp)
+    var re = L()
+    var pieces: List[String] = ["Ab", "Bcd ", "One Two ", " ", "x", "Q", "1"]
+    var seed = UInt64(3)
+    for n in range(1, 700, 11):
+        var t = String()
+        while t.byte_length() < n:
+            t += pieces[_next(seed) % (7 if n % 3 == 0 else 5)]
+        var got = re.search(t)
+        var want = re._pike_search(t, 0)
+        assert_equal(got.matched, want.matched)
+        assert_equal(got.start, want.start)
+        assert_equal(got.end, want.end)
 
 
 def test_branches() raises:

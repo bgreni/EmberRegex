@@ -74,6 +74,12 @@ comptime FP_VISITS = 6000
 comptime FP_ENOUGH = 0.0005
 comptime FP_MAX_DENSITY = 0.01
 comptime FP_MAX_BUCKETS = 0.02
+# One of few offsets that says enough with the check of all the others behind
+# it, at a fifth of what an attempt costs (`(?:[A-Z][a-z]+\s*){10}`).
+comptime FP_MAX_CHECKED = 0.025
+comptime FP_CHECK_DENSITY = 0.04
+comptime FP_CHECK_LEN = 5
+comptime FP_CHECK_COST = 0.2
 # ...but in the few bytes ahead of an anchor one that is no filter by itself
 # still names the starts worth an attempt (`Regex._gap_candidate`).
 comptime FP_WEAK_DENSITY = 0.3
@@ -167,6 +173,8 @@ struct Fingerprint(Copyable, Movable, TrivialRegisterPassable):
     var valid: Bool
     var density: Float64
     """Estimated candidates per byte of text."""
+    var checked: Float64
+    """And how many of them pass the check of an `exact` one."""
     var full: Float64
     """...with the `more` offsets too."""
     var min_len: Int
@@ -204,6 +212,7 @@ struct Fingerprint(Copyable, Movable, TrivialRegisterPassable):
             valid=False,
             density=1.0,
             full=1.0,
+            checked=1.0,
             min_len=0,
             n=0,
             more=0,
@@ -756,6 +765,9 @@ def _fingerprint_of(
     if fp.density > max_density:
         return Fingerprint()
     fp.full = fp.density
+    fp.checked = share
+    for j in range(min(length, FP_VERIFY)):
+        fp.checked *= Raw(joined_p.unsafe_ptr())[unsafe_offset=j]
     if fp.exact:
         # The next most telling offsets.
         while fp.more < FP_MORE_OFFSETS and fp.n + fp.more < length:
@@ -791,6 +803,23 @@ def _fingerprint_of(
     )
     fp.valid = True
     return fp
+
+
+def fingerprint_cost(fp: Fingerprint) -> Float64:
+    """Comptime: attempts per byte that a plan with it comes to, or 1 when it
+    is no plan."""
+    if not fp.valid:
+        return 1.0
+    if fp.density <= (FP_MAX_DENSITY if fp.exact else FP_MAX_BUCKETS):
+        return fp.density
+    if (
+        fp.exact
+        and fp.min_len >= FP_CHECK_LEN
+        and fp.density <= FP_CHECK_DENSITY
+        and fp.checked <= FP_MAX_CHECKED
+    ):
+        return FP_CHECK_COST * fp.density + fp.checked
+    return 1.0
 
 
 def _test_cost(set: ByteBits) -> Float64:
