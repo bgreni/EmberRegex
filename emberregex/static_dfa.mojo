@@ -762,31 +762,47 @@ def _anchor_cont_hits[
     SPLIT, SAVE and every other anchor (conservatively assuming it holds);
     anything else ends it."""
     var num_states = len(nfa.states)
+    var sp = Raw(nfa.states.unsafe_ptr())
+    # One list of visited states for all of them: what an earlier walk has
+    # been through leads to no hit. A state goes on the stack once per edge.
+    var seen_l = List[Bool]()
+    var stack_l = List[Int]()
     for i in range(num_states):
-        if nfa.states[i].kind != NFAStateKind.anchor:
-            continue
-        if (seed_mask >> nfa.states[i].anchor_type.code()) & 1 == 0:
-            continue
-        var visited = List[Bool](length=num_states, fill=False)
-        var stack: List[Int] = [nfa.states[i].out1]
-        while len(stack) > 0:
-            var s = stack.pop()
-            if s < 0 or s >= num_states or visited[s]:
+        ref at = sp[unsafe_offset=i]
+        match at.kind:
+            case .anchor:
+                pass
+            case _:
                 continue
-            visited[s] = True
-            var kind = nfa.states[s].kind
-            match kind:
+        if (seed_mask >> at.anchor_type.code()) & 1 == 0:
+            continue
+        if len(seen_l) == 0:
+            seen_l = List[Bool](fill=False, length=num_states + 1)
+            stack_l = List[Int](unsafe_uninit_length=2 * num_states + 2)
+        var seen = Raw(seen_l.unsafe_ptr())
+        var stack = Raw(stack_l.unsafe_ptr())
+        stack[unsafe_offset=0] = at.out1
+        var top = 1
+        while top > 0:
+            top -= 1
+            var s = stack[unsafe_offset=top]
+            if s < 0 or s >= num_states or seen[unsafe_offset=s]:
+                continue
+            seen[unsafe_offset=s] = True
+            ref st = sp[unsafe_offset=s]
+            match st.kind:
                 case .split:
-                    stack.append(nfa.states[s].out1)
-                    stack.append(nfa.states[s].out2)
+                    stack[unsafe_offset=top] = st.out1
+                    stack[unsafe_offset=top + 1] = st.out2
+                    top += 2
                 case .save:
-                    stack.append(nfa.states[s].out1)
+                    stack[unsafe_offset=top] = st.out1
+                    top += 1
                 case .anchor:
-                    if (
-                        hit_anchor_mask >> nfa.states[s].anchor_type.code()
-                    ) & 1 != 0:
+                    if (hit_anchor_mask >> st.anchor_type.code()) & 1 != 0:
                         return True
-                    stack.append(nfa.states[s].out1)
+                    stack[unsafe_offset=top] = st.out1
+                    top += 1
                 case .char | .charset | .any | .backref if hit_consuming:
                     return True
                 case _:

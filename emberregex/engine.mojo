@@ -1036,9 +1036,15 @@ def _has_general_loop(nfa: NFA, cyclic: List[Bool]) -> Bool:
     held 1.4-1.9 ns per byte up to 100 KB and cost 12-22 from 150 KB on.
     A table walks it at 0.4-0.6 ns per byte at any length."""
     var sp = Raw(nfa.states.unsafe_ptr())
+    var cyc = Raw(cyclic.unsafe_ptr())
     for i in range(len(nfa.states)):
         ref s = sp[unsafe_offset=i]
-        if s.kind != NFAStateKind.split or s.out2 == -1 or not cyclic[i]:
+        match s.kind:
+            case .split:
+                pass
+            case _:
+                continue
+        if s.out2 == -1 or not cyc[unsafe_offset=i]:
             continue
         var body = s.out1 if s.greedy else s.out2
         if not _sbt_is_simple_body(nfa, i, body):
@@ -1531,11 +1537,19 @@ def _min_match_len(nfa: NFA, cap: Int, start: Int = -1) -> Int:
     var seen = Raw(seen_l.unsafe_ptr())
     for i in range(n):
         seen[unsafe_offset=i] = False
-    var layer: List[Int] = [start if start >= 0 else nfa.start]
+    # This layer from the bottom of the buffer, the next one from its top:
+    # one entry per edge into a state.
+    var room = 2 * n + 2
+    var layer_l = List[Int](unsafe_uninit_length=2 * room)
+    var layer = Raw(layer_l.unsafe_ptr())
+    var next = layer.unsafe_offset(room)
+    layer[unsafe_offset=0] = start if start >= 0 else nfa.start
+    var top = 1
     for d in range(cap):
-        var nxt = List[Int]()
-        while len(layer) > 0:
-            var s = layer.pop()
+        var ntop = 0
+        while top > 0:
+            top -= 1
+            var s = layer[unsafe_offset=top]
             if s < 0 or s >= n or seen[unsafe_offset=s]:
                 continue
             seen[unsafe_offset=s] = True
@@ -1544,13 +1558,18 @@ def _min_match_len(nfa: NFA, cap: Int, start: Int = -1) -> Int:
                 case .match:
                     return d
                 case .split:
-                    layer.append(st.out1)
-                    layer.append(st.out2)
+                    layer[unsafe_offset=top] = st.out1
+                    layer[unsafe_offset=top + 1] = st.out2
+                    top += 2
                 case .char | .charset | .any:
-                    nxt.append(st.out1)
+                    next[unsafe_offset=ntop] = st.out1
+                    ntop += 1
                 case _:
-                    layer.append(st.out1)
-        layer = nxt^
+                    layer[unsafe_offset=top] = st.out1
+                    top += 1
+        for i in range(ntop):
+            layer[unsafe_offset=i] = next[unsafe_offset=i]
+        top = ntop
     return cap
 
 
