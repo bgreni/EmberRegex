@@ -116,7 +116,12 @@ from .fingerprint import (
 )
 from std.sys import simd_width_of
 from .charset import BITMAP_WIDTH
-from .choices import MATCH_LEN_MAX, ends_with_input, match_lengths
+from .choices import (
+    MATCH_LEN_MAX,
+    ends_with_input,
+    match_lengths,
+    shortest_nonempty,
+)
 from .class_runs import (
     ClassRuns,
     RunCursor,
@@ -1395,6 +1400,8 @@ comptime LF_TRY_PAY = 32
 comptime LF_TRY_CHARGE = 4
 # The largest NFA for it: every state is an instantiation.
 comptime LF_TRY_MAX_STATES = 64
+# `Regex._only_empty` is worth the question from here on.
+comptime ONLY_EMPTY_MIN = 8
 # `_tries_first`.
 comptime LLF_TRY_MAX_CODE = 40
 comptime LLF_TRY_MIN_CHAIN = 8
@@ -2220,6 +2227,14 @@ def _lane_use_lazy_slots[pattern: String, flags: RegexFlags]() -> Bool:
     comptime if R._use_lazy_lf and R._group_count > 0:
         return True
     return False
+
+
+def _lane_only_empty[pattern: String, flags: RegexFlags]() -> Int:
+    comptime R = Regex[pattern, flags]
+    comptime if R._can_be_empty and R._group_count == 0:
+        comptime n = shortest_nonempty(R.nfa)
+        return n
+    return 0
 
 
 def _lane_llf_tries[pattern: String, flags: RegexFlags]() -> Bool:
@@ -3250,6 +3265,10 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     # The fewest and (or -1) the most bytes a match takes: what is asked of
     # the input before anything else.
     comptime _lengths = match_lengths(Self.nfa, Self._cyclic)
+    # With fewer bytes to go every match is empty, and one is right here: a
+    # walk would go to the end of the input to say so, for each of them. 0:
+    # not asked.
+    comptime _only_empty = _lane_only_empty[Self.pattern, Self.flags]()
     # `^...$`: a match is the whole input, and search() is match() — where
     # match() is no slower than the search verbs' own attempt.
     comptime _whole_input = _lane_whole_input[Self.pattern, Self.flags]()
@@ -4809,6 +4828,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         every line); a failed (-1) attempt is bounded by the scan's walk
         as above.
         """
+        comptime if Self._only_empty >= ONLY_EMPTY_MIN:
+            if 0 <= len(input) - pos < Self._only_empty:
+                return (pos, pos)
         comptime if Self._use_end:
             if (
                 len(input) - pos >= Self._end_min_rest

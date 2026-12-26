@@ -4,6 +4,7 @@ it give the right matches is what every backtracker test, and the
 differential oracles, are for.
 """
 
+from emberregex import Regex
 from emberregex.choices import (
     CH_AT_END,
     CH_COMMIT,
@@ -12,6 +13,7 @@ from emberregex.choices import (
     MATCH_LEN_MAX,
     ends_with_input,
     match_lengths,
+    shortest_nonempty,
     sbt_choices,
 )
 from emberregex.backtrack import sbt_depth_plan
@@ -203,6 +205,30 @@ def test_how_long_a_match_can_be() raises:
         var ch = sbt_choices(nfa, cyc)
         assert_equal(ch.one_way, c[4] == 0, what)
         assert_equal(ch.one_loop, c[4] == 1, what)
+
+
+def test_only_empty() raises:
+    for c in [
+        ("(?:A+){20}|", 20),
+        ("|abc", 3),
+        ("(?:ab|cde)*", 2),
+        ("(?:a{9})?b*", 1),
+        # Never empty, never anything else, or empty in some places only.
+        ("abc", 0),
+        ("(?:)", 0),
+        ("\\b(?:abc)?", 0),
+        ("(?:abc|$)", 0),
+    ]:
+        assert_equal(shortest_nonempty(_nfa_with_flags(c[0])), c[1], c[0])
+    comptime R = Regex["(?:A+){20}|"]
+    assert_equal(R._only_empty, 20)
+    var re = R()
+    for n in range(45):
+        var text = "A" * n
+        # One match of 20 or more, and the empty ones but right behind it.
+        assert_equal(re.count(text), 1 if n >= 20 else n + 1)
+        assert_equal(re.search(text).end, n if n >= 20 else 0)
+        assert_equal(re.search("b" + text, 1).end, n + 1 if n >= 20 else 1)
 
 
 def main() raises:

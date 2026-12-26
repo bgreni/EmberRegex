@@ -646,6 +646,10 @@ byte is a D0/D1 lead), and when every literal has one of ≤ 3 rare bytes
 at one offset it scans for those instead (`Sherlock|Street`: a memchr on
 `S`).
 
+Where fewer bytes are left than any match takes that is not empty
+(`shortest_nonempty`: 20 for `(?:A+){20}|`), the match is the empty one at once
+(`_only_empty`): else each empty match ahead of the end is a walk to the end.
+
 Two DFA-admission rules are worth knowing because they cut against the
 "no alternation, no suffix → backtracker" default. A word-boundary
 pattern whose every match is at least `WB_DFA_MIN_LEN` (8) bytes rides

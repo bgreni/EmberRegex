@@ -898,3 +898,54 @@ def ends_with_input(nfa: NFA) -> Bool:
             case _:
                 stack.append(st.out1)
     return True
+
+
+def shortest_nonempty(nfa: NFA) -> Int:
+    """Comptime: the fewest bytes that a match takes which is not empty, or 0
+    when an empty match depends on where it is (or there is no other): with
+    fewer bytes to go than this, `(?:A+){200}|` matches the empty string."""
+    var n = len(nfa.states)
+    var sp = Raw(nfa.states.unsafe_ptr())
+    var seen_l = List[Bool](fill=False, length=2 * n + 2)
+    var a_l = List[Int](unsafe_uninit_length=2 * n + 4)
+    var b_l = List[Int](unsafe_uninit_length=2 * n + 4)
+    var seen = Raw(seen_l.unsafe_ptr())
+    var now = Raw(a_l.unsafe_ptr())
+    var next = Raw(b_l.unsafe_ptr())
+    now[unsafe_offset=0] = nfa.start
+    var top = 1
+    var taken = 0
+    var empty = False
+    while top > 0:
+        # The states of a walk that has taken something count for themselves.
+        var base = n if taken > 0 else 0
+        var nt = 0
+        while top > 0:
+            top -= 1
+            var s = now[unsafe_offset=top]
+            if s < 0 or s >= n or seen[unsafe_offset=base + s]:
+                continue
+            seen[unsafe_offset=base + s] = True
+            ref st = sp[unsafe_offset=s]
+            match st.kind:
+                case .match:
+                    if taken > 0:
+                        return taken if empty else 0
+                    empty = True
+                case .split:
+                    now[unsafe_offset=top] = st.out1
+                    now[unsafe_offset=top + 1] = st.out2
+                    top += 2
+                case .save:
+                    now[unsafe_offset=top] = st.out1
+                    top += 1
+                case .char | .charset | .any:
+                    next[unsafe_offset=nt] = st.out1
+                    nt += 1
+                case _:
+                    return 0
+        taken += 1
+        for i in range(nt):
+            now[unsafe_offset=i] = next[unsafe_offset=i]
+        top = nt
+    return 0
