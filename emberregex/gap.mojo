@@ -72,7 +72,10 @@ struct GapPlan(Copyable, Movable):
     var max_off: Int
     """...and at most this many, or -1."""
     var inside: ByteBits
-    """The bytes the part ahead of the anchor can contain."""
+    """The bytes the part ahead of the anchor can contain..."""
+    var near: ByteBits
+    """...and those of its last stretch, when that is another set and tells
+    more by itself: in `\\w+\\s+foo` a word and then blanks."""
     var bounded: Bool
     """`inside` leaves out bytes that text has."""
     var other: Fingerprint
@@ -88,10 +91,78 @@ struct GapPlan(Copyable, Movable):
             0,
             -1,
             ByteBits(~UInt64(0)),
+            ByteBits(0),
             False,
             Fingerprint(),
             0,
         )
+
+
+struct _Stretch(Copyable, Movable, TrivialRegisterPassable):
+    """See `build_gap_plan`: from place `start` on, the bytes the states
+    consume, and those with what is in front of them."""
+
+    var start: Int
+    var set: ByteBits
+    var upto: ByteBits
+
+    @always_inline
+    def __init__(out self, start: Int, set: ByteBits, upto: ByteBits):
+        self.start = start
+        self.set = set
+        self.upto = upto
+
+    def take(mut self, more: ByteBits):
+        self.set |= more
+        self.upto |= more
+
+
+comptime GAP_WAYS = 4
+
+
+struct _Ways(Copyable, Movable):
+    """The ways to read what lies ahead of an anchor: way 0 as one set
+    (`far[0]`), way t as bytes of `near[t]` behind bytes of `far[t]`."""
+
+    var n: Int
+    var near: Array[ByteBits, GAP_WAYS]
+    var far: Array[ByteBits, GAP_WAYS]
+
+    def __init__(out self):
+        self.n = 1
+        self.near = Array[ByteBits, GAP_WAYS](fill=ByteBits(0))
+        self.far = Array[ByteBits, GAP_WAYS](fill=ByteBits(0))
+
+    def __init__[
+        o: MutOrigin
+    ](out self, part: Pointer[_Stretch, o], parts: Int):
+        self = Self()
+        if parts == 0:
+            return
+        var all = part[unsafe_offset=parts - 1].upto
+        self.far[0] = all
+        var tail = ByteBits(0)
+        var i = parts - 1
+        while i > 0 and self.n < GAP_WAYS:
+            var more = tail | part[unsafe_offset=i].set
+            i -= 1
+            if more.eq(tail).reduce_and():
+                continue
+            tail = more
+            if tail.eq(all).reduce_and():
+                break
+            self.near[self.n] = tail
+            self.far[self.n] = part[unsafe_offset=i].upto
+            self.n += 1
+
+    def outside(self, t: Int) -> Float64:
+        """The share of the bytes in text that end the way back: one over
+        the bytes it is expected to go over."""
+        var o = bits_prob(~self.far[t])
+        if t == 0:
+            return o
+        var o2 = bits_prob(~self.near[t])
+        return o * o2 / max(o + o2, 1e-9)
 
 
 def build_gap_plan(
@@ -194,18 +265,22 @@ def build_gap_plan(
 
     # Every state between: what is reached from the path before place i
     # without passing it. When nothing gets beyond i, place i is on every
-    # path. `inside`: what those states consume.
-    var seen_l = List[Bool](unsafe_uninit_length=n + 1)
+    # path. What those states consume is kept in stretches (a stack): the
+    # places the states were first met from, those between which there is a
+    # way back in one. No path returns to a stretch it has left.
+    var seen_l = List[Int](unsafe_uninit_length=n + 1)
     var seen = seen_l.unsafe_ptr()
     for i in range(n):
-        seen[unsafe_offset=i] = False
+        seen[unsafe_offset=i] = -1
     var far = 0
-    var inside = ByteBits(0)
+    var part_l = List[_Stretch](unsafe_uninit_length=k + 1)
+    var part = part_l.unsafe_ptr()
+    var parts = 0
     var loops = False
     var best_l = List[Int](unsafe_uninit_length=GAP_TRIES)
     var best = best_l.unsafe_ptr()
     var best_p = SIMD[DType.float64, 4](1e30)
-    var best_inside = List[ByteBits](unsafe_uninit_length=GAP_TRIES)
+    var best_ways = List[_Ways](unsafe_uninit_length=GAP_TRIES)
     var best_loops = SIMD[DType.bool, 4](fill=False)
     var found = 0
     # The chain the walk is in: anchors that follow each other byte for
@@ -214,7 +289,7 @@ def build_gap_plan(
     var chain = 0
     var chain_at = -1
     var chain_low = SIMD[DType.float64, 2](1.0)
-    var chain_inside = ByteBits(0)
+    var chain_ways = _Ways()
     var chain_loops = False
     # Consuming states met since the last anchor, itself included.
     var met = 0
@@ -223,7 +298,7 @@ def build_gap_plan(
     def close() {
         mut best_p,
         mut best_loops,
-        mut best_inside,
+        mut best_ways,
         mut found,
         mut chain,
         imm,
@@ -248,7 +323,7 @@ def build_gap_plan(
         if p < best_p[worst]:
             best[unsafe_offset=worst] = chain_at
             best_p[worst] = p
-            best_inside.unsafe_ptr()[unsafe_offset=worst] = chain_inside
+            best_ways.unsafe_ptr()[unsafe_offset=worst] = chain_ways.copy()
             best_loops[worst] = chain_loops
 
     for i in range(k - 1):
@@ -268,7 +343,7 @@ def build_gap_plan(
                 if chain == 0:
                     chain_at = v
                     chain_low = SIMD[DType.float64, 2](1.0)
-                    chain_inside = inside
+                    chain_ways = _Ways(part, parts)
                     chain_loops = loops
                 chain += 1
                 if p < chain_low[0]:
@@ -280,6 +355,12 @@ def build_gap_plan(
                 close()
             met = 0
         # From here on, past the state.
+        part[unsafe_offset=parts] = _Stretch(
+            i,
+            ByteBits(0),
+            part[unsafe_offset=parts - 1].upto if parts > 0 else ByteBits(0),
+        )
+        parts += 1
         var top = 1
         stack[unsafe_offset=0] = v
         while top > 0:
@@ -291,11 +372,18 @@ def build_gap_plan(
             if pl > i:
                 far = max(far, pl)
                 continue
-            if seen[unsafe_offset=s]:
+            if seen[unsafe_offset=s] >= 0:
                 # A way back into a loop ends a chain.
                 met += 1
+                while (
+                    part[unsafe_offset=parts - 1].start > seen[unsafe_offset=s]
+                ):
+                    parts -= 1
+                    part[unsafe_offset=parts - 1].take(
+                        part[unsafe_offset=parts].set
+                    )
                 continue
-            seen[unsafe_offset=s] = True
+            seen[unsafe_offset=s] = i
             loops = loops or cyc[unsafe_offset=s]
             ref st = sp[unsafe_offset=s]
             match st.kind:
@@ -304,7 +392,7 @@ def build_gap_plan(
                     # every path.
                     far = n + 1
                 case .char | .charset | .any:
-                    inside |= _state_set(nfa, s)
+                    part[unsafe_offset=parts - 1].take(_state_set(nfa, s))
                     met += 1
                     stack[unsafe_offset=top] = st.out1
                     top += 1
@@ -313,7 +401,7 @@ def build_gap_plan(
                     stack[unsafe_offset=top + 1] = st.out1
                     top += 2
                 case .backref:
-                    inside = ByteBits(~UInt64(0))
+                    part[unsafe_offset=parts - 1].take(ByteBits(~UInt64(0)))
                     loops = True
                     met = 2
                     stack[unsafe_offset=top] = st.out1
@@ -325,10 +413,11 @@ def build_gap_plan(
             break
     close()
 
-    var chosen = -1
-    var least = 1e30
+    var full = SIMD[DType.float64, 4](1e30)
     var costs = SIMD[DType.float64, 4](1e30)
-    var length = 0
+    var lengths = SIMD[DType.int, 4](0)
+    var way = SIMD[DType.int, 4](0)
+    var out = SIMD[DType.float64, 4](0.0)
     for j in range(found):
         var fp = _fingerprint_of(
             _collect_offsets(nfa, best[unsafe_offset=j], ByteBits(0), GAP_SPAN),
@@ -336,42 +425,50 @@ def build_gap_plan(
             1,
             1.0,
         )
+        if not fp.valid:
+            continue
         # An anchor that leaves the start open only says that there is no
         # match, or none yet: every start up to it has to be tried.
         var cost = fp.full
-        if (
-            not absent
-            and best_loops[j]
-            and (
-                bits_prob(~best_inside.unsafe_ptr()[unsafe_offset=j])
-                <= GAP_MIN_OUTSIDE
-            )
-        ):
-            cost *= GAP_OPEN_COST
-        if not fp.valid:
-            continue
-        costs[j] = fp.full
-        if cost < least:
-            chosen = j
-            least = cost
-            length = fp.last(fp.n) + 1
-    if chosen < 0:
-        return GapPlan()
-    var v = best[unsafe_offset=chosen]
-    plan.fp = _fingerprint_of(
-        _collect_offsets(nfa, v, _bytes_before(nfa, v), GAP_SPAN),
-        False,
-        2,
-        GAP_MAX_DENSITY,
-    )
-    if not plan.fp.valid or (absent and taken < 0 and plan.fp.n < 2):
-        return GapPlan()
+        if not absent:
+            ref ways = best_ways.unsafe_ptr()[unsafe_offset=j]
+            for t in range(ways.n):
+                var o = ways.outside(t)
+                if o > out[j]:
+                    out[j] = o
+                    way[j] = t
+            if best_loops[j] and out[j] <= GAP_MIN_OUTSIDE:
+                cost *= GAP_OPEN_COST
+        full[j] = fp.full
+        costs[j] = cost
+        lengths[j] = fp.last(fp.n) + 1
+    # The cheapest that is a filter: `(\\w)\\w* \\1\\w*mes` has a blank, too.
+    var chosen = -1
+    var v = -1
+    while not plan.fp.valid:
+        chosen = 0
+        for j in range(1, found):
+            if costs[j] < costs[chosen]:
+                chosen = j
+        if found == 0 or costs[chosen] >= 1e30:
+            return GapPlan()
+        costs[chosen] = 1e30
+        v = best[unsafe_offset=chosen]
+        plan.fp = _fingerprint_of(
+            _collect_offsets(nfa, v, _bytes_before(nfa, v), GAP_SPAN),
+            False,
+            2,
+            GAP_MAX_DENSITY,
+        )
+        if absent and taken < 0 and plan.fp.n < 2:
+            plan.fp.valid = False
+    var length = Int(lengths[chosen])
     # The other: the best of those that share no byte with it.
     var second = -1
     var from_ = level[unsafe_offset=v]
     for j in range(found):
         var lv = level[unsafe_offset=best[unsafe_offset=j]]
-        if lv >= from_ + length and (second < 0 or costs[j] < costs[second]):
+        if lv >= from_ + length and (second < 0 or full[j] < full[second]):
             second = j
     if second >= 0 and not absent:
         var v2 = best[unsafe_offset=second]
@@ -384,9 +481,12 @@ def build_gap_plan(
         plan.other_off = level[unsafe_offset=v2]
     plan.valid = True
     plan.min_off = level[unsafe_offset=v]
-    plan.inside = best_inside.unsafe_ptr()[unsafe_offset=chosen]
+    ref ways = best_ways.unsafe_ptr()[unsafe_offset=chosen]
+    plan.inside = ways.far[way[chosen]]
+    if way[chosen] != 0:
+        plan.near = ways.near[way[chosen]]
     plan.max_off = -1 if best_loops[chosen] else _longest_gap(nfa, v)
-    plan.bounded = bits_prob(~plan.inside) > GAP_MIN_OUTSIDE
+    plan.bounded = out[chosen] > GAP_MIN_OUTSIDE
     return plan^
 
 
@@ -598,9 +698,15 @@ def gap_seek[
         comptime if plan.max_off >= 0:
             at.lo = max(at.lo, at.anchor - plan.max_off)
         comptime if plan.bounded:
+            var from_ = at.anchor
+            comptime if plan.near.ne(0).reduce_or():
+                comptime nm = build_class_masks(_set_members(~plan.near))
+                from_ = rfind_in_class[kind=nm[0], t0=nm[1], t1=nm[2]](
+                    input, from_, at.lo
+                )
             comptime km = build_class_masks(_set_members(~plan.inside))
             at.lo = rfind_in_class[kind=km[0], t0=km[1], t1=km[2]](
-                input, at.anchor, at.lo
+                input, from_, at.lo
             )
     return max(pos, at.lo)
 

@@ -563,7 +563,12 @@ In front of these, a pattern without a literal prefix may have a start plan
 (`_use_plan`): the byte sets of its first offsets, up to four tested together
 (`fingerprint.mojo`), or the rarest part that every match runs through, from
 which the start is bounded by the bytes that cannot stand between
-(`gap.mojo`), whichever is estimated rarer than the scans above. A plan takes
+(`gap.mojo`), whichever is estimated rarer than the scans above. Where the
+bytes right in front of that part are of another kind than those before them
+(`\w+\s+Holmes`) the bound is taken in two stretches, blanks and then word
+bytes. The patterns that no table can run (lookaround, backreferences, `\b`
+under `(*UCP)`) get these plans, too, from fewer bytes on
+(`PLAN_MIN_REST_BT`). A plan takes
 nothing from the lane behind it. With fewer than `PLAN_MIN_REST` bytes to go
 it is not asked, and with more an attempt is made first at the first
 candidate within `PLAN_NEAR` bytes, or on the backtracker lane at that lane's

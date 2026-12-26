@@ -5,10 +5,18 @@ run on them."""
 from emberregex import Regex
 from emberregex.executor import heapbt_match
 from emberregex.fingerprint import (
+    FP_VERIFY,
+    Fingerprint,
     build_fingerprint,
     fingerprint_find,
 )
-from emberregex.gap import GapAt, build_gap_plan, gap_part_absent, gap_seek
+from emberregex.gap import (
+    GapAt,
+    GapPlan,
+    build_gap_plan,
+    gap_part_absent,
+    gap_seek,
+)
 from emberregex.nfa import _build_static_nfa, split_cycle_flags
 from emberregex.simd_kernels import HAS_FAST_BYTE_SHUFFLE
 from std.testing import assert_equal, assert_false, assert_true, TestSuite
@@ -125,6 +133,35 @@ def test_gaps() raises:
     )
 
 
+def test_gap_in_stretches() raises:
+    """A word and then blanks: the way back from the anchor goes over the
+    blanks and stops where the word begins, unless a loop leads from the
+    blanks back to the words."""
+
+    def _plan(p: String) raises -> GapPlan:
+        var nfa = _build_static_nfa(p)
+        return build_gap_plan(nfa, split_cycle_flags(nfa), True)
+
+    comptime if HAS_FAST_BYTE_SHUFFLE:
+        comptime nfa = _build_static_nfa("[a-z]+ +xyz")
+        comptime plan = build_gap_plan(nfa, split_cycle_flags(nfa), True)
+        var at = GapAt()
+        assert_equal(gap_seek[plan=plan]("aa bb  xyz".as_bytes(), 0, at), 3)
+        assert_true(plan.near.ne(0).reduce_or())
+        var loops = _plan("(?:[a-z]+ +)+xyz")
+        assert_true(loops.valid)
+        assert_false(loops.near.ne(0).reduce_or())
+        # The blank leaves the start in the word but is everywhere: not the
+        # anchor. What it leaves open is still a sign that nothing matches.
+        assert_true(_plan("(\\w)\\w* \\1\\w*mes").valid)
+    _sweep["(?<!-)[a-c]+ +[0-9]?xyz", True, False, False](
+        "abc- x", ["abc xyz", "-a  1xyz", "xyz", " xyz"]
+    )
+    _sweep["(?:[a-c]+ +)+xyz", True, False, False](
+        "abc x", ["abc xyz", "a  xyz", "xyz", " xyz"]
+    )
+
+
 def test_concedes() raises:
     """A scan whose candidates keep failing its own check stops, with
     everything before that position ruled out."""
@@ -209,6 +246,103 @@ def test_near() raises:
             at.near = 1
         at.matched()
     assert_true(looks > 800)
+
+
+def _hit(fp: Fingerprint, text: List[Byte], at: Int) -> Bool:
+    """Whether the plan lets a candidate at `at` through: the scan's test and
+    then the check's, byte by byte."""
+    if at < 0 or at + fp.min_len > len(text):
+        return False
+    var bucket = UInt8(0xFF)
+    for k in range(fp.n + fp.more):
+        var b = Int(text[at + Int(fp.off[k])])
+        if fp.exact:
+            if (fp.sets[4 * k + (b >> 6)] >> UInt64(b & 63)) & 1 == 0:
+                return False
+        else:
+            bucket &= fp.lo[16 * k + (b & 15)] & fp.hi[16 * k + (b >> 4)]
+    var tail = fp.tail_block()
+    for j in range(2 * FP_VERIFY if tail >= 0 else fp.min_len):
+        var b = Int(text[at + (j if j < FP_VERIFY else tail + j - FP_VERIFY)])
+        var ok = fp.v_lo[b & 15] & fp.v_hi[b >> 4] & fp.v_need[j]
+        if (ok | fp.v_free[j]) == 0:
+            return False
+    return bucket != 0
+
+
+def test_plans_hold_for_every_match() raises:
+    # The builders over many patterns, at run time: a match has the
+    # fingerprint at its start, and the gap plan's part as far on as the plan
+    # says, with none but the plan's bytes on the way.
+    var cases = [
+        # More branches than buckets, of several lengths and shapes.
+        (
+            "(?:alpha|bravo|carbon|delta9|echo|fox|golf|hotel|indigo|jul1et)",
+            "alpha bravo carbon delta9 echo fox golf hotel indigo jul1et",
+        ),
+        (
+            "(?:[Jj]an|[Ff]eb|[Mm]ar|[Aa]pr|May|Jun|Jul|Aug|Sep|Oct) [0-9]",
+            "jan 1 Feb 2 mar 3 Apr 4 May 5 Oct 9 oct 1",
+        ),
+        ("(?:ab?c|[x-z]{2,3})[0-9][^a-z]", "ac1- abc2= xy3. zzz4\n xyz5A"),
+        ("(?i:needle|thread)[a-f]", "NEEDLEa ThReAdF needlez"),
+        ("(?:[^a-z][0-9]|..)(?:Q|\\d{3})[-+]", "a1Q- xy123+ .9Q+"),
+        ("[0-9]{4}-[0-9]{2}(?:-[0-9]{2})?#", "2025-12-26# 1999-01#"),
+        # Gaps: bounded ones of every kind of state, loops, two stretches.
+        ("[a-z]{1,6}(?:=|:=)[0-9]", "abc=1 a:=2 abcdef=3 abcdefgh:=4"),
+        ("(?:a|bc?d|[e-g]{3})@(?:x|\\S\\S)", "a@x bd@yy bcd@x efg@zz ef@x"),
+        ("([a-c]+) ?\\1#", "ab ab# aa# cc#"),
+        ("\\w+\\s+Holmes", "Mr  Holmes Sherlock\n Holmes"),
+        ("\\b[a-z]+(?:-[a-z]+)*%$", "ab-cd% x% a-b-c%"),
+        ("(?m)^[^\\n]*?[A-Z]{2}~", "\nabc AB~ XY~\nQZ~"),
+    ]
+    comptime if HAS_FAST_BYTE_SHUFFLE:
+        var seed = UInt64(20261226)
+        for case_ in cases:
+            var pattern = String(case_[0])
+            var words = String(case_[1])
+            var nfa = _build_static_nfa(pattern)
+            var fp = build_fingerprint(nfa)
+            var gap = build_gap_plan(
+                nfa, split_cycle_flags[fast=False](nfa), True
+            )
+            assert_true(fp.valid or gap.valid, pattern)
+            var pool = words.as_bytes()
+            var matches = 0
+            for _ in range(150):
+                # Pieces of the words, some with a byte replaced.
+                var text = List[Byte]()
+                while len(text) < 60:
+                    var from_ = _next(seed) % len(pool)
+                    for i in range(from_, min(len(pool), from_ + 24)):
+                        text.append(pool[i])
+                    if _next(seed) % 3 == 0:
+                        text[len(text) - 1] = pool[_next(seed) % len(pool)]
+                var slots = Array[Int, 2](fill=-1)
+                for q in range(len(text)):
+                    if heapbt_match(nfa, Span(text), nfa.start, q, slots) < 0:
+                        continue
+                    matches += 1
+                    var at = String(pattern, " at ", q)
+                    assert_true(not fp.valid or _hit(fp, text, q), at)
+                    if not gap.valid:
+                        continue
+                    var ok = False
+                    var p = q
+                    while not ok and p < len(text):
+                        var off = p - q
+                        ok = (
+                            off >= gap.min_off
+                            and (gap.max_off < 0 or off <= gap.max_off)
+                            and _hit(gap.fp, text, p - 1)
+                        )
+                        var b = Int(text[p])
+                        var set = gap.inside | gap.near
+                        p += 1
+                        if (set[b >> 6] >> UInt64(b & 63)) & 1 == 0:
+                            break
+                    assert_true(ok, String("gap: ", at))
+            assert_true(matches > 40, String(pattern, ": ", matches))
 
 
 def test_no_fingerprint() raises:

@@ -1539,6 +1539,13 @@ comptime LF_PIVOT_ATTEMPTS = 2
 # begin (`\w+ \d+`): those scans go a byte at a time there.
 comptime PLAN_MIN_REST = 256
 comptime PLAN_MIN_REST_COMMON = 96
+# ...and this many in front of the backtracker alone, which makes an attempt
+# at every candidate: the first of them is always its own (`GapAt.near_now`).
+comptime PLAN_MIN_REST_BT = 24
+# A fingerprint found more often than this gives way to a part further in that
+# is 64 times as rare: `[а-я]+ Холмс` in Russian text, where the shares of the
+# bytes are not those `BYTE_PROBS` has.
+comptime PLAN_WEAK_FP = 1.0 / 1024
 # ...and with this many where the lane behind it hops between occurrences of
 # a rare byte (PLAN_RARE_PIVOT), which needs a longer text to be beaten.
 comptime PLAN_MIN_REST_PIVOT = 2048
@@ -2074,6 +2081,8 @@ def _start_plans[pattern: String, flags: RegexFlags]() -> StartPlans:
     comptime if not R._use_rev_literal:
         if first >= 0.25:
             min_rest = PLAN_MIN_REST_COMMON
+    comptime if not R._use_lf_lane:
+        min_rest = PLAN_MIN_REST_BT
     var scan_rest = min_rest
     comptime if R._use_lf_lane and R._lf_pivot[0] >= 0:
         if BYTE_PROBS[max(R._lf_pivot[1], 0)] < PLAN_RARE_PIVOT:
@@ -2091,7 +2100,7 @@ def _start_plans[pattern: String, flags: RegexFlags]() -> StartPlans:
         and not R._strategy.use_teddy_prefix
         and R._strategy.fprefix_len < 2,
     )
-    comptime use_fp = fp.valid and fp.density < _plan_rival(
+    comptime fp_ok = fp.valid and fp.density < _plan_rival(
         R._fpre.bytes,
         R._fpre.caseless,
         R._lf_pivot[1] if R._use_lf_lane and not R._use_lazy_lf else -1,
@@ -2110,7 +2119,7 @@ def _start_plans[pattern: String, flags: RegexFlags]() -> StartPlans:
         R._cyclic,
         ok
         and not R._use_scan_filter
-        and not use_fp
+        and (not fp_ok or fp.density >= PLAN_WEAK_FP)
         and not R._use_lazy_lf
         and (R._use_lf_lane or not (R._bt_by_line or R._use_bt_window))
         and not R._use_rev_inner,
@@ -2125,11 +2134,16 @@ def _start_plans[pattern: String, flags: RegexFlags]() -> StartPlans:
     # A pattern with a scan for its beginning, or for its pivot byte, that
     # must also contain something rare further in (`/\\*.*?\\*/`): once
     # that is not in the rest of the input, nothing matches there.
-    var use_gap = gap.valid and gap.fp.density < most
+    var use_gap = (
+        gap.valid
+        and gap.fp.density < most
+        and (not fp_ok or gap.fp.density * 64 < fp.density)
+    )
+    var use_fp = fp_ok and not use_gap
     var part = GapPlan()
     comptime if (R._use_lf_dfa or R._use_dfa_span) and (
         R._use_scan_filter or R._lf_pivot_direct
-    ) and R._strategy.start_anchor != AnchorKind.bol and not use_fp:
+    ) and R._strategy.start_anchor != AnchorKind.bol and not fp_ok:
         if not use_gap:
             comptime made = build_gap_plan(
                 R.nfa,
@@ -8117,12 +8131,11 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         walk's `GapAt` behind a pointer: a short text pays for neither."""
         ref gap = gap_at[]
         gap.begin()
-        if gap.seen or not self._plan_first(input, pos):
-            if gap.near_now():
-                # The lane's own candidate first, however far: a match is
-                # very often there, found at the price it always had.
-                gap.near = 1
-                return self._bt_candidate(input, len(input), pos, far_at)
+        if gap.near_now():
+            # The lane's own candidate first, however far: a match is very
+            # often there, found at the price it always had.
+            gap.near = 1
+            return self._bt_candidate(input, len(input), pos, far_at)
         var c = self._plan_candidate(input, pos, gap, PLAN_ATTEMPT_COST // 4)
         if c >= 0 and not gap.seen and self._plan_first(input, pos):
             # An attempt may walk far before it misses what is not there.

@@ -3,6 +3,7 @@
 from emberregex import Regex
 from emberregex.engine import _build_static_nfa
 from emberregex.executor import LOOK_TABLE_BUILDS, PikeVM, _VMBuffers
+from emberregex.simd_kernels import HAS_FAST_BYTE_SHUFFLE
 from std.testing import assert_true, assert_false, assert_equal, TestSuite
 
 
@@ -511,6 +512,37 @@ def test_lookbehind_with_zero_repetition() raises:
     assert_equal(m.start, 4)
     assert_equal(m.end, 5)
     assert_false(m.group_matched(1))
+
+
+# --- The literal a match has to reach ------------------------------------------
+
+
+def test_search_goes_from_literal_to_literal() raises:
+    comptime S = Regex["(?u)(?<!-)[а-я]+\\s+Холмс(?!а)"]
+    assert_equal(S._use_gap, HAS_FAST_BYTE_SHUFFLE)
+    assert_false(S._use_lf_dfa)
+    var re = S()
+    # Sparse, then a stretch with little else in it, then sparse again.
+    var text = "то да сё " * 40 + "-это Холмс, это Холмса "
+    text += "и Холмс " * 40 + "Холмс " * 5 + "-" * 90 + "a  Холмс и"
+    var bytes = text.as_bytes()
+    var want = List[Tuple[Int, Int]]()
+    var got = List[Tuple[Int, Int]]()
+    var at = 0
+    while at <= len(bytes):
+        var m = re._pike_search(bytes, at)
+        if not m.matched:
+            break
+        want.append((m.start, m.end))
+        assert_equal(re.search(text, at).start, m.start)
+        at = m.end
+    for m in re.iter(text):
+        got.append((m.start, m.end))
+    assert_equal(len(want), 43)
+    assert_true(got == want)
+    assert_true(re.spans(text) == want)
+    assert_equal(re.count(text), len(want))
+    assert_false(re.is_match("Холмс и Холмса, -я Холмс"))
 
 
 def main() raises:
