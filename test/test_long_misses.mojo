@@ -82,6 +82,11 @@ def test_is_match_asks_for_the_second_part() raises:
     comptime Tail = Regex["(?s)foo.*bar"]
     assert_equal(Tail._part.valid, HAS_FAST_BYTE_SHUFFLE)
     _asks_first["(?s)foo.*bar"]("foo ba ")
+    # In a text too short for the plan the verb asks for all of it.
+    var tail = Tail()
+    var some = String("foo ba ") * 57
+    assert_true(tail._required_byte_absent(some.as_bytes(), 0))
+    assert_false(tail._required_byte_absent((some + "bar").as_bytes(), 0))
 
 
 def test_plan_gives_way_to_a_scan_that_hops() raises:

@@ -10388,20 +10388,32 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                     < 0
                 )
             elif nexts[0] > 0 and not Self._use_rev_literal:
+                comptime if (
+                    Self._use_scan_filter
+                    and Self._inner_lit.valid
+                    and Self._inner_lit.max_offset < 0
+                    and Self._IL_N > 2
+                ):
+                    # The whole literal behind the prefix: `foo.*bar` on a
+                    # text with a `ba` in it. The walk from the first `foo`
+                    # would read all of that to find no match, where nothing
+                    # bounds the gap (`https?://`). (On fewer than
+                    # NEAR_BYTES it is the walk that costs less, on many a
+                    # start plan asks.)
+                    if NEAR_BYTES < len(input) - start < PLAN_ASKS_FIRST:
+                        return self._near_literal(input, start) < 0
                 # The byte, then the byte with what must follow it: an
                 # input without the byte costs what it always did.
                 var at = simd_find_byte(
                     input, UInt8(Self._strategy.required_byte), start
                 )
-                return (
-                    at < 0
-                    or simd_find_then[
+                if at >= 0:
+                    at = simd_find_then[
                         first=UInt8(Self._strategy.required_byte),
                         n=nexts[0],
                         nexts=nexts[1],
                     ](input, at)
-                    < 0
-                )
+                return at < 0
             else:
                 return (
                     simd_find_byte(
