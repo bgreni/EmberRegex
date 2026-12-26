@@ -1412,6 +1412,9 @@ comptime LF_TRY_CREDIT_MAX = 128
 comptime LF_TRY_BUDGET = 512
 comptime LF_TRY_PAY = 32
 comptime LF_TRY_CHARGE = 4
+# How far behind a match `Regex._near_token` looks for the next one: over what
+# lies between two tokens, not between two words.
+comptime LF_TOKEN_NEAR = 4
 # The largest NFA for it: every state is an instantiation.
 comptime LF_TRY_MAX_STATES = 64
 # Bytes `Regex._scan_candidate` looks through with Teddy before it changes to
@@ -2745,6 +2748,24 @@ def _lane_near_list[pattern: String, flags: RegexFlags]() -> Bool:
     return False
 
 
+def _lane_near_token[pattern: String, flags: RegexFlags]() -> Bool:
+    comptime R = Regex[pattern, flags]
+    comptime if (
+        R._near_ok
+        and R._use_lf_dfa
+        and R._lf_anchored_classic
+        and not R._use_end
+        and R._strategy.fprefix_len == 0
+        and R._strategy.start_anchor == AnchorKind.none
+        and len(R.nfa.states) <= LF_TRY_MAX_STATES
+        and not R._sbt_general_loop
+        and not R._lead_loop[0]
+        and not R._can_be_empty
+    ):
+        return True
+    return False
+
+
 def _lane_attempts_linear[pattern: String, flags: RegexFlags]() -> Bool:
     comptime R = Regex[pattern, flags]
     comptime if (
@@ -3044,6 +3065,13 @@ struct _NearGate(Copyable):
             self.backoff = min(2 * self.backoff + 1, 63)
             self.skip = self.backoff
 
+    @always_inline
+    def failed(mut self, steps: Int):
+        """An attempt of so many steps came to nothing: the longer it was,
+        the longer until the next."""
+        self.backoff = min(2 * self.backoff + steps, 63)
+        self.skip = self.backoff
+
 
 struct _LFWalk[num_slots: Int, span: Bool, rows: Int, origin: MutOrigin](
     Copyable, Movable
@@ -3263,6 +3291,24 @@ struct MatchIter[
                     if rng[0] >= 0 or self._pos > len(input):
                         return Self.Element(
                             matched=rng[0] >= 0,
+                            start=rng[0],
+                            end=rng[1],
+                            slots=slots^,
+                        )
+                    walk.speculate = self._speculate
+            elif Self._R._near_tokens:
+                if self._speculate and self._near.asked():
+                    var rng = re._near_token(
+                        input,
+                        self._pos,
+                        slots,
+                        self._pike.loops,
+                        self._speculate,
+                        self._near,
+                    )
+                    if rng[0] >= 0:
+                        return Self.Element(
+                            matched=True,
                             start=rng[0],
                             end=rng[1],
                             slots=slots^,
@@ -3984,6 +4030,8 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     # code over the lines of a `(?m)^` pattern only.
     comptime _near_list = _lane_near_list[Self.pattern, Self.flags]()
     # The list verbs make one attempt right behind each match in their own
+    # code (`_near_token`).
+    comptime _near_tokens = _lane_near_token[Self.pattern, Self.flags]()
     # The run a failed attempt rules out (see `_bt_fail_next`). UTF-8
     # mode: only for an ASCII class, whose run ends between characters.
     comptime _lead_class = _lead_loop_class(Self.nfa)
@@ -8103,6 +8151,16 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                         near.answer(rng[0] >= 0)
                         if pos > input_len:
                             return
+                elif Self._near_tokens:
+                    if walk.speculate and near.asked():
+                        rng = self._near_token(
+                            input,
+                            pos,
+                            slots,
+                            pike.loops,
+                            walk.speculate,
+                            near,
+                        )
                 if rng[0] < 0:
                     rng = self._lf_next_match(
                         input, pos, walk, slots, fill=fill
@@ -10115,12 +10173,57 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         )
 
     @always_inline
+    def _near_token[
+        origin: Origin, //
+    ](
+        self,
+        input: Span[Byte, origin],
+        mut pos: Int,
+        mut slots: Array[Int, Self._num_slots],
+        mut loops: Self._Loops,
+        mut speculate: Bool,
+        mut near: _NearGate,
+    ) -> Tuple[Int, Int]:
+        """The match that begins at the first byte that can start one, if
+        that is one of the next LF_TOKEN_NEAR; else (-1, -1), with `pos`
+        behind an attempt that failed. Where none of those bytes can start
+        one `pos` stays: the lane is quicker from the match's end than from
+        a few bytes behind it (21 against 64 ns for the last call).
+
+        A text that is all matches (numbers, dates, codes with a separator
+        between them) is read in the verb's own loop then: the lane's call
+        costs as much as a short match."""
+        var n = len(input)
+        comptime FB = Self._first_byte_bitmap
+        comptime FB1 = _sbt_single_byte(FB)
+        comptime LOW = max(Self._lengths[0], 1)
+        var p = pos
+        var stop = min(pos + LF_TOKEN_NEAR, n - LOW + 1)
+        while p < stop:
+            if _sbt_first_byte_test[FB, FB1](input.unsafe_get(p)):
+                var budget = LF_TRY_BUDGET
+                var end = self._sbt_match_at(input, p, slots, budget, loops)
+                if end >= 0:
+                    near.answer(True)
+                    return (p, end)
+                near.failed(LF_TRY_BUDGET - budget)
+                pos = p
+                if end == -2:
+                    speculate = False
+                else:
+                    pos = p + 1
+                return (-1, -1)
+            p += 1
+        near.answer(False)
+        return (-1, -1)
+
+    @always_inline
     def _near_gate[
         origin: Origin, //
     ](self, input: Span[Byte, origin], start: Int) -> _NearGate:
         """A list verb's gate for `_near_match` when it begins at `start`."""
         var gate = _NearGate()
-        comptime if Self._near_list and Self._use_plan:
+        comptime if (Self._near_list or Self._near_tokens) and Self._use_plan:
             if self._plan_first(input, start) and not (
                 self._required_near(input, start)
             ):

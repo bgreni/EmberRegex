@@ -343,6 +343,12 @@ costs its steps, and once it is used up the table lanes have the rest of
 the text. A pattern that begins with a loop (`[a-z]+ing`) is left out,
 because a failing attempt there gives the run back a byte at a time.
 
+The verbs that list matches do the same in their own loop, one attempt at the
+first byte that can start a match among the `LF_TOKEN_NEAR` (4) behind the last
+one (`Regex._near_token`), because the call of the lane costs as much as a
+short token. `_NearGate` leaves it out for longer the more steps a failed
+attempt took.
+
 Capture groups do not keep a pattern off these tables — SAVE states are
 epsilon to every determinizer — only backreferences and lookaround do. A
 capture pattern of the admitted shape runs its search-family verbs on the

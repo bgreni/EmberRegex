@@ -15,6 +15,7 @@ from emberregex import Regex
 from emberregex.constants import is_word_byte
 from emberregex.engine import (
     _LFWalk,
+    _NearGate,
     LF_CLASSIC_WINDOW,
     LF_TRY_CREDIT,
 )
@@ -429,6 +430,30 @@ def test_short_token_attempts() raises:
     assert_true(credit("a1 b2 c3d4 e5") > LF_TRY_CREDIT)
     assert_equal(credit("the first match is far a1"), LF_TRY_CREDIT)
     assert_true(credit("a1 the quick brown dogs jumped b2 c3 ") <= 0)
+
+    # A list verb makes the first one in its own loop, for a match that begins
+    # LF_TOKEN_NEAR bytes on at most, and less often the more steps it spent
+    # for nothing: (start, end, where to go on, matches without another).
+    assert_true(T._near_tokens and not S._near_tokens)
+
+    def token(input: String, var pos: Int) raises -> List[Int]:
+        var re = T()
+        var slots = Array[Int, T._num_slots](fill=-1)
+        var loops = T._Loops()
+        var near = _NearGate()
+        var speculate = True
+        var rng = re._near_token(
+            input.as_bytes(), pos, slots, loops, speculate, near
+        )
+        assert_true(speculate)
+        return [rng[0], rng[1], pos, near.skip]
+
+    assert_equal(token("a1, b2", 2), [4, 6, 2, 0])
+    assert_equal(token("a1   b2", 2), [5, 7, 2, 0])
+    assert_equal(token("a1    b2", 2), [-1, -1, 2, 1])
+    assert_equal(token("a1 b", 2), [-1, -1, 2, 1])
+    assert_equal(token("a1", 2), [-1, -1, 2, 1])
+    assert_equal(token("a1 bb2", 2)[:3], [-1, -1, 4])
     # The attempt itself: an end, the stop of a failure, the two edges.
     comptime F = S._EDFA_FLAGS
 
