@@ -36,7 +36,7 @@ from std.sys import simd_width_of
 from .raw import Raw
 from .constants import is_word_byte
 from .nfa import NFA, NFAStateKind
-from .optimize import PROBE_RANKS
+from .optimize import LiteralAlt, PROBE_RANKS
 from .simd_kernels import (
     AccelKind,
     HAS_FAST_BYTE_SHUFFLE,
@@ -51,6 +51,7 @@ from .simd_kernels import (
     few_bytes,
     nibble_lookup,
 )
+from .teddy import _alt_rare_plan
 from .simd_scan import (
     any_zero_lane,
     clear_first_lane,
@@ -71,6 +72,7 @@ comptime FP_VISITS = 6000
 # fingerprint.
 comptime FP_ENOUGH = 0.0005
 comptime FP_MAX_DENSITY = 0.01
+comptime FP_MAX_BUCKETS = 0.02
 # ...but in the few bytes ahead of an anchor one that is no filter by itself
 # still names the starts worth an attempt (`Regex._gap_candidate`).
 comptime FP_WEAK_DENSITY = 0.3
@@ -79,8 +81,21 @@ comptime FP_MAX_OFFSETS = 4
 comptime FP_MORE_OFFSETS = 2
 comptime _FP_CELLS = FP_MAX_OFFSETS + FP_MORE_OFFSETS
 comptime FP_BUCKETS = 8
+# `alt_fingerprint`: a candidate that fails, in the vector operations of 64
+# bytes (some 10 ns, at 0.12 ns for one), and the share of Teddy's cost from
+# which on the fingerprint is worth it.
+comptime FP_FALSE_COST = 5000.0
+comptime FP_ALT_GAIN = 0.75
+# ...and of a Teddy that looks for one rare byte of each literal, which does
+# better than it is estimated: `Sher[a-z]+|Hol[a-z]+` at 0.41 lost a quarter,
+# `Huck[a-z]+|Saw[a-z]+` at 0.35 won a half.
+comptime FP_ALT_GAIN_RARE = 0.4
 # Offsets one block of the candidate check covers.
 comptime FP_VERIFY = 32
+# Branches of a leading alternation it asks one by one, over that block: text
+# made of the branches' bytes (`agg[act]taaa|ttta[agt]cct` in a genome) passes
+# the sets of all of them together.
+comptime FP_VERIFY_BRANCHES = 4
 # Vector widths below the native one (halves of it, down to 16 lanes) for an
 # input without a native chunk of starts (`_fp_find_narrow`). On a target of 16
 # lanes there are none.
@@ -174,6 +189,10 @@ struct Fingerprint(Copyable, Movable, TrivialRegisterPassable):
     var v_need: SIMD[DType.uint8, 2 * FP_VERIFY]
     """One block for the first offsets, one for the last (`tail_block`)."""
     var v_free: SIMD[DType.uint8, 2 * FP_VERIFY]
+    var branches: Int
+    """0, or how many branches `v_each` has a block of `v_need` for, with 0
+    where the byte need not be in a set; the other two are not used then."""
+    var v_each: SIMD[DType.uint8, FP_VERIFY_BRANCHES * FP_VERIFY]
     var word_start: Bool
     """A match also begins where a word does: the caller's analysis."""
 
@@ -194,6 +213,8 @@ struct Fingerprint(Copyable, Movable, TrivialRegisterPassable):
             v_hi=0,
             v_need=0,
             v_free=0xFF,
+            branches=0,
+            v_each=0,
             word_start=False,
         )
 
@@ -583,19 +604,32 @@ def _fill_buckets(mut fp: Fingerprint, offs: _Offsets):
                     fp.hi[16 * j + k] |= bit
 
 
-def _fill_verify(mut fp: Fingerprint, sets: List[ByteBits]):
+def _fill_verify(
+    mut fp: Fingerprint, offs: _Offsets, joined: List[ByteBits], each: Bool
+):
     """Comptime: the tables of the candidate check from the set of each
-    offset. A set is split into products of low and high nibbles (`\\w` is
-    four of them, a digit one); equal products share one of the eight
-    bits, and an offset that finds none left is not checked."""
-    var p = Raw(sets.unsafe_ptr())
+    offset, or of each branch and offset. A set is split into products of low
+    and high nibbles (`\\w` is four of them, a digit one); equal products share
+    one of the eight bits, and an offset that finds none left is not
+    checked. With one of those the branches are not asked apart (`each`)."""
+    var p = Raw(joined.unsafe_ptr())
+    if each:
+        fp.branches = offs.branches
     var lows = SIMD[DType.int32, 8](0)
     var highs = SIMD[DType.int32, 8](0)
     var used = 0
     var tail = fp.tail_block()
-    for at in range(2 * FP_VERIFY if tail >= 0 else fp.min_len):
-        var j = at if at < FP_VERIFY else tail + at - FP_VERIFY
-        var set = p[unsafe_offset=j]
+    var cells = 2 * FP_VERIFY if tail >= 0 else fp.min_len
+    for at in range(cells * offs.branches if each else cells):
+        var set: ByteBits
+        if each:
+            set = Raw(offs.sets.unsafe_ptr())[
+                unsafe_offset=at // cells * offs.span + at % cells
+            ]
+        else:
+            set = p[
+                unsafe_offset=at if at < FP_VERIFY else tail + at - FP_VERIFY
+            ]
         if not set.ne(~UInt64(0)).reduce_or():
             continue
         var before = used
@@ -625,7 +659,15 @@ def _fill_verify(mut fp: Fingerprint, sets: List[ByteBits]):
                 used += 1
             need |= UInt8(1) << UInt8(bit)
         if not fits:
+            if each:
+                fp.branches = 0
+                fp.v_each = 0
+                _fill_verify(fp, offs, joined, False)
+                return
             used = before
+            continue
+        if each:
+            fp.v_each[at // cells * FP_VERIFY + at % cells] = need
             continue
         fp.v_need[at] = need
         fp.v_free[at] = 0
@@ -736,9 +778,60 @@ def _fingerprint_of(
             var v = Raw(joined.unsafe_ptr())[unsafe_offset=Int(fp.off[k])]
             for i in range(4):
                 fp.sets[4 * k + i] = v[i]
-    _fill_verify(fp, joined)
+    _fill_verify(
+        fp,
+        offs,
+        joined,
+        offs.branches > 1
+        and offs.branches <= FP_VERIFY_BRANCHES
+        and length <= FP_VERIFY,
+    )
     fp.valid = True
     return fp
+
+
+def _test_cost(set: ByteBits) -> Float64:
+    """Comptime: what the test of one offset costs a vector, in operations:
+    the load, and the compares, or the two shuffles and what goes with
+    them."""
+    var p = _set_plan(set)
+    if p.test == _SetTest.shuffle:
+        return 5.0
+    return Float64(1 + p.n)
+
+
+def alt_fingerprint(
+    nfa: NFA, alt: LiteralAlt, enabled: Bool = True
+) -> Fingerprint:
+    """Comptime: the fingerprint of a pattern that begins with one of the
+    literals `alt`, where it finds the candidates for clearly less than
+    Teddy: it knows the bytes behind the literals too (`(?:Mon|Tue), \\d`),
+    does not look at three offsets where two say enough, and does not verify
+    a literal at every `S` of `Huck\\w|Saw\\w`."""
+    if not enabled:
+        return Fingerprint()
+    var fp = build_fingerprint(nfa)
+    if not fp.valid or not fp.exact:
+        return Fingerprint()
+    var plan = _alt_rare_plan(alt)
+    var teddy = 5.0 * Float64(min(3, alt.min_len)) + 2.0
+    if plan.valid:
+        if _test_cost(_slice4(fp.sets, 0)) > 3.0:
+            # Its first test alone costs more than that scan does.
+            return Fingerprint()
+        teddy = Float64(1 + plan.n)
+        for k in range(plan.n):
+            var prob = BYTE_PROBS[Int(plan.bytes[k])]
+            if plan.bytes[k] >= 0x80:
+                # Rare, but not in the text that has the others: one of 64 in
+                # the second place of a two-byte character.
+                prob = max(prob, 1.0 / 256)
+            teddy += FP_FALSE_COST * prob
+    var mine = FP_FALSE_COST * fp.density
+    for k in range(fp.n):
+        mine += _test_cost(_slice4(fp.sets, k))
+    var most = (FP_ALT_GAIN_RARE if plan.valid else FP_ALT_GAIN) * teddy
+    return fp if mine < most else Fingerprint()
 
 
 # --- The scan ---------------------------------------------------------------
@@ -992,6 +1085,17 @@ def _fp_verify[
     comptime n0 = fp.v_need.slice[V, offset=0]()
     comptime f0 = fp.v_free.slice[V, offset=0]()
     var ptr = Pointer(input.unsafe_ptr()).unsafe_offset(at)
+    comptime if fp.branches > 0:
+        var v = ptr.unsafe_load[width=V]()
+        var has = nibble_lookup(fp.v_lo, v & 0x0F) & nibble_lookup(
+            fp.v_hi, v >> 4
+        )
+        comptime for b in range(fp.branches):
+            comptime need = fp.v_each.slice[V, offset=b * FP_VERIFY]()
+            comptime free = _free_lanes(need)
+            if not ((has & need) | free).eq(0).reduce_or():
+                return True
+        return False
     if not _fp_block[need=n0, free=f0, lo=fp.v_lo, hi=fp.v_hi](
         ptr.unsafe_load[width=V]()
     ):
@@ -1004,6 +1108,11 @@ def _fp_verify[
         )
     else:
         return True
+
+
+def _free_lanes[V: Int, //](need: SIMD[DType.uint8, V]) -> SIMD[DType.uint8, V]:
+    """Comptime: 0xFF where nothing is needed."""
+    return need.eq(0).select(SIMD[DType.uint8, V](0xFF), 0)
 
 
 @always_inline

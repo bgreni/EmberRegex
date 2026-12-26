@@ -56,6 +56,7 @@ from .flags import RegexFlags
 from .optimize import (
     InnerLiteral,
     first_byte_bitmap_of,
+    LiteralAlt,
     extract_alt_prefix,
     extract_filter_prefix,
     extract_inner_literal,
@@ -106,11 +107,14 @@ from .gap import (
 )
 from .fingerprint import (
     BYTE_PROBS,
+    FP_MAX_BUCKETS,
     FP_MAX_DENSITY,
     Fingerprint,
     NOT_IN_WORD,
     _state_set,
     bits_prob,
+    alt_fingerprint,
+    _fp_verify,
     build_fingerprint,
     fingerprint_find,
 )
@@ -1400,6 +1404,9 @@ comptime LF_TRY_PAY = 32
 comptime LF_TRY_CHARGE = 4
 # The largest NFA for it: every state is an instantiation.
 comptime LF_TRY_MAX_STATES = 64
+# Bytes `Regex._scan_candidate` looks through with Teddy before it changes to
+# the fingerprint.
+comptime PREFIX_NEAR = 512
 # `Regex._only_empty` is worth the question from here on.
 comptime ONLY_EMPTY_MIN = 8
 # `_tries_first`.
@@ -2384,6 +2391,13 @@ def _lane_use_runs[pattern: String, flags: RegexFlags]() -> Bool:
     return False
 
 
+def _alt_longest(alt: LiteralAlt) -> Int:
+    var n = 0
+    for i in range(len(alt.lits)):
+        n = max(n, len(alt.lits[i]))
+    return n
+
+
 def _lane_use_lazy_dfa[pattern: String, flags: RegexFlags]() -> Bool:
     comptime R = Regex[pattern, flags]
     comptime if (
@@ -2730,7 +2744,9 @@ def _lane_fp_on[pattern: String, flags: RegexFlags]() -> Bool:
 
 def _lane_fp_ok[pattern: String, flags: RegexFlags]() -> Bool:
     comptime R = Regex[pattern, flags]
-    comptime if R._fp.valid and R._fp.density <= FP_MAX_DENSITY:
+    comptime if R._fp.valid and R._fp.density <= (
+        FP_MAX_DENSITY if R._fp.exact else FP_MAX_BUCKETS
+    ):
         comptime PIVOT = R._lf_pivot[
             1
         ] if R._use_lf_lane and not R._use_lazy_lf else -1
@@ -3288,6 +3304,13 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     # `literal_alt_unpack`).
     comptime _lit_alt_rt = literal_alt_unpack(
         static_bytes[literal_alt_pack(Self._lit_alt)]()
+    )
+    # The byte sets of the first offsets in Teddy's place, where they are the
+    # cheaper test.
+    comptime _prefix_fp = alt_fingerprint(
+        Self.nfa,
+        Self._alt_prefix,
+        Self._strategy.use_teddy_prefix,
     )
     comptime _alt_prefix_rt = literal_alt_unpack(
         static_bytes[literal_alt_pack(Self._alt_prefix)]()
@@ -9527,9 +9550,28 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         comptime if Self._strategy.fprefix_len > 0:
             return self._find_prefix_candidate(input, input_len, pos)
         else:
-            return teddy_search_forward[
+            # Teddy is the faster one to start: the fingerprint is for the
+            # far candidates.
+            var near = input_len
+            comptime if Self._prefix_fp.valid:
+                if input_len - pos >= 4 * PREFIX_NEAR:
+                    near = pos + PREFIX_NEAR
+            var c = teddy_search_forward[
                 alt=Self._alt_prefix_rt, want_end=False
-            ](input, pos)[0]
+            ](input[:near], pos)[0]
+            comptime if Self._prefix_fp.valid:
+                if near < input_len:
+                    comptime MOST = _alt_longest(Self._alt_prefix)
+                    if c < 0:
+                        c = max(pos, near - MOST + 1)
+                    elif _fp_verify[fp=Self._prefix_fp](input, c):
+                        return c
+                    else:
+                        c += 1
+                    return fingerprint_find[
+                        fp=Self._prefix_fp, least=PREFIX_NEAR
+                    ](input, c)
+            return c
 
     @always_inline
     def _lit_find[
@@ -10316,6 +10358,8 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 materialize[Self._fpre.bytes](),
                 materialize[Self._fpre.caseless](),
             )
+        elif Self._prefix_fp.valid:
+            prefix_scan = "fingerprint"
         comptime if (
             Self._use_runs
             or Self._strategy.use_simd_literal

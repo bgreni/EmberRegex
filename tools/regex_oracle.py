@@ -40,7 +40,7 @@ quantified in every spelling; the other grammar profiles have a few; best
 with `--allbytes`), `nl` / `nlc` / `nlmix` (nullable loop bodies), `cata` / `cata2`
 / `lookcata` (budget and stack exhaustion, Pike fallback), `real` /
 `idiom` / `idiomcap` (real-world shapes), `lanes2` / `sandwich` /
-`run` / `lead` / `shortlit` / `longlit` / `scan` / `window` / `ends` / `wbm` / `capbt` / `bigalt` / `look` (one lane or
+`run` / `lead` / `shortlit` / `longlit` / `scan` / `window` / `heads` / `ends` / `wbm` / `capbt` / `bigalt` / `look` (one lane or
 one hazard each), `parts` ((?u) patterns with parts in byte mode, over
 whole, truncated and stray sequences; Python gets the pattern spelled out
 in bytes, and its matches go through the rule of tools/byte_parts.py), and the hand-written tables `misc` / `edge` / `bytes`
@@ -1822,6 +1822,30 @@ def t_window(ctx):
     return body
 
 
+def t_heads(ctx):
+    """Branches that begin with a literal, and what follows them
+    (`agg[act]taaa|ttta[agt]cct`): Teddy looks for the starts, or a fingerprint
+    in its place (`alt_fingerprint`; lower PREFIX_NEAR to 16 to reach that on
+    texts as short as these)."""
+    rng = ctx.rng
+
+    def branch():
+        parts = [lit_word(ctx, 2, 4)]
+        for _ in range(rng.randint(0, 2)):
+            x = Node("set", rng.choice(["[ab]", "[^a]", "\\d", "[a-c]", "\\w", "."]))
+            if rng.random() < 0.25:
+                x = Node("rep", x, rng.randint(0, 1), rng.randint(2, 4), rng.random() < 0.2)
+            parts.append(x)
+            if rng.random() < 0.7:
+                parts.append(lit_word(ctx, 1, 3))
+        return Node("cat", parts)
+
+    body = Node("grp", Node("alt", [branch() for _ in range(rng.choice([2, 2, 3, 4, 5]))]), "non")
+    if rng.random() < 0.3:
+        body = Node("cat", [body, Node("set", rng.choice(["\\d", "[a-z]", "\\s"]))])
+    return body
+
+
 def t_ends(ctx):
     """Patterns tied to the end of the input or of a line: what a search
     from there must refuse or answer as the forward engines do."""
@@ -1866,6 +1890,7 @@ TEMPLATES = {
     "scan": t_scan,
     "ends": t_ends,
     "window": t_window,
+    "heads": t_heads,
     "misc": t_raw_from(MISC),
     "edge": t_raw_from(EDGE),
     "bytes": t_raw_from(BYTES),
@@ -1904,6 +1929,7 @@ TEMPLATES = {
 PROFILES = {
     "ends": dict(tw=dict(ends=1), p_i=0.05, p_s=0.15, p_m=0.6, maxlen=400),
     "window": dict(tw=dict(window=1), p_i=0.1, p_s=0.2, p_m=0.05, maxlen=400),
+    "heads": dict(tw=dict(heads=1), p_i=0.1, p_s=0.1, p_m=0.05, maxlen=400),
     "scan": dict(tw=dict(scan=1), p_i=0.12, p_s=0.1, p_m=0.12, maxlen=300),
     "parts": dict(tw=dict(parts=1)),
     "misc": dict(tw=dict(misc=1), p_i=0.0, p_s=0.0, p_m=0.0, raw=True),

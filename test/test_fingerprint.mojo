@@ -3,11 +3,13 @@ the pattern matches at, or answers "none" ahead of one; and the verbs that
 run on them and on the reverse walk of end_anchor.mojo."""
 
 from emberregex import Regex
+from emberregex.engine import PREFIX_NEAR
 from emberregex.end_anchor import build_end_plan
 from emberregex.executor import heapbt_match
 from emberregex.fingerprint import (
     FP_VERIFY,
     Fingerprint,
+    alt_fingerprint,
     build_fingerprint,
     fingerprint_find,
 )
@@ -19,6 +21,7 @@ from emberregex.gap import (
     gap_seek,
 )
 from emberregex.nfa import _build_static_nfa, split_cycle_flags
+from emberregex.optimize import extract_alt_prefix
 from emberregex.simd_kernels import HAS_FAST_BYTE_SHUFFLE
 from std.testing import assert_equal, assert_false, assert_true, TestSuite
 
@@ -100,6 +103,59 @@ def test_exact_offsets() raises:
     _sweep["[a-q][^u-z]{40}#[0-9]", False, False, True](
         "abcuqz", ["a", "abcabcabcabcabcabcabcabcabcabcabcabcabcabc#1", "#1"]
     )
+
+
+def test_branches() raises:
+    """The candidate check asks a leading alternation's branches apart: a
+    mixture of them passes the sets of all of them together."""
+    comptime P = "agg[act]taaa|ttta[agt]cct"
+    comptime fp = build_fingerprint(_build_static_nfa(P))
+    comptime if HAS_FAST_BYTE_SHUFFLE:
+        assert_equal(fp.branches, 2)
+        assert_equal(
+            fingerprint_find[fp=fp](
+                "cc tggcgcca agga  aagtactaa".as_bytes(), 0
+            ),
+            -1,
+        )
+    _sweep[P, False, False, True](
+        "acgt", ["aggataaa", "tttagcct", "aggagcct", "tttataaa"]
+    )
+
+
+def test_in_place_of_teddy() raises:
+    """The patterns whose literals are looked for by a fingerprint, and the
+    seam: Teddy has the first bytes ahead, and a literal lies across it."""
+    var takes: List[Tuple[String, Bool]] = [
+        ("agg[act]taaa|ttta[agt]cct", True),
+        ("Huck[a-zA-Z]+|Saw[a-zA-Z]+", True),
+        # Not enough to gain over a scan for one byte of each.
+        ("Sher[a-z]+|Hol[a-z]+", False),
+        # A rare byte that is not one in the text that has it.
+        ("(?iu)Шерлок Холмс", True),
+        # One byte that is rarer than any two sets.
+        ("(?:GET|POST|PUT|HEAD) /\\S*", False),
+        # Nothing more is known than the literals.
+        ("(?:the|was|before) (\\w+)", False),
+    ]
+    for pattern, want in takes:
+        var nfa = _build_static_nfa(pattern)
+        var fp = alt_fingerprint(nfa, extract_alt_prefix(nfa))
+        assert_equal(fp.valid, want and HAS_FAST_BYTE_SHUFFLE, pattern)
+    comptime R = Regex["agg[act]taaa|ttta[agt]cct"]
+    comptime if HAS_FAST_BYTE_SHUFFLE:
+        assert_true(R._prefix_fp.valid)
+    var re = R()
+    for at in range(PREFIX_NEAR - 12, PREFIX_NEAR + 4):
+        var text = "c" * at
+        text += "tttagcct" + "agggtaaa ggttta" * 200
+        var m = re.search(text)
+        assert_equal(m.start, at)
+        assert_equal(re.count(text), 1)
+        assert_equal(re.search(text, at).start, at)
+        assert_false(re.search(text, at + 1).matched)
+        # A literal in Teddy's part that the check turns down.
+        assert_equal(re.search("agggcccc" + text).start, at + 8)
 
 
 def test_word_start() raises:
@@ -317,6 +373,16 @@ def _hit(fp: Fingerprint, text: List[Byte], at: Int) -> Bool:
                 return False
         else:
             bucket &= fp.lo[16 * k + (b & 15)] & fp.hi[16 * k + (b >> 4)]
+    for b in range(fp.branches):
+        var all = True
+        for j in range(fp.min_len):
+            var c = Int(text[at + j])
+            var need = fp.v_each[b * FP_VERIFY + j]
+            all &= need == 0 or fp.v_lo[c & 15] & fp.v_hi[c >> 4] & need != 0
+        if all:
+            return bucket != 0
+    if fp.branches > 0:
+        return False
     var tail = fp.tail_block()
     for j in range(2 * FP_VERIFY if tail >= 0 else fp.min_len):
         var b = Int(text[at + (j if j < FP_VERIFY else tail + j - FP_VERIFY)])

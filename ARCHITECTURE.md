@@ -644,7 +644,10 @@ positions the failed attempt tried. Teddy itself fingerprints the rarest
 byte offsets of its literals, not the first ones (in Cyrillic every other
 byte is a D0/D1 lead), and when every literal has one of ≤ 3 rare bytes
 at one offset it scans for those instead (`Sherlock|Street`: a memchr on
-`S`).
+`S`). Where the byte sets of a few offsets, with those behind the literals,
+are the cheaper test (`alt_fingerprint`: `Huck\w+|Saw\w+`), a fingerprint takes
+over from Teddy after the first 512 bytes ahead; its candidate check asks up to
+four branches apart.
 
 Where fewer bytes are left than any match takes that is not empty
 (`shortest_nonempty`: 20 for `(?:A+){20}|`), the match is the empty one at once
