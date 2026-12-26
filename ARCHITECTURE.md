@@ -445,7 +445,7 @@ tag bits, so the walker's fast loop is one register-offset load and one
 unsigned compare per byte, four bytes at a time. On START (the bare
 restart state) the walk jumps to the next candidate unless those jumps
 average under `LLF_JUMP_MIN_AVG` bytes, when the tag is stripped. A
-single-class repeat (`(?u)\p{L}{8,13}`, `single_class_repeat`) skips the
+single-class repeat (`(?u)\p{L}{8,13}`, `NFA.class_repeat`) skips the
 reverse walk entirely: every thread steps the same class in unison, so a
 byte that kills the oldest live thread kills them all and the oldest one's
 match truncates the rest — the match starts where the walk last left the

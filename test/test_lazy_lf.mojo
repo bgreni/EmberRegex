@@ -165,7 +165,7 @@ def test_single_class_repeat_takes_its_start_from_the_walk() raises:
     # `[a-z]{2,150}` overflows the eager tables and repeats one class:
     # every thread steps the same class in unison, so the match starts
     # where the forward walk last left its bare restart state
-    # (`single_class_repeat`) and no reverse walk runs. PRIO, an
+    # (`NFA.class_repeat`) and no reverse walk runs. PRIO, an
     # alternation, keeps the reverse walk. Python spans below; the
     # 160-byte run splits at 150. With a fast byte shuffle the class-run
     # lane has the search verbs, and there is no lazy search DFA to ask.

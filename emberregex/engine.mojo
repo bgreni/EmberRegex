@@ -27,7 +27,6 @@ from .constants import (
     is_crlf_line_start,
 )
 from .nfa import (
-    single_class_repeat,
     apply_flags,
     _build_static_nfa,
     group_name_table,
@@ -2179,7 +2178,7 @@ def _lane_has_llf[pattern: String, flags: RegexFlags]() -> Bool:
 
 def _lane_llf_start_from_walk[pattern: String, flags: RegexFlags]() -> Bool:
     comptime R = Regex[pattern, flags]
-    comptime if R._use_lazy_lf and single_class_repeat(pattern, flags.value):
+    comptime if R._use_lazy_lf and R.nfa.class_repeat:
         return True
     return False
 
@@ -3211,7 +3210,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     comptime _may_go_far = _lane_may_go_far[Self.pattern, Self.flags]()
     comptime _use_bt_far = _lane_use_bt_far[Self.pattern, Self.flags]()
     comptime _has_llf = _lane_has_llf[Self.pattern, Self.flags]()
-    # ...and for a single-class repeat (`single_class_repeat`) the forward
+    # ...and for a single-class repeat (`NFA.class_repeat`) the forward
     # walk reports the start too, so no reverse walk runs: on
     # `(?u)\\p{L}{8,13}` over Russian prose that walk was a fifth of the
     # search, its 600-state cache spilling out of L1.

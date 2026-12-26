@@ -2079,5 +2079,31 @@ def test_which_loops_keep_a_memo_row() raises:
         assert_equal(again, c[3] if "(?=" in c[0] else c[4], c[0])
 
 
+def test_equal_classes_are_built_once() raises:
+    # `_class_again`: the second of two equal classes is a copy of the
+    # first one's states, wherever the first one's outs lead by then.
+    var one = _nfa("(?u)[α-ωà-é]")
+    # An empty state for the `(?u)`, one for MATCH, the class.
+    var width = len(one.states) - 2
+    var two = _nfa("(?u)[α-ωà-é]*x[α-ωà-é]")
+    assert_equal(len(two.states), 1 + 2 * width + 3)
+    var texts: List[String] = ["x", "xα", "αéxω", "αx", "axé", "xa", "éxωx"]
+    var whole = [False, True, True, False, False, False, False]
+    var vm = PikeVM[0](two.copy())
+    var bufs = _VMBuffers(len(two.states), 0)
+    for i in range(len(texts)):
+        var r = vm._execute_with_bufs(
+            texts[i].as_bytes(), 0, bufs, unanchored=False
+        )
+        assert_equal(
+            r.matched and r.end == texts[i].byte_length(), whole[i], texts[i]
+        )
+    # One entry in the pool per set, at the parser's and the builder's.
+    assert_equal(len(two.charsets), len(one.charsets))
+    assert_equal(len(_nfa("[ab]x[ab]\\d\\d[ab]").charsets), 2)
+    # Under other flags it is another class.
+    assert_true(len(_nfa("(?u)[α-β](?i:[α-β])").charsets) > 1)
+
+
 def main() raises:
     TestSuite.discover_tests[__functions_in_module()]().run()

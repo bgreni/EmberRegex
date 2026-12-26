@@ -6,8 +6,9 @@ fields.
 Children are referenced by index into the AST's node pool.
 """
 
-from .charset import CharSet
+from .charset import CharSet, pool_charset
 from .flags import RegexFlags
+from .raw import Raw
 from std.os import abort
 from std.sys import size_of
 
@@ -465,31 +466,40 @@ struct AST(Movable):
         self.nodes.append(node^)
         return idx
 
-    @always_inline
     def add_leaf(mut self, node: ASTNode) -> Int:
-        """`add_node` of a copy of `node`, which has no children: the
-        bytes are copied as words, an empty `List` owning nothing. ~10 us
-        in the comptime interpreter, where the moves of `add_node` are
-        ~100."""
+        """`add_node` of a copy of `node`, which has no children."""
+        return self._add_copies(node, 1)
+
+    def add_literals(mut self, bytes: Raw[Byte, _], count: Int) -> Int:
+        """One literal per byte. Returns the index of the first."""
+        var first = self._add_copies(ASTNode(ASTNodeKind.literal), count)
+        var nodes = Raw(self.nodes.unsafe_ptr()).unsafe_offset(first)
+        for i in range(count):
+            nodes[unsafe_offset=i].char_value = UInt32(bytes[unsafe_offset=i])
+        return first
+
+    def _add_copies(mut self, node: ASTNode, count: Int) -> Int:
+        """`count` copies of `node`, which has no children: the bytes are
+        copied as words, an empty `List` owning nothing. ~4 us each in the
+        comptime interpreter, where the moves of `add_node` are ~100."""
         comptime words = size_of[ASTNode]() // 8
         comptime assert (
             size_of[ASTNode]() % 8 == 0 and words >= 8 and words <= 16
         ), "two 8-word stores no longer cover an ASTNode"
-        assert len(node.children) == 0, "add_leaf of a node with children"
+        assert len(node.children) == 0, "a copy of a node with children"
         var at = len(self.nodes)
-        self.nodes.resize(unsafe_uninit_length=at + 1)
+        self.nodes.resize(unsafe_uninit_length=at + count)
         var src = Pointer(to=node).unsafe_bitcast[Int64]()
+        var head = src.unsafe_load[width=8]()
+        var tail = src.unsafe_offset(words - 8).unsafe_load[width=8]()
         var dst = (
             self.nodes.unsafe_ptr().unsafe_offset(at).unsafe_bitcast[Int64]()
         )
-        dst.unsafe_store(src.unsafe_load[width=8]())
-        dst.unsafe_offset(words - 8).unsafe_store(
-            src.unsafe_offset(words - 8).unsafe_load[width=8]()
-        )
+        for i in range(count):
+            dst.unsafe_offset(i * words).unsafe_store(head)
+            dst.unsafe_offset(i * words + words - 8).unsafe_store(tail)
         return at
 
     def add_charset(mut self, var cs: CharSet) -> Int:
-        """Add a charset to the pool and return its index."""
-        var idx = len(self.charsets)
-        self.charsets.append(cs^)
-        return idx
+        """The index of `cs` in the pool, where equal sets are one entry."""
+        return pool_charset(self.charsets, cs^)

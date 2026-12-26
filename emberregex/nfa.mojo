@@ -20,8 +20,14 @@ from .constants import (
     CHAR_Z_UPPER,
     ascii_to_lower,
 )
-from .ast import AST, ASTNode, ASTNodeKind, AnchorKind, AstAnchor
-from .charset import BITMAP_WIDTH, CharSet, CharRange
+from .ast import (
+    AST,
+    ASTNode,
+    ASTNodeKind,
+    AnchorKind,
+    AstAnchor,
+)
+from .charset import BITMAP_WIDTH, CharSet, CharRange, pool_charset
 from .utf8 import (
     UTF8_SEQ_LEN_SHIFT,
     UTF8_SEQ_WORDS,
@@ -37,7 +43,8 @@ from .fallback import SbtFallback
 from .flags import RegexFlags
 from .parser import parse
 from .result import string_of
-from .static_bytes import filled_string
+from .static_bytes import filled_string, static_bytes
+from std.memory import bitcast
 from std.os import abort
 from std.sys import size_of
 
@@ -572,6 +579,14 @@ struct NFA(Copyable):
     """The pattern as one repeated class (`_class_run_shape`)."""
     var box: BoxShape
     """The pattern as a class between two bytes (`_box_shape`)."""
+    var class_repeat: Bool
+    """The pattern is one class, repeated greedily (`_single_class_repeat`)."""
+    var folds: List[Int]
+    """While the NFA is built, five cells per class that the pattern may use
+    again: the class (an index into `charsets`, or `-1 - c` for the letter
+    `c`) and the flags; then its states, first and end, and which of them it
+    starts at. In byte mode, with -1 for the flags: its set under
+    IGNORECASE."""
 
     def __init__(out self):
         self.states = List[NFAState]()
@@ -591,6 +606,8 @@ struct NFA(Copyable):
         self.pattern_unicode = List[Bool]()
         self.run = ClassRunShape.none()
         self.box = BoxShape.none()
+        self.class_repeat = False
+        self.folds = List[Int]()
 
     def add_state(mut self, var state: NFAState) -> Int:
         var idx = len(self.states)
@@ -635,6 +652,7 @@ def build_nfa(
     nfa.run = _class_run_shape(ast, flags)
     if not nfa.run.valid:
         nfa.box = _box_shape(ast, flags)
+    nfa.class_repeat = _single_class_repeat(ast)
     # Growing moves every state: room for the usual one or two per node.
     nfa.states.reserve(2 * len(ast.nodes) + 2)
 
@@ -650,6 +668,7 @@ def build_nfa(
     var match_idx = nfa.add_state(NFAState.match_state())
     nfa.patch(frag, match_idx)
     nfa.start = frag.start
+    nfa.folds = List[Int]()
 
     # `(?u:...)` in a byte pattern may have such a part too; that one's
     # searches go byte by byte anyway.
@@ -1565,6 +1584,79 @@ def _ucp_boundary_fragment(mut nfa: NFA, anchor: AnchorKind) -> NFAFragment:
     return frag^
 
 
+def _reverse(mut l: List[Int]):
+    var p = Raw(l.unsafe_ptr())
+    var n = len(l)
+    for i in range(n // 2):
+        var t = p[unsafe_offset=i]
+        p[unsafe_offset=i] = p[unsafe_offset=n - 1 - i]
+        p[unsafe_offset=n - 1 - i] = t
+
+
+def _folded(nfa: NFA, key: Int) -> Int:
+    """The set that `NFA.folds` has for `key`, or -1."""
+    var p = Raw(nfa.folds.unsafe_ptr())
+    for i in range(0, len(nfa.folds), 5):
+        if p[unsafe_offset=i] == key and p[unsafe_offset=i + 1] < 0:
+            return p[unsafe_offset=i + 2]
+    return -1
+
+
+def _remember(
+    mut nfa: NFA, key: Int, flags: Int, first: Int, end: Int, start: Int
+):
+    nfa.folds.append(key)
+    nfa.folds.append(flags)
+    nfa.folds.append(first)
+    nfa.folds.append(end)
+    nfa.folds.append(start)
+
+
+def _class_again(mut nfa: NFA, key: Int, flags: RegexFlags) -> NFAFragment:
+    """A copy of the fragment that `_unicode_class` built for the same `key`
+    before, or one that starts at -1. Its states are a block that nothing
+    outside leads into but at the start; the edges that leave it are its
+    outs, patched by now or not."""
+    var p = Raw(nfa.folds.unsafe_ptr())
+    var at = 0
+    var end = len(nfa.folds)
+    while at < end and (
+        p[unsafe_offset=at] != key or p[unsafe_offset=at + 1] != flags.value
+    ):
+        at += 5
+    if at == end:
+        return NFAFragment(-1)
+    var first = p[unsafe_offset=at + 2]
+    var count = p[unsafe_offset=at + 3] - first
+    var frag = NFAFragment(p[unsafe_offset=at + 4])
+    var base = _new_states(nfa, count)
+    var by = base - first
+    frag.start += by
+    var states = nfa.states.unsafe_ptr()
+    for i in range(count):
+        var st = states[unsafe_offset=first + i]
+        if st.out1 >= first and st.out1 < first + count:
+            st.out1 += by
+        else:
+            st.out1 = -1
+            frag.outs.append(base + i)
+            frag.out_slots.append(1)
+        if st.out2 >= 0:
+            st.out2 += by
+        _put_state(states, base + i, st)
+    return frag^
+
+
+def _unicode_class(
+    mut nfa: NFA, key: Int, flags: RegexFlags, ranges: List[Int]
+) raises -> NFAFragment:
+    """`_utf8_class_fragment`, remembered for `_class_again` under `key`."""
+    var first = len(nfa.states)
+    var frag = _utf8_class_fragment(nfa, ranges)
+    _remember(nfa, key, flags.value, first, len(nfa.states), frag.start)
+    return frag^
+
+
 def _literal_run(
     mut nfa: NFA, ast: AST, children: List[Int], first: Int, flags: RegexFlags
 ) -> Int:
@@ -1576,26 +1668,30 @@ def _literal_run(
     var folds = flags.ignorecase()
     var limit = UInt32(0x7F if flags.unicode() else 0xFF)
     var nodes = Raw(ast.nodes.unsafe_ptr())
-    var kids = Raw(children.unsafe_ptr())
-    var base = len(nfa.states)
+    var kids = Raw(children.unsafe_ptr()).unsafe_offset(first)
+    var most = len(children) - first
     var count = 0
-    var st = NFAState.char_state(0)
-    while first + count < len(children):
-        ref node = nodes[unsafe_offset=kids[unsafe_offset=first + count]]
+    while count < most:
+        ref node = nodes[unsafe_offset=kids[unsafe_offset=count]]
         if node.kind != ASTNodeKind.literal or node.char_value > limit:
             break
-        var ch = node.char_value
         # Under (?i) a letter is a class of its cases, and under (?iu) `k`
         # and `s` are not even ASCII ones.
-        if folds and (flags.unicode() or ascii_to_lower(ch) != _to_upper(ch)):
+        if folds and (
+            flags.unicode()
+            or ascii_to_lower(node.char_value) != _to_upper(node.char_value)
+        ):
             break
-        st.char_value = ch
-        st.out1 = base + count + 1
-        var at = _new_states(nfa, 1)
-        _put_state(nfa.states.unsafe_ptr(), at, st)
         count += 1
-    if count > 0:
-        Raw(nfa.states.unsafe_ptr())[unsafe_offset=base + count - 1].out1 = -1
+    if count == 0:
+        return 0
+    var base = _new_states(nfa, count)
+    var states = nfa.states.unsafe_ptr().unsafe_offset(base)
+    var st = NFAState.char_state(0)
+    for i in range(count):
+        st.char_value = nodes[unsafe_offset=kids[unsafe_offset=i]].char_value
+        st.out1 = base + i + 1 if i + 1 < count else -1
+        _put_state(states, i, st)
     return count
 
 
@@ -1608,6 +1704,10 @@ def _build_fragment(
     match node.kind:
         case .literal:
             var ch = node.char_value
+            if flags.unicode() and (ch > 0x7F or flags.ignorecase()):
+                var again = _class_again(nfa, -1 - Int(ch), flags)
+                if again.start >= 0:
+                    return again^
             if flags.unicode() and flags.ignorecase():
                 # Simple case folding: the literal matches its whole
                 # case orbit (`Ш`/`ш`, and `k` also the Kelvin sign). An orbit
@@ -1618,7 +1718,7 @@ def _build_fragment(
                     for m in orbit:
                         cp.append(m)
                         cp.append(m)
-                    return _utf8_class_fragment(nfa, cp)
+                    return _unicode_class(nfa, -1 - Int(ch), flags, cp)
             if ch > 255 or (flags.unicode() and ch > 0x7F):
                 # A codepoint literal has exactly one byte-level meaning: its
                 # UTF-8 encoding. That includes U+0080..U+00FF under (?u) —
@@ -1629,17 +1729,19 @@ def _build_fragment(
                 var one = List[Int]()
                 one.append(Int(ch))
                 one.append(Int(ch))
-                return _utf8_class_fragment(nfa, one)
+                return _unicode_class(nfa, -1 - Int(ch), flags, one)
             if flags.ignorecase():
                 var lo = ascii_to_lower(ch)
                 var up = _to_upper(ch)
                 if lo != up:
-                    var cs = CharSet()
-                    cs.add_range(lo, lo)
-                    cs.add_range(up, up)
-                    cs.build_bitmap()
-                    var cs_idx = len(nfa.charsets)
-                    nfa.charsets.append(cs^)
+                    var cs_idx = _folded(nfa, -1 - Int(lo))
+                    if cs_idx < 0:
+                        var cs = CharSet()
+                        cs.add_range(lo, lo)
+                        cs.add_range(up, up)
+                        cs.build_bitmap()
+                        cs_idx = pool_charset(nfa.charsets, cs^)
+                        _remember(nfa, -1 - Int(lo), -1, cs_idx, 0, 0)
                     var state_idx = nfa.add_state(
                         NFAState.charset_state(cs_idx)
                     )
@@ -1676,8 +1778,7 @@ def _build_fragment(
                     cs.add_range(UInt32(CHAR_CR), UInt32(CHAR_CR))
                     cs.negate()
                 cs.build_bitmap()
-                var cs_idx = len(nfa.charsets)
-                nfa.charsets.append(cs^)
+                var cs_idx = pool_charset(nfa.charsets, cs^)
                 var state_idx = nfa.add_state(NFAState.charset_state(cs_idx))
                 var frag = NFAFragment(state_idx)
                 frag.add_out(state_idx, 1)
@@ -1688,8 +1789,14 @@ def _build_fragment(
             return frag^
 
         case .char_class if flags.unicode():
-            return _utf8_class_fragment(
-                nfa, _class_codepoints(nfa.charsets[node.charset_index], flags)
+            var again = _class_again(nfa, node.charset_index, flags)
+            if again.start >= 0:
+                return again^
+            return _unicode_class(
+                nfa,
+                node.charset_index,
+                flags,
+                _class_codepoints(nfa.charsets[node.charset_index], flags),
             )
 
         case .char_class:
@@ -1699,11 +1806,13 @@ def _build_fragment(
             # matches Python ((?i)[^a-z] rejects 'A').
             var cs_idx = node.charset_index
             if flags.ignorecase():
-                var folded = nfa.charsets[cs_idx].copy()
-                _add_case_folding(folded)
-                folded.build_bitmap()
-                cs_idx = len(nfa.charsets)
-                nfa.charsets.append(folded^)
+                cs_idx = _folded(nfa, node.charset_index)
+                if cs_idx < 0:
+                    var folded = nfa.charsets[node.charset_index].copy()
+                    _add_case_folding(folded)
+                    folded.build_bitmap()
+                    cs_idx = pool_charset(nfa.charsets, folded^)
+                    _remember(nfa, node.charset_index, -1, cs_idx, 0, 0)
             var state_idx = nfa.add_state(NFAState.charset_state(cs_idx))
             var frag = NFAFragment(state_idx)
             frag.add_out(state_idx, 1)
@@ -1743,41 +1852,43 @@ def _build_fragment(
             return tail^
 
         case .alternation:
-            if len(node.children) == 2:
-                var frag1 = _build_fragment(nfa, ast, node.children[0], flags)
-                var frag2 = _build_fragment(nfa, ast, node.children[1], flags)
-                var split_idx = nfa.add_state(
-                    NFAState.split_state(frag1.start, frag2.start)
-                )
-                var frag = NFAFragment(split_idx)
-                for i in range(len(frag1.outs)):
-                    frag.add_out(frag1.outs[i], frag1.out_slots[i])
-                for i in range(len(frag2.outs)):
-                    frag.add_out(frag2.outs[i], frag2.out_slots[i])
-                return frag^
-            else:
-                # Multi-way alternation: build right-to-left chain of splits
-                var last_frag = _build_fragment(
-                    nfa, ast, node.children[len(node.children) - 1], flags
-                )
-                for i in range(len(node.children) - 2, -1, -1):
-                    var alt_frag = _build_fragment(
-                        nfa, ast, node.children[i], flags
+            # Built from the last arm back, a SPLIT in front of each. The
+            # outs of all arms are the outs of the whole: they are gathered
+            # once, last arm first and each back to front, and turned round
+            # at the end. Handing them on from SPLIT to SPLIT copied them
+            # once per arm, 3 million of them for a dictionary.
+            var n = len(node.children)
+            var start = -1
+            var outs = List[Int]()
+            var slots = List[Int]()
+            for i in range(n - 1, -1, -1):
+                # The two arms of `a|b` stand in the pool in their order.
+                var k = 1 - i if n == 2 else i
+                var arm = _build_fragment(nfa, ast, node.children[k], flags)
+                if n == 2 and i == 0:
+                    start = nfa.add_state(
+                        NFAState.split_state(start, arm.start)
                     )
-                    var split_idx = nfa.add_state(
-                        NFAState.split_state(alt_frag.start, last_frag.start)
+                elif i < n - 1:
+                    start = nfa.add_state(
+                        NFAState.split_state(arm.start, start)
                     )
-                    var combined = NFAFragment(split_idx)
-                    for j in range(len(alt_frag.outs)):
-                        combined.add_out(
-                            alt_frag.outs[j], alt_frag.out_slots[j]
-                        )
-                    for j in range(len(last_frag.outs)):
-                        combined.add_out(
-                            last_frag.outs[j], last_frag.out_slots[j]
-                        )
-                    last_frag = combined^
-                return last_frag^
+                else:
+                    start = arm.start
+                var m = len(arm.outs)
+                var ao = Raw(arm.outs.unsafe_ptr())
+                var asl = Raw(arm.out_slots.unsafe_ptr())
+                for j in range(m):
+                    var at = j if n == 2 else m - 1 - j
+                    outs.append(ao[unsafe_offset=at])
+                    slots.append(asl[unsafe_offset=at])
+            var frag = NFAFragment(start)
+            if n != 2:
+                _reverse(outs)
+                _reverse(slots)
+            frag.outs = outs^
+            frag.out_slots = slots^
+            return frag^
 
         case .group:
             var child_idx = node.children[0]
@@ -3247,8 +3358,8 @@ def apply_flags(pattern: String, flag_bits: Int) -> String:
     )
 
 
-def single_class_repeat(pattern: String, flags: Int = 0) -> Bool:
-    """Comptime: is the whole pattern one greedy repetition, at least
+def _single_class_repeat(ast: AST) -> Bool:
+    """Is the whole pattern one greedy repetition, at least
     once, of a single character class, `.` or character (through
     non-capturing groups)? `(?u)\\p{L}{8,13}` is. Then every thread of a
     leftmost-first walk runs the same class automaton in step from a
@@ -3260,55 +3371,56 @@ def single_class_repeat(pattern: String, flags: Int = 0) -> Bool:
     byte of a character the class takes, which kills the old threads and
     starts a new one on the same transition. The lazy cache tags that
     transition (`LLF_FRESH_TAG`) and the walk moves the start to it."""
-    try:
-        var ast = parse(pattern if flags == 0 else apply_flags(pattern, flags))
-        var n = ast.root
-
-        @always_inline
-        def unwrap(ast: AST, var n: Int) -> Int:
-            # Non-capturing groups, and concatenations whose other parts
-            # are empty (a leading `(?u)` parses to one).
-            while True:
-                ref nd = ast.nodes[n]
-                if (
-                    nd.kind == ASTNodeKind.group
-                    and nd.group_index < 0
-                    and len(nd.children) == 1
-                ):
-                    n = nd.children[0]
-                    continue
-                if nd.kind != ASTNodeKind.concat:
-                    return n
-                var only = -1
-                var parts = 0
-                for c in nd.children:
-                    ref cn = ast.nodes[c]
-                    if cn.kind == ASTNodeKind.concat and len(cn.children) == 0:
-                        continue
-                    only = c
-                    parts += 1
-                if parts != 1:
-                    return n
-                n = only
-
-        n = unwrap(ast, n)
-        ref q = ast.nodes[n]
-        if (
-            q.kind != ASTNodeKind.quantifier
-            or not q.greedy
-            or q.quantifier_min < 1
-            or len(q.children) != 1
-        ):
-            return False
-        var c = unwrap(ast, q.children[0])
-        var k = ast.nodes[c].kind
-        return (
-            k == ASTNodeKind.char_class
-            or k == ASTNodeKind.dot
-            or k == ASTNodeKind.literal
-        )
-    except:
+    if ast.root < 0:
         return False
+    var nodes = Raw(ast.nodes.unsafe_ptr())
+
+    @always_inline
+    def unwrap(ast: AST, var n: Int) -> Int:
+        # Non-capturing groups, and concatenations whose other parts are
+        # empty (a leading `(?u)` parses to one).
+        var nodes = Raw(ast.nodes.unsafe_ptr())
+        while True:
+            ref nd = nodes[unsafe_offset=n]
+            var parts = len(nd.children)
+            var kids = Raw(nd.children.unsafe_ptr())
+            if (
+                nd.kind == ASTNodeKind.group
+                and nd.group_index < 0
+                and parts == 1
+            ):
+                n = kids[unsafe_offset=0]
+                continue
+            if nd.kind != ASTNodeKind.concat:
+                return n
+            var only = -1
+            for i in range(parts):
+                var c = kids[unsafe_offset=i]
+                ref cn = nodes[unsafe_offset=c]
+                if cn.kind == ASTNodeKind.concat and len(cn.children) == 0:
+                    continue
+                if only >= 0:
+                    return n
+                only = c
+            if only < 0:
+                return n
+            n = only
+
+    var n = unwrap(ast, ast.root)
+    ref q = nodes[unsafe_offset=n]
+    if (
+        q.kind != ASTNodeKind.quantifier
+        or not q.greedy
+        or q.quantifier_min < 1
+        or len(q.children) != 1
+    ):
+        return False
+    var k = nodes[unsafe_offset=unwrap(ast, q.children[0])].kind
+    return (
+        k == ASTNodeKind.char_class
+        or k == ASTNodeKind.dot
+        or k == ASTNodeKind.literal
+    )
 
 
 def group_name_table(pattern: String, flags: Int = 0) -> String:

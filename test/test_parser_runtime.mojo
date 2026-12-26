@@ -1244,6 +1244,13 @@ def test_parse_class_property() raises:
         _err("[\\p{Foo}]"),
         "RegexError at position 8: Unknown Unicode property '\\p{Foo}'",
     )
+    # An atom in front has the same set, as the newest one of the pool and as
+    # an older one: it stays that atom's.
+    for p in ["\\p{Nd}[\\p{Nd}_]", "\\p{Nd}\\p{Lu}[\\p{Nd}_]"]:
+        a = parse("(*UTF8)" + p)
+        _assert_class(a, _child(a, a.root, 0), [48, 0x663], [95, 97])
+        var last = _child(a, a.root, _nchildren(a, a.root) - 1)
+        _assert_class(a, last, [48, 0x663, 95], [97, 65])
 
 
 # --- groups, lookaround, comments, flags ------------------------------------

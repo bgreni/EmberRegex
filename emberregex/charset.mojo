@@ -13,10 +13,14 @@ from .constants import (
     CHAR_Z_LOWER,
     CHAR_Z_UPPER,
 )
+from .raw import Raw
 
 # 32 bytes = 256 bits: one bit per possible byte value (0–255).
 # This is a semantic constant (the size of the lookup table), not a hardware SIMD width.
 comptime BITMAP_WIDTH = 32
+
+comptime POOL_LOOK_BACK = 64
+"""How far back `pool_charset` looks for a set it has."""
 
 
 @fieldwise_init
@@ -29,6 +33,47 @@ struct CharRange(TrivialRegisterPassable):
     @always_inline
     def contains(self, ch: UInt32) -> Bool:
         return ch >= self.lo and ch <= self.hi
+
+
+def pool_charset(mut pool: List[CharSet], var cs: CharSet) -> Int:
+    """The index of a set like `cs` in `pool`, which gets it when it has none
+    among its last `POOL_LOOK_BACK`. A pattern repeats its classes, `\\d` a
+    thousand times in a long alternation of dates: one entry each is what
+    makes "the same class" an index compare, and saves whoever looks at every
+    set once (byte classes, bitmaps, case folding) all the others."""
+    var n = len(pool)
+    var sets = Raw(pool.unsafe_ptr())
+    var nr = len(cs.ranges)
+    var np = len(cs.plain)
+    var rp = Raw(cs.ranges.unsafe_ptr())
+    var pp = Raw(cs.plain.unsafe_ptr())
+    for i in range(n - 1, max(n - POOL_LOOK_BACK, 0) - 1, -1):
+        ref have = sets[unsafe_offset=i]
+        if (
+            len(have.ranges) != nr
+            or have.negated != cs.negated
+            or len(have.plain) != np
+            or have.bitmap_valid != cs.bitmap_valid
+        ):
+            continue
+        var hr = Raw(have.ranges.unsafe_ptr())
+        var same = True
+        for k in range(nr):
+            var a = hr[unsafe_offset=k]
+            var b = rp[unsafe_offset=k]
+            if a.lo != b.lo or a.hi != b.hi:
+                same = False
+                break
+        if same and np > 0:
+            var hp = Raw(have.plain.unsafe_ptr())
+            for k in range(np):
+                if hp[unsafe_offset=k] != pp[unsafe_offset=k]:
+                    same = False
+                    break
+        if same:
+            return i
+    pool.append(cs^)
+    return n
 
 
 struct CharSet(Copyable):

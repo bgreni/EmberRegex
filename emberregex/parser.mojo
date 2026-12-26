@@ -451,27 +451,26 @@ struct Parser[origin: Origin](Movable):
             return
         var n = len(self.pattern)
         var pos = self.pos
-        if pos >= n:
-            return
         var bytes = Raw(self.pattern.unsafe_ptr())
-        var literal = ASTNode(ASTNodeKind.literal)
-        var ch = bytes[unsafe_offset=pos]
-        var plain = _is_plain(ch)
-        while plain:
-            pos += 1
-            var next = CHAR_PIPE
-            var next_plain = False
-            if pos < n:
-                next = bytes[unsafe_offset=pos]
-                next_plain = _is_plain(next)
-            if not next_plain and next != CHAR_PIPE and next != CHAR_RPAREN:
-                return
-            literal.char_value = UInt32(ch)
-            parts.append(self.ast.add_leaf(literal))
-            self.pos = pos
-            self.content_seen = True
-            ch = next
-            plain = next_plain
+        var end = pos
+        while end < n and _is_plain(bytes[unsafe_offset=end]):
+            end += 1
+        if end < n and end > pos:
+            var next = bytes[unsafe_offset=end]
+            if next != CHAR_PIPE and next != CHAR_RPAREN:
+                end -= 1
+        var count = end - pos
+        if count == 0:
+            return
+        # Both lists grow once, and the nodes are copies of one.
+        var first = self.ast.add_literals(bytes.unsafe_offset(pos), count)
+        var had = len(parts)
+        parts.resize(unsafe_uninit_length=had + count)
+        var out = Raw(parts.unsafe_ptr()).unsafe_offset(had)
+        for i in range(count):
+            out[unsafe_offset=i] = first + i
+        self.pos = end
+        self.content_seen = True
 
     def _parse_quantified(mut self) raises -> Int:
         """quantified = atom ('*' | '+' | '?' | '{n,m}')?  ('?' | '+')?
@@ -2165,18 +2164,22 @@ struct Parser[origin: Origin](Movable):
         exactly what it means outside one — names, `\\P`, errors, and the
         byte-mode reading all come from that one place."""
         var at = self.pos
+        var had = len(self.ast.charsets)
         var node_idx = self._parse_escape()
         if (
             node_idx != len(self.ast.nodes) - 1
             or self.ast.nodes[node_idx].kind != ASTNodeKind.char_class
-            or self.ast.nodes[node_idx].charset_index
-            != len(self.ast.charsets) - 1
         ):
             raise _regex_error(
                 "This escape is not a class of characters here", at
             )
+        var pcs = self.ast.charsets[
+            self.ast.nodes[node_idx].charset_index
+        ].copy()
         _ = self.ast.nodes.pop()
-        var pcs = self.ast.charsets.pop()
+        # A set that was in the pool before is an earlier atom's as well.
+        if len(self.ast.charsets) > had:
+            _ = self.ast.charsets.pop()
         # Raw pointers: a comptime List element costs ~100x a pointer
         # read, and `\\p{L}` is 684 ranges.
         var n = len(pcs.ranges)
