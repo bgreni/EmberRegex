@@ -3366,12 +3366,16 @@ def _sbt_greedy_loop[
                         scan = lo_pos < m[unsafe_offset=SBT_LOOP_ROWS]
                         lim = m[unsafe_offset=SBT_LOOP_ROWS]
             if scan:
-                comptime km = build_class_masks(
-                    stops_from_bitmap(_sbt_body_stops(body))
-                )
-                max_pos = _sbt_eat_run[kind=km[0], t0=km[1], t1=km[2]](
-                    input, max_pos, lim
-                )
+                comptime if _sbt_body_count(body) == 256:
+                    # `(?s).*`: there is nothing to look for.
+                    max_pos = lim
+                else:
+                    comptime km = build_class_masks(
+                        stops_from_bitmap(_sbt_body_stops(body))
+                    )
+                    max_pos = _sbt_eat_run[kind=km[0], t0=km[1], t1=km[2]](
+                        input, max_pos, lim
+                    )
                 if known_end >= 0 and max_pos >= lim:
                     # It reaches the recorded run: only the exits in front
                     # of that are open.
