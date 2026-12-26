@@ -460,14 +460,33 @@ def _match_unreachable_without_byte(
     on entry — it is the visited mark of this call) and `stack` (two
     entries per state plus one: a state is expanded once and pushes at
     most two).
+
+    What a positive lookahead asks for lies behind the match's start too:
+    a path goes on past one only when its body has a way around the byte.
     """
+    return not _match_reachable_from(
+        nfa, nfa.start, byte, stamp.unsafe_ptr(), stack.unsafe_ptr(), 0
+    )
+
+
+def _match_reachable_from[
+    o1: MutOrigin, o2: MutOrigin, //
+](
+    nfa: NFA,
+    start: Int,
+    byte: Int,
+    seen: Pointer[Int, o1],
+    st: Pointer[Int, o2],
+    base: Int,
+) -> Bool:
+    """`_match_unreachable_without_byte`'s walk from `start`, on the stack
+    from `base` up. A lookahead's body shares no state with what is around
+    it, so one visited mark serves both."""
     var num_states = len(nfa.states)
     var sp = nfa.states.unsafe_ptr()
-    var seen = stamp.unsafe_ptr()
-    var st = stack.unsafe_ptr()
-    st[unsafe_offset=0] = nfa.start
-    var top = 1
-    while top > 0:
+    st[unsafe_offset=base] = start
+    var top = base + 1
+    while top > base:
         top -= 1
         var s = st[unsafe_offset=top]
         if s < 0 or s >= num_states or seen[unsafe_offset=s] == byte:
@@ -482,12 +501,17 @@ def _match_unreachable_without_byte(
                 st[unsafe_offset=top] = x.out1
                 top += 1
             case .match:
-                return False
+                return True
             case .split:
                 seen[unsafe_offset=s] = byte
                 st[unsafe_offset=top] = x.out1
                 st[unsafe_offset=top + 1] = x.out2
                 top += 2
+            case .lookahead if not x.negated:
+                seen[unsafe_offset=s] = byte
+                if _match_reachable_from(nfa, x.sub_start, byte, seen, st, top):
+                    st[unsafe_offset=top] = x.out1
+                    top += 1
             case _:
                 # ANY/CHARSET/SAVE/ANCHOR/LOOKAHEAD/LOOKBEHIND/BACKREF
                 # all have a single out1 successor in the control-flow
@@ -495,7 +519,7 @@ def _match_unreachable_without_byte(
                 seen[unsafe_offset=s] = byte
                 st[unsafe_offset=top] = x.out1
                 top += 1
-    return True
+    return False
 
 
 def extract_required_byte(
@@ -509,7 +533,8 @@ def extract_required_byte(
     MATCH state must traverse at least one CHAR state whose char_value
     equals b. When found, callers can SIMD-scan for b and fast-fail if
     absent. Bytes in `skip` are not candidates (a caller's other scan
-    already fails fast on them).
+    already fails fast on them). Of several, the rarest in text
+    (PROBE_RANKS): the likeliest one to be missing.
     """
     var num_states = len(nfa.states)
     var sp = nfa.states.unsafe_ptr()
@@ -531,10 +556,23 @@ def extract_required_byte(
     var mp = stamp.unsafe_ptr()
     for i in range(num_states):
         mp[unsafe_offset=i] = -1
-    # Test each candidate byte
+    # Test each candidate byte, the rarest first.
+    var left_l = List[Int](unsafe_uninit_length=257)
+    var left = left_l.unsafe_ptr()
+    var count = 0
     for b in range(256):
-        if (seen[b >> 3] & ~skip[b >> 3] & (UInt8(1) << UInt8(b & 7))) == 0:
-            continue
+        if (seen[b >> 3] & ~skip[b >> 3] & (UInt8(1) << UInt8(b & 7))) != 0:
+            left[unsafe_offset=count] = b
+            count += 1
+    var ranks = PROBE_RANKS
+    while count > 0:
+        var at = 0
+        for k in range(1, count):
+            if ranks[left[unsafe_offset=k]] < ranks[left[unsafe_offset=at]]:
+                at = k
+        var b = left[unsafe_offset=at]
+        count -= 1
+        left[unsafe_offset=at] = left[unsafe_offset=count]
         if _match_unreachable_without_byte(nfa, b, stamp, stack):
             return b
     return -1

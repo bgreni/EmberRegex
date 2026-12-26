@@ -1470,24 +1470,42 @@ def test_required_literals_from_the_required_byte() raises:
     assert_false(extract_required_literals(nfa, b).valid)
 
 
+def test_required_byte_of_several() raises:
+    # The rarest one, and what a positive lookahead asks for as well: its
+    # text lies behind the start of the match, a lookbehind's does not.
+    for c in [
+        ("e+t+q", "q"),
+        ("(?=.*x)a", "x"),
+        ("(?=.*(?:xa|bx))\\w+", "x"),
+        ("(?=.*(?:xa|b))c", "c"),
+        ("(?=a(?=.*k))\\w", "k"),
+        ("a(?=b?x)|cx", "x"),
+        ("(?!.*x)a", "a"),
+        ("(?<=q)a", "a"),
+    ]:
+        assert_equal(
+            extract_required_byte(_nfa(c[0])), Int(c[1].as_bytes()[0]), c[0]
+        )
+
+
 def test_bytes_behind_the_required_byte() raises:
     # What a match consumes behind the byte, over all of its states and
     # through zero-width ones; nothing when that is more than four bytes,
     # when the match can end there, or when a lookaround decides.
     for c in [
-        ("(\\w*)a(b|c)", "bc"),
-        ("(\\w+)@(?:gmail|yahoo)", "gy"),
-        ("[xz]-b[^-]-+\\b[de]", "-bde"),
-        ("[xz]-(?:b|c)[^-]-+\\b[de]", ""),
-        ("\\d-[b-e]?[b-e]", "bcde"),
-        ("\\d-[b-f]", ""),
-        ("\\d-b?", ""),
-        ("\\d-(?=\\w)[bc]", ""),
-        ("\\d-.", ""),
-        ("\\d-(?:|\\b)c", "c"),  # two ways to one state
+        ("(\\w*)a(b|c)", "bc", "a"),
+        ("(\\w+)@(?:gmail|yahoo)", "gy", "@"),
+        ("[xz]-b[^-]-+\\b[de]", "-bde", "-"),
+        ("[xz]-(?:b|c)[^-]-+\\b[de]", "", "-"),
+        ("\\d-[b-e]?[b-e]", "bcde", "-"),
+        ("\\d-[b-f]", "", "-"),
+        ("\\d-b?", "", "-"),
+        ("\\d-(?=\\w)[bc]", "", "-"),
+        ("\\d-.", "", "-"),
+        ("\\d-(?:|\\b)c", "c", "-"),  # two ways to one state
     ]:
         var nfa = _nfa(c[0])
-        var got = extract_required_next(nfa, extract_required_byte(nfa))
+        var got = extract_required_next(nfa, Int(c[2].as_bytes()[0]))
         var want = c[1].as_bytes()
         assert_equal(got[0], len(want), c[0])
         for k in range(got[0]):
