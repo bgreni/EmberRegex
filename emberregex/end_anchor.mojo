@@ -15,6 +15,7 @@ line, and when the bytes a match ends with are not what most lines end
 with. The line ends are then looked for together with such a byte in front
 of them (a two-byte `Fingerprint`)."""
 
+from .raw import Raw
 from .ast import AnchorKind
 from .constants import CHAR_NEWLINE
 from .fingerprint import (
@@ -54,10 +55,10 @@ def build_end_plan(nfa: NFA, enabled: Bool) -> EndPlan:
     var n = len(nfa.states)
     if not enabled or not HAS_FAST_BYTE_SHUFFLE or not nfa.can_use_dfa:
         return plan
-    var sp = nfa.states.unsafe_ptr()
+    var sp = Raw(nfa.states.unsafe_ptr())
     # 1: MATCH is reached from here without a byte; 2: ...through a `$`.
     var mark_l = List[UInt8](unsafe_uninit_length=n + 1)
-    var mark = mark_l.unsafe_ptr()
+    var mark = Raw(mark_l.unsafe_ptr())
     for i in range(n):
         mark[unsafe_offset=i] = (
             1 if sp[unsafe_offset=i].kind == NFAStateKind.`match` else 0

@@ -33,6 +33,7 @@ from std.math import exp, iota
 from std.memory import bitcast
 from std.sys import simd_width_of
 
+from .raw import Raw
 from .constants import is_word_byte
 from .nfa import NFA, NFAStateKind
 from .optimize import PROBE_RANKS
@@ -206,7 +207,7 @@ struct Fingerprint(Copyable, Movable, TrivialRegisterPassable):
 
 def _state_set(nfa: NFA, s: Int) -> ByteBits:
     """Comptime: the bytes a consuming state accepts."""
-    var sp = nfa.states.unsafe_ptr()
+    var sp = Raw(nfa.states.unsafe_ptr())
     ref st = sp[unsafe_offset=s]
     match st.kind:
         case .char:
@@ -216,7 +217,9 @@ def _state_set(nfa: NFA, s: Int) -> ByteBits:
                 v[c >> 6] = UInt64(1) << UInt64(c & 63)
             return v
         case .charset:
-            ref cs = nfa.charsets.unsafe_ptr()[unsafe_offset=st.charset_index]
+            ref cs = Raw(nfa.charsets.unsafe_ptr())[
+                unsafe_offset=st.charset_index
+            ]
             var v = bitcast[DType.uint64, 4](cs.bitmap)
             return ~v if cs.negated else v
         case .any:
@@ -254,16 +257,16 @@ def _consuming_from[
     nfa: NFA,
     frm: Int,
     mark: Int,
-    stamp: Pointer[Int, o1],
-    stack: Pointer[Int, o2],
-    into: Pointer[Int, o3],
+    stamp: Raw[Int, o1],
+    stack: Raw[Int, o2],
+    into: Raw[Int, o3],
     mut count: Int,
 ) -> Bool:
     """Comptime: appends the consuming states that `frm` reaches without a
     byte to `into`, which holds `count`, those stamped `mark` left out;
     False when a match can end here, or the walk cannot tell."""
     var n = len(nfa.states)
-    var sp = nfa.states.unsafe_ptr()
+    var sp = Raw(nfa.states.unsafe_ptr())
     var top = 1
     stack[unsafe_offset=0] = frm
     while top > 0:
@@ -304,19 +307,19 @@ def _collect_offsets(
     var n = len(nfa.states)
     if n == 0:
         return
-    var sp = nfa.states.unsafe_ptr()
+    var sp = Raw(nfa.states.unsafe_ptr())
     var stamp_l = List[Int](unsafe_uninit_length=n + 1)
-    var stamp = stamp_l.unsafe_ptr()
+    var stamp = Raw(stamp_l.unsafe_ptr())
     for i in range(n):
         stamp[unsafe_offset=i] = 0
     # A state is expanded once per closure and pushes at most two.
     var stack_l = List[Int](unsafe_uninit_length=2 * n + 4)
-    var stack = stack_l.unsafe_ptr()
+    var stack = Raw(stack_l.unsafe_ptr())
     # The states alive at one offset and at the next, by turns.
     var both_l = List[Int](unsafe_uninit_length=2 * n + 1)
-    var both = both_l.unsafe_ptr()
+    var both = Raw(both_l.unsafe_ptr())
     var heads_l = List[Int](unsafe_uninit_length=n + 1)
-    var heads = heads_l.unsafe_ptr()
+    var heads = Raw(heads_l.unsafe_ptr())
     var num_heads = 0
     var mark = 1
 
@@ -332,8 +335,8 @@ def _collect_offsets(
     res.length = res.span
     res.sets = List[ByteBits](unsafe_uninit_length=res.branches * res.span + 1)
     res.probs = List[Float64](unsafe_uninit_length=res.branches * res.span + 1)
-    var sets = res.sets.unsafe_ptr()
-    var probs = res.probs.unsafe_ptr()
+    var sets = Raw(res.sets.unsafe_ptr())
+    var probs = Raw(res.probs.unsafe_ptr())
     # A charset's estimate is wanted at every offset it stands at.
     var last_set = ByteBits(0)
     var last_prob = 0.0
@@ -402,9 +405,9 @@ def _pick_offsets(
     fewest positions through, taken greedily, and their estimated density:
     over the branches, the sum of the products of the sets' shares, times
     the `share` of the positions that are looked at."""
-    var p = probs.unsafe_ptr()
+    var p = Raw(probs.unsafe_ptr())
     var so_far_l = List[Float64](fill=share, length=branches)
-    var so_far = so_far_l.unsafe_ptr()
+    var so_far = Raw(so_far_l.unsafe_ptr())
     var taken = SIMD[DType.int32, 8](-1)
     var n = 0
     var density = 1.0
@@ -477,16 +480,16 @@ def _fill_buckets(mut fp: Fingerprint, offs: _Offsets):
     nibbles at the tested offsets, neighbours are merged while there are
     too many, those first whose merger lets the fewest bytes through."""
     var B = offs.branches
-    var sets = offs.sets.unsafe_ptr()
+    var sets = Raw(offs.sets.unsafe_ptr())
     # Per group and tested offset: low nibbles | high nibbles << 16.
     var g_l = List[Int](unsafe_uninit_length=B * FP_MAX_OFFSETS + 1)
-    var g = g_l.unsafe_ptr()
+    var g = Raw(g_l.unsafe_ptr())
     var order_l = List[Int](unsafe_uninit_length=B + 1)
-    var order = order_l.unsafe_ptr()
+    var order = Raw(order_l.unsafe_ptr())
     var raw_l = List[Int](unsafe_uninit_length=B * FP_MAX_OFFSETS + 1)
-    var raw = raw_l.unsafe_ptr()
+    var raw = Raw(raw_l.unsafe_ptr())
     var key_l = List[Int](unsafe_uninit_length=B + 1)
-    var key = key_l.unsafe_ptr()
+    var key = Raw(key_l.unsafe_ptr())
     for b in range(B):
         var k = 0
         for j in range(fp.n):
@@ -510,9 +513,9 @@ def _fill_buckets(mut fp: Fingerprint, offs: _Offsets):
             ]
 
     var cost_l = List[Float64](unsafe_uninit_length=B + 1)
-    var cost = cost_l.unsafe_ptr()
+    var cost = Raw(cost_l.unsafe_ptr())
     var joint_l = List[Float64](unsafe_uninit_length=B + 1)
-    var joint = joint_l.unsafe_ptr()
+    var joint = Raw(joint_l.unsafe_ptr())
 
     def of(a: Int, b: Int) {imm g, imm fp} -> Float64:
         """The density of groups `a` and `b` as one."""
@@ -579,7 +582,7 @@ def _fill_verify(mut fp: Fingerprint, sets: List[ByteBits]):
     offset. A set is split into products of low and high nibbles (`\\w` is
     four of them, a digit one); equal products share one of the eight
     bits, and an offset that finds none left is not checked."""
-    var p = sets.unsafe_ptr()
+    var p = Raw(sets.unsafe_ptr())
     var lows = SIMD[DType.int32, 8](0)
     var highs = SIMD[DType.int32, 8](0)
     var used = 0
@@ -659,19 +662,21 @@ def _fingerprint_of(
     var joined_p = List[Float64](unsafe_uninit_length=length)
     if offs.branches == 1:
         for j in range(length):
-            joined.unsafe_ptr()[unsafe_offset=j] = offs.sets.unsafe_ptr()[
-                unsafe_offset=j
-            ]
-            joined_p.unsafe_ptr()[unsafe_offset=j] = offs.probs.unsafe_ptr()[
-                unsafe_offset=j
-            ]
+            Raw(joined.unsafe_ptr())[unsafe_offset=j] = Raw(
+                offs.sets.unsafe_ptr()
+            )[unsafe_offset=j]
+            Raw(joined_p.unsafe_ptr())[unsafe_offset=j] = Raw(
+                offs.probs.unsafe_ptr()
+            )[unsafe_offset=j]
     else:
         for j in range(length):
             var v = ByteBits(0)
             for b in range(offs.branches):
-                v |= offs.sets.unsafe_ptr()[unsafe_offset=b * offs.span + j]
-            joined.unsafe_ptr()[unsafe_offset=j] = v
-            joined_p.unsafe_ptr()[unsafe_offset=j] = bits_prob(v)
+                v |= Raw(offs.sets.unsafe_ptr())[
+                    unsafe_offset=b * offs.span + j
+                ]
+            Raw(joined.unsafe_ptr())[unsafe_offset=j] = v
+            Raw(joined_p.unsafe_ptr())[unsafe_offset=j] = bits_prob(v)
     # Where no word goes on: `_fp_rest` looks at the byte before.
     var share = NOT_IN_WORD if word_start else 1.0
     var as_one = _pick_offsets(
@@ -708,17 +713,20 @@ def _fingerprint_of(
                     continue
                 if (
                     best < 0
-                    or joined_p.unsafe_ptr()[unsafe_offset=j]
-                    < joined_p.unsafe_ptr()[unsafe_offset=best]
+                    or Raw(joined_p.unsafe_ptr())[unsafe_offset=j]
+                    < Raw(joined_p.unsafe_ptr())[unsafe_offset=best]
                 ):
                     best = j
-            if fp.more > 0 and joined_p.unsafe_ptr()[unsafe_offset=best] > 0.5:
+            if (
+                fp.more > 0
+                and Raw(joined_p.unsafe_ptr())[unsafe_offset=best] > 0.5
+            ):
                 break
-            fp.full *= joined_p.unsafe_ptr()[unsafe_offset=best]
+            fp.full *= Raw(joined_p.unsafe_ptr())[unsafe_offset=best]
             fp.off[fp.n + fp.more] = Int32(best)
             fp.more += 1
         for k in range(fp.n + fp.more):
-            var v = joined.unsafe_ptr()[unsafe_offset=Int(fp.off[k])]
+            var v = Raw(joined.unsafe_ptr())[unsafe_offset=Int(fp.off[k])]
             for i in range(4):
                 fp.sets[4 * k + i] = v[i]
     _fill_verify(fp, joined)

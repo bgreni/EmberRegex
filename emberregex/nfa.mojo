@@ -7,6 +7,7 @@ a list of dangling output arrows (patch list).
 
 from std.math import max, min
 
+from .raw import Raw
 from .constants import (
     CHAR_A_LOWER,
     CHAR_A_UPPER,
@@ -110,6 +111,39 @@ enum NFAStateKind(Writable):
                 return True
             case _:
                 return False
+
+
+def _kind_of_code(code: Int) -> NFAStateKind:
+    """Inverse of `NFAStateKind.code()`. A code no kind has aborts: read
+    as some default kind, a new kind missing here would be a silently
+    wrong automaton."""
+    match code:
+        case 0:
+            return .char
+        case 1:
+            return .charset
+        case 2:
+            return .any
+        case 3:
+            return .split
+        case 4:
+            return .match
+        case 5:
+            return .save
+        case 6:
+            return .anchor
+        case 7:
+            return .lookahead
+        case 8:
+            return .lookbehind
+        case 9:
+            return .backref
+        case 10:
+            return .atomic
+        case 11:
+            return .cut
+        case _:
+            abort(String("no NFAStateKind has code ", code))
 
 
 struct NFAState(Copyable, Movable):
@@ -565,9 +599,9 @@ struct NFA(Copyable):
 
     def patch(mut self, frag: NFAFragment, target: Int):
         """Patch all dangling outputs in the fragment to point to target."""
-        var outs = frag.outs.unsafe_ptr()
+        var outs = Raw(frag.outs.unsafe_ptr())
         var slots = frag.out_slots.unsafe_ptr()
-        var states = self.states.unsafe_ptr()
+        var states = Raw(self.states.unsafe_ptr())
         for i in range(len(frag.outs)):
             ref state = states[unsafe_offset=outs[unsafe_offset=i]]
             if slots[unsafe_offset=i] == 1:
@@ -641,7 +675,7 @@ def _class_run_shape(ast: AST, var flags: RegexFlags) -> ClassRunShape:
     var out = ClassRunShape.none()
     if ast.root < 0:
         return out
-    var nodes = ast.nodes.unsafe_ptr()
+    var nodes = Raw(ast.nodes.unsafe_ptr())
     var n = ast.root
     var groups = 0
     var counted = False
@@ -750,7 +784,7 @@ def _class_run_shape(ast: AST, var flags: RegexFlags) -> ClassRunShape:
 
 def _bare(ast: AST, n: Int) -> Int:
     """`n` without the groups around it that capture nothing."""
-    var nodes = ast.nodes.unsafe_ptr()
+    var nodes = Raw(ast.nodes.unsafe_ptr())
     var m = n
     while True:
         ref nd = nodes[unsafe_offset=m]
@@ -767,7 +801,7 @@ def _bare(ast: AST, n: Int) -> Int:
 def _endless(ast: AST, n: Int, lo: Int) -> Int:
     """What `n` repeats at least `lo` times, without an upper bound; -1 when
     it is no such loop. Possessive or not."""
-    ref nd = ast.nodes.unsafe_ptr()[unsafe_offset=n]
+    ref nd = Raw(ast.nodes.unsafe_ptr())[unsafe_offset=n]
     if nd.kind == ASTNodeKind.atomic:
         return _endless(ast, _bare(ast, nd.children[0]), lo)
     if (
@@ -782,7 +816,7 @@ def _endless(ast: AST, n: Int, lo: Int) -> Int:
 def _escape(ast: AST, n: Int, parts: Int) -> Int:
     """The ASCII character, no letter, that leads the `parts` parts of `n`, or
     -1."""
-    var nodes = ast.nodes.unsafe_ptr()
+    var nodes = Raw(ast.nodes.unsafe_ptr())
     ref nd = nodes[unsafe_offset=n]
     if nd.kind != ASTNodeKind.concat or len(nd.children) != parts:
         return -1
@@ -802,7 +836,7 @@ def _box_shape(ast: AST, var flags: RegexFlags) -> BoxShape:
     var out = BoxShape.none()
     if ast.root < 0:
         return out
-    var nodes = ast.nodes.unsafe_ptr()
+    var nodes = Raw(ast.nodes.unsafe_ptr())
     var n = ast.root
     var groups = 0
     # The parts of the concatenation looked at last, without the empty ones
@@ -991,7 +1025,7 @@ def split_cycle_flags(nfa: NFA) -> List[Bool]:
     `n` slots hold either.
     """
     var n = len(nfa.states)
-    var sp = nfa.states.unsafe_ptr()
+    var sp = Raw(nfa.states.unsafe_ptr())
     var oncycle = List[Bool](fill=False, length=n)
     var idx_l = List[Int](unsafe_uninit_length=n + 1)
     var low_l = List[Int](unsafe_uninit_length=n + 1)
@@ -999,13 +1033,13 @@ def split_cycle_flags(nfa: NFA) -> List[Bool]:
     var ss_l = List[Int](unsafe_uninit_length=n + 1)
     var fs_l = List[Int](unsafe_uninit_length=n + 1)
     var fc_l = List[Int](unsafe_uninit_length=n + 1)
-    var oc = oncycle.unsafe_ptr()
-    var idx = idx_l.unsafe_ptr()  # discovery order, -1 = unvisited
-    var low = low_l.unsafe_ptr()
-    var on = on_l.unsafe_ptr()  # on the Tarjan stack
-    var sstack = ss_l.unsafe_ptr()
-    var fs = fs_l.unsafe_ptr()  # DFS frame: state
-    var fc = fc_l.unsafe_ptr()  # DFS frame: next child cursor
+    var oc = Raw(oncycle.unsafe_ptr())
+    var idx = Raw(idx_l.unsafe_ptr())  # discovery order, -1 = unvisited
+    var low = Raw(low_l.unsafe_ptr())
+    var on = Raw(on_l.unsafe_ptr())  # on the Tarjan stack
+    var sstack = Raw(ss_l.unsafe_ptr())
+    var fs = Raw(fs_l.unsafe_ptr())  # DFS frame: state
+    var fc = Raw(fc_l.unsafe_ptr())  # DFS frame: next child cursor
     for i in range(n):
         idx[unsafe_offset=i] = -1
         low[unsafe_offset=i] = 0
@@ -1092,7 +1126,7 @@ def _nfa_has_backref(nfa: NFA) -> Bool:
     not say (the set lanes widen backreferences at the AST level and
     confirm with the backtracker), and no table can model one. What such
     a pattern falls back to is `sbt_fallback`'s answer."""
-    var sp = nfa.states.unsafe_ptr()
+    var sp = Raw(nfa.states.unsafe_ptr())
     for i in range(len(nfa.states)):
         match sp[unsafe_offset=i].kind:
             case .backref:
@@ -1113,7 +1147,7 @@ def sbt_fallback(nfa: NFA) -> SbtFallback:
 def _nfa_has_atomic(nfa: NFA) -> Bool:
     """Comptime: is some atomic group left in the NFA? (`_lower_atomics`
     drops those that cannot change a match.) No table can model one."""
-    var sp = nfa.states.unsafe_ptr()
+    var sp = Raw(nfa.states.unsafe_ptr())
     for i in range(len(nfa.states)):
         match sp[unsafe_offset=i].kind:
             case .atomic:
@@ -1252,9 +1286,9 @@ def _utf8_trie_fragment(
     var nnodes = 1  # node 0 is the root
     var path = List[Int](fill=0, length=5)
     var prev_keys = List[Int](fill=-1, length=4)
-    var path_p = path.unsafe_ptr()
-    var prev_p = prev_keys.unsafe_ptr()
-    var words_p = seq_words.unsafe_ptr()
+    var path_p = Raw(path.unsafe_ptr())
+    var prev_p = Raw(prev_keys.unsafe_ptr())
+    var words_p = Raw(seq_words.unsafe_ptr())
     var prev_n = 0
     for i in range(count):
         var w0 = words_p[unsafe_offset=UTF8_SEQ_WORDS * i]
@@ -1293,11 +1327,11 @@ def _utf8_trie_fragment(
     # Edges grouped by parent (counting sort; a parent's edges keep their
     # ascending range order).
     var ne = len(e_key)
-    var ep_p = e_parent.unsafe_ptr()
-    var ek_p = e_key.unsafe_ptr()
-    var ec_p = e_child.unsafe_ptr()
+    var ep_p = Raw(e_parent.unsafe_ptr())
+    var ek_p = Raw(e_key.unsafe_ptr())
+    var ec_p = Raw(e_child.unsafe_ptr())
     var first = List[Int](fill=0, length=nnodes + 1)
-    var first_p = first.unsafe_ptr()
+    var first_p = Raw(first.unsafe_ptr())
     for e in range(ne):
         var v1 = ep_p[unsafe_offset=e] + 1
         first_p[unsafe_offset=v1] = first_p[unsafe_offset=v1] + 1
@@ -1306,9 +1340,9 @@ def _utf8_trie_fragment(
             first_p[unsafe_offset=v + 1] + first_p[unsafe_offset=v]
         )
     var cursor = first.copy()
-    var cursor_p = cursor.unsafe_ptr()
+    var cursor_p = Raw(cursor.unsafe_ptr())
     var order = List[Int](unsafe_uninit_length=ne + 1)
-    var order_p = order.unsafe_ptr()
+    var order_p = Raw(order.unsafe_ptr())
     for e in range(ne):
         var v = ep_p[unsafe_offset=e]
         order_p[unsafe_offset=cursor_p[unsafe_offset=v]] = e
@@ -1319,7 +1353,7 @@ def _utf8_trie_fragment(
     # canonical node's signature is `sig[sig_off[c] : sig_off[c + 1]]`,
     # entries `key | target << 16`.
     var canon = List[Int](fill=0, length=nnodes)
-    var canon_p = canon.unsafe_ptr()
+    var canon_p = Raw(canon.unsafe_ptr())
     var sig = List[Int]()
     var sig_off = List[Int](fill=0, length=2)  # [accept, node 1 start]
     var nsig_off = 2
@@ -1334,7 +1368,7 @@ def _utf8_trie_fragment(
         table_p.unsafe_bitcast[Int64]().unsafe_offset(t0).unsafe_store(zeros)
     # One node's signature under construction: at most its edge count.
     var buf = List[Int](unsafe_uninit_length=ne + 1)
-    var buf_p = buf.unsafe_ptr()
+    var buf_p = Raw(buf.unsafe_ptr())
     for v in range(nnodes - 1, -1, -1):
         var nbuf = 0
         var h = 0x2545F4914F6CDD1D
@@ -1348,8 +1382,8 @@ def _utf8_trie_fragment(
             h = (h ^ entry) * 0x100000001B3
         var slot = (h ^ (h >> 29)) & (tsize - 1)
         var found = 0
-        var sig_p = sig.unsafe_ptr()
-        var soff_p = sig_off.unsafe_ptr()
+        var sig_p = Raw(sig.unsafe_ptr())
+        var soff_p = Raw(sig_off.unsafe_ptr())
         while table_p[unsafe_offset=slot] != 0:
             var c = table_p[unsafe_offset=slot]
             var lo = soff_p[unsafe_offset=c]
@@ -1385,9 +1419,9 @@ def _utf8_trie_fragment(
     for t0 in range(0, 65536, 256):
         memo_p.unsafe_bitcast[Int64]().unsafe_offset(t0).unsafe_store(minus1)
     var entry = List[Int](fill=-1, length=ncanon + 1)
-    var entry_p = entry.unsafe_ptr()
-    var sig_p = sig.unsafe_ptr()
-    var soff_p = sig_off.unsafe_ptr()
+    var entry_p = Raw(entry.unsafe_ptr())
+    var sig_p = Raw(sig.unsafe_ptr())
+    var soff_p = Raw(sig_off.unsafe_ptr())
     var out_states = List[Int]()
     var targets = List[Int]()
     var heads = List[Int]()
@@ -1541,8 +1575,8 @@ def _literal_run(
     per byte, which cost the comptime interpreter ~1 ms each."""
     var folds = flags.ignorecase()
     var limit = UInt32(0x7F if flags.unicode() else 0xFF)
-    var nodes = ast.nodes.unsafe_ptr()
-    var kids = children.unsafe_ptr()
+    var nodes = Raw(ast.nodes.unsafe_ptr())
+    var kids = Raw(children.unsafe_ptr())
     var base = len(nfa.states)
     var count = 0
     var st = NFAState.char_state(0)
@@ -1561,7 +1595,7 @@ def _literal_run(
         _put_state(nfa.states.unsafe_ptr(), at, st)
         count += 1
     if count > 0:
-        nfa.states.unsafe_ptr()[unsafe_offset=base + count - 1].out1 = -1
+        Raw(nfa.states.unsafe_ptr())[unsafe_offset=base + count - 1].out1 = -1
     return count
 
 
@@ -1956,8 +1990,8 @@ def _build_fragment(
 
 def _takes_high_byte(nfa: NFA, first: Int) -> Bool:
     """Can some state from `first` on consume a byte from 0x80 up?"""
-    var sp = nfa.states.unsafe_ptr()
-    var cp = nfa.charsets.unsafe_ptr()
+    var sp = Raw(nfa.states.unsafe_ptr())
+    var cp = Raw(nfa.charsets.unsafe_ptr())
     for i in range(first, len(nfa.states)):
         ref st = sp[unsafe_offset=i]
         match st.kind:
@@ -1997,14 +2031,14 @@ def _lower_atomics(mut nfa: NFA):
     # and a walk per SPLIT (see CLAUDE.md, comptime cost rules). A walk
     # expands a state once, pops one entry and pushes at most two.
     var n = len(nfa.states)
-    var sp = nfa.states.unsafe_ptr()
+    var sp = Raw(nfa.states.unsafe_ptr())
     var stamp_l = List[Int](unsafe_uninit_length=n + 1)
     var stack_l = List[Int](unsafe_uninit_length=2 * n + 2)
     var body_l = List[Int](unsafe_uninit_length=n + 1)
     var drop_l = List[Bool](unsafe_uninit_length=n + 1)
-    var drop = drop_l.unsafe_ptr()
+    var drop = Raw(drop_l.unsafe_ptr())
     for i in range(n):
-        stamp_l.unsafe_ptr()[unsafe_offset=i] = -1
+        Raw(stamp_l.unsafe_ptr())[unsafe_offset=i] = -1
         drop[unsafe_offset=i] = False
     var left = False
     var mark = 0  # one per walk below
@@ -2017,9 +2051,9 @@ def _lower_atomics(mut nfa: NFA):
         var cut = sp[unsafe_offset=a].sub_start
         var keep = sp[unsafe_offset=cut].negated
         # The body's states, short of its CUT.
-        var stamp = stamp_l.unsafe_ptr()
-        var stack = stack_l.unsafe_ptr()
-        var body = body_l.unsafe_ptr()
+        var stamp = Raw(stamp_l.unsafe_ptr())
+        var stack = Raw(stack_l.unsafe_ptr())
+        var body = Raw(body_l.unsafe_ptr())
         var nb = 0
         stack[unsafe_offset=0] = sp[unsafe_offset=a].out1
         var top = 1
@@ -2038,7 +2072,7 @@ def _lower_atomics(mut nfa: NFA):
         for k in range(nb):
             if keep:
                 break
-            var s = body_l.unsafe_ptr()[unsafe_offset=k]
+            var s = Raw(body_l.unsafe_ptr())[unsafe_offset=k]
             ref st = sp[unsafe_offset=s]
             match st.kind:
                 case .split:
@@ -2071,7 +2105,7 @@ def _lower_atomics(mut nfa: NFA):
     # Splice the dropped states out and close the gaps. They come right
     # after their body, so what stays is the plain pattern's NFA.
     var id_l = List[Int](unsafe_uninit_length=n + 1)
-    var new_id = id_l.unsafe_ptr()
+    var new_id = Raw(id_l.unsafe_ptr())
     var kept = 0
     for i in range(n):
         new_id[unsafe_offset=i] = kept
@@ -2117,11 +2151,11 @@ def _atomic_first_bytes(
     var none = (False, SIMD[DType.uint8, BITMAP_WIDTH](0xFF), True)
     var at_end = False
     var n = len(nfa.states)
-    var sp = nfa.states.unsafe_ptr()
-    var stamp = stamp_l.unsafe_ptr()
+    var sp = Raw(nfa.states.unsafe_ptr())
+    var stamp = Raw(stamp_l.unsafe_ptr())
     var bits = SIMD[DType.uint8, BITMAP_WIDTH](0)
-    var cp = nfa.charsets.unsafe_ptr()
-    var stack = stack_l.unsafe_ptr()
+    var cp = Raw(nfa.charsets.unsafe_ptr())
+    var stack = Raw(stack_l.unsafe_ptr())
     stack[unsafe_offset=0] = start
     var top = 1
     while top > 0:
@@ -2912,9 +2946,9 @@ def _clone_run(
     var first = _new_states(nfa, count * step)
     skips.reserve(len(skips) + count)
     # The pool does not move again.
-    var sp = nfa.states.unsafe_ptr()
+    var sp = Raw(nfa.states.unsafe_ptr())
     var nouts = len(tmpl.outs)
-    var topo = tmpl.outs.unsafe_ptr()
+    var topo = Raw(tmpl.outs.unsafe_ptr())
     var tslot = tmpl.out_slots.unsafe_ptr()
     # A copy's entry, from its first state.
     var entry_off = width if optional else tmpl.start - t0
@@ -2936,7 +2970,7 @@ def _clone_run(
         for c in range(count):
             var at = first + c * step + i
             var delta = at - i - t0
-            _put_state(sp, at, st)
+            _put_state(sp.p, at, st)
             ref to = sp[unsafe_offset=at]
             if in1:
                 to.out1 = st.out1 + delta
@@ -2960,7 +2994,7 @@ def _clone_run(
                 split.out1 = tmpl.start + delta
             else:
                 split.out2 = tmpl.start + delta
-            _put_state(sp, base + width, split)
+            _put_state(sp.p, base + width, split)
             skips.append(base + width)
     var last = first + (count - 1) * step - t0
     outs = List[Int](capacity=nouts)

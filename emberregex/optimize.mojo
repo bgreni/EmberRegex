@@ -5,6 +5,7 @@ skip-ahead. A literal prefix is the sequence of bytes that every
 match must start with.
 """
 
+from .raw import Raw
 from .constants import CHAR_NEWLINE
 from .nfa import NFA, NFAStateKind, split_cycle_flags
 from .charset import BITMAP_WIDTH
@@ -25,7 +26,7 @@ def extract_literal_prefix(nfa: NFA) -> List[UInt8]:
     # States through a raw pointer (see CLAUDE.md, comptime cost rules):
     # every walk in this file runs in the comptime interpreter once per
     # pattern, where `nfa.states[i]` costs ~50 us and a pointer read 0.5.
-    var sp = nfa.states.unsafe_ptr()
+    var sp = Raw(nfa.states.unsafe_ptr())
     var state_idx = nfa.start
     while state_idx >= 0 and state_idx < n:
         ref st = sp[unsafe_offset=state_idx]
@@ -121,7 +122,7 @@ comptime _FILTER_SPLIT_DEPTH = 3
 def _filter_prefix_from(nfa: NFA, start: Int, depth: Int, mut fp: FilterPrefix):
     """`extract_filter_prefix` from `start`, appending to `fp`."""
     var n = len(nfa.states)
-    var sp = nfa.states.unsafe_ptr()
+    var sp = Raw(nfa.states.unsafe_ptr())
     var state_idx = start
     while state_idx >= 0 and state_idx < n:
         ref st = sp[unsafe_offset=state_idx]
@@ -167,7 +168,7 @@ def is_pure_literal(nfa: NFA) -> Bool:
     """Return True if the entire pattern is a fixed literal string with no
     alternation, quantifiers, anchors, or other constructs."""
     var n = len(nfa.states)
-    var sp = nfa.states.unsafe_ptr()
+    var sp = Raw(nfa.states.unsafe_ptr())
     var state_idx = nfa.start
     while state_idx >= 0 and state_idx < n:
         ref st = sp[unsafe_offset=state_idx]
@@ -185,7 +186,7 @@ def is_byte_chain(nfa: NFA, n: Int) -> Bool:
     """Comptime: is a match `n` bytes, one state after the other, and nothing
     else? With `extract_filter_prefix` of that length what the filter admits
     is a match (`(?i)hello`; its positions are exactly the states' bytes)."""
-    var sp = nfa.states.unsafe_ptr()
+    var sp = Raw(nfa.states.unsafe_ptr())
     var s = nfa.start
     var left = n
     while True:
@@ -245,7 +246,7 @@ def literal_alt_unpack(cells: StringLiteral) -> LiteralAlt:
 
     They unroll per literal and per byte (`_lit_at`), each step a
     decl-level read, and such a read costs as much as the heap of the
-    evaluation that PRODUCED the value (nfa_light.mojo): the extractors
+    evaluation that PRODUCED the value: the extractors
     take the NFA, so every `lit[j]` paid for the whole NFA again — 25-55 ms
     each behind a set's union NFA. The copy is rebuilt from a literal, in
     an evaluation with nothing else in its heap. Use at decl level:
@@ -277,7 +278,7 @@ def _alt_heads(nfa: NFA) -> List[Int]:
     filterable CHARSET and there are 2..TEDDY_MAX_LITERALS of them; empty
     otherwise. The expansion budget rejects quantifier cycles (which
     revisit SPLITs indefinitely)."""
-    var sp = nfa.states.unsafe_ptr()
+    var sp = Raw(nfa.states.unsafe_ptr())
     var num_states = len(nfa.states)
     var heads = List[Int]()
     var stack: List[Int] = [nfa.start]
@@ -316,7 +317,7 @@ def _alt_heads(nfa: NFA) -> List[Int]:
 def _chain_byte(nfa: NFA, s: Int) -> Tuple[Int, Int]:
     """Comptime: (byte, fold) of a CHAR / filterable-CHARSET state, or
     (-1, 0)."""
-    var sp = nfa.states.unsafe_ptr()
+    var sp = Raw(nfa.states.unsafe_ptr())
     var kind = sp[unsafe_offset=s].kind
     if kind == NFAStateKind.char and sp[unsafe_offset=s].char_value < 256:
         return (Int(sp[unsafe_offset=s].char_value), 0)
@@ -342,7 +343,7 @@ def _lit_chain[
     position in at most one bit — the (?iu) orbit of `р`, D0 A0 | D1 80,
     becomes D1/0x01, A0/0x20 — at the price of admitting the cross
     product (D0 80); such a chain never reports MATCH."""
-    var sp = nfa.states.unsafe_ptr()
+    var sp = Raw(nfa.states.unsafe_ptr())
     var num_states = len(nfa.states)
     var s = head
     var steps = 0
@@ -504,7 +505,7 @@ def _match_reachable_from[
     from `base` up. A lookahead's body shares no state with what is around
     it, so one visited mark serves both."""
     var num_states = len(nfa.states)
-    var sp = nfa.states.unsafe_ptr()
+    var sp = Raw(nfa.states.unsafe_ptr())
     st[unsafe_offset=base] = start
     var top = base + 1
     while top > base:
@@ -558,7 +559,7 @@ def extract_required_byte(
     (PROBE_RANKS): the likeliest one to be missing.
     """
     var num_states = len(nfa.states)
-    var sp = nfa.states.unsafe_ptr()
+    var sp = Raw(nfa.states.unsafe_ptr())
     # Collect candidate bytes from CHAR states (skip non-ASCII codepoints)
     var seen = SIMD[DType.uint8, BITMAP_WIDTH](0)
     for i in range(num_states):
@@ -574,12 +575,12 @@ def extract_required_byte(
     # walk is its byte, so nothing is cleared in between.
     var stamp = List[Int](unsafe_uninit_length=num_states + 1)
     var stack = List[Int](unsafe_uninit_length=2 * num_states + 2)
-    var mp = stamp.unsafe_ptr()
+    var mp = Raw(stamp.unsafe_ptr())
     for i in range(num_states):
         mp[unsafe_offset=i] = -1
     # Test each candidate byte, the rarest first.
     var left_l = List[Int](unsafe_uninit_length=257)
-    var left = left_l.unsafe_ptr()
+    var left = Raw(left_l.unsafe_ptr())
     var count = 0
     for b in range(256):
         if (seen[b >> 3] & ~skip[b >> 3] & (UInt8(1) << UInt8(b & 7))) != 0:
@@ -612,14 +613,14 @@ def extract_required_next(
     var n = len(nfa.states)
     if byte < 0 or n == 0:
         return (0, res)
-    var sp = nfa.states.unsafe_ptr()
-    var cp = nfa.charsets.unsafe_ptr()
+    var sp = Raw(nfa.states.unsafe_ptr())
+    var cp = Raw(nfa.charsets.unsafe_ptr())
     # `first_byte_bitmap_of` from behind every state of the byte at once:
     # one walk, one visited mark per state.
     var seen_l = List[Bool](unsafe_uninit_length=n)
     var stack_l = List[Int](unsafe_uninit_length=3 * n + 2)
-    var seen = seen_l.unsafe_ptr()
-    var stack = stack_l.unsafe_ptr()
+    var seen = Raw(seen_l.unsafe_ptr())
+    var stack = Raw(stack_l.unsafe_ptr())
     var top = 0
     for s in range(n):
         seen[unsafe_offset=s] = False
@@ -685,10 +686,10 @@ def extract_required_literals(nfa: NFA, byte: Int) -> LiteralAlt:
     var n = len(nfa.states)
     if byte < 0 or n == 0:
         return res^
-    var sp = nfa.states.unsafe_ptr()
+    var sp = Raw(nfa.states.unsafe_ptr())
     # One predecessor per state (-2 none yet), or -1 for several.
     var pred_l = List[Int](unsafe_uninit_length=n + 1)
-    var pred = pred_l.unsafe_ptr()
+    var pred = Raw(pred_l.unsafe_ptr())
     for i in range(n):
         pred[unsafe_offset=i] = -2
     for i in range(n):
@@ -789,7 +790,7 @@ struct MatchSandwich(Copyable, Movable):
 
 def _is_full_byte_charset(nfa: NFA, state_idx: Int) -> Bool:
     """True if state_idx is a CHARSET state whose bitmap matches every byte."""
-    var sp = nfa.states.unsafe_ptr()
+    var sp = Raw(nfa.states.unsafe_ptr())
     if state_idx < 0 or state_idx >= len(nfa.states):
         return False
     if sp[unsafe_offset=state_idx].kind != NFAStateKind.charset:
@@ -813,7 +814,7 @@ def extract_match_sandwich(nfa: NFA) -> MatchSandwich:
     When valid, full-input match() reduces to startswith(prefix) and
     endswith(suffix) checks.
     """
-    var sp = nfa.states.unsafe_ptr()
+    var sp = Raw(nfa.states.unsafe_ptr())
     var info = MatchSandwich(False, List[UInt8]())
     var state_idx = nfa.start
 
@@ -915,7 +916,7 @@ def extract_literal_suffix(nfa: NFA) -> List[UInt8]:
     """
     var suffix = List[UInt8]()
     var num_states = len(nfa.states)
-    var sp = nfa.states.unsafe_ptr()
+    var sp = Raw(nfa.states.unsafe_ptr())
     # Scratch behind raw pointers: `reach` doubles as the backward walk's
     # visited flag (2), the DFS stack holds at most two entries per
     # expanded state plus the root.
@@ -923,10 +924,10 @@ def extract_literal_suffix(nfa: NFA) -> List[UInt8]:
     var pred_l = List[Int](unsafe_uninit_length=num_states + 1)
     var pcount_l = List[Int](unsafe_uninit_length=num_states + 1)
     var stack_l = List[Int](unsafe_uninit_length=2 * num_states + 2)
-    var reach = reach_l.unsafe_ptr()
-    var pred = pred_l.unsafe_ptr()
-    var pred_count = pcount_l.unsafe_ptr()
-    var stack = stack_l.unsafe_ptr()
+    var reach = Raw(reach_l.unsafe_ptr())
+    var pred = Raw(pred_l.unsafe_ptr())
+    var pred_count = Raw(pcount_l.unsafe_ptr())
+    var stack = Raw(stack_l.unsafe_ptr())
     for i in range(num_states):
         reach[unsafe_offset=i] = 0
         pred[unsafe_offset=i] = -1
@@ -1081,17 +1082,17 @@ def _arm_reaches(nfa: NFA, arm: Int, target: Int) -> Bool:
     """Comptime: does the subgraph entered at `arm` reach `target`
     (following out1/out2; MATCH is a dead end)? Distinguishes a
     quantifier SPLIT's looping arm from its exit arm — seeded per arm."""
-    var sp = nfa.states.unsafe_ptr()
+    var sp = Raw(nfa.states.unsafe_ptr())
     var n = len(nfa.states)
     # A Bool per state, not a bit in an `_INNER_BITS` vector: a lane write
     # costs the interpreter in proportion to the lane count.
     var visited_l = List[Bool](unsafe_uninit_length=n + 1)
-    var visited = visited_l.unsafe_ptr()
+    var visited = Raw(visited_l.unsafe_ptr())
     for i in range(n):
         visited[unsafe_offset=i] = False
     # A state is expanded once and pushes at most two.
     var stack_l = List[Int](unsafe_uninit_length=2 * n + 2)
-    var stack = stack_l.unsafe_ptr()
+    var stack = Raw(stack_l.unsafe_ptr())
     stack[unsafe_offset=0] = arm
     var top = 1
     while top > 0:
@@ -1149,7 +1150,7 @@ def _seg_walk(
     SPLITs are resolved through _alt_join. `ok == False` means the
     subgraph was not understood — callers must treat the segment as
     unknown."""
-    var sp = nfa.states.unsafe_ptr()
+    var sp = Raw(nfa.states.unsafe_ptr())
     var res = _SegRes(True, -1, 0, 0, SIMD[DType.uint8, _INNER_BITS](0))
     var unbounded = False
     var n = len(nfa.states)
@@ -1229,7 +1230,7 @@ def _alt_join(
     to a common continuation, so the first arm-1 spine state that arm 2
     reaches is the join; arm 1 is then re-walked bounded at it for its
     own byte counts. `end` is the join; `spine` is left empty."""
-    var sp = nfa.states.unsafe_ptr()
+    var sp = Raw(nfa.states.unsafe_ptr())
     if depth <= 0:
         return _seg_fail()
     var o1 = sp[unsafe_offset=split_idx].out1
@@ -1272,7 +1273,7 @@ def extract_inner_literal[
     single rare byte) wins (score = the run's rarest byte by
     PROBE_RANKS, caseless positions counting both cases; ties
     prefer the longer run)."""
-    var sp = nfa.states.unsafe_ptr()
+    var sp = Raw(nfa.states.unsafe_ptr())
     var res = InnerLiteral()
     var n = len(nfa.states)
     if n == 0 or n > INNER_LIT_MAX_STATES:
@@ -1297,7 +1298,7 @@ def extract_inner_literal[
     var buf_state = -1
 
     var visited_l = List[Bool](unsafe_uninit_length=n)
-    var visited = visited_l.unsafe_ptr()
+    var visited = Raw(visited_l.unsafe_ptr())
     for i in range(n):
         visited[unsafe_offset=i] = False
     var s = nfa.start
@@ -1482,7 +1483,7 @@ def prefix_nfa(nfa: NFA, lit_state: Int) -> NFA:
 
 def _state_bytes(nfa: NFA, s: Int) -> SIMD[DType.uint8, 32]:
     """The bytes a consuming state accepts, as a 256-bit set."""
-    var sp = nfa.states.unsafe_ptr()
+    var sp = Raw(nfa.states.unsafe_ptr())
     ref st = sp[unsafe_offset=s]
     var bm = SIMD[DType.uint8, 32](0)
     match st.kind:
@@ -1523,7 +1524,7 @@ def rev_inner_safe(nfa: NFA, lit: InnerLiteral) -> Bool:
     literal state (a superset of the co-reachable ones: conservative).
     Lookaround and backreferences answer False.
     """
-    var sp = nfa.states.unsafe_ptr()
+    var sp = Raw(nfa.states.unsafe_ptr())
     var n = len(nfa.states)
     var ls = lit.lit_state
     if not lit.valid or ls < 0 or ls >= n:
@@ -1771,16 +1772,16 @@ def _first_bytes_from(
     """`extract_first_byte_bitmap` from any state. `look` False: no
     lookahead is asked, so this goes one call deep (a loop can lead back to
     a lookahead without a byte, `(?:(?=a)|b)*`)."""
-    var sp = nfa.states.unsafe_ptr()
+    var sp = Raw(nfa.states.unsafe_ptr())
     var bitmap = SIMD[DType.uint8, BITMAP_WIDTH](0)
     var n = len(nfa.states)
     var visited_l = List[Bool](unsafe_uninit_length=n + 1)
-    var visited = visited_l.unsafe_ptr()
+    var visited = Raw(visited_l.unsafe_ptr())
     for i in range(n):
         visited[unsafe_offset=i] = False
     # A state is expanded once and pushes at most two.
     var stack_l = List[Int](unsafe_uninit_length=2 * n + 2)
-    var stack = stack_l.unsafe_ptr()
+    var stack = Raw(stack_l.unsafe_ptr())
     stack[unsafe_offset=0] = start
     var top = 1
 

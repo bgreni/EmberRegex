@@ -13,6 +13,7 @@ backtrack.mojo for what that does and does not flatten.
 """
 
 
+from .raw import Raw
 from .constants import (
     CHAR_BACKSLASH,
     CHAR_CR,
@@ -645,7 +646,7 @@ def _skip_saves(nfa: NFA, start: Int) -> Int:
     """Comptime: the first state from `start` that is neither a SAVE nor
     the one-armed SPLIT a flag group leaves behind, or -1."""
     var n = len(nfa.states)
-    var sp = nfa.states.unsafe_ptr()
+    var sp = Raw(nfa.states.unsafe_ptr())
     var s = start
     while s >= 0 and s < n:
         ref st = sp[unsafe_offset=s]
@@ -683,7 +684,7 @@ def _lead_loop_class(
     if _nfa_has_backref(nfa):
         return none
     var n = len(nfa.states)
-    var sp = nfa.states.unsafe_ptr()
+    var sp = Raw(nfa.states.unsafe_ptr())
     var s = nfa.start
     # The first state's class, and the class every later one must have.
     var first = SIMD[DType.uint8, BITMAP_WIDTH](0)
@@ -727,7 +728,7 @@ def _steps_to_split(nfa: NFA) -> Int:
     equal classes counted once (`\\w{3,}` is one step of the walk). An
     attempt that failed within them did a constant amount of work."""
     var n = len(nfa.states)
-    var sp = nfa.states.unsafe_ptr()
+    var sp = Raw(nfa.states.unsafe_ptr())
     var s = nfa.start
     var steps = 0
     var prev = SIMD[DType.uint8, BITMAP_WIDTH](0)
@@ -777,7 +778,7 @@ def _attempts_linear(
     var n = len(nfa.states)
     if n > LINEAR_MAX_STATES:
         return False
-    var sp = nfa.states.unsafe_ptr()
+    var sp = Raw(nfa.states.unsafe_ptr())
     var arms = 0
     comptime NL = Int(CHAR_NEWLINE)
     var by_line = nfa.start_anchor == AnchorKind.bol_multiline
@@ -989,8 +990,8 @@ def _has_alternation_splits(nfa: NFA, cyclic: List[Bool]) -> Bool:
     No-op SPLITs (out2 == -1, e.g. from empty inline-flag groups like `(?m)`)
     have only one live arm and don't create real branching, so they're skipped.
     """
-    var sp = nfa.states.unsafe_ptr()
-    var cyc = cyclic.unsafe_ptr()
+    var sp = Raw(nfa.states.unsafe_ptr())
+    var cyc = Raw(cyclic.unsafe_ptr())
     for i in range(len(nfa.states)):
         ref st = sp[unsafe_offset=i]
         match st.kind:
@@ -1013,13 +1014,13 @@ def _quantifier_has_suffix(nfa: NFA, cyclic: List[Bool]) -> Bool:
     pattern lets us prefer DFA for these cases.
     """
     var num_states = len(nfa.states)
-    var sp = nfa.states.unsafe_ptr()
-    var cyc = cyclic.unsafe_ptr()
+    var sp = Raw(nfa.states.unsafe_ptr())
+    var cyc = Raw(cyclic.unsafe_ptr())
     # One scratch for every loop's walk: the visited mark of a walk is the
     # loop's own index.
     var stamp = List[Int](unsafe_uninit_length=num_states + 1)
     var stack = List[Int](unsafe_uninit_length=2 * num_states + 2)
-    var mp = stamp.unsafe_ptr()
+    var mp = Raw(stamp.unsafe_ptr())
     for i in range(num_states):
         mp[unsafe_offset=i] = -1
     for i in range(num_states):
@@ -1048,7 +1049,7 @@ def _has_general_loop(nfa: NFA, cyclic: List[Bool]) -> Bool:
     SBT_BUDGET or of stack and is then redone on the Pike VM: `(?:ab)+`
     held 1.4-1.9 ns per byte up to 100 KB and cost 12-22 from 150 KB on.
     A table walks it at 0.4-0.6 ns per byte at any length."""
-    var sp = nfa.states.unsafe_ptr()
+    var sp = Raw(nfa.states.unsafe_ptr())
     for i in range(len(nfa.states)):
         ref s = sp[unsafe_offset=i]
         if s.kind != NFAStateKind.split or s.out2 == -1 or not cyclic[i]:
@@ -1068,9 +1069,9 @@ def _reaches_consuming_before_match(
     entry per state, `mark` unused before), `stack` holds two entries per
     state plus one."""
     var num_states = len(nfa.states)
-    var sp = nfa.states.unsafe_ptr()
-    var seen = stamp.unsafe_ptr()
-    var st = stack.unsafe_ptr()
+    var sp = Raw(nfa.states.unsafe_ptr())
+    var seen = Raw(stamp.unsafe_ptr())
+    var st = Raw(stack.unsafe_ptr())
     st[unsafe_offset=0] = start
     var top = 1
     while top > 0:
@@ -1198,13 +1199,13 @@ def _lf_end_deterministic(nfa: NFA) -> Bool:
     """
     comptime SET = SIMD[DType.uint64, 4]
     var n = len(nfa.states)
-    var sp = nfa.states.unsafe_ptr()
+    var sp = Raw(nfa.states.unsafe_ptr())
     var fb_l = List[SET](unsafe_uninit_length=n + 1)
     var rm_l = List[Bool](unsafe_uninit_length=n + 1)
     var eps_l = List[Int](unsafe_uninit_length=n + 1)
-    var fb = fb_l.unsafe_ptr()
-    var rm = rm_l.unsafe_ptr()
-    var eps = eps_l.unsafe_ptr()
+    var fb = Raw(fb_l.unsafe_ptr())
+    var rm = Raw(rm_l.unsafe_ptr())
+    var eps = Raw(eps_l.unsafe_ptr())
     var ne = 0
     # The states whose value is fixed: consuming ones carry their own byte
     # set, MATCH is the end marker, and the assertion and backreference kinds
@@ -1221,7 +1222,7 @@ def _lf_end_deterministic(nfa: NFA) -> Bool:
                 else:
                     set = ~set
             case .charset:
-                ref cs = nfa.charsets.unsafe_ptr()[
+                ref cs = Raw(nfa.charsets.unsafe_ptr())[
                     unsafe_offset=st.charset_index
                 ]
                 set = bitcast[DType.uint64, 4](cs.bitmap)
@@ -1529,9 +1530,9 @@ def _min_match_len(nfa: NFA, cap: Int, start: Int = -1) -> Int:
     (anchors, lookaround, backreferences, SAVEs) cost nothing. `start`: the
     entry of one pattern in a union NFA."""
     var n = len(nfa.states)
-    var sp = nfa.states.unsafe_ptr()
+    var sp = Raw(nfa.states.unsafe_ptr())
     var seen_l = List[Bool](unsafe_uninit_length=n + 1)
-    var seen = seen_l.unsafe_ptr()
+    var seen = Raw(seen_l.unsafe_ptr())
     for i in range(n):
         seen[unsafe_offset=i] = False
     var layer: List[Int] = [start if start >= 0 else nfa.start]
@@ -1571,9 +1572,9 @@ def _exists_plan(nfa: NFA, cyclic: List[Bool]) -> Tuple[Bool, Int]:
     includes: cut there, the input must not look ended. An anchor not named
     below may look further (a CRLF, a whole character): no bound."""
     var n = len(nfa.states)
-    var sp = nfa.states.unsafe_ptr()
+    var sp = Raw(nfa.states.unsafe_ptr())
     var done_l = List[Bool](unsafe_uninit_length=n + 1)
-    var done = done_l.unsafe_ptr()
+    var done = Raw(done_l.unsafe_ptr())
     for i in range(n):
         done[unsafe_offset=i] = False
     # Backwards passes to a fixpoint: a chain of SPLITs and SAVEs before
@@ -1628,11 +1629,11 @@ def _exists_plan(nfa: NFA, cyclic: List[Bool]) -> Tuple[Bool, Int]:
     # The longest path to a DONE state, depth first: `dist` is -1 for a
     # state not entered, -2 for one on the current path.
     var dist_l = List[Int](unsafe_uninit_length=n + 1)
-    var dist = dist_l.unsafe_ptr()
+    var dist = Raw(dist_l.unsafe_ptr())
     for i in range(n):
         dist[unsafe_offset=i] = -1
     var stack_l = List[Int](unsafe_uninit_length=3 * n + 3)
-    var stack = stack_l.unsafe_ptr()
+    var stack = Raw(stack_l.unsafe_ptr())
     stack[unsafe_offset=0] = nfa.start
     var top = 1
     while top > 0:

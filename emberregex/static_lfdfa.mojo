@@ -47,6 +47,7 @@ Continuation closures are memoized per target state in one flat pool.
 from std.bit import count_leading_zeros
 from std.math import iota
 
+from .raw import Raw
 from .ast import AnchorKind
 from .nfa import NFA, NFAStateKind
 from .static_dfa import (
@@ -136,12 +137,12 @@ def _lf_closure(
     var n = len(kinds)
     var visited = _StateBits(0)
     # Pointer views and a List-as-buffer stack, as in `_flat_closure`.
-    var kinds_p = kinds.unsafe_ptr()
-    var out1_p = out1s.unsafe_ptr()
-    var out2_p = out2s.unsafe_ptr()
-    var anchors_p = anchors.unsafe_ptr()
+    var kinds_p = Raw(kinds.unsafe_ptr())
+    var out1_p = Raw(out1s.unsafe_ptr())
+    var out2_p = Raw(out2s.unsafe_ptr())
+    var anchors_p = Raw(anchors.unsafe_ptr())
     var stack = List[Int](fill=seed, length=4)
-    var sp = stack.unsafe_ptr()
+    var sp = Raw(stack.unsafe_ptr())
     var top = 1
     var cap = 4
     var count = 0
@@ -156,7 +157,7 @@ def _lf_closure(
         if top + 2 > cap:
             stack.append(0)
             stack.append(0)
-            sp = stack.unsafe_ptr()
+            sp = Raw(stack.unsafe_ptr())
             cap += 2
         var kind = kinds_p[unsafe_offset=s]
         match kind:
@@ -429,7 +430,7 @@ def build_lf_dfa(nfa: NFA, enabled: Bool, out result: EagerDFA):
     var st_list = List[_LFList]()
     var htab = _HTab(0)
     var nst = 0
-    var st_p = st_list.unsafe_ptr()
+    var st_p = Raw(st_list.unsafe_ptr())
     var st_len = List[Int]()
     var st_restart = List[Bool]()
     var st_tail = List[Int]()
@@ -530,7 +531,7 @@ def build_lf_dfa(nfa: NFA, enabled: Bool, out result: EagerDFA):
             hashv[found] = acc_h
             htab[hs] = Int16(found + 1)
             st_list.append(acc)
-            st_p = st_list.unsafe_ptr()
+            st_p = Raw(st_list.unsafe_ptr())
             nst += 1
             st_len.append(cnt)
             st_restart.append(new_restart)
@@ -548,19 +549,19 @@ def build_lf_dfa(nfa: NFA, enabled: Bool, out result: EagerDFA):
     # ~47, and a lane write into a 256- or 512-lane vector 12-18.
     var rows = List[SIMD[DType.int32, 256]]()
     var bounds = _class_bounds(flat.reps)
-    var bounds_p = bounds.unsafe_ptr()
-    var out1_p = out1s.unsafe_ptr()
-    var cm_p = cls_mask.unsafe_ptr()
-    var cslo_p = cslot_o.unsafe_ptr()
-    var csln_p = cslot_n.unsafe_ptr()
+    var bounds_p = Raw(bounds.unsafe_ptr())
+    var out1_p = Raw(out1s.unsafe_ptr())
+    var cm_p = Raw(cls_mask.unsafe_ptr())
+    var cslo_p = Raw(cslot_o.unsafe_ptr())
+    var csln_p = Raw(cslot_n.unsafe_ptr())
     # Per list position: consuming index (or -1) and the memoized closure
     # slots for both contexts.
     var sc_cidx = List[Int](unsafe_uninit_length=LF_LIST_CAP)
     var sc_slot_o = List[Int](unsafe_uninit_length=LF_LIST_CAP)
     var sc_slot_n = List[Int](unsafe_uninit_length=LF_LIST_CAP)
-    var cidx_p = sc_cidx.unsafe_ptr()
-    var slo_p = sc_slot_o.unsafe_ptr()
-    var sln_p = sc_slot_n.unsafe_ptr()
+    var cidx_p = Raw(sc_cidx.unsafe_ptr())
+    var slo_p = Raw(sc_slot_o.unsafe_ptr())
+    var sln_p = Raw(sc_slot_n.unsafe_ptr())
     # Per class group: key, word class, representative class, target; and
     # per class its group (-1: not expanded in this variant).
     var sc_gkeys = List[UInt64](unsafe_uninit_length=257)
@@ -568,11 +569,11 @@ def build_lf_dfa(nfa: NFA, enabled: Bool, out result: EagerDFA):
     var sc_grep = List[Int](unsafe_uninit_length=257)
     var sc_gfound = List[Int](unsafe_uninit_length=257)
     var sc_cls_group = List[Int](unsafe_uninit_length=256)
-    var gkeys_p = sc_gkeys.unsafe_ptr()
-    var gword_p = sc_gword.unsafe_ptr()
-    var grep_p = sc_grep.unsafe_ptr()
-    var gfound_p = sc_gfound.unsafe_ptr()
-    var clsg_p = sc_cls_group.unsafe_ptr()
+    var gkeys_p = Raw(sc_gkeys.unsafe_ptr())
+    var gword_p = Raw(sc_gword.unsafe_ptr())
+    var grep_p = Raw(sc_grep.unsafe_ptr())
+    var gfound_p = Raw(sc_gfound.unsafe_ptr())
+    var clsg_p = Raw(sc_cls_group.unsafe_ptr())
     # The successor list under construction, as cells of one `_LFList`.
     var acc_buf = List[_LFList](fill=_LFList(-1), length=1)
     var acc_p = acc_buf.unsafe_ptr()
@@ -941,7 +942,7 @@ def build_lf_dfa(nfa: NFA, enabled: Bool, out result: EagerDFA):
                         continue
                     if i < thread_len:
                         from_thread = True
-                    var cv = clo_vec.unsafe_ptr()[unsafe_offset=slot]
+                    var cv = Raw(clo_vec.unsafe_ptr())[unsafe_offset=slot]
                     var cnt = Int(cv[_LF_CLO_W - 1])
                     var in_lanes = cnt <= _LF_CLO_ELEMS
                     var off = 0
@@ -1074,7 +1075,7 @@ def build_lf_dfa(nfa: NFA, enabled: Bool, out result: EagerDFA):
                     hashv[found] = acc_h
                     htab[hs] = Int16(found + 1)
                     st_list.append(acc)
-                    st_p = st_list.unsafe_ptr()
+                    st_p = Raw(st_list.unsafe_ptr())
                     nst += 1
                     st_len.append(acc_len)
                     st_restart.append(new_restart)

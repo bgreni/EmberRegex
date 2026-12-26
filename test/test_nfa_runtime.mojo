@@ -13,7 +13,7 @@ node's SPLIT/SAVE states), so an assertion on `states[i]` pins the
 numbering every downstream table keys off, not just the language.
 """
 
-from emberregex.ast import AST, ASTNode, AnchorKind
+from emberregex.ast import AST, ASTNode, AnchorKind, _anchor_of_code
 from emberregex.choices import sbt_choices
 from emberregex.backtrack import (
     SBT_LAST_BYTES_MAX_STATES,
@@ -47,16 +47,17 @@ from emberregex.nfa import (
     NFA,
     NFAState,
     NFAStateKind,
+    _kind_of_code,
     _nfa_has_backref,
     _utf8_trie_fragment,
     build_nfa,
     sbt_fallback,
     split_cycle_flags,
 )
-from emberregex.nfa_light import nfa_pack, nfa_unpack_from
 from emberregex.onepass import build_onepass
 from emberregex.optimize import (
     LiteralAlt,
+    PROBE_RANKS,
     TEDDY_MAX_LITERALS,
     _state_bytes,
     extract_first_byte_bitmap,
@@ -300,7 +301,7 @@ def test_flags_behind_content_hold_to_the_end_of_the_group() raises:
         ("a(?i){2}", "a\\{2\\}"),
     ]:
         var got = _nfa(pair[0])
-        assert_true(nfa_pack(got) == nfa_pack(_nfa(pair[1])), pair[0])
+        _assert_same_nfa(got, _nfa(pair[1]), pair[0])
 
 
 def test_ucp_word_boundary_lowering() raises:
@@ -553,7 +554,7 @@ def test_counted_repetition_lowering() raises:
     # A copy's lookaround runs the copy's own sub-automaton: the same NFA
     # as the body written out.
     var look = String("(?:a(?=b)|b)")
-    assert_true(nfa_pack(_nfa(look + "{4}")) == nfa_pack(_nfa(look * 4)))
+    _assert_same_nfa(_nfa(look + "{4}"), _nfa(look * 4), look)
 
 
 def _has_epsilon_cycle(nfa: NFA) -> Bool:
@@ -726,14 +727,15 @@ def test_atomic_groups_that_decide_nothing_are_dropped() raises:
         ("(?m)\\r*+$", "(?m)\\r*$"),
     ]
     for pair in same:
-        assert_true(nfa_pack(_nfa(pair[0])) == nfa_pack(_nfa(pair[1])), pair[0])
+        _assert_same_nfa(_nfa(pair[0]), _nfa(pair[1]), pair[0])
         assert_true(_nfa(pair[0]).can_use_dfa)
         assert_true(sbt_fallback(_nfa(pair[0])) == SbtFallback.pike, pair[0])
     # The same under UCP, whose word anchors keep it off the tables.
     var ucp = String("(*UTF8)(*UCP)")
-    assert_true(
-        nfa_pack(_nfa(ucp + "(?>\\<ab|\\b{end-half}-|c)e"))
-        == nfa_pack(_nfa(ucp + "(?:\\<ab|\\b{end-half}-|c)e"))
+    _assert_same_nfa(
+        _nfa(ucp + "(?>\\<ab|\\b{end-half}-|c)e"),
+        _nfa(ucp + "(?:\\<ab|\\b{end-half}-|c)e"),
+        "word edges",
     )
 
     var kept: List[String] = [
@@ -976,7 +978,7 @@ def test_quantifier_repeats_a_whole_character_in_byte_mode() raises:
         ("\\U0001F600{2}|\\o{351}?", "😀{2}|é?"),
         ("(?u)(?-u:\\x{e9}+.)", "(?u)(?-u:é+.)"),
     ]:
-        assert_true(nfa_pack(_nfa(pair[0])) == nfa_pack(_nfa(pair[1])), pair[0])
+        _assert_same_nfa(_nfa(pair[0]), _nfa(pair[1]), pair[0])
 
     # A pattern that is not UTF-8 there: every byte is an atom.
     var broken: List[List[Int]] = [
@@ -1002,7 +1004,7 @@ def test_quantifier_repeats_a_whole_character_in_byte_mode() raises:
         var ast = p.parse()
         var flags = ast.flags
         var got = build_nfa(ast^, flags)
-        assert_true(nfa_pack(got) == nfa_pack(_nfa(escaped + "+")), escaped)
+        _assert_same_nfa(got, _nfa(escaped + "+"), escaped)
     # The rest of a character behind the end of the pattern is not read.
     var cut = Parser("é".as_bytes()[0:1])
     assert_equal(len(cut.parse().nodes), 1)
@@ -1595,13 +1597,12 @@ def test_last_bytes_of_a_pattern() raises:
     assert_false(sbt_last_bytes(big).prunable[big.start])
 
 
-# --- The light copy (nfa_light.mojo) ----------------------------------------
+# --- Copies and codes -------------------------------------------------------
 
 
 def _assert_same_nfa(a: NFA, b: NFA, what: String) raises:
     """Every field of the two NFAs, state by state and charset by
-    charset: the backtracker's comptime helpers read the copy in place of
-    the original, so "equal" has to mean all of it."""
+    charset."""
     assert_equal(len(a.states), len(b.states), what)
     assert_equal(len(a.charsets), len(b.charsets), what)
     assert_equal(a.start, b.start, what)
@@ -1648,11 +1649,34 @@ def _assert_same_nfa(a: NFA, b: NFA, what: String) raises:
             assert_equal(x.ranges[r].hi, y.ranges[r].hi, what)
 
 
-def test_light_copy_round_trips_every_field() raises:
-    # One pattern per field family: literals and classes, both anchors
-    # families, lazy and greedy loops, captures, lookaround with a width,
-    # case-folded backreferences (ASCII and Unicode), a negated class, and
-    # a property class whose charsets carry hundreds of ranges.
+def test_probe_ranks_follow_their_rules() raises:
+    # The table is written down in optimize.mojo; these are its rules. The
+    # bytes from 0x80 up are memchr's `DefaultFrequencyRank`.
+    var want = List[Int](length=128, fill=20)
+    for pair in [(0x20, 255), (0x0A, 240), (0x09, 210), (0x0D, 200)]:
+        want[pair[0]] = pair[1]
+    var at = 0
+    for b in String("etaoinshrdlcumwfgypbvkjxqz").as_bytes():
+        want[Int(b)] = 250 - at
+        want[Int(b) - 32] = 170 - at
+        at += 4
+    for b in String("0123456789").as_bytes():
+        want[Int(b)] = 175
+    at = 190
+    for b in String(".,-_'\"/:=();<>*!+%[]{}#|&@?$^~`\\").as_bytes():
+        want[Int(b)] = at
+        at -= 5
+    comptime ranks = PROBE_RANKS
+    for b in range(128):
+        assert_equal(Int(ranks[b]), want[b], String(b))
+    var high: List[Int] = [212, 211, 210, 213, 228, 197, 169, 159]
+    for i in range(8):
+        assert_equal(Int(ranks[0x80 + i]), high[i])
+        assert_equal(Int(ranks[0xF8 + i]), 255)
+
+
+def test_plan_codes_read_back() raises:
+    # The per-state plan carries kinds and anchors as numbers.
     var patterns: List[String] = [
         "abc",
         "^a$",
@@ -1674,19 +1698,11 @@ def test_light_copy_round_trips_every_field() raises:
         "(?u)a(?-u:\\xa9)",
     ]
     for p in patterns:
-        var nfa = _nfa(p)
-        var cells = nfa_pack(nfa)
-        var back = nfa_unpack_from(cells.unsafe_ptr().unsafe_bitcast[Int64]())
-        _assert_same_nfa(nfa, back, p)
-    # The union-NFA id lists are empty for every single pattern; give them
-    # contents so their cells are exercised too.
-    var nfa = _nfa("a|b")
-    nfa.confirm_ids = [3, 5, 8]
-    nfa.pattern_starts = [0, 7]
-    nfa.pattern_unicode = [True, False, True]
-    var cells = nfa_pack(nfa)
-    var back = nfa_unpack_from(cells.unsafe_ptr().unsafe_bitcast[Int64]())
-    _assert_same_nfa(nfa, back, "id lists")
+        for st in _nfa(p).states:
+            assert_equal(_kind_of_code(st.kind.code()), st.kind, p)
+            assert_equal(
+                _anchor_of_code(st.anchor_type.code()), st.anchor_type, p
+            )
 
 
 def _assert_same_lists(

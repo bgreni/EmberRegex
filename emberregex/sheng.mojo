@@ -40,6 +40,7 @@ shuffle-engine search_forward here any more.
 from std.collections import Array
 from std.sys import simd_width_of
 
+from .raw import Raw
 from .static_bytes import filled_string
 from .static_dfa import (
     EDFA_EOL_AT_END,
@@ -124,7 +125,7 @@ def sheng_masks_str[cap: Int](d: EagerDFA, enabled: Bool) -> String:
     # read and written through a raw pointer, ~2 us a cell in the comptime
     # interpreter. (The lane form this replaces paid a ~12 us lane write
     # per cell into a 256-lane vector, plus sixteen loads of every row.)
-    var tp = d.table.unsafe_ptr()
+    var tp = Raw(d.table.unsafe_ptr())
     for s in range(d.num_states):
         var base = s * 256
         for b in range(256):

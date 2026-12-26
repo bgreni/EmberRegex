@@ -20,6 +20,7 @@ set gives a start that is only a lower bound, in one backward scan, is as
 good where the text has such bytes often enough, and works for engines
 without a reverse automaton."""
 
+from .raw import Raw
 from .nfa import NFA, NFAStateKind
 from .fingerprint import (
     ByteBits,
@@ -133,9 +134,7 @@ struct _Ways(Copyable, Movable):
         self.near = Array[ByteBits, GAP_WAYS](fill=ByteBits(0))
         self.far = Array[ByteBits, GAP_WAYS](fill=ByteBits(0))
 
-    def __init__[
-        o: MutOrigin
-    ](out self, part: Pointer[_Stretch, o], parts: Int):
+    def __init__[o: MutOrigin](out self, part: Raw[_Stretch, o], parts: Int):
         self = Self()
         if parts == 0:
             return
@@ -184,25 +183,25 @@ def build_gap_plan(
     var n = len(nfa.states)
     if not enabled or not HAS_FAST_BYTE_SHUFFLE or n == 0:
         return plan
-    var sp = nfa.states.unsafe_ptr()
-    var cyc = cyclic.unsafe_ptr()
+    var sp = Raw(nfa.states.unsafe_ptr())
+    var cyc = Raw(cyclic.unsafe_ptr())
 
     # A path from the start to MATCH with as few bytes as possible:
     # breadth first over the bytes, depth first over what takes none.
     var parent_l = List[Int](unsafe_uninit_length=n + 1)
-    var parent = parent_l.unsafe_ptr()
+    var parent = Raw(parent_l.unsafe_ptr())
     var level_l = List[Int](unsafe_uninit_length=n + 1)
-    var level = level_l.unsafe_ptr()
+    var level = Raw(level_l.unsafe_ptr())
     for i in range(n):
         parent[unsafe_offset=i] = -2
     var stack_l = List[Int](unsafe_uninit_length=4 * n + 4)
-    var stack = stack_l.unsafe_ptr()
+    var stack = Raw(stack_l.unsafe_ptr())
     var queue_l = List[Int](unsafe_uninit_length=2 * n + 2)
-    var queue = queue_l.unsafe_ptr()
+    var queue = Raw(queue_l.unsafe_ptr())
     var q_from_l = List[Int](unsafe_uninit_length=2 * n + 2)
-    var q_from = q_from_l.unsafe_ptr()
+    var q_from = Raw(q_from_l.unsafe_ptr())
     var from_l = List[Int](unsafe_uninit_length=4 * n + 4)
-    var frm = from_l.unsafe_ptr()
+    var frm = Raw(from_l.unsafe_ptr())
     var head = 0
     var tail = 1
     queue[unsafe_offset=0] = nfa.start
@@ -245,11 +244,11 @@ def build_gap_plan(
         return plan
     # The path front to back, and each state's place on it.
     var place_l = List[Int](unsafe_uninit_length=n + 1)
-    var place = place_l.unsafe_ptr()
+    var place = Raw(place_l.unsafe_ptr())
     for i in range(n):
         place[unsafe_offset=i] = -1
     var path = queue_l^
-    var pp = path.unsafe_ptr()
+    var pp = Raw(path.unsafe_ptr())
     var k = 0
     var at = goal
     while at >= 0:
@@ -269,16 +268,16 @@ def build_gap_plan(
     # places the states were first met from, those between which there is a
     # way back in one. No path returns to a stretch it has left.
     var seen_l = List[Int](unsafe_uninit_length=n + 1)
-    var seen = seen_l.unsafe_ptr()
+    var seen = Raw(seen_l.unsafe_ptr())
     for i in range(n):
         seen[unsafe_offset=i] = -1
     var far = 0
     var part_l = List[_Stretch](unsafe_uninit_length=k + 1)
-    var part = part_l.unsafe_ptr()
+    var part = Raw(part_l.unsafe_ptr())
     var parts = 0
     var loops = False
     var best_l = List[Int](unsafe_uninit_length=GAP_TRIES)
-    var best = best_l.unsafe_ptr()
+    var best = Raw(best_l.unsafe_ptr())
     var best_p = SIMD[DType.float64, 4](1e30)
     var best_ways = List[_Ways](unsafe_uninit_length=GAP_TRIES)
     var best_loops = SIMD[DType.bool, 4](fill=False)
@@ -323,7 +322,7 @@ def build_gap_plan(
         if p < best_p[worst]:
             best[unsafe_offset=worst] = chain_at
             best_p[worst] = p
-            best_ways.unsafe_ptr()[unsafe_offset=worst] = chain_ways.copy()
+            Raw(best_ways.unsafe_ptr())[unsafe_offset=worst] = chain_ways.copy()
             best_loops[worst] = chain_loops
 
     for i in range(k - 1):
@@ -431,7 +430,7 @@ def build_gap_plan(
         # match, or none yet: every start up to it has to be tried.
         var cost = fp.full
         if not absent:
-            ref ways = best_ways.unsafe_ptr()[unsafe_offset=j]
+            ref ways = Raw(best_ways.unsafe_ptr())[unsafe_offset=j]
             for t in range(ways.n):
                 var o = ways.outside(t)
                 if o > out[j]:
@@ -481,7 +480,7 @@ def build_gap_plan(
         plan.other_off = level[unsafe_offset=v2]
     plan.valid = True
     plan.min_off = level[unsafe_offset=v]
-    ref ways = best_ways.unsafe_ptr()[unsafe_offset=chosen]
+    ref ways = Raw(best_ways.unsafe_ptr())[unsafe_offset=chosen]
     plan.inside = ways.far[way[chosen]]
     if way[chosen] != 0:
         plan.near = ways.near[way[chosen]]
@@ -493,9 +492,9 @@ def build_gap_plan(
 def _bytes_before(nfa: NFA, v: Int) -> ByteBits:
     """Comptime: the bytes that can stand right ahead of state `v`."""
     var n = len(nfa.states)
-    var sp = nfa.states.unsafe_ptr()
+    var sp = Raw(nfa.states.unsafe_ptr())
     var leads_l = List[Bool](unsafe_uninit_length=n + 1)
-    var leads = leads_l.unsafe_ptr()
+    var leads = Raw(leads_l.unsafe_ptr())
     for i in range(n):
         leads[unsafe_offset=i] = i == v
     # Thompson's states are numbered inside out, so that a pass or two
@@ -542,16 +541,16 @@ def _longest_gap(nfa: NFA, v: Int) -> Int:
     """Comptime: the most bytes a path from the start to `v` takes, or -1
     past GAP_LEVELS. There is no loop on the way."""
     var n = len(nfa.states)
-    var sp = nfa.states.unsafe_ptr()
+    var sp = Raw(nfa.states.unsafe_ptr())
     var stamp_l = List[Int](unsafe_uninit_length=n + 1)
-    var stamp = stamp_l.unsafe_ptr()
+    var stamp = Raw(stamp_l.unsafe_ptr())
     for i in range(n):
         stamp[unsafe_offset=i] = -1
     # What the current level starts from, on top of what the next one does.
     var work_l = List[Int](unsafe_uninit_length=4 * n + 4)
-    var stack = work_l.unsafe_ptr()
+    var stack = Raw(work_l.unsafe_ptr())
     var next_l = List[Int](unsafe_uninit_length=n + 1)
-    var nxt = next_l.unsafe_ptr()
+    var nxt = Raw(next_l.unsafe_ptr())
     var longest = 0
     var top = 1
     stack[unsafe_offset=0] = nfa.start

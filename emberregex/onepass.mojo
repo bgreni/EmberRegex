@@ -87,6 +87,7 @@ from std.builtin.globals import global_constant
 from std.collections import Array
 from std.sys import simd_width_of
 
+from .raw import Raw
 from .backtrack import _sbt_is_simple_body
 from .constants import CHAR_NEWLINE, is_word_byte
 from .nfa import NFA, NFAStateKind, split_cycle_flags
@@ -195,7 +196,7 @@ def _op_loop_has_alternation(nfa: NFA, body: Int, split_idx: Int) -> Bool:
     returns to `split_idx`? That is where the backtracker re-tries an
     arm per iteration and the one-pass walk does not — the shape the
     walk clearly wins on."""
-    var sp = nfa.states.unsafe_ptr()
+    var sp = Raw(nfa.states.unsafe_ptr())
     var n = len(nfa.states)
     var seen = List[Bool](fill=False, length=n)
     var stack: List[Int] = [body]
@@ -238,7 +239,7 @@ def onepass_shape(nfa: NFA, cyclic: List[Bool]) -> Bool:
     lane admission it forces); a simple loop hands its bytes to the
     backtracker's class scan outright (`(?:(\\w+)=(\\w+);)+` 55 vs 30).
     """
-    var sp = nfa.states.unsafe_ptr()
+    var sp = Raw(nfa.states.unsafe_ptr())
     var found = False
     for i in range(len(nfa.states)):
         ref st = sp[unsafe_offset=i]
@@ -274,7 +275,7 @@ def _op_norm_ctx(
 def _op_intern_eps(mut eps_sets: List[UInt64], sl: UInt64) -> Int:
     """Id of the slot-set word, appending a new one when unseen; -1 past
     _OP_MAX_EPS ids."""
-    var ep = eps_sets.unsafe_ptr()
+    var ep = Raw(eps_sets.unsafe_ptr())
     for i in range(len(eps_sets)):
         if ep[unsafe_offset=i] == sl:
             return i
@@ -294,7 +295,7 @@ def _op_intern_state(
     """DFA state id of (NFA state, context), creating it on first use;
     -1 when that would exceed ONEPASS_STATE_CAP."""
     var key = nfa_id * _NUM_CTX + ctx
-    var id = key_to_id.unsafe_ptr()[unsafe_offset=key]
+    var id = Raw(key_to_id.unsafe_ptr())[unsafe_offset=key]
     if id >= 0:
         return id
     if len(st_nfa) >= ONEPASS_STATE_CAP:
@@ -310,7 +311,7 @@ def build_onepass(nfa: NFA, enabled: Bool, out result: OnePass):
     """Comptime: the one-pass DFA of `nfa`, or an invalid placeholder
     when `enabled` is False or the pattern is not one-pass (see the
     module docstring for the condition and the encoding)."""
-    var sp = nfa.states.unsafe_ptr()
+    var sp = Raw(nfa.states.unsafe_ptr())
     result = OnePass()
     if not enabled:
         return
@@ -427,13 +428,13 @@ def build_onepass(nfa: NFA, enabled: Bool, out result: OnePass):
         _op_norm_ctx(_CTX_WORD, has_bol, has_bol_ml, has_wb),
     )
 
-    var kinds_p = kinds.unsafe_ptr()
-    var out1s_p = out1s.unsafe_ptr()
-    var out2s_p = out2s.unsafe_ptr()
-    var anchors_p = anchors.unsafe_ptr()
-    var cls_mask_p = cls_mask.unsafe_ptr()
+    var kinds_p = Raw(kinds.unsafe_ptr())
+    var out1s_p = Raw(out1s.unsafe_ptr())
+    var out2s_p = Raw(out2s.unsafe_ptr())
+    var anchors_p = Raw(anchors.unsafe_ptr())
+    var cls_mask_p = Raw(cls_mask.unsafe_ptr())
     var save_slots_p = save_slots.unsafe_ptr()
-    var class_is_word_p = class_is_word.unsafe_ptr()
+    var class_is_word_p = Raw(class_is_word.unsafe_ptr())
     # Closure stack (parallel lists): NFA state, slot set so far, the
     # next-byte conditions collected so far.
     # Buffers with one height, not `append`/`pop`: a state is expanded once
@@ -441,9 +442,9 @@ def build_onepass(nfa: NFA, enabled: Bool, out result: OnePass):
     var stk_s_l = List[Int](unsafe_uninit_length=2 * n + 2)
     var stk_sl_l = List[UInt64](unsafe_uninit_length=2 * n + 2)
     var stk_need_l = List[Int](unsafe_uninit_length=2 * n + 2)
-    var stk_s = stk_s_l.unsafe_ptr()
-    var stk_sl = stk_sl_l.unsafe_ptr()
-    var stk_need = stk_need_l.unsafe_ptr()
+    var stk_s = Raw(stk_s_l.unsafe_ptr())
+    var stk_sl = Raw(stk_sl_l.unsafe_ptr())
+    var stk_need = Raw(stk_need_l.unsafe_ptr())
     # The `need` mask each NFA state was FIRST visited with, per closure
     # (only read for states whose `seen` bit is set in the CURRENT
     # closure, so it never needs clearing between states). A duplicate
@@ -454,7 +455,7 @@ def build_onepass(nfa: NFA, enabled: Bool, out result: OnePass):
     # failed match("ab") — the unconditional empty arm to MATCH was
     # shadowed by the `\B`-conditioned one).
     var seen_need_l = List[Int](unsafe_uninit_length=n + 1)
-    var seen_need = seen_need_l.unsafe_ptr()
+    var seen_need = Raw(seen_need_l.unsafe_ptr())
     var d = 0
     while d < len(st_nfa):
         # Rows are appended as states are created below; make sure this
@@ -639,8 +640,8 @@ def build_onepass(nfa: NFA, enabled: Bool, out result: OnePass):
     var classv = (
         Pointer(to=class_of[0]).unsafe_bitcast[Int64]().unsafe_load[width=256]()
     )
-    var next_p = trans_next.unsafe_ptr()
-    var eps_p = trans_eps.unsafe_ptr()
+    var next_p = Raw(trans_next.unsafe_ptr())
+    var eps_p = Raw(trans_eps.unsafe_ptr())
     for s in range(num_states):
         if match_flags[s] & Int(_OP_NEED_ANY) != 0:
             continue
@@ -697,8 +698,8 @@ def onepass_table_str[n: Int](op: OnePass) -> String:
     var m = op.num_states * op.nclasses
     if n < m:
         m = n
-    var next_p = op.trans_next.unsafe_ptr()
-    var eps_p = op.trans_eps.unsafe_ptr()
+    var next_p = Raw(op.trans_next.unsafe_ptr())
+    var eps_p = Raw(op.trans_eps.unsafe_ptr())
     for i in range(m):
         var t = next_p[unsafe_offset=i]
         if t < 0:

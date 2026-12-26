@@ -18,6 +18,7 @@ from std.collections import Array
 from std.math import iota
 from std.sys import simd_width_of
 
+from .raw import Raw
 from .ast import AnchorKind
 from .constants import CHAR_NEWLINE, is_word_byte
 from .nfa import NFA, NFAStateKind
@@ -178,7 +179,7 @@ def _nfa_has_word_anchor(nfa: NFA) -> Bool:
     """Comptime: any WORD_BOUNDARY / NOT_WORD_BOUNDARY state? Read off
     the states rather than `nfa.has_word_boundary` so every determinizer
     agrees with what it is actually given."""
-    var sp = nfa.states.unsafe_ptr()
+    var sp = Raw(nfa.states.unsafe_ptr())
     for i in range(len(nfa.states)):
         ref st = sp[unsafe_offset=i]
         if st.kind != NFAStateKind.anchor:
@@ -330,12 +331,12 @@ def _flat_closure(
     # state pushes at most two): in the comptime interpreter a pointer
     # access is ~0.5 us where `unsafe_get` is ~26, a List pop ~46, an
     # append ~16 and a one-element list literal ~110.
-    var kinds_p = kinds.unsafe_ptr()
-    var out1_p = out1s.unsafe_ptr()
-    var out2_p = out2s.unsafe_ptr()
-    var anchors_p = anchors.unsafe_ptr()
+    var kinds_p = Raw(kinds.unsafe_ptr())
+    var out1_p = Raw(out1s.unsafe_ptr())
+    var out2_p = Raw(out2s.unsafe_ptr())
+    var anchors_p = Raw(anchors.unsafe_ptr())
     var stack = List[Int](fill=seed, length=4)
-    var sp = stack.unsafe_ptr()
+    var sp = Raw(stack.unsafe_ptr())
     var top = 1
     var cap = 4
     while top > 0:
@@ -349,7 +350,7 @@ def _flat_closure(
         if top + 2 > cap:
             stack.append(0)
             stack.append(0)
-            sp = stack.unsafe_ptr()
+            sp = Raw(stack.unsafe_ptr())
             cap += 2
         var kind = kinds_p[unsafe_offset=s]
         match kind:
@@ -574,8 +575,8 @@ def _word_anchor_bits(
 ) -> _StateBits:
     """Comptime: bitset of the WORD_BOUNDARY / NOT_WORD_BOUNDARY states."""
     var bits = _StateBits(0)
-    var kinds_p = kinds.unsafe_ptr()
-    var anchors_p = anchors.unsafe_ptr()
+    var kinds_p = Raw(kinds.unsafe_ptr())
+    var anchors_p = Raw(anchors.unsafe_ptr())
     for s in range(len(kinds)):
         if kinds_p[unsafe_offset=s] != NFAStateKind.anchor:
             continue
@@ -872,7 +873,7 @@ comptime _IOTA256_I64 = iota[DType.int64, 256]()
 
 
 @always_inline
-def _mark_byte[o: MutOrigin, //](mark: Pointer[UInt64, o], b: Int):
+def _mark_byte[o: MutOrigin, //](mark: Raw[UInt64, o], b: Int):
     """Set bit `b` (0..256) of the five mask words at `mark`."""
     mark[unsafe_offset=b >> 6] = mark[unsafe_offset=b >> 6] | (
         UInt64(1) << UInt64(b & 63)
@@ -907,7 +908,7 @@ def _byte_classes(nfa: NFA, mut class_of: List[Int]) -> List[Int]:
     # the walk at the end meets the boundaries only, where a test of each of
     # the 256 lanes was ~1 ms per builder — three or four per pattern.
     var mark_l = List[UInt64](fill=0, length=5)
-    var mark = mark_l.unsafe_ptr()
+    var mark = Raw(mark_l.unsafe_ptr())
     _mark_byte(mark, 0)
     _mark_byte(mark, Int(CHAR_NEWLINE))
     _mark_byte(mark, Int(CHAR_NEWLINE) + 1)
@@ -926,8 +927,8 @@ def _byte_classes(nfa: NFA, mut class_of: List[Int]) -> List[Int]:
     # States, charsets and ranges through raw pointers: a pointer read is
     # ~0.5 us in the comptime interpreter where `list[i]` is ~50 (bounds
     # check and all), and a property class brings ~2000 states here.
-    var sp = nfa.states.unsafe_ptr()
-    var cp = nfa.charsets.unsafe_ptr()
+    var sp = Raw(nfa.states.unsafe_ptr())
+    var cp = Raw(nfa.charsets.unsafe_ptr())
     for i in range(len(nfa.states)):
         ref st = sp[unsafe_offset=i]
         match st.kind:
@@ -938,7 +939,7 @@ def _byte_classes(nfa: NFA, mut class_of: List[Int]) -> List[Int]:
                     _mark_byte(mark, c + 1)
             case .charset:
                 ref cs = cp[unsafe_offset=st.charset_index]
-                var rp = cs.ranges.unsafe_ptr()
+                var rp = Raw(cs.ranges.unsafe_ptr())
                 for r in range(len(cs.ranges)):
                     var lo = Int(rp[unsafe_offset=r].lo)
                     var hi = Int(rp[unsafe_offset=r].hi)
@@ -1018,14 +1019,14 @@ struct _FlatNFA:
         self.match_bits = _StateBits(0)
         self.eol_bits = _StateBits(0)
         self.has_bol_ml = False
-        var sp = nfa.states.unsafe_ptr()
-        var cp = nfa.charsets.unsafe_ptr()
-        var class_p = self.class_of.unsafe_ptr()
-        var kinds_p = self.kinds.unsafe_ptr()
-        var out1_p = self.out1s.unsafe_ptr()
-        var out2_p = self.out2s.unsafe_ptr()
-        var anchors_p = self.anchors.unsafe_ptr()
-        var cm_p = self.cls_mask.unsafe_ptr()
+        var sp = Raw(nfa.states.unsafe_ptr())
+        var cp = Raw(nfa.charsets.unsafe_ptr())
+        var class_p = Raw(self.class_of.unsafe_ptr())
+        var kinds_p = Raw(self.kinds.unsafe_ptr())
+        var out1_p = Raw(self.out1s.unsafe_ptr())
+        var out2_p = Raw(self.out2s.unsafe_ptr())
+        var anchors_p = Raw(self.anchors.unsafe_ptr())
+        var cm_p = Raw(self.cls_mask.unsafe_ptr())
         # Every class but '\n' (what ANY accepts), and every class at all
         # (what a negated charset's complement is taken within).
         var all_cls = SIMD[DType.uint64, 4](0)
@@ -1063,7 +1064,7 @@ struct _FlatNFA:
                     cons_w |= bit
                 case .charset:
                     ref cs = cp[unsafe_offset=st.charset_index]
-                    var rp = cs.ranges.unsafe_ptr()
+                    var rp = Raw(cs.ranges.unsafe_ptr())
                     var cm = SIMD[DType.uint64, 4](0)
                     for r in range(len(cs.ranges)):
                         var lo = Int(rp[unsafe_offset=r].lo)
@@ -1116,7 +1117,7 @@ def _class_ranges(
     """Comptime: class c is the byte interval [rep_lo[c], rep_hi[c]], from
     the first bytes `reps` (`_byte_classes`)."""
     var nclasses = len(reps)
-    var rp = reps.unsafe_ptr()
+    var rp = Raw(reps.unsafe_ptr())
     for ci in range(nclasses):
         rep_lo[ci] = Int32(rp[unsafe_offset=ci])
         rep_hi[ci] = Int32(
@@ -1284,7 +1285,7 @@ def _minimize(
         fill=SIMD[DType.int32, _MIN_CAP](-1), length=1
     )
     var scratch_p = scratch.unsafe_ptr().unsafe_bitcast[Int32]()
-    var col_p = col.unsafe_ptr()
+    var col_p = Raw(col.unsafe_ptr())
     var ncol = 0
     for c in range(nclasses):
         var b = Int(rep_lo[c])
@@ -1302,7 +1303,7 @@ def _minimize(
                     iw0 |= UInt64(1) << UInt64(t)
                 else:
                     iw1 |= UInt64(1) << UInt64(t - 64)
-        var column = scratch.unsafe_ptr()[unsafe_offset=0]
+        var column = Raw(scratch.unsafe_ptr())[unsafe_offset=0]
         # Keep only DISTINCT columns. `_byte_classes` is deliberately
         # a refinement of the exact partition (non-adjacent intervals
         # with identical behaviour stay separate classes), and equal
@@ -1325,7 +1326,7 @@ def _minimize(
             img0[ncol] = iw0
             img1[ncol] = iw1
             col.append(column)
-            col_p = col.unsafe_ptr()
+            col_p = Raw(col.unsafe_ptr())
             ncol += 1
 
     # Initial partition: one block per distinct flag byte.
@@ -1491,7 +1492,7 @@ def _minimize(
     var new_cells = _row_cells(new_rows.unsafe_ptr())
     var new_flags = List[Int]()
     var bounds = _class_bounds_of(rep_lo, nclasses)
-    var bounds_p = bounds.unsafe_ptr()
+    var bounds_p = Raw(bounds.unsafe_ptr())
     for nb in range(nnew):
         var r = Int(repof[nb])
         for c in range(nclasses):
@@ -1617,7 +1618,7 @@ def build_eager_dfa(
     var hashv = SIMD[DType.uint64, 256](0)
     var htab = _HTab(0)
     var nsets = 0
-    var sets_p = sets_bits.unsafe_ptr()
+    var sets_p = Raw(sets_bits.unsafe_ptr())
 
     # Same three position contexts as LazyDFA._ensure_init, plus the
     # mid-line-after-a-word-byte context when a word anchor exists.
@@ -1676,7 +1677,7 @@ def build_eager_dfa(
             prevv[found] = Int8(1) if prev else Int8(0)
             htab[hs] = Int16(found + 1)
             sets_bits.append(closed)
-            sets_p = sets_bits.unsafe_ptr()
+            sets_p = Raw(sets_bits.unsafe_ptr())
             nsets += 1
         starts.append(found)
 
@@ -1686,18 +1687,18 @@ def build_eager_dfa(
     var rows = List[SIMD[DType.int32, 256]]()
     var accu = List[_StateBits](fill=_StateBits(0), length=nclasses)
     var accu_gen = List[Int](fill=-1, length=nclasses)
-    var accu_p = accu.unsafe_ptr()
-    var agen_p = accu_gen.unsafe_ptr()
-    var out1_p = out1s.unsafe_ptr()
-    var cm_p = cls_mask.unsafe_ptr()
-    var tslot_p = tslot.unsafe_ptr()
-    var gslot_p = gslot.unsafe_ptr()
-    var gvo_p = gval_o.unsafe_ptr()
-    var gvn_p = gval_n.unsafe_ptr()
+    var accu_p = Raw(accu.unsafe_ptr())
+    var agen_p = Raw(accu_gen.unsafe_ptr())
+    var out1_p = Raw(out1s.unsafe_ptr())
+    var cm_p = Raw(cls_mask.unsafe_ptr())
+    var tslot_p = Raw(tslot.unsafe_ptr())
+    var gslot_p = Raw(gslot.unsafe_ptr())
+    var gvo_p = Raw(gval_o.unsafe_ptr())
+    var gvn_p = Raw(gval_n.unsafe_ptr())
     var ngval = 0
     var ncw = (nclasses + 63) >> 6
     var bounds = _class_bounds(flat.reps)
-    var reps_p = bounds.unsafe_ptr()
+    var reps_p = Raw(bounds.unsafe_ptr())
     var gen = 0
     var cur = 0
     var work = 0
@@ -1771,8 +1772,8 @@ def build_eager_dfa(
                                 pool_built = True
                         gval_o.append(c_o)
                         gval_n.append(c_n)
-                        gvo_p = gval_o.unsafe_ptr()
-                        gvn_p = gval_n.unsafe_ptr()
+                        gvo_p = Raw(gval_o.unsafe_ptr())
+                        gvn_p = Raw(gval_n.unsafe_ptr())
                         slot = ngval
                         ngval += 1
                         tslot_p[unsafe_offset=t] = slot
@@ -1872,7 +1873,7 @@ def build_eager_dfa(
                 prevv[found] = Int8(1) if prev else Int8(0)
                 htab[hs] = Int16(found + 1)
                 sets_bits.append(closed)
-                sets_p = sets_bits.unsafe_ptr()
+                sets_p = Raw(sets_bits.unsafe_ptr())
                 nsets += 1
             _cells_fill(
                 row,
@@ -1966,7 +1967,7 @@ def _edfa_finish(
     var new_rows_p = new_rows.unsafe_ptr()
     var new_cells = _row_cells(new_rows_p)
     var bounds = _class_bounds_of(rep_lo, nclasses)
-    var bounds_p = bounds.unsafe_ptr()
+    var bounds_p = Raw(bounds.unsafe_ptr())
     for s in range(nsets):
         var ps = Int(perm[s])
         for c in range(nclasses):
@@ -2003,8 +2004,8 @@ def _edfa_finish(
         # in the comptime interpreter for every pattern with a `\\b` or
         # line anchor at its start.
         var land = List[Int](unsafe_uninit_length=256)
-        var land_p = land.unsafe_ptr()
-        var members_p = members.unsafe_ptr()
+        var land_p = Raw(land.unsafe_ptr())
+        var members_p = Raw(members.unsafe_ptr())
         var nmem = len(members)
         var m0 = members_p[unsafe_offset=0] * 256
         var exits = List[Int]()
@@ -2431,13 +2432,13 @@ def edfa_ladders(d: EagerDFA) -> EdfaLadders:
     # raw pointers: ~0.5 us an access in the comptime interpreter, where
     # `list[i]` is ~50 and a fresh `seen` list per chain start was n fills.
     var rows = d.table.unsafe_ptr().unsafe_bitcast[Int64]()
-    var ok_p = ok.unsafe_ptr()
-    var at_p = res.at.unsafe_ptr()
+    var ok_p = Raw(ok.unsafe_ptr())
+    var at_p = Raw(res.at.unsafe_ptr())
     var nxt = List[Int](length=n, fill=-1)
-    var nxt_p = nxt.unsafe_ptr()
+    var nxt_p = Raw(nxt.unsafe_ptr())
     # `seen[s] == stamp`: s is on the chain being grown.
     var seen = List[Int](length=n, fill=0)
-    var seen_p = seen.unsafe_ptr()
+    var seen_p = Raw(seen.unsafe_ptr())
     var stamp = 0
     for pi in range(4):
         var probe = Int(LADDER_PROBES[pi])
@@ -2453,7 +2454,7 @@ def edfa_ladders(d: EagerDFA) -> EdfaLadders:
         # A link s -> nxt[s] continues a chain through t when t is a
         # free plain state leaving on the same class.
         var linked = List[Bool](length=n, fill=False)
-        var linked_p = linked.unsafe_ptr()
+        var linked_p = Raw(linked.unsafe_ptr())
         for s in range(n):
             var t = nxt_p[unsafe_offset=s]
             if (

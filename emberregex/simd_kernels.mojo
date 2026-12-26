@@ -31,6 +31,7 @@ from std.sys import simd_width_of
 from std.sys.info import CompilationTarget
 from std.sys.intrinsics import llvm_intrinsic
 
+from .raw import Raw
 from .charset import BITMAP_WIDTH
 from .simd_scan import (
     SHORT_MIN,
@@ -200,7 +201,7 @@ def shufti_encodable(stop_bytes: List[Int]) -> Bool:
     """Shufti is exact when the set's distinct high nibbles fit 8 buckets."""
     var seen = 0  # bit h: high nibble h occurs
     var count = 0
-    var sp = stop_bytes.unsafe_ptr()
+    var sp = Raw(stop_bytes.unsafe_ptr())
     for i in range(len(stop_bytes)):
         var bit = 1 << (sp[unsafe_offset=i] >> 4)
         if seen & bit == 0:
@@ -219,9 +220,9 @@ def build_shufti_masks(
     """
     lo_tbl = List[Int](fill=0, length=NIBBLE_TABLE_SIZE)
     hi_tbl = List[Int](fill=0, length=NIBBLE_TABLE_SIZE)
-    var lo_p = lo_tbl.unsafe_ptr()
-    var hi_p = hi_tbl.unsafe_ptr()
-    var sp = stop_bytes.unsafe_ptr()
+    var lo_p = Raw(lo_tbl.unsafe_ptr())
+    var hi_p = Raw(hi_tbl.unsafe_ptr())
+    var sp = Raw(stop_bytes.unsafe_ptr())
     var next_bucket = 0
     for i in range(len(stop_bytes)):
         var b = sp[unsafe_offset=i]
@@ -240,9 +241,9 @@ def build_truffle_masks(
     """16x16 membership bitmap: t0 rows cover hi 0-7, t1 rows hi 8-15."""
     t0 = List[Int](fill=0, length=NIBBLE_TABLE_SIZE)
     t1 = List[Int](fill=0, length=NIBBLE_TABLE_SIZE)
-    var p0 = t0.unsafe_ptr()
-    var p1 = t1.unsafe_ptr()
-    var sp = stop_bytes.unsafe_ptr()
+    var p0 = Raw(t0.unsafe_ptr())
+    var p1 = Raw(t1.unsafe_ptr())
+    var sp = Raw(stop_bytes.unsafe_ptr())
     for i in range(len(stop_bytes)):
         var b = sp[unsafe_offset=i]
         var lo = b & 0x0F
@@ -257,7 +258,7 @@ def nibble_table_from(flat: List[Int], idx: Int) -> _NibbleTable:
     """Comptime: materialize table `idx` from a flat 16-entries-per-table
     list into a SIMD constant."""
     var t = _NibbleTable()
-    var fp = flat.unsafe_ptr()
+    var fp = Raw(flat.unsafe_ptr())
     for i in range(NIBBLE_TABLE_SIZE):
         t[i] = UInt8(fp[unsafe_offset=idx * NIBBLE_TABLE_SIZE + i])
     return t

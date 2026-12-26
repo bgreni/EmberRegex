@@ -8,6 +8,7 @@ Children are referenced by index into the AST's node pool.
 
 from .charset import CharSet
 from .flags import RegexFlags
+from std.os import abort
 from std.sys import size_of
 
 
@@ -232,6 +233,51 @@ enum AnchorKind(Writable):
                 return .word_end_half_u
             case _:
                 return self
+
+
+def _anchor_of_code(code: Int) -> AnchorKind:
+    """Inverse of `AnchorKind.code()`; aborts like `_kind_of_code`."""
+    match code:
+        case -1:
+            return .none
+        case 0:
+            return .bol
+        case 1:
+            return .eol
+        case 2:
+            return .word_boundary
+        case 3:
+            return .not_word_boundary
+        case 4:
+            return .bol_multiline
+        case 5:
+            return .eol_multiline
+        case 8:
+            return .bol_crlf
+        case 9:
+            return .eol_crlf
+        case 6:
+            return .word_boundary_u
+        case 7:
+            return .not_word_boundary_u
+        case 10:
+            return .word_start
+        case 11:
+            return .word_end
+        case 12:
+            return .word_start_half
+        case 13:
+            return .word_end_half
+        case 14:
+            return .word_start_u
+        case 15:
+            return .word_end_u
+        case 16:
+            return .word_start_half_u
+        case 17:
+            return .word_end_half_u
+        case _:
+            abort(String("no AnchorKind has code ", code))
 
 
 struct ASTNode(Copyable, Movable):

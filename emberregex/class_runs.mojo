@@ -39,6 +39,7 @@ from std.sys import simd_width_of
 from std.sys.info import CompilationTarget
 from std.sys.intrinsics import llvm_intrinsic
 
+from .raw import Raw
 from .charset import BITMAP_WIDTH
 from .constants import CHAR_NEWLINE, is_word_byte
 from .flags import RegexFlags
@@ -108,7 +109,7 @@ struct ByteSet(Copyable, Movable, TrivialRegisterPassable):
                 return
             # The bytes that are not in the set instead.
             var rest = List[Int]()
-            var mp = members.unsafe_ptr()
+            var mp = Raw(members.unsafe_ptr())
             var at = 0
             for b in range(256):
                 if at < n and mp[unsafe_offset=at] == b:
@@ -243,12 +244,12 @@ struct _Blocks(Movable):
         self.leaves = List[UInt64](capacity=len(ranges) + 2)
         self.leaves.append(0)
         self.leaves.append(~UInt64(0))
-        var bp = self.block.unsafe_ptr()
+        var bp = Raw(self.block.unsafe_ptr())
         for i in range(0, _BLOCKS, 256):
             Pointer(to=bp[unsafe_offset=i]).unsafe_store(
                 SIMD[DType.uint16, 256](0)
             )
-        var rp = ranges.unsafe_ptr()
+        var rp = Raw(ranges.unsafe_ptr())
         # The block being filled and its members so far.
         var at = 0
         var word = UInt64(0)
@@ -264,7 +265,7 @@ struct _Blocks(Movable):
                 if lo & 63 == 0 and hi - lo >= 63:
                     # Whole blocks.
                     var stop = (hi + 1) >> 6
-                    bp = self.block.unsafe_ptr()
+                    bp = Raw(self.block.unsafe_ptr())
                     while b + 64 <= stop:
                         Pointer(to=bp[unsafe_offset=b]).unsafe_store(
                             SIMD[DType.uint16, 64](1)
@@ -289,7 +290,7 @@ struct _Blocks(Movable):
         if word != ~UInt64(0):
             id = len(self.leaves)
             self.leaves.append(word)
-        Pointer(to=self.block.unsafe_ptr()[unsafe_offset=at]).unsafe_store(
+        Pointer(to=Raw(self.block.unsafe_ptr())[unsafe_offset=at]).unsafe_store(
             UInt16(id)
         )
 
@@ -305,14 +306,14 @@ struct _LeadSets(Movable):
 
 
 def _lead_sets(blocks: _Blocks) -> _LeadSets:
-    var bp = blocks.block.unsafe_ptr()
+    var bp = Raw(blocks.block.unsafe_ptr())
     comptime V = SIMD[DType.uint16, 64]
     comptime LOW16 = iota[DType.uint16, 64]().lt(16)
     comptime LOW32 = iota[DType.uint16, 64]().lt(32)
 
     # Pages that are not all or nothing get cells of their own.
     var pages = List[UInt8](unsafe_uninit_length=272)
-    var pp = pages.unsafe_ptr()
+    var pp = Raw(pages.unsafe_ptr())
     var own = List[Int]()
     for g in range(272):
         var v = Pointer(to=bp[unsafe_offset=g * 64]).unsafe_load[width=64]()
@@ -341,7 +342,7 @@ def _lead_sets(blocks: _Blocks) -> _LeadSets:
         ]().unsafe_store(
             Pointer(to=bp[unsafe_offset=own[i] * 64]).unsafe_load[width=64]()
         )
-    var lp = blocks.leaves.unsafe_ptr()
+    var lp = Raw(blocks.leaves.unsafe_ptr())
     for i in range(len(blocks.leaves)):
         Pointer(to=p[unsafe_offset=leaves_at + 8 * i]).unsafe_bitcast[
             UInt64
@@ -469,7 +470,7 @@ struct ClassRuns(Movable):
         var top = 0x7F if flags.unicode() else 0xFF
         var low = List[Int]()
         var words = 0
-        var rp = ranges.unsafe_ptr()
+        var rp = Raw(ranges.unsafe_ptr())
         var n = len(ranges)
         var newline = False
         for r in range(0, n, 2):
@@ -520,7 +521,7 @@ struct ClassRuns(Movable):
         self.plan.wide = wide
         self.plan.valid = True
         var rest = List[Int]()
-        var lp = low.unsafe_ptr()
+        var lp = Raw(low.unsafe_ptr())
         var at = 0
         for b in range(256):
             if at < len(low) and lp[unsafe_offset=at] == b:
@@ -556,7 +557,7 @@ def _box_plan(mut plan: RunPlan, nfa: NFA):
             # `(?:C|eD)*`: there is no second class.
             break
         var ranges = nfa.box.code_points(nfa, leaf)
-        var rp = ranges.unsafe_ptr()
+        var rp = Raw(ranges.unsafe_ptr())
         for r in range(0, len(ranges), 2):
             var hi = rp[unsafe_offset=r + 1]
             if hi > top:
@@ -643,8 +644,8 @@ def normalize_bytes(bytes: List[Int]) -> List[Int]:
 def _contained(a: List[Int], b: List[Int]) -> Bool:
     """Comptime: is every code point of `a` in `b`? Both are sorted, disjoint
     (lo, hi) pairs with a gap between them."""
-    var ap = a.unsafe_ptr()
-    var bp = b.unsafe_ptr()
+    var ap = Raw(a.unsafe_ptr())
+    var bp = Raw(b.unsafe_ptr())
     var n = len(b)
     var j = 0
     for i in range(0, len(a), 2):

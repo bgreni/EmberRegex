@@ -99,7 +99,7 @@ def int_arr[
 def pack_int_lists(mut cells: List[Int], lists: List[List[Int]]):
     """Comptime: append `lists` to `cells` — the list count, then each
     list as its length and its entries. With `unpack_int_lists`, the
-    building block of the light copies (see nfa_light.mojo): a struct
+    building block of the light copies (`literal_alt_unpack`): a struct
     flattened to cells, made a literal by `table_bytes[DType.int64]` +
     `static_bytes`, and rebuilt from the literal in an evaluation with
     nothing else in its heap."""

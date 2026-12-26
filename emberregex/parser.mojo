@@ -8,6 +8,7 @@ Grammar (Milestone 1):
     atom       = CHAR | '.' | '[' charset ']' | '(' regex ')' | '\\' ESCAPE
 """
 
+from .raw import Raw
 from .constants import (
     CHAR_A_LOWER,
     CHAR_A_UPPER,
@@ -289,7 +290,7 @@ struct Parser[origin: Origin](Movable):
             return Byte(0)
         # Through the pointer: `unsafe_get` is ~30 us in the comptime
         # interpreter, this ~1.
-        return self.pattern.unsafe_ptr()[unsafe_offset=self.pos]
+        return Raw(self.pattern.unsafe_ptr())[unsafe_offset=self.pos]
 
     def _advance(mut self) -> Byte:
         """Consume and return the current character."""
@@ -452,7 +453,7 @@ struct Parser[origin: Origin](Movable):
         var pos = self.pos
         if pos >= n:
             return
-        var bytes = self.pattern.unsafe_ptr()
+        var bytes = Raw(self.pattern.unsafe_ptr())
         var literal = ASTNode(ASTNodeKind.literal)
         var ch = bytes[unsafe_offset=pos]
         var plain = _is_plain(ch)
@@ -865,7 +866,7 @@ struct Parser[origin: Origin](Movable):
         """The length of the UTF-8 character that begins at byte `at` of the
         pattern, or 1 when none does (a stray continuation byte, a sequence
         that is cut short, overlong, a surrogate or above U+10FFFF)."""
-        var p = self.pattern.unsafe_ptr()
+        var p = Raw(self.pattern.unsafe_ptr())
         var lead = p[unsafe_offset=at]
         if lead < 0xC2 or lead > 0xF4:
             return 1
@@ -2180,8 +2181,8 @@ struct Parser[origin: Origin](Movable):
         # read, and `\\p{L}` is 684 ranges.
         var n = len(pcs.ranges)
         var flat = List[Int](unsafe_uninit_length=2 * n)
-        var src = pcs.ranges.unsafe_ptr()
-        var dst = flat.unsafe_ptr()
+        var src = Raw(pcs.ranges.unsafe_ptr())
+        var dst = Raw(flat.unsafe_ptr())
         var ordered = True
         for i in range(n):
             dst[unsafe_offset=2 * i] = Int(src[unsafe_offset=i].lo)
@@ -2907,9 +2908,9 @@ struct Parser[origin: Origin](Movable):
             var nf = len(props) // 2
             var n = nf + len(plain_props) // 2
             var merged = List[CharRange](unsafe_uninit_length=n)
-            var src = props.unsafe_ptr()
-            var fsrc = plain_props.unsafe_ptr()
-            var dst = merged.unsafe_ptr()
+            var src = Raw(props.unsafe_ptr())
+            var fsrc = Raw(plain_props.unsafe_ptr())
+            var dst = Raw(merged.unsafe_ptr())
             for i in range(nf):
                 dst[unsafe_offset=i] = CharRange(
                     UInt32(src[unsafe_offset=2 * i]),

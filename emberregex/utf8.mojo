@@ -19,6 +19,7 @@ lone continuation byte mid-character. With it, `(?u)`
 patterns are codepoint-correct while the engines stay byte-level.
 """
 
+from .raw import Raw
 from .case_tables import (
     CASE_CHAR0,
     CASE_CPS,
@@ -326,7 +327,7 @@ def _loose_name(b: Span[Byte, _], lo: Int, hi: Int) -> String:
     return out^
 
 
-def _unicode_hex(p: Pointer[Byte, _], mut at: Int) -> Int:
+def _unicode_hex(p: Raw[Byte, _], mut at: Int) -> Int:
     """The hex number at `p[at]`; `at` ends on the byte after it."""
     var v = 0
     while True:
@@ -352,9 +353,9 @@ def _unicode_table(ns: String, name: String, mut ok: Bool) -> List[Int]:
     over the table's base-32 varints: two per range, the gap from the
     previous range's end and the range's length - 1."""
     var names = UNICODE_NAMES
-    var np = names.unsafe_ptr()
+    var np = Raw(names.unsafe_ptr())
     var key = ns + name
-    var kp = key.unsafe_ptr()
+    var kp = Raw(key.unsafe_ptr())
     var klen = key.byte_length()
     var lo = 0
     var hi = names.byte_length()
@@ -392,9 +393,9 @@ def _unicode_table(ns: String, name: String, mut ok: Bool) -> List[Int]:
             var count = _unicode_hex(np, at)
             ok = True
             var out = List[Int](unsafe_uninit_length=2 * count)
-            var po = out.unsafe_ptr()
+            var po = Raw(out.unsafe_ptr())
             var data = UNICODE_DATA
-            var dp = data.unsafe_ptr()
+            var dp = Raw(data.unsafe_ptr())
             var end = -1
             for j in range(2 * count):
                 var v = 0
@@ -608,9 +609,9 @@ def ranges_combine(a: List[Int], b: List[Int], op: Int) -> List[Int]:
     var nb = len(b)
     # Every output bound is an input bound, so `na + nb` slots hold it.
     var out = List[Int](unsafe_uninit_length=na + nb)
-    var po = out.unsafe_ptr()
-    var pa = a.unsafe_ptr()
-    var pb = b.unsafe_ptr()
+    var po = Raw(out.unsafe_ptr())
+    var pa = Raw(a.unsafe_ptr())
+    var pb = Raw(b.unsafe_ptr())
     var n = 0
     var ia = 0
     var ib = 0
@@ -642,7 +643,7 @@ def _case_vec(t: StringSpan[_]) -> SIMD[DType.int32, CASE_W]:
     tools/gen_case_tables.py) as one vector: a handful of whole-vector ops
     in the comptime interpreter, which evaluates these for every program
     that has a pattern at all, `(?iu)` or not."""
-    var p = t.unsafe_ptr()
+    var p = Raw(t.unsafe_ptr())
     var v = SIMD[DType.int32, CASE_W](0)
     for plane in range(3):
         var bits = Pointer(to=p[unsafe_offset=plane * CASE_W]).unsafe_load[
@@ -708,7 +709,7 @@ def normalize_ranges(ranges: List[Int]) -> List[Int]:
     access per pair on the sort, and a list that is normal already (those
     tables are) only a look at it."""
     var n = len(ranges) // 2
-    var rp = ranges.unsafe_ptr()
+    var rp = Raw(ranges.unsafe_ptr())
     var normal = True
     for i in range(2, 2 * n, 2):
         if rp[unsafe_offset=i] <= rp[unsafe_offset=i - 1] + 1:

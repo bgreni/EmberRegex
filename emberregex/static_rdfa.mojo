@@ -48,6 +48,7 @@ from std.collections import Array
 from std.math import iota
 from std.sys import simd_width_of
 
+from .raw import Raw
 from .ast import AnchorKind
 from .constants import CHAR_NEWLINE, is_word_byte
 from .nfa import NFA, NFAStateKind
@@ -341,17 +342,17 @@ def build_reverse_dfa(nfa: NFA, enabled: Bool, out result: RDFA):
     # Every List below is read and written through a raw pointer (~0.5 us
     # in the comptime interpreter; `unsafe_get` ~26, `list[i]` ~50, a lane
     # write into a 64-lane bitset ~5), bitsets a word at a time.
-    var kinds_p = kinds.unsafe_ptr()
-    var anchors_p = anchors.unsafe_ptr()
-    var out1_p = flat.out1s.unsafe_ptr()
-    var out2_p = flat.out2s.unsafe_ptr()
-    var cm_p = cls_mask.unsafe_ptr()
+    var kinds_p = Raw(kinds.unsafe_ptr())
+    var anchors_p = Raw(anchors.unsafe_ptr())
+    var out1_p = Raw(flat.out1s.unsafe_ptr())
+    var out2_p = Raw(flat.out2s.unsafe_ptr())
+    var cm_p = Raw(cls_mask.unsafe_ptr())
 
     # Predecessors over the main control flow, in `_reverse_edges` order
     # (sources ascending, a SPLIT's `out1` edge before its `out2` edge),
     # as one flat list with per-target offsets, plus a bitset per target.
     var pred_len = List[Int](fill=0, length=n)
-    var plen_p = pred_len.unsafe_ptr()
+    var plen_p = Raw(pred_len.unsafe_ptr())
     for s in range(n):
         var kind = kinds_p[unsafe_offset=s]
         if kind == NFAStateKind.match:
@@ -364,16 +365,16 @@ def build_reverse_dfa(nfa: NFA, enabled: Bool, out result: RDFA):
             if t2 >= 0 and t2 < n:
                 plen_p[unsafe_offset=t2] = plen_p[unsafe_offset=t2] + 1
     var pred_off = List[Int](fill=0, length=n)
-    var poff_p = pred_off.unsafe_ptr()
+    var poff_p = Raw(pred_off.unsafe_ptr())
     var fill_at = List[Int](fill=0, length=n)
-    var fill_p = fill_at.unsafe_ptr()
+    var fill_p = Raw(fill_at.unsafe_ptr())
     var npred = 0
     for t in range(n):
         poff_p[unsafe_offset=t] = npred
         fill_p[unsafe_offset=t] = npred
         npred += plen_p[unsafe_offset=t]
     var pred_data = List[Int](fill=0, length=npred)
-    var pdata_p = pred_data.unsafe_ptr()
+    var pdata_p = Raw(pred_data.unsafe_ptr())
     var pred_bits = List[_StateBits](fill=_StateBits(0), length=n)
     var pbits_p = pred_bits.unsafe_ptr()
     var pbits_w = pbits_p.unsafe_bitcast[UInt64]()
@@ -448,7 +449,7 @@ def build_reverse_dfa(nfa: NFA, enabled: Bool, out result: RDFA):
     # Interned sets are found through `htab` (static_dfa `_HTab`).
     var htab = _HTab(0)
     var nsets = 0
-    var sets_p = sets_bits.unsafe_ptr()
+    var sets_p = Raw(sets_bits.unsafe_ptr())
 
     # Seeds: MATCH closed in each end context (plus the mid-input context
     # after a word byte when a word anchor exists).
@@ -493,22 +494,22 @@ def build_reverse_dfa(nfa: NFA, enabled: Bool, out result: RDFA):
             rightv[found] = Int8(1) if right else Int8(0)
             htab[hs] = Int16(found + 1)
             sets_bits.append(closed)
-            sets_p = sets_bits.unsafe_ptr()
+            sets_p = Raw(sets_bits.unsafe_ptr())
             nsets += 1
         starts.append(found)
 
     var gslot = List[Int](fill=-1, length=n)
-    var gslot_p = gslot.unsafe_ptr()
+    var gslot_p = Raw(gslot.unsafe_ptr())
     var gval_o = List[_StateBits]()
     var gval_n = List[_StateBits]()
-    var gvo_p = gval_o.unsafe_ptr()
-    var gvn_p = gval_n.unsafe_ptr()
+    var gvo_p = Raw(gval_o.unsafe_ptr())
+    var gvn_p = Raw(gval_n.unsafe_ptr())
     var ngval = 0
     var one_seed = List[Int](fill=0, length=1)
     var need_nl_variant = has_bol_ml or _bs_any(eol_bits)
     var word_cls = _word_classes(rep_lo, nclasses)
     var bounds = _class_bounds(flat.reps)
-    var bounds_p = bounds.unsafe_ptr()
+    var bounds_p = Raw(bounds.unsafe_ptr())
 
     var rows = List[SIMD[DType.int32, 256]]()
     var cur = 0
@@ -651,8 +652,8 @@ def build_reverse_dfa(nfa: NFA, enabled: Bool, out result: RDFA):
                             )
                         gval_o.append(g_o)
                         gval_n.append(g_n)
-                        gvo_p = gval_o.unsafe_ptr()
-                        gvn_p = gval_n.unsafe_ptr()
+                        gvo_p = Raw(gval_o.unsafe_ptr())
+                        gvn_p = Raw(gval_n.unsafe_ptr())
                         slot = ngval
                         ngval += 1
                         gslot_p[unsafe_offset=p] = slot
@@ -688,7 +689,7 @@ def build_reverse_dfa(nfa: NFA, enabled: Bool, out result: RDFA):
                 rightv[tid] = Int8(1) if right else Int8(0)
                 htab[hs] = Int16(tid + 1)
                 sets_bits.append(closed)
-                sets_p = sets_bits.unsafe_ptr()
+                sets_p = Raw(sets_bits.unsafe_ptr())
                 nsets += 1
             _cells_fill(
                 row,
@@ -784,7 +785,7 @@ def build_reverse_dfa(nfa: NFA, enabled: Bool, out result: RDFA):
     # `fill=` (see `_edfa_finish`): every row is stored whole.
     var table = List[Int](unsafe_uninit_length=nfinal * 256)
     var table_p = table.unsafe_ptr().unsafe_bitcast[Int64]()
-    var rows_p = rows.unsafe_ptr()
+    var rows_p = Raw(rows.unsafe_ptr())
     for si in range(nfinal):
         table_p.unsafe_offset(si * 256).unsafe_store(
             rows_p[unsafe_offset=si].cast[DType.int64]()
