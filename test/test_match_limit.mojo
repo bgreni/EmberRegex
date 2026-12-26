@@ -104,6 +104,21 @@ def test_the_limit_is_for_the_whole_call() raises:
         _ = re.try_search("a-" * 1000 + "b", max_steps=100)
 
 
+def test_the_whole_input() raises:
+    # `^...$`: every verb is one match, and has the limit too.
+    comptime R = Regex["^(\\w+)\\1$"]
+    assert_true(R._whole_input)
+    var re = R()
+    var all = re.try_finditer("abab", max_steps=100)
+    assert_equal(len(all), 1)
+    assert_equal(all[0].span(), (0, 4))
+    assert_equal(all[0].slots[1], 2)
+    assert_equal(len(re.try_finditer("abac", max_steps=100)), 0)
+    assert_equal(len(re.try_finditer("abab", 1, max_steps=100)), 0)
+    with assert_raises[MatchLimitExceeded]():
+        _ = re.try_finditer("ab" * 40 + "x", max_steps=100)
+
+
 def test_a_higher_limit_never_loses_an_answer() raises:
     # Both walks count in visited states. When the heap walk counted
     # SPLITs, it answered on a limit the first walk had run out of, and a

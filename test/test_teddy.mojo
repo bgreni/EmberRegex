@@ -39,6 +39,19 @@ def test_teddy_rejects_non_literal_patterns() raises:
     assert_false(D._strategy.use_teddy)
 
 
+def test_match_shorter_than_the_common_end() raises:
+    # Teddy asks nobody how long the input is before `match` reads its end.
+    comptime R = Regex["(?:cat|dog)x"]
+    comptime common = len(R._match_suffix)
+    assert_equal(common, 1)
+    comptime if HAS_FAST_BYTE_SHUFFLE:
+        assert_true(R._strategy.use_teddy)
+    var re = R()
+    assert_true(re.match("catx").matched and re.match("dogx").matched)
+    for text in ["", "x", "tx", "ratx", "catxx"]:
+        assert_false(re.match(text).matched, text)
+
+
 def test_teddy_match_and_search() raises:
     var re = Regex["cat|dog|bird"]()
     comptime if HAS_FAST_BYTE_SHUFFLE:

@@ -188,6 +188,11 @@ def test_empty_matches_inside_a_character() raises:
     var s = re.search(Span(b), 6)
     assert_equal(s.start, 6)
     assert_equal(s.end, 6)
+    # Nothing but refused ones: the Pike VM finishes a search after 32.
+    var pairs = String("b\u00e9") * 40
+    assert_equal(re.search(pairs).span(), (120, 120))
+    assert_false(re.search(pairs + "b").matched)
+    assert_equal(re.count(pairs), 1)
     # In `x é x` nothing matches: `\\B` holds at 2 only.
     b = _bytes("78 C3 A9 62")
     assert_equal(_show(re.spans(Span(b))), "")

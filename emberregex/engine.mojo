@@ -669,11 +669,11 @@ def _bitmap_within_words(bitmap: SIMD[DType.uint8, BITMAP_WIDTH]) -> Bool:
 
 def _skip_saves(nfa: NFA, start: Int) -> Int:
     """Comptime: the first state from `start` that is neither a SAVE nor
-    the one-armed SPLIT a flag group leaves behind, or -1."""
-    var n = len(nfa.states)
+    the one-armed SPLIT a flag group leaves behind. (There is one: MATCH, at
+    the end.)"""
     var sp = Raw(nfa.states.unsafe_ptr())
     var s = start
-    while s >= 0 and s < n:
+    while True:
         ref st = sp[unsafe_offset=s]
         match st.kind:
             case .save:
@@ -682,7 +682,6 @@ def _skip_saves(nfa: NFA, start: Int) -> Int:
                 s = st.out1
             case _:
                 return s
-    return -1
 
 
 # States `_lead_loop_class` follows before the loop (`\\w{8,}=` has seven).
@@ -716,8 +715,6 @@ def _lead_loop_class(
     var rest = SIMD[DType.uint8, BITMAP_WIDTH](0)
     for k in range(LEAD_CHAIN_MAX):
         s = _skip_saves(nfa, s)
-        if s < 0:
-            return none
         ref st = sp[unsafe_offset=s]
         match st.kind:
             case .split:
@@ -826,14 +823,12 @@ def _attempts_linear(
         ):
             return False
         var x = _skip_saves(nfa, e)
-        if x < 0:
-            return False
         match sp[unsafe_offset=x].kind:
             case .`match`:
                 continue
             case .char | .charset | .any:
                 x = _skip_saves(nfa, sp[unsafe_offset=x].out1)
-                if x >= 0 and sp[unsafe_offset=x].kind == NFAStateKind.match:
+                if sp[unsafe_offset=x].kind == NFAStateKind.match:
                     continue
             case _:
                 pass
@@ -1292,11 +1287,8 @@ def _lf_end_single_loop(nfa: NFA, cyclic: List[Bool]) -> Bool:
     if cycle_split < 0:
         return True  # branch-free pattern: only one possible end
     var idx = nfa.states[cycle_split].out2
-    var steps = 0
-    while idx >= 0 and idx < num_states:
-        steps += 1
-        if steps > num_states:
-            return False
+    # (No loop without a second two-armed SPLIT: the walk comes to an end.)
+    while True:
         var kind = nfa.states[idx].kind
         match kind:
             case .match:
@@ -1307,7 +1299,6 @@ def _lf_end_single_loop(nfa: NFA, cyclic: List[Bool]) -> Bool:
                 idx = nfa.states[idx].out1
             case _:
                 return False
-    return False
 
 
 def _lf_end_deterministic(nfa: NFA) -> Bool:
@@ -1356,14 +1347,12 @@ def _lf_end_deterministic(nfa: NFA) -> Bool:
                 set = ~set
             case .match:
                 ends = True
-            case .backref | .lookahead | .lookbehind:
+            case .backref | .lookahead | .lookbehind | .atomic | .cut:
                 set = ~set
                 ends = True
             case .split | .save | .anchor:
                 eps[unsafe_offset=ne] = i
                 ne += 1
-            case _:
-                pass
         fb[unsafe_offset=i] = set
         rm[unsafe_offset=i] = ends
     # Fixpoint: epsilon states take the union of their successors. Monotonic
@@ -5254,13 +5243,15 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         elif Self._strategy.start_anchor == AnchorKind.bol:
             if pos > 0:
                 return (-1, -1)
-            comptime if Self._use_dfa_span:
+            comptime if Self._use_dfa_span and not Self._near_ok:
                 # One anchored attempt is the whole search here, so when
                 # slots are wanted the backtracker's attempt IS the
                 # answer: its end and slots in one pass, where the table
                 # walk would scan the match and the confirm scan it
                 # again. A -1 is final (nothing else can start); only an
                 # exhausted budget takes the two-pass route below.
+                # (`_near_match` has made it where it can: this is reached
+                # when its budget was not enough.)
                 if fill:
                     var budget = LF_SBT_ATTEMPT_BUDGET
                     var aend = self._sbt_match_at(
@@ -5811,9 +5802,8 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         var n = len(input)
         comptime if Self._end.kind == AnchorKind.eol:
             var start: Int
+            assert pos < n, "the callers ask for `_end_min_rest` bytes"
             if n - pos <= END_WINDOW:
-                if pos >= n:
-                    return (-1, -1)
                 start = rdfa_find_start[
                     d=Self._erdfa,
                     table=Self._ERDFA_TABLE,
@@ -7079,17 +7069,11 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         as unset — the lane never drops a match the tables found.
         """
         comptime if Self._use_onepass:
-            # One table walk over the span, exact: a -1 here means the
+            # One table walk over the span, exact: a -1 would mean that the
             # tables and the one-pass automaton disagree about the span
-            # (never, by construction — flagged under ASSERT), and the
-            # Pike VM below is the same escape hatch as for the
-            # backtracker's disagreement.
+            # (never, by construction).
             var got = self._onepass_walk(input, start, end, slots)
-            if got == end:
-                return
-            assert False, "one-pass DFA rejects the DFA span"
-            for s in range(Self._num_slots):
-                slots[s] = -1
+            assert got == end, "one-pass DFA rejects the DFA span"
         else:
             if pike[].sbt_ok:
                 try:
@@ -7098,11 +7082,11 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                     var got = self._bt[anchored_end=True](
                         input, start, slots, memo, loops, end_at=end
                     )
+                    assert (
+                        got == end or got < 0
+                    ), "anchored_end backtracker returned another end"
                     if got == end:
                         return
-                    assert (
-                        got < 0
-                    ), "anchored_end backtracker returned another end"
                 except EngineGaveUp:
                     pass
                 pike[].sbt_ok = False
@@ -7242,8 +7226,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                     return False
         comptime if suffix_n > 0:
             var suffix_input_len = len(input)
-            if suffix_input_len - start < suffix_n:
-                return False
+            comptime if Self._strategy.use_teddy or LOW < suffix_n:
+                if suffix_input_len - start < suffix_n:
+                    return False
             comptime for i in range(suffix_n):
                 comptime sb = Self._match_suffix[i]
                 if input.unsafe_get(suffix_input_len - suffix_n + i) != sb:
@@ -7282,8 +7267,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             comptime prefix_len = Self._strategy.prefix_len
             comptime suffix_len = Self._strategy.sandwich_suffix_len
             var input_len = len(input)
-            if input_len < prefix_len + suffix_len:
-                return MatchResult[Self._num_slots].no_match()
+            comptime if Self._lengths[0] < prefix_len + suffix_len:
+                if input_len < prefix_len + suffix_len:
+                    return MatchResult[Self._num_slots].no_match()
             var ptr = Pointer(input.unsafe_ptr())
             comptime for i in range(prefix_len):
                 comptime pb = Self._prefix[i]
@@ -11265,8 +11251,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         (static_lfdfa.mojo) yields Python's end directly.
 
         Falls back to the Pike VM if the backtracker budget is exhausted,
-        and to the DFA's own end as a last resort (still a valid match,
-        just longest-biased).
+        which has the same matches.
 
         When the pattern's shape guarantees leftmost-longest ==
         leftmost-first (single greedy loop, branch-free suffix — see
@@ -11289,15 +11274,14 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 var sbt_loops = Self._Loops()
                 var slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
                 var end = self._bt(input, start, slots, sbt_memo, sbt_loops)
-                if end >= 0:
-                    return end
+                assert end >= 0, "the backtracker lost the DFA's match"
+                return end
             except EngineGaveUp:
                 var result = pike_run[Self._num_slots, Self._may_look](
                     nfa_bytes[Self._pat](), input, start
                 )
-                if result.matched:
-                    return result.end
-            return dfa_end
+                assert result.matched, "the Pike VM lost the DFA's match"
+                return result.end
 
     def _pike_match(
         self, input: String, start: Int = 0

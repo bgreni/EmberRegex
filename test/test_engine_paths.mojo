@@ -223,6 +223,11 @@ def test_backreference_inside_its_own_group() raises:
     assert_equal(r.slots[0], 80000)
     assert_equal(r.slots[1], 80002)
     assert_false(re.match("acbbc").matched)
+    # The second pass closes its group and finds no `c`.
+    r = re.search("xacbax")
+    assert_equal(r.end, 3)
+    assert_equal(r.slots[0], 1)
+    assert_equal(r.slots[1], 2)
 
 
 # --- Pike VM, driven directly -----------------------------------------------
@@ -403,6 +408,7 @@ def test_lf_end_single_loop() raises:
     assert_false(_single_loop("a+b+"))  # two loops
     assert_false(_single_loop("a+(?=b)"))  # assertion in the suffix
     assert_false(_single_loop("a+(b|c)"))  # alternation in the suffix
+    assert_false(_single_loop("a+(?>b|bc)"))  # atomic group in the suffix
 
 
 def test_lf_end_deterministic() raises:
@@ -414,6 +420,9 @@ def test_lf_end_deterministic() raises:
     )  # assertion arm may end via epsilon
     assert_false(_deterministic("(?:a*|b)"))  # greedy arm can end via epsilon
     assert_false(_deterministic("a*?|b"))  # lazy SPLIT
+    assert_false(_deterministic("[^a]|b"))  # what a set leaves out
+    assert_true(_deterministic("[^a]|a"))
+    assert_false(_deterministic("(?>ab|a)|b"))  # atomic arm: not looked into
 
 
 # --- Backtracker lane: budget raise and the Pike fallbacks ------------------
