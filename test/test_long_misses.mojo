@@ -111,6 +111,33 @@ def test_plan_gives_way_to_a_scan_that_hops() raises:
             assert_true(p > 0)
             asked += 1
         assert_true(asked < 100, String(asked))
+        # On 2 to 8 KB the verb asks for the byte, and if it is there the plan
+        # still goes before the lane (`\\d+\\.\\d+` over prose, full of dots,
+        # takes 5 times as long without).
+        assert_false(re._plan_first(input[:2000], 0))
+        for n in [2048, 8191, 8192]:
+            assert_true(re._plan_first(input[:n], 0))
+            assert_equal(re._asks_first(input[:n], 0), n < 8192)
+
+
+def _first_run[p: StaticString, direct: Bool]() raises:
+    """The run that the verb found in front of its pivot is where the lane
+    begins, once, though it may lead nowhere."""
+    comptime R = Regex[p]
+    comptime assert R._pivot_first and not R._near_ok
+    comptime assert R._lf_pivot_direct == direct
+    var re = R()
+    for lead in ["", "@ ", "a@ ", "a@b ", "a@. b@ c d@", "a@b@"]:
+        for tail in ["", " x@y.zz", " " * 80 + "@"]:
+            var m = re.search(lead + "me@here.org" + tail)
+            assert_equal(m.start, lead.byte_length(), lead)
+            assert_equal(m.end, lead.byte_length() + 11, lead)
+            assert_false(re.search(lead + "@" + tail.replace("x", "@")).matched)
+
+
+def test_the_first_run_is_looked_for_once() raises:
+    _first_run["[a-z]+@[a-z]+(?:\\.[a-z]+)+", True]()
+    _first_run["[a-z]+@[a-z.]+\\.[a-z]{2,}", False]()
 
 
 def main() raises:

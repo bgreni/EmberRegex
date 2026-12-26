@@ -18,6 +18,7 @@ order (see `Regex._span_fill_slots`).
 from emberregex import Regex
 from emberregex.engine import (
     NEAR_BYTES,
+    PLAN_ASKS_FIRST,
     _LFWalk,
     _NearGate,
     _attempts_linear,
@@ -359,7 +360,19 @@ def test_near_match() raises:
     # digits answer for themselves.
     assert_equal(Regex[R]._near_byte[0], ord("."))
     assert_equal(Regex[R]._near_byte[1], ord("c"))
-    assert_equal(Regex["\\w+\\[\\w+\\]"]._near_byte[0], ord("["))
+    comptime Index = "\\w+\\[\\w+\\]"
+    assert_equal(Regex[Index]._near_byte[0], ord("["))
+    # A list verb, and the lane, begin at the run that leads to the pivot
+    # byte, wherever that is; a start plan asks for it first from
+    # PLAN_ASKS_FIRST bytes on.
+    assert_true(Regex[Index]._pivot_first)
+    assert_false(Regex[R]._pivot_first)
+    var index = Regex[Index]()
+    for n in [0, 63, 64, 65, 500, PLAN_ASKS_FIRST]:
+        var far = "word " * (n // 5) + "x" * (n % 5) + "ab[c] [d] e[f]"
+        assert_equal(index.count(far), 2)
+        assert_equal(index.search(far).end, n + 5)
+        assert_equal(index.count(far.as_bytes()[: n + 2]), 0)
     assert_equal(Regex["(\\d+)-\\d+"]._near_byte[0], -1)
     # An attempt that spends its budget decides nothing, and is the last.
     assert_true(on)

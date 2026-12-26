@@ -1549,6 +1549,11 @@ comptime PLAN_NEAR = 8
 # to the plan, which asks when its candidates have stopped paying: over a
 # long text that question is another scan as long as the plan's.
 comptime PLAN_ASKS_FIRST = 2048
+# ...but the verb itself asks on up to this many bytes, before it sets up its
+# walk (Regex._asks_first): a miss there is one memchr. The plan still goes
+# before the lane from PLAN_ASKS_FIRST on, for a byte that is there and says
+# nothing (`\\d+\\.\\d+` over prose).
+comptime VERB_ASKS_FIRST = 8192
 # A pattern tied to the end is tried from there (Regex._use_end) with this
 # many bytes to go: on fewer the forward lane has walked them in the time the
 # reverse walk needs, with the confirm of the captures behind it. The second
@@ -2720,6 +2725,21 @@ def _lane_near_hop[pattern: String, flags: RegexFlags]() -> Bool:
         and R._lf_pivot[0] >= 0
         and R._strategy.start_anchor == AnchorKind.none
         and not R._use_scan_filter
+    ):
+        return True
+    return False
+
+
+def _lane_pivot_first[pattern: String, flags: RegexFlags]() -> Bool:
+    comptime R = Regex[pattern, flags]
+    comptime if (
+        R._use_lf_lane
+        and not R._use_lazy_lf
+        and R._lf_pivot[0] >= 0
+        and R._strategy.start_anchor == AnchorKind.none
+        and R._strategy.required_byte < 0
+        and not R._use_scan_filter
+        and not R._use_rev_literal
     ):
         return True
     return False
@@ -4019,6 +4039,8 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     # Every match begins at a run that leads to the pivot byte: from an
     # attempt that failed, `_near_match` goes to the next such run.
     comptime _near_hop = _lane_near_hop[Self.pattern, Self.flags]()
+    # Is the pivot byte what a verb asks for before it sets up its walk?
+    comptime _pivot_first = _lane_pivot_first[Self.pattern, Self.flags]()
     # `_near_match` takes its candidates from the literal every match starts
     # with, however far that is: it is what the lane would do.
     comptime _near_scan = _lane_near_scan[Self.pattern, Self.flags]()
@@ -5062,7 +5084,8 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         (start, end), or (-1, -1). `lit_hint`, when >= 0, is the caller's
         own answer to this call's first required-literal lookup (the
         literal's first occurrence at or after `pos + min_offset`), so
-        `search`'s probe is not repeated here. `walk` is the call's
+        `search`'s probe is not repeated here; for a `_pivot_first`
+        pattern, the pivot that the run at `pos` leads to. `walk` is the call's
         per-walk state:
         its `speculate` (True at the start of a walk) enables the
         anchored-first attempt below, and the lane clears it for the
@@ -5373,10 +5396,17 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             var s0 = p
             if not (by_lit or placed):
                 comptime if Self._lf_pivot_direct:
-                    return self._pivot_next_match(input, p, walk, slots)
-                s0 = self._lf_candidate(input, input_len, p)
-                if s0 < 0:
-                    return (-1, -1)
+                    return self._pivot_next_match(
+                        input,
+                        p,
+                        walk,
+                        slots,
+                        lit_hint if Self._pivot_first and p == pos else -1,
+                    )
+                if not Self._pivot_first or lit_hint < 0 or p != pos:
+                    s0 = self._lf_candidate(input, input_len, p)
+                    if s0 < 0:
+                        return (-1, -1)
                 comptime if Self._part.valid:
                     if self._part_absent(input, s0, walk.pike[].gap):
                         return (-1, -1)
@@ -5562,17 +5592,21 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             Self._num_slots, Self._span_lane, Self._loop_rows, wo
         ],
         mut slots: Array[Int, Self._num_slots],
+        pivot: Int,
     ) -> Tuple[Int, Int]:
         """`_lf_next_match` for a `_lf_pivot_direct` pattern (`\\w+ \\d+`).
+        `pivot`, when >= 0, is the one that a run at `pos` leads to.
 
         A candidate is a class run and the pivot behind it. Every start in
         the run is in the same state when it reaches the pivot, so all of
         them match, with one end, or none does. The walks therefore begin
         at the run's last byte, however long it is, and a failed attempt
         moves on past the pivot."""
-        var c = pivot_first_run[d=Self._edfa](input, pos)
-        if c[0] < 0:
-            return (-1, -1)
+        var c = (pos, pivot)
+        if pivot < 0:
+            c = pivot_first_run[d=Self._edfa](input, pos)
+            if c[0] < 0:
+                return (-1, -1)
         comptime if Self._part.valid:
             if self._part_absent(input, c[0], walk.pike[].gap):
                 return (-1, -1)
@@ -7670,12 +7704,22 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     def _search_lane[
         origin: Origin, //
     ](
-        mut self, input: Span[Byte, origin], start_pos: Int, speculate: Bool
+        mut self, input: Span[Byte, origin], start: Int, speculate: Bool
     ) -> MatchResult[Self._num_slots]:
-        """search() from `start_pos` on the pattern's engine. `speculate`:
+        """search() from `start` on the pattern's engine. `speculate`:
         `_LFWalk`'s flag."""
-        if self._verb_absent(input, start_pos):
+        if self._verb_absent(input, start):
             return MatchResult[Self._num_slots].no_match()
+        var start_pos = start
+        var lit_hint = -1
+        comptime if Self._pivot_first and not Self._near_ok:
+            # (`_near_match` has asked.) The answer goes down to the lane.
+            if not self._plan_first(input, start):
+                var run = pivot_first_run[d=Self._edfa](input, start)
+                if run[0] < 0:
+                    return MatchResult[Self._num_slots].no_match()
+                start_pos = run[0]
+                lit_hint = run[1]
         comptime if Self._strategy.use_simd_literal:
             var lit = self._simd_lit
             var at = self._lit_find(input, lit, start_pos)
@@ -7683,7 +7727,6 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 return MatchResult[Self._num_slots].no_match()
             return Self._span_result(at, at + Self._strategy.prefix_len)
         elif Self._use_lf_lane:
-            var lit_hint = -1
             comptime if (
                 Self._use_rev_literal
                 and not Self._use_lazy_lf
@@ -8067,15 +8110,6 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             ):
                 if self._short_absent(input, start):
                     return
-        comptime if Self._near_hop and Self._strategy.required_byte < 0:
-            # The same for the pivot byte: the first attempt may walk a long
-            # run for nothing.
-            if (
-                input_len - start > NEAR_ASK_FIRST
-                and not self._plan_first(input, start)
-                and self._near_pivot(input, start, False) < 0
-            ):
-                return
         comptime if Self._one_match and not limited:
             if fill or Self._group_count == 0 or Self._whole_input:
                 if start == 0:
@@ -8084,6 +8118,15 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                         _ = f(m.start, m.end, m.slots.copy())
                 return
         var pos = start
+        comptime if Self._pivot_first:
+            # The same for the pivot byte, and the walk begins at the run
+            # that leads to it. (`_short_absent` has asked a short text.)
+            if input_len - start > NEAR_ASK_FIRST and not self._plan_first(
+                input, start
+            ):
+                pos = self._near_pivot(input, start, False)
+                if pos < 0:
+                    return
         var behind = -1
         comptime if Self._use_runs:
             var cur = RunCursor()
@@ -10235,9 +10278,20 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         origin: Origin, //
     ](self, input: Span[Byte, origin], start: Int) -> Bool:
         """`_required_byte_absent`, asked where a verb begins."""
-        return not self._plan_first(
+        return self._asks_first(input, start) and self._required_byte_absent(
             input, start
-        ) and self._required_byte_absent(input, start)
+        )
+
+    @always_inline
+    def _asks_first[
+        origin: Origin, //
+    ](self, input: Span[Byte, origin], start: Int) -> Bool:
+        """Does a verb ask for what every match contains before it sets up
+        its walk? See VERB_ASKS_FIRST."""
+        comptime if Self._use_plan:
+            return len(input) - start < VERB_ASKS_FIRST
+        else:
+            return True
 
     @always_inline
     def _required_byte_absent[

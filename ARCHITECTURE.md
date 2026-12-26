@@ -639,7 +639,11 @@ On the lazy automaton the starts a plan names go to the backtracker first
 window over most bytes (`_tries_first`): such a window makes that automaton a
 new state at nearly every byte, each as dear as a walk over hundreds. The
 question whether the required byte or literal is there at all
-is left until then on `PLAN_ASKS_FIRST` bytes or more, and at the same
+is left until then on `VERB_ASKS_FIRST` (8192) bytes or more; on fewer a verb
+asks before it sets up its walk. Below `PLAN_ASKS_FIRST` (2048) the plan does
+not go before the lane either, and where a pivot byte stands in for the
+required one, `_pivot_first`, the walk begins at the run that leads to it. At
+the same
 point a plan with a second anchor (`GapPlan.other`) asks once whether the
 input has that one: lines that all have the first part and lack a later one.
 
