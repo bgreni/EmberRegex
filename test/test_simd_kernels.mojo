@@ -21,9 +21,6 @@ from emberregex.simd_kernels import (
     HAS_FAST_BYTE_SHUFFLE,
     HAS_WIDE_BYTE_SHUFFLE,
     NIBBLE_TABLE_SIZE,
-    accel_exits,
-    build_shufti_masks,
-    build_truffle_masks,
     _class_contains,
     build_class_masks,
     find_in_class,
@@ -31,7 +28,6 @@ from emberregex.simd_kernels import (
     find_word_start,
     nibble_table_from,
     rfind_in_class,
-    shufti_encodable,
     table_lookup_32,
     table_lookup_64,
 )
@@ -39,6 +35,8 @@ from emberregex.simd_scan import simd_find_any, simd_find_byte, simd_find_then
 from emberregex.static_bytes import filled_string, static_bytes
 from emberregex.static_dfa import _find_exit2
 from emberregex.static_rdfa import _rfind_exit2
+from std.bit import count_trailing_zeros
+from std.memory import pack_bits
 from std.sys import simd_width_of
 from std.testing import assert_true, assert_false, assert_equal, TestSuite
 
@@ -93,32 +91,85 @@ def _word_stops_complement() -> List[Int]:
     return out^
 
 
-def _shufti_t0(stops: List[Int]) -> SIMD[DType.uint8, NIBBLE_TABLE_SIZE]:
-    var lo = List[Int]()
-    var hi = List[Int]()
-    build_shufti_masks(stops, lo, hi)
-    return nibble_table_from(lo, 0)
+# The nibble tables from the definition, a byte at a time: the reference for
+# `class_masks`.
 
 
-def _shufti_t1(stops: List[Int]) -> SIMD[DType.uint8, NIBBLE_TABLE_SIZE]:
-    var lo = List[Int]()
-    var hi = List[Int]()
-    build_shufti_masks(stops, lo, hi)
-    return nibble_table_from(hi, 0)
+def shufti_encodable(stop_bytes: List[Int]) -> Bool:
+    """Shufti is exact when the set's distinct high nibbles fit 8 buckets."""
+    var seen = 0  # bit h: high nibble h occurs
+    var count = 0
+    var sp = stop_bytes.unsafe_ptr()
+    for i in range(len(stop_bytes)):
+        var bit = 1 << (sp[unsafe_offset=i] >> 4)
+        if seen & bit == 0:
+            seen |= bit
+            count += 1
+    return count <= 8
 
 
-def _truffle_t0(stops: List[Int]) -> SIMD[DType.uint8, NIBBLE_TABLE_SIZE]:
-    var a = List[Int]()
-    var b = List[Int]()
-    build_truffle_masks(stops, a, b)
-    return nibble_table_from(a, 0)
+def build_shufti_masks(
+    stop_bytes: List[Int], mut lo_tbl: List[Int], mut hi_tbl: List[Int]
+):
+    """Assign one bucket bit per distinct high nibble.
+
+    b in set <=> lo_tbl[b & 0xF] & hi_tbl[b >> 4] != 0, exact because each
+    hi_tbl entry carries exactly one bucket bit (see shufti_encodable).
+    """
+    lo_tbl = List[Int](fill=0, length=NIBBLE_TABLE_SIZE)
+    hi_tbl = List[Int](fill=0, length=NIBBLE_TABLE_SIZE)
+    var lo_p = lo_tbl.unsafe_ptr()
+    var hi_p = hi_tbl.unsafe_ptr()
+    var sp = stop_bytes.unsafe_ptr()
+    var next_bucket = 0
+    for i in range(len(stop_bytes)):
+        var b = sp[unsafe_offset=i]
+        var hi = b >> 4
+        var bucket = hi_p[unsafe_offset=hi]
+        if bucket == 0:
+            bucket = 1 << next_bucket
+            hi_p[unsafe_offset=hi] = bucket
+            next_bucket += 1
+        lo_p[unsafe_offset=b & 0x0F] = lo_p[unsafe_offset=b & 0x0F] | bucket
 
 
-def _truffle_t1(stops: List[Int]) -> SIMD[DType.uint8, NIBBLE_TABLE_SIZE]:
-    var a = List[Int]()
-    var b = List[Int]()
-    build_truffle_masks(stops, a, b)
-    return nibble_table_from(b, 0)
+def build_truffle_masks(
+    stop_bytes: List[Int], mut t0: List[Int], mut t1: List[Int]
+):
+    """16x16 membership bitmap: t0 rows cover hi 0-7, t1 rows hi 8-15."""
+    t0 = List[Int](fill=0, length=NIBBLE_TABLE_SIZE)
+    t1 = List[Int](fill=0, length=NIBBLE_TABLE_SIZE)
+    var p0 = t0.unsafe_ptr()
+    var p1 = t1.unsafe_ptr()
+    var sp = stop_bytes.unsafe_ptr()
+    for i in range(len(stop_bytes)):
+        var b = sp[unsafe_offset=i]
+        var lo = b & 0x0F
+        var hi = b >> 4
+        if hi < 8:
+            p0[unsafe_offset=lo] = p0[unsafe_offset=lo] | (1 << hi)
+        else:
+            p1[unsafe_offset=lo] = p1[unsafe_offset=lo] | (1 << (hi - 8))
+
+
+def accel_exits(exit_lanes: SIMD[DType.bool, 256]) -> List[Int]:
+    """Comptime: the exit bytes (set lanes) of a state that self-loops on
+    the other bytes, or empty when it never exits or never self-loops —
+    nothing to skip either way."""
+    # The lanes as four mask words (one `pack_bits`): a lane read per
+    # byte, twice over, was ~2 ms per state in the comptime interpreter.
+    var exits = List[Int]()
+    var words = pack_bits[dtype=DType.uint64, width=4](exit_lanes)
+    var none = (words[0] | words[1] | words[2] | words[3]) == 0
+    var all = (words[0] & words[1] & words[2] & words[3]) == ~UInt64(0)
+    if none or all:
+        return exits^
+    for j in range(4):
+        var w = words[j]
+        while w != 0:
+            exits.append(64 * j + Int(count_trailing_zeros(w)))
+            w &= w - 1
+    return exits^
 
 
 def _check_all_bytes[
@@ -156,28 +207,26 @@ def _check_all_bytes[
 
 def test_shufti_kernel_all_bytes() raises:
     comptime stops = _digit_dot_stops()
-    comptime assert shufti_encodable(stops)
-    comptime t0 = _shufti_t0(stops)
-    comptime t1 = _shufti_t1(stops)
-    _check_all_bytes[AccelKind.shufti, t0, t1](
+    comptime m = build_class_masks(stops)
+    assert_equal(m[0], AccelKind.shufti)
+    _check_all_bytes[AccelKind.shufti, m[1], m[2]](
         _digit_dot_stops(), Byte(ord("x"))
     )
 
 
 def test_truffle_kernel_all_bytes() raises:
     comptime stops = _nonword_stops()
-    comptime assert not shufti_encodable(stops)
-    comptime t0 = _truffle_t0(stops)
-    comptime t1 = _truffle_t1(stops)
-    _check_all_bytes[AccelKind.truffle, t0, t1](
+    comptime m = build_class_masks(stops)
+    assert_equal(m[0], AccelKind.truffle)
+    _check_all_bytes[AccelKind.truffle, m[1], m[2]](
         _nonword_stops(), Byte(ord("a"))
     )
 
 
 def test_find_in_class_start_offset() raises:
     comptime stops = _digit_dot_stops()
-    comptime t0 = _shufti_t0(stops)
-    comptime t1 = _shufti_t1(stops)
+    comptime t0 = build_class_masks(stops)[1]
+    comptime t1 = build_class_masks(stops)[2]
     comptime W = simd_width_of[DType.uint8]()
     var buf = List[Byte](fill=Byte(ord("x")), length=3 * W)
     buf[2] = Byte(ord("7"))
@@ -522,13 +571,30 @@ def _add_both(
 ):
     by_lanes.add_lanes(state, exit_lanes)
     var exits = accel_exits(exit_lanes)
-    if len(exits) > 0:
-        by_list.add(state, exits)
+    if len(exits) == 0:
+        return
+    if len(exits) <= 2:
+        by_list.states.append(state)
+        by_list.exit1.append(exits[0])
+        by_list.exit2.append(exits[1] if len(exits) == 2 else -1)
+        return
+    comptime if HAS_FAST_BYTE_SHUFFLE:
+        var t0 = List[Int]()
+        var t1 = List[Int]()
+        if shufti_encodable(exits):
+            build_shufti_masks(exits, t0, t1)
+            by_list.nib_kind.append(AccelKind.shufti)
+        else:
+            build_truffle_masks(exits, t0, t1)
+            by_list.nib_kind.append(AccelKind.truffle)
+        by_list.nib_states.append(state)
+        by_list.nib_t0.extend(t0^)
+        by_list.nib_t1.extend(t1^)
 
 
-def test_add_lanes_builds_what_add_builds_from_the_byte_list() raises:
-    # The determinizers hand `add_lanes` a state's exit lanes; the list
-    # form (`add(accel_exits(...))`) is the reference it must reproduce
+def test_add_lanes_builds_the_tables_of_the_byte_list() raises:
+    # The determinizers hand `add_lanes` a state's exit lanes; the tables
+    # made from the byte list are the reference it must reproduce
     # entry for entry — same lane, same exit bytes, same kind, same
     # nibble tables. Byte sets by rule, covering every branch: nothing to
     # skip (none / all), the 1- and 2-exit compare forms, shufti sets

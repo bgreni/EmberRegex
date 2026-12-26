@@ -27,14 +27,13 @@ from .fingerprint import (
     Fingerprint,
     _collect_offsets,
     _fingerprint_of,
-    _set_members,
     _state_set,
     bits_prob,
     fingerprint_find,
 )
 from .simd_kernels import (
     HAS_FAST_BYTE_SHUFFLE,
-    build_class_masks,
+    class_masks,
     rfind_in_class,
 )
 
@@ -703,11 +702,11 @@ def gap_seek[
         comptime if plan.bounded:
             var from_ = at.anchor
             comptime if plan.near.ne(0).reduce_or():
-                comptime nm = build_class_masks(_set_members(~plan.near))
+                comptime nm = class_masks(~plan.near)
                 from_ = rfind_in_class[kind=nm[0], t0=nm[1], t1=nm[2]](
                     input, from_, at.lo
                 )
-            comptime km = build_class_masks(_set_members(~plan.inside))
+            comptime km = class_masks(~plan.inside)
             at.lo = rfind_in_class[kind=km[0], t0=km[1], t1=km[2]](
                 input, from_, at.lo
             )

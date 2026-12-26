@@ -42,7 +42,13 @@ from .simd_kernels import (
     HAS_FAST_BYTE_SHUFFLE,
     _NibbleTable,
     _class_hit,
-    build_class_masks,
+    ByteBits,
+    WORD_BITS,
+    bits_are_span,
+    bits_between,
+    bits_count,
+    class_masks,
+    few_bytes,
     nibble_lookup,
 )
 from .simd_scan import (
@@ -86,7 +92,6 @@ comptime FP_CONCEDE_AFTER = 64
 comptime FP_CONCEDE = 4
 
 # A set of bytes.
-comptime ByteBits = SIMD[DType.uint64, 4]
 
 
 def _byte_probs() -> SIMD[DType.float64, 256]:
@@ -100,9 +105,6 @@ def _byte_probs() -> SIMD[DType.float64, 256]:
 
 
 comptime BYTE_PROBS = _byte_probs()
-comptime _WORD_SET = ByteBits(
-    0x03FF000000000000, 0x07FFFFFE87FFFFFE, 0, 0
-)  # [0-9A-Za-z_]
 # What all bytes from 0x80 up come to in text that is mostly ASCII.
 comptime FP_HIGH_SHARE = 0.01
 
@@ -133,7 +135,7 @@ def bits_prob(set: ByteBits) -> Float64:
 
 
 # The share of the bytes that are not in a word.
-comptime NOT_IN_WORD = 1.0 - bits_prob(_WORD_SET)
+comptime NOT_IN_WORD = 1.0 - bits_prob(WORD_BITS)
 
 
 @fieldwise_init
@@ -760,43 +762,35 @@ struct _SetPlan(Copyable, Movable, TrivialRegisterPassable):
     """The bytes; for a range its first value and its length - 1."""
 
 
-def _set_members(set: ByteBits) -> List[Int]:
-    var out = List[Int]()
-    for b in range(256):
-        if (set[b >> 6] >> UInt64(b & 63)) & 1 != 0:
-            out.append(b)
-    return out^
-
-
 def _set_plan(set: ByteBits) -> _SetPlan:
     """Comptime: the cheapest test for `set`."""
-    var m = _set_members(set)
-    var n = len(m)
+    var n = bits_count(set)
+    var few = few_bytes(set)
+    var first = Int(few[0])
     var b = SIMD[DType.uint8, 4](0)
     if n == 0:
         return _SetPlan(_SetTest.shuffle, 0, b)
-    if n == 2 and m[1] - m[0] == 32 and m[0] >= 65 and m[1] <= 122:
-        b[0] = UInt8(m[1])
+    if n == 2 and few[1] - few[0] == 32 and first >= 65 and few[1] <= 122:
+        b[0] = few[1]
         return _SetPlan(_SetTest.folded, 1, b)
-    if n > 1 and m[n - 1] - m[0] == n - 1:
-        b[0] = UInt8(m[0])
+    if n > 1 and bits_are_span(set, n):
+        b[0] = few[0]
         b[1] = UInt8(n - 1)
         return _SetPlan(_SetTest.range, 1, b)
     if n <= 3:
-        for i in range(n):
-            b[i] = UInt8(m[i])
-        return _SetPlan(_SetTest.bytes, n, b)
-    var half = n // 2
+        return _SetPlan(_SetTest.bytes, n, few)
+    # The same letters in both cases.
+    var last = first + n // 2 - 1
     if (
-        2 * half == n
-        and m[0] >= 65
-        and m[half - 1] <= 90
-        and m[half - 1] - m[0] == half - 1
-        and m[n - 1] - m[half] == half - 1
-        and m[half] == m[0] + 32
+        n & 1 == 0
+        and first >= 65
+        and last <= 90
+        and set.eq(
+            bits_between(first, last) | bits_between(first + 32, last + 32)
+        ).reduce_and()
     ):
-        b[0] = UInt8(m[half])
-        b[1] = UInt8(half - 1)
+        b[0] = few[0] + 32
+        b[1] = UInt8(n // 2 - 1)
         return _SetPlan(_SetTest.folded_range, 1, b)
     return _SetPlan(_SetTest.shuffle, n, b)
 
@@ -821,7 +815,7 @@ def _set_hit[
         case .folded_range:
             return ((v | 0x20) - V(p.b[0])).le(V(p.b[1]))
         case .shuffle:
-            comptime km = build_class_masks(_set_members(set))
+            comptime km = class_masks(set)
             return _class_hit[kind=km[0], t0=km[1], t1=km[2]](v)
 
 
@@ -953,7 +947,7 @@ def _fp_rest[
     var ptr = Pointer(input.unsafe_ptr())
     var first = lead
     comptime if fp.word_start:
-        comptime word = _WORD_SET
+        comptime word = WORD_BITS
         first = first & ~_set_hit[set=word](
             ptr.unsafe_offset(at - 1).unsafe_load[width=W]()
         )

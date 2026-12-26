@@ -25,7 +25,6 @@ from .constants import (
     CHAR_ONE,
     CHAR_ZERO,
     is_crlf_line_start,
-    is_word_byte,
 )
 from .nfa import (
     single_class_repeat,
@@ -192,11 +191,13 @@ from .sheng import (
 from .simd_kernels import (
     HAS_FAST_BYTE_SHUFFLE,
     _class_contains,
-    build_class_masks,
+    WORD_BITS,
+    bits_count,
+    class_masks,
+    few_bytes,
     find_in_class,
     find_repeated_byte,
     find_word_start,
-    stops_from_bitmap,
 )
 from .executor import (
     PikeVM,
@@ -606,15 +607,6 @@ def _sbt_run_memoized[
 
 
 @always_inline
-def _word_bytes() -> List[Int]:
-    """Comptime: the bytes `\\b` counts as word characters."""
-    var out = List[Int]()
-    for b in range(256):
-        if is_word_byte(Byte(b)):
-            out.append(b)
-    return out^
-
-
 def _leads_with_word_boundary(nfa: NFA) -> Bool:
     """Comptime: the start reaches a `\\b`, or the start of a word (whole
     or half), through SAVEs alone. Before a word byte all three say that
@@ -634,12 +626,7 @@ def _leads_with_word_boundary(nfa: NFA) -> Bool:
 def _bitmap_within_words(bitmap: SIMD[DType.uint8, BITMAP_WIDTH]) -> Bool:
     """Comptime: every byte of the (first-byte) bitmap is a word byte —
     never true of a nullable pattern, whose bitmap is all ones."""
-    for b in range(256):
-        if (bitmap[b >> 3] >> UInt8(b & 7)) & 1 != 0 and not is_word_byte(
-            Byte(b)
-        ):
-            return False
-    return True
+    return (bitcast[DType.uint64, 4](bitmap) & ~WORD_BITS).reduce_or() == 0
 
 
 def _skip_saves(nfa: NFA, start: Int) -> Int:
@@ -4210,7 +4197,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 comptime if not Self._can_be_empty:
                     hit = _sbt_first_byte_test[FB, FB1](input.unsafe_get(p))
                     comptime if Self._use_word_start:
-                        comptime wm = build_class_masks(_word_bytes())
+                        comptime wm = class_masks(WORD_BITS)
                         hit = hit and not (
                             p > 0
                             and _class_contains[wm[0], wm[1], wm[2]](
@@ -5157,7 +5144,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 if not self._first_byte_hit(input.unsafe_get(p)):
                     continue
                 comptime if Self._use_word_start:
-                    comptime wm = build_class_masks(_word_bytes())
+                    comptime wm = class_masks(WORD_BITS)
                     if p > 0 and _class_contains[wm[0], wm[1], wm[2]](
                         input.unsafe_get(p - 1)
                     ):
@@ -9319,10 +9306,10 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     ](self, input: Span[Byte, origin], pos: Int) -> Int:
         """`_next_candidate_pos` for `_use_word_start` patterns: the next
         of those positions that begins a word."""
-        comptime km = build_class_masks(
-            stops_from_bitmap(Self._first_byte_bitmap)
+        comptime km = class_masks(
+            bitcast[DType.uint64, 4](Self._first_byte_bitmap)
         )
-        comptime wm = build_class_masks(_word_bytes())
+        comptime wm = class_masks(WORD_BITS)
         return find_word_start[
             kind=km[0], t0=km[1], t1=km[2], wkind=wm[0], w0=wm[1], w1=wm[2]
         ](input, pos)
@@ -9345,7 +9332,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                     input.unsafe_get(pos)
                 ):
                     return _scan_bump[Self._scan_step](input, pos)
-            comptime km = build_class_masks(stops_from_bitmap(~lead[1]))
+            comptime km = class_masks(bitcast[DType.uint64, 4](~lead[1]))
             # A byte at a time first: the walk of a short run is a chain
             # of predicted branches, and the next attempt starts on it,
             # where the vector scan's answer is waited for (finditer of
@@ -9376,25 +9363,20 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         byte shuffle; scalar bitmap walk elsewhere. Only meaningful when
         Self._strategy.first_byte_useful is True.
         """
-        comptime fb = stops_from_bitmap(Self._first_byte_bitmap)
-        comptime if len(fb) == 0:
+        comptime fb = bitcast[DType.uint64, 4](Self._first_byte_bitmap)
+        comptime FN = bits_count(fb)
+        comptime if FN == 0:
             # No byte can start a match — the pattern leads with a class
             # that holds nothing (`[^\\s\\S]`). Only the end position is
             # left for the caller to try.
             return input_len
-        elif len(fb) <= 3:
+        elif FN <= 3:
             # A set of one to three bytes: direct compares (memchr2/3),
             # four vectors per iteration, instead of nibble shuffles.
-            comptime t = SIMD[DType.uint8, 4](
-                UInt8(fb[0]),
-                UInt8(fb[1 % len(fb)]),
-                UInt8(fb[2 % len(fb)]),
-                0,
-            )
-            var r = simd_find_any[n=len(fb), targets=t](input, pos)
+            var r = simd_find_any[n=FN, targets=few_bytes(fb)](input, pos)
             return r if r >= 0 else input_len
         elif HAS_FAST_BYTE_SHUFFLE:
-            comptime km = build_class_masks(fb)
+            comptime km = class_masks(fb)
             # Scalar peek first (same rationale as the DFA search
             # prefilters): on dense-candidate text the byte at pos already
             # qualifies almost every call, and the peek resolves that in a

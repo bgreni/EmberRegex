@@ -32,6 +32,7 @@ from .simd_kernels import (
     _ShuffleIndex,
     _class_contains,
     _sheng_step,
+    bits_of,
     build_class_masks,
     find_in_class,
     rfind_in_class,
@@ -2043,7 +2044,7 @@ def _edfa_finish(
         # (slower), 26 exits (`\b[a-z]+ing\b`) 101 -> 128 us (slower).
         if len(exits) > 0 and len(exits) <= _REGION_MAX_EXITS:
             var region_exits = AccelSet()
-            region_exits.add(members[0], exits)
+            region_exits.add(members[0], bits_of(exits))
             if region_exits.any():  # encodable on this target
                 result.region_states = members.copy()
                 result.region_land = land^

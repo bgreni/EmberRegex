@@ -52,7 +52,14 @@ from .simd_kernels import (
     _POW2_HI,
     _class_contains,
     _class_hit,
-    build_class_masks,
+    ByteBits,
+    WORD_BITS,
+    bits_are_span,
+    bits_between,
+    bits_count,
+    bits_of,
+    class_masks,
+    few_bytes,
     nibble_lookup,
 )
 from .optimize import PROBE_RANKS
@@ -88,58 +95,40 @@ struct ByteSet(Copyable, Movable, TrivialRegisterPassable):
     var t0: _NibbleTable
     var t1: _NibbleTable
 
-    def __init__(out self, members: List[Int], top: Int):
-        """Comptime: `members` in order. A complement is only used when it
-        is one among all 256 bytes (`top` 255)."""
-        var masks = build_class_masks(members)
+    def __init__(out self, set: ByteBits, top: Int):
+        """Comptime. A complement is only used when it is one among all 256
+        bytes (`top` 255)."""
+        var masks = class_masks(set)
         self.kind = masks[0]
         self.t0 = masks[1]
         self.t1 = masks[2]
         self.form = SetForm.nibbles
         self.out = False
-        self.n = len(members)
+        self.n = bits_count(set)
         self.few = SIMD[DType.uint8, 4](0)
-        var n = len(members)
-        if n == 0 or n == 256:
+        var named = set
+        var k = self.n
+        if k == 0 or k == 256:
             return
-        var named = members.copy()
-        var first = named[0]
-        if n > 3 and named[n - 1] - first != n - 1:
+        if k > 3 and not bits_are_span(named, k):
             if top != 255:
                 return
             # The bytes that are not in the set instead.
-            var rest = List[Int]()
-            var mp = Raw(members.unsafe_ptr())
-            var at = 0
-            for b in range(256):
-                if at < n and mp[unsafe_offset=at] == b:
-                    at += 1
-                else:
-                    rest.append(b)
-            named = rest^
+            named = ~set
+            k = 256 - k
             self.out = True
-        var k = len(named)
-        first = named[0]
         if k <= 3:
             self.form = SetForm.few
             self.n = k
-            for i in range(k):
-                self.few[i] = UInt8(named[i])
-        elif named[k - 1] - first == k - 1:
+            self.few = few_bytes(named)
+        elif bits_are_span(named, k):
             self.form = SetForm.span
-            self.few[0] = UInt8(first)
-            self.few[1] = UInt8(named[k - 1])
+            self.few[0] = few_bytes(named)[0]
+            self.few[1] = self.few[0] + UInt8(k - 1)
 
 
-comptime _NO_BYTES = ByteSet(List[Int](), 255)
-comptime _HIGH_BYTES = ByteSet(_from_to(0x80, 0xFF), 255)
-
-
-def _from_to(lo: Int, hi: Int) -> List[Int]:
-    var out = List[Int](capacity=hi + 1 - lo)
-    for b in range(lo, hi + 1):
-        out.append(b)
-    return out^
+comptime _NO_BYTES = ByteSet(ByteBits(0), 255)
+comptime _HIGH_BYTES = ByteSet(bits_between(0x80, 0xFF), 255)
 
 
 @fieldwise_init
@@ -300,8 +289,8 @@ struct _LeadSets(Movable):
     """Comptime: what a lead byte says about the class (`RunPlan`), and the
     tables for the rest."""
 
-    var full: List[Int]
-    var some: List[Int]
+    var full: ByteBits
+    var some: ByteBits
     var tables: String
 
 
@@ -358,14 +347,14 @@ def _lead_sets(blocks: _Blocks) -> _LeadSets:
             )
             Pointer(to=p[unsafe_offset=at + k]).unsafe_store(UInt8(b))
 
-    var full = List[Int]()
-    var some = List[Int]()
+    var full = ByteBits(0)
+    var some = ByteBits(0)
     for lead in range(0xC2, 0xE0):
         var id = Int(bp[unsafe_offset=lead & 0x1F])
         if id == 1:
-            full.append(lead)
+            full[3] |= UInt64(1) << UInt64(lead & 63)
         elif id > 1:
-            some.append(lead)
+            some[3] |= UInt64(1) << UInt64(lead & 63)
             row((lead & 0x1F) * 16, lp[unsafe_offset=id])
     for lead in range(0xE0, 0xF5):
         # The blocks behind the lead byte, one per second byte; a page of
@@ -412,12 +401,12 @@ def _lead_sets(blocks: _Blocks) -> _LeadSets:
         if not any.reduce_or():
             continue
         if not (all ^ legal).reduce_or():
-            full.append(lead)
+            full[3] |= UInt64(1) << UInt64(lead & 63)
             continue
-        some.append(lead)
+        some[3] |= UInt64(1) << UInt64(lead & 63)
         row(at, UInt64(pack_bits(all)))
         row(at + 16, UInt64(pack_bits(any & ~all)))
-    return _LeadSets(full^, some^, out^)
+    return _LeadSets(full, some, out^)
 
 
 # --- The plan ---------------------------------------------------------------
@@ -432,7 +421,7 @@ struct ClassRuns(Movable):
     def __init__(out self, nfa: NFA):
         """The plan of `nfa`'s pattern; not `valid` when it is not one
         repeated class or its conditions can hold inside a run."""
-        var none = ByteSet(List[Int](), 255)
+        var none = materialize[_NO_BYTES]()
         self.plan = RunPlan(
             valid=False,
             wide=False,
@@ -468,34 +457,26 @@ struct ClassRuns(Movable):
         var ranges = nfa.run.code_points(nfa)
         # The members below 0x80, or below 0x100 in byte mode.
         var top = 0x7F if flags.unicode() else 0xFF
-        var low = List[Int]()
-        var words = 0
+        var low = ByteBits(0)
         var rp = Raw(ranges.unsafe_ptr())
         var n = len(ranges)
-        var newline = False
         for r in range(0, n, 2):
-            for b in range(
-                rp[unsafe_offset=r], min(top, rp[unsafe_offset=r + 1]) + 1
-            ):
-                low.append(b)
-                if is_word_byte(UInt8(b)):
-                    words += 1
-                if b == Int(CHAR_NEWLINE):
-                    newline = True
+            low |= bits_between(
+                rp[unsafe_offset=r], min(top, rp[unsafe_offset=r + 1])
+            )
+        var count = bits_count(low)
+        var words = bits_count(low & WORD_BITS)
         var wide = flags.unicode() and n > 0 and rp[unsafe_offset=n - 1] > 0x7F
-        if n == 0 or (len(low) == 0 and not wide):
+        if n == 0 or (count == 0 and not wide):
             return
         if nfa.run.tail_n > 0:
-            var members = SIMD[DType.bool, 256](fill=False)
-            for b in low:
-                members[b] = True
+            var tail = ByteBits(0)
             for i in range(nfa.run.tail_n):
-                if (
-                    wide
-                    or not members[Int(nfa.run.tail[i])]
-                    or not members[Int(nfa.run.tail_alt[i])]
-                ):
-                    return
+                tail |= bits_of(
+                    [Int(nfa.run.tail[i]), Int(nfa.run.tail_alt[i])]
+                )
+            if wide or (tail & ~low).reduce_or() != 0:
+                return
 
         # Neither condition may hold between two members.
         for edge in [self.plan.left, self.plan.right]:
@@ -503,10 +484,10 @@ struct ClassRuns(Movable):
                 case .free:
                     pass
                 case .line:
-                    if newline:
+                    if (low[0] >> UInt64(CHAR_NEWLINE)) & 1 != 0:
                         return
                 case .word:
-                    if wide or words != len(low):
+                    if wide or words != count:
                         return
                     self.plan.whole_word = words == 63
                 case .word_u:
@@ -520,25 +501,14 @@ struct ClassRuns(Movable):
         self.plan.behind = _edge_set(self.plan.right)
         self.plan.wide = wide
         self.plan.valid = True
-        var rest = List[Int]()
-        var lp = Raw(low.unsafe_ptr())
-        var at = 0
-        for b in range(256):
-            if at < len(low) and lp[unsafe_offset=at] == b:
-                at += 1
-            else:
-                rest.append(b)
-        self.plan.rest = ByteSet(rest, 255)
+        self.plan.rest = ByteSet(~low, 255)
         if not wide:
             return
         var blocks = _Blocks(ranges)
         var sets = _lead_sets(blocks)
         self.plan.full = ByteSet(sets.full, 0)
         self.plan.some = ByteSet(sets.some, 0)
-        var leads = sets.full.copy()
-        leads.extend(sets.some.copy())
-        low.extend(normalize_bytes(leads))
-        self.plan.first = ByteSet(low, 255)
+        self.plan.first = ByteSet(low | sets.full | sets.some, 255)
         self.plan.leaves_at = sets.tables.byte_length() - 8 * len(blocks.leaves)
         self.tables = sets.tables
 
@@ -547,65 +517,46 @@ def _box_plan(mut plan: RunPlan, nfa: NFA):
     """Comptime: `ClassRuns` for a class between two bytes."""
     var top = 0x7F if RegexFlags(nfa.box.flags).unicode() else 0xFF
     var esc = nfa.box.esc
-    # A row of 256 per leaf.
-    var room = List[UInt8](unsafe_uninit_length=5 * 256)
-    var sets = room.unsafe_ptr()
-    for leaf in range(5 if esc >= 0 else 3):
-        var row = sets.unsafe_offset(leaf * 256)
-        row.unsafe_store(SIMD[DType.uint8, 256](0))
-        if leaf == 4 and nfa.box.charsets[4] < 0 and nfa.box.literals[4] < 0:
-            # `(?:C|eD)*`: there is no second class.
-            break
+    # The first byte, the class, the last byte, what can be escaped, and the
+    # class behind the escape, which may be the same (`(?:C|eD)*`).
+    var same = nfa.box.charsets[4] < 0 and nfa.box.literals[4] < 0
+    var sets = SIMD[DType.uint64, 32](0)
+    for leaf in range(3 if esc < 0 else 4 if same else 5):
         var ranges = nfa.box.code_points(nfa, leaf)
         var rp = Raw(ranges.unsafe_ptr())
+        var set = ByteBits(0)
         for r in range(0, len(ranges), 2):
             var hi = rp[unsafe_offset=r + 1]
             if hi > top:
                 return
-            for b in range(rp[unsafe_offset=r], hi + 1):
-                row[unsafe_offset=b] = 1
-    var opens = List[Int]()
-    var closes = List[Int]()
-    var stops = List[Int]()
-    for b in range(256):
-        if sets[unsafe_offset=b] != 0:
-            opens.append(b)
-        if sets[unsafe_offset=512 + b] != 0:
-            closes.append(b)
-            # The class takes such a byte itself. A lazy loop does not, if it
-            # may stop at the first byte.
-            if sets[unsafe_offset=256 + b] != 0 and (
-                not nfa.box.lazy or nfa.box.lo > 0
-            ):
-                return
-            stops.append(b)
-        elif sets[unsafe_offset=256 + b] == 0:
-            stops.append(b)
-    if len(opens) == 0 or len(closes) == 0 or len(closes) > 3:
+            set |= bits_between(rp[unsafe_offset=r], hi)
+        for j in range(4):
+            sets[4 * leaf + j] = set[j]
+    var opens = sets.slice[4, offset=0]()
+    var body = sets.slice[4, offset=4]()
+    var closes = sets.slice[4, offset=8]()
+    var both = (body & closes).reduce_or() != 0
+    # The class takes such a byte itself. A lazy loop does not, if it may stop
+    # at the first byte.
+    if both and (not nfa.box.lazy or nfa.box.lo > 0):
+        return
+    if (
+        opens.reduce_or() == 0
+        or closes.reduce_or() == 0
+        or bits_count(closes) > 3
+    ):
         return
     if esc >= 0:
         # Every start inside a match has to read the same escapes, and the
         # class and the last byte none.
-        for leaf in range(3):
-            if sets[unsafe_offset=leaf * 256 + esc] != 0:
-                return
-        var same = nfa.box.charsets[4] < 0 and nfa.box.literals[4] < 0
-        for b in range(256):
-            if sets[unsafe_offset=768 + b] != 0:
-                plan.escaped[b >> 6] |= UInt64(1) << UInt64(b & 63)
-            if (
-                not same
-                and sets[unsafe_offset=1024 + b] != sets[unsafe_offset=256 + b]
-            ):
-                return
-            if (
-                sets[unsafe_offset=256 + b] != 0
-                and sets[unsafe_offset=512 + b] != 0
-            ):
-                return
+        if both or ((opens | body | closes) & bits_of([esc])).reduce_or() != 0:
+            return
+        if not same and sets.slice[4, offset=16]().ne(body).reduce_or():
+            return
+        plan.escaped = sets.slice[4, offset=12]()
     plan.esc = esc
     plan.first = ByteSet(opens, 255)
-    plan.rest = ByteSet(stops, 255)
+    plan.rest = ByteSet(closes | ~body, 255)
     plan.close = ByteSet(closes, 0)
     plan.lo = nfa.box.lo
     plan.hi = -1
@@ -616,29 +567,13 @@ def _box_plan(mut plan: RunPlan, nfa: NFA):
 
 def _edge_set(edge: RunEdge) -> ByteSet:
     """Comptime: the bytes beside a run that satisfy `edge`."""
-    var out = List[Int]()
     match edge:
         case .free | .word_u:
-            pass
+            return materialize[_NO_BYTES]()
         case .line:
-            out.append(Int(CHAR_NEWLINE))
+            return ByteSet(bits_of([Int(CHAR_NEWLINE)]), 255)
         case .word:
-            for b in range(256):
-                if not is_word_byte(UInt8(b)):
-                    out.append(b)
-    return ByteSet(out, 255)
-
-
-def normalize_bytes(bytes: List[Int]) -> List[Int]:
-    """Comptime: the distinct `bytes` in order."""
-    var seen = SIMD[DType.bool, 256](fill=False)
-    for b in bytes:
-        seen[b] = True
-    var out = List[Int]()
-    for b in range(256):
-        if seen[b]:
-            out.append(b)
-    return out^
+            return ByteSet(~WORD_BITS, 255)
 
 
 def _contained(a: List[Int], b: List[Int]) -> Bool:
@@ -1043,9 +978,7 @@ def _tail_set(P: RunPlan, j: Int) -> ByteSet:
     """Comptime: the byte at `j` of the literal, in either case."""
     var a = Int(P.tail[j])
     var b = Int(P.tail_alt[j])
-    if a == b:
-        return ByteSet([a], 0)
-    return ByteSet([min(a, b), max(a, b)], 0)
+    return ByteSet(bits_of([a, b]), 0)
 
 
 @always_inline

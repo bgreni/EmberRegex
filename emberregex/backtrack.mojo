@@ -42,6 +42,7 @@ the walk learns about the exits of such a run is kept for the later
 attempts of the same search (`SbtLoopMemo`).
 """
 
+from std.memory import bitcast
 from std.collections import Array
 from std.bit import count_leading_zeros, pop_count
 from std.ffi import external_call
@@ -96,9 +97,8 @@ from .static_bytes import filled_string, static_bytes
 from .simd_kernels import (
     AccelKind,
     HAS_FAST_BYTE_SHUFFLE,
-    build_class_masks,
+    class_masks,
     find_in_class,
-    stops_from_bitmap,
     _class_contains,
     _class_hit,
     _NibbleTable,
@@ -843,7 +843,7 @@ def _sbt_class_skip[
     len(input). Shufti/truffle where the target has a native byte shuffle,
     scalar bitmap walk elsewhere."""
     comptime if HAS_FAST_BYTE_SHUFFLE:
-        comptime km = build_class_masks(stops_from_bitmap(stop_bitmap))
+        comptime km = class_masks(bitcast[DType.uint64, 4](stop_bitmap))
         # Scalar peek first (same rationale as the search prefilters): the
         # byte under the cursor already stops most lazy spans, and the peek
         # resolves that in a few instructions versus the kernel's fixed cost.
@@ -3211,8 +3211,8 @@ def _sbt_greedy_loop[
                     # `(?s).*`: there is nothing to look for.
                     max_pos = lim
                 else:
-                    comptime km = build_class_masks(
-                        stops_from_bitmap(_sbt_body_stops(body))
+                    comptime km = class_masks(
+                        bitcast[DType.uint64, 4](_sbt_body_stops(body))
                     )
                     max_pos = _sbt_eat_run[kind=km[0], t0=km[1], t1=km[2]](
                         input, max_pos, lim
@@ -3369,8 +3369,8 @@ def _sbt_greedy_loop[
                                     ](input.unsafe_get(p)):
                                         floor = max(lo_pos, p - SBT_LOOP_NEAR)
                                         continue
-                                    comptime xm = build_class_masks(
-                                        stops_from_bitmap(exit_bits)
+                                    comptime xm = class_masks(
+                                        bitcast[DType.uint64, 4](exit_bits)
                                     )
                                     p = _sbt_exit_before[
                                         kind=xm[0], t0=xm[1], t1=xm[2]
@@ -3647,7 +3647,7 @@ struct _SbtLanes(Copyable, Movable):
             if at < 0:
                 at = len(known)
                 known.append(b)
-                var m = build_class_masks(stops_from_bitmap(b))
+                var m = class_masks(bitcast[DType.uint64, 4](b))
                 self.kind[at] = m[0]
                 self.t0[at] = m[1]
                 self.t1[at] = m[2]
