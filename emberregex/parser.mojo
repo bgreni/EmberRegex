@@ -75,7 +75,7 @@ from .constants import (
     CHAR_r,
     CHAR_t,
 )
-from .result import string_of
+from .result import byte_char, string_of
 from .ast import AST, ASTNode, ASTNodeKind, AstAnchor
 from .charset import CharSet, CharRange
 from .utf8 import (
@@ -303,7 +303,7 @@ struct Parser[origin: Origin](Movable):
     def _expect(mut self, ch: Byte) raises:
         if self._at_end() or self._peek() != ch:
             raise _regex_error(
-                "Expected '" + chr(Int(ch)) + "'",
+                "Expected '" + byte_char(ch) + "'",
                 self.pos,
             )
         self.pos += 1
@@ -755,7 +755,7 @@ struct Parser[origin: Origin](Movable):
                 value = value * 16 + UInt32(ch - CHAR_A_UPPER + 10)
             else:
                 raise _regex_error(
-                    "Invalid hex digit '" + chr(Int(ch)) + "'",
+                    "Invalid hex digit '" + byte_char(ch) + "'",
                     self.pos - 1,
                 )
         return value
@@ -1000,7 +1000,7 @@ struct Parser[origin: Origin](Movable):
                 return
             var name = String("")
             for i in range(self.pos + 2, close):
-                name += String(chr(Int(self.pattern.unsafe_get(i))))
+                name += byte_char(self.pattern.unsafe_get(i))
             if name == "UTF8" or name == "UTF":
                 self.inline_flags = RegexFlags(
                     self.inline_flags.value | RegexFlags.UNICODE
@@ -1241,7 +1241,7 @@ struct Parser[origin: Origin](Movable):
                     )
             else:
                 raise _regex_error(
-                    "Unknown group modifier '(?" + chr(Int(modifier)) + "'",
+                    "Unknown group modifier '(?" + byte_char(modifier) + "'",
                     self.pos - 1,
                 )
         else:
@@ -1621,7 +1621,7 @@ struct Parser[origin: Origin](Movable):
                 or ch == CHAR_UNDERSCORE
             ):
                 raise _regex_error(
-                    "Invalid group name: '" + chr(Int(ch)) + "'",
+                    "Invalid group name: '" + byte_char(ch) + "'",
                     self.pos,
                 )
             self.pos += 1
@@ -1981,7 +1981,7 @@ struct Parser[origin: Origin](Movable):
             or (ch >= CHAR_ZERO and ch <= CHAR_NINE)
         ):
             raise _regex_error(
-                "Invalid escape sequence '\\" + chr(Int(ch)) + "'",
+                "Invalid escape sequence '\\" + byte_char(ch) + "'",
                 self.pos - 2,
             )
         return self._literal_char(ch)
@@ -2006,7 +2006,7 @@ struct Parser[origin: Origin](Movable):
             var low = ch | 0x20
             if ch != CHAR_MINUS and (low < CHAR_A_LOWER or low > CHAR_Z_LOWER):
                 break
-            name += chr(Int(ch))
+            name += byte_char(ch)
             self.pos += 1
         if name == "" and not self._at_end():
             var ch = self._peek()
@@ -2138,7 +2138,7 @@ struct Parser[origin: Origin](Movable):
                 or c == 0x5A  # Z
             ):
                 self.pos += 1
-                return chr(c)
+                return byte_char(Byte(c))
             raise _regex_error(
                 (
                     "Expected '{' or a one-letter general category"
@@ -2149,7 +2149,7 @@ struct Parser[origin: Origin](Movable):
         self._expect(CHAR_LBRACE)
         var pname = String("")
         while not self._at_end() and self._peek() != CHAR_RBRACE:
-            pname += String(chr(Int(self._advance())))
+            pname += byte_char(self._advance())
         self._expect(CHAR_RBRACE)
         return pname^
 
@@ -2312,7 +2312,7 @@ struct Parser[origin: Origin](Movable):
         ):
             raise _regex_error(
                 "Invalid escape sequence '\\"
-                + chr(Int(esc))
+                + byte_char(esc)
                 + "' in character class",
                 self.pos - 2,
             )
@@ -2395,7 +2395,7 @@ struct Parser[origin: Origin](Movable):
             self.pos += 1
         var name = String("")
         while not self._at_end() and self._peek() != CHAR_COLON:
-            name += String(chr(Int(self._advance())))
+            name += byte_char(self._advance())
         # Expect ':]'
         if (
             self._at_end()

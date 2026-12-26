@@ -74,7 +74,7 @@ enum SetForm:
     """Two table lookups or more (`_class_hit`)."""
 
 
-struct ByteSet(Copyable, Movable):
+struct ByteSet(Copyable, Movable, TrivialRegisterPassable):
     """A set of bytes in the form its test takes. No pointers inside."""
 
     var form: SetForm
@@ -142,7 +142,7 @@ def _from_to(lo: Int, hi: Int) -> List[Int]:
 
 
 @fieldwise_init
-struct RunPlan(Copyable, Movable):
+struct RunPlan(Copyable, Movable, TrivialRegisterPassable):
     """A pattern as `ClassRuns` read it. Every field is a value without
     a pointer, so it can be a comptime parameter of the kernels here."""
 
@@ -439,20 +439,20 @@ struct ClassRuns(Movable):
             hi=nfa.run.hi,
             left=nfa.run.left,
             right=nfa.run.right,
-            low=none.copy(),
-            full=none.copy(),
-            some=none.copy(),
-            first=none.copy(),
-            rest=none.copy(),
-            before=none.copy(),
-            behind=none.copy(),
+            low=none,
+            full=none,
+            some=none,
+            first=none,
+            rest=none,
+            before=none,
+            behind=none,
             leaves_at=0,
             whole_word=False,
             tail_n=nfa.run.tail_n,
             tail=nfa.run.tail,
             tail_alt=nfa.run.tail_alt,
             boxed=False,
-            close=none.copy(),
+            close=none,
             inner=0,
             esc=-1,
             escaped=SIMD[DType.uint64, 4](0),
@@ -514,7 +514,7 @@ struct ClassRuns(Movable):
                         return
                     self.plan.whole_word = _contained(all, ranges)
         self.plan.low = ByteSet(low, top)
-        self.plan.first = self.plan.low.copy()
+        self.plan.first = self.plan.low
         self.plan.before = _edge_set(self.plan.left)
         self.plan.behind = _edge_set(self.plan.right)
         self.plan.wide = wide

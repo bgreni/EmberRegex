@@ -33,7 +33,7 @@ from .case_tables import (
     CASE_W,
 )
 from .constants import is_word_byte
-from .result import string_of
+from .result import byte_char, string_of
 from .static_bytes import filled_string, static_bytes, table_bytes
 
 # Largest codepoint encodable in n bytes.
@@ -322,7 +322,7 @@ def _loose_name(b: Span[Byte, _], lo: Int, hi: Int) -> String:
             continue
         if c >= 0x41 and c <= 0x5A:
             c += 32
-        out += chr(c)
+        out += byte_char(Byte(c))
     return out^
 
 

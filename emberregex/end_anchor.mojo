@@ -35,7 +35,7 @@ comptime END_MAX_LAST = 0.3
 
 
 @fieldwise_init
-struct EndPlan(Copyable, Movable):
+struct EndPlan(Copyable, Movable, TrivialRegisterPassable):
     """Free of pointers. `kind` is `none` when the pattern is not one of
     these, else `eol` or `eol_multiline`."""
 
@@ -53,7 +53,7 @@ def build_end_plan(nfa: NFA, enabled: Bool) -> EndPlan:
     var plan = EndPlan()
     var n = len(nfa.states)
     if not enabled or not HAS_FAST_BYTE_SHUFFLE or not nfa.can_use_dfa:
-        return plan^
+        return plan
     var sp = nfa.states.unsafe_ptr()
     # 1: MATCH is reached from here without a byte; 2: ...through a `$`.
     var mark_l = List[UInt8](unsafe_uninit_length=n + 1)
@@ -87,18 +87,18 @@ def build_end_plan(nfa: NFA, enabled: Bool) -> EndPlan:
                             k == AnchorKind.eol_multiline
                         ):
                             if kind != AnchorKind.none and kind != k:
-                                return plan^
+                                return plan
                             kind = k
                             m = 2
                 case .save:
                     m = at(st.out1)
                 case .backref | .lookahead | .lookbehind | .atomic | .cut:
-                    return plan^
+                    return plan
             if m & ~mark[unsafe_offset=i] != 0:
                 mark[unsafe_offset=i] |= m
                 again = True
     if kind == AnchorKind.none or at(nfa.start) != 0:
-        return plan^
+        return plan
     var last = ByteBits(0)
     var any = ByteBits(0)
     for i in range(n):
@@ -109,14 +109,14 @@ def build_end_plan(nfa: NFA, enabled: Bool) -> EndPlan:
         any |= set
         var m = at(st.out1)
         if m & 1 != 0:
-            return plan^
+            return plan
         if m != 0:
             last |= set
     if kind == AnchorKind.eol_multiline:
         if (any[0] >> UInt64(CHAR_NEWLINE)) & 1 != 0 or (
             bits_prob(last) > END_MAX_LAST
         ):
-            return plan^
+            return plan
         var offs = _Offsets()
         offs.ok = True
         offs.branches = 1
@@ -128,6 +128,6 @@ def build_end_plan(nfa: NFA, enabled: Bool) -> EndPlan:
         offs.probs.append(bits_prob(offs.sets[1]))
         plan.fp = _fingerprint_of(offs, False, 2, 1.0)
         if not plan.fp.valid:
-            return plan^
+            return plan
     plan.kind = kind
-    return plan^
+    return plan

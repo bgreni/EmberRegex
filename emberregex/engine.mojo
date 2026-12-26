@@ -1936,7 +1936,7 @@ def _llf_step[
 
 
 @fieldwise_init
-struct StartPlans(Copyable, Movable):
+struct StartPlans(Copyable, Movable, TrivialRegisterPassable):
     """What `_start_plans` chose for a pattern."""
 
     var use_fp: Bool

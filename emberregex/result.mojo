@@ -26,6 +26,20 @@ def string_of[origin: Origin, //](bytes: Span[Byte, origin]) -> String:
     return String(StringSpan(unsafe_from_utf8=bytes))
 
 
+def byte_char(b: Byte) -> String:
+    """`chr(b)`. That one checks its answer for UTF-8, with 2000 lines of IR
+    that every program with a `Regex` compiled for the parser's messages."""
+    var n = 1 if b < 0x80 else 2
+    var out = String(unsafe_uninit_length=n)
+    var p = out.unsafe_ptr_mut()
+    if n == 1:
+        Pointer(to=p[unsafe_offset=0]).unsafe_store(b)
+    else:
+        Pointer(to=p[unsafe_offset=0]).unsafe_store(0xC0 | (b >> 6))
+        Pointer(to=p[unsafe_offset=1]).unsafe_store(0x80 | (b & 0x3F))
+    return out^
+
+
 struct MatchResult[num_slots: Int](Copyable, Movable, Writable):
     """The result of a regex match or search operation.
 

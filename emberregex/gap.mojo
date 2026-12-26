@@ -60,7 +60,7 @@ comptime GAP_LEVELS = 64
 
 
 @fieldwise_init
-struct GapPlan(Copyable, Movable):
+struct GapPlan(Copyable, Movable, TrivialRegisterPassable):
     """The plan, free of pointers."""
 
     var valid: Bool
@@ -183,7 +183,7 @@ def build_gap_plan(
     var plan = GapPlan()
     var n = len(nfa.states)
     if not enabled or not HAS_FAST_BYTE_SHUFFLE or n == 0:
-        return plan^
+        return plan
     var sp = nfa.states.unsafe_ptr()
     var cyc = cyclic.unsafe_ptr()
 
@@ -242,7 +242,7 @@ def build_gap_plan(
                     frm[unsafe_offset=top] = s
                     top += 1
     if goal < 0:
-        return plan^
+        return plan
     # The path front to back, and each state's place on it.
     var place_l = List[Int](unsafe_uninit_length=n + 1)
     var place = place_l.unsafe_ptr()
@@ -487,7 +487,7 @@ def build_gap_plan(
         plan.near = ways.near[way[chosen]]
     plan.max_off = -1 if best_loops[chosen] else _longest_gap(nfa, v)
     plan.bounded = out[chosen] > GAP_MIN_OUTSIDE
-    return plan^
+    return plan
 
 
 def _bytes_before(nfa: NFA, v: Int) -> ByteBits:

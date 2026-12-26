@@ -92,10 +92,10 @@ def _byte_probs() -> SIMD[DType.float64, 256]:
     """Comptime: the share of each byte in text, from PROBE_RANKS by the
     estimate Teddy's rare-byte plan uses, exp((rank - 255) / 25), over its
     sum for the bytes of ASCII text."""
-    var t = SIMD[DType.float64, 256](0)
-    for b in range(256):
-        t[b] = exp((Float64(PROBE_RANKS[b]) - 255.0) / 25.0) / 7.5
-    return t
+    comptime V = SIMD[DType.float64, 256]
+    return exp((PROBE_RANKS.cast[DType.float64]() - V(255.0)) / V(25.0)) / V(
+        7.5
+    )
 
 
 comptime BYTE_PROBS = _byte_probs()
@@ -136,7 +136,7 @@ comptime NOT_IN_WORD = 1.0 - bits_prob(_WORD_SET)
 
 
 @fieldwise_init
-struct Fingerprint(Copyable, Movable):
+struct Fingerprint(Copyable, Movable, TrivialRegisterPassable):
     """The plan `fingerprint_find` runs, free of pointers: what reads it
     does not pay for the NFA it came from."""
 
@@ -652,7 +652,7 @@ def _fingerprint_of(
     """Comptime: the plan for these sets, or an invalid one."""
     var fp = Fingerprint()
     if not offs.ok or offs.length < min_len:
-        return fp^
+        return fp
     var length = offs.length
     # The branches as one: the union of their sets.
     var joined = List[ByteBits](unsafe_uninit_length=length)
@@ -695,7 +695,7 @@ def _fingerprint_of(
             _fill_buckets(many, offs)
             many.density *= share
             if many.density < 0.5 * fp.density:
-                fp = many^
+                fp = many
     if fp.density > max_density:
         return Fingerprint()
     fp.full = fp.density
@@ -723,7 +723,7 @@ def _fingerprint_of(
                 fp.sets[4 * k + i] = v[i]
     _fill_verify(fp, joined)
     fp.valid = True
-    return fp^
+    return fp
 
 
 # --- The scan ---------------------------------------------------------------

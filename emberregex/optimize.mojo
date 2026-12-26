@@ -1663,176 +1663,36 @@ def _separator_ok(
     return True
 
 
-def _probe_rank_vec() -> SIMD[DType.int32, 256]:
-    """Comptime: approximate background byte frequency (0 = rarest, 255 =
-    most common) over typical text/code, for prefilter probe selection.
-
-    Precision is irrelevant — only the relative order of the pattern's own
-    prefix bytes matters, and even a rough order beats always probing
-    first+last (the memchr-crate heuristic this follows).
-
-    A 256-lane vector: lane reads are interpreter-native (~1 us), and the
-    module-level `PROBE_RANKS` evaluates once per compile, where the List
-    form was rebuilt (~95 element writes at ~50 us) at every use."""
-    var t = SIMD[DType.int32, 256](20)
-    # Bytes 0x80-0xFF: memchr's `DefaultFrequencyRank` (memchr crate,
-    # src/arch/all/packedpair/default_rank.rs; Unlicense OR MIT), on the
-    # same 0-255 scale. A flat middling rank here made every UTF-8 byte a
-    # tie, so a Cyrillic literal's probes could land on the D0/D1 lead
-    # bytes that open nearly every character of Russian text.
-    var high: List[Int] = [
-        212,
-        211,
-        210,
-        213,
-        228,
-        197,
-        169,
-        159,
-        131,
-        172,
-        105,
-        80,
-        98,
-        96,
-        97,
-        81,
-        207,
-        145,
-        116,
-        115,
-        144,
-        130,
-        153,
-        121,
-        107,
-        132,
-        109,
-        110,
-        124,
-        111,
-        82,
-        108,
-        118,
-        141,
-        113,
-        129,
-        119,
-        125,
-        165,
-        117,
-        92,
-        106,
-        83,
-        72,
-        99,
-        93,
-        65,
-        79,
-        166,
-        237,
-        163,
-        199,
-        190,
-        225,
-        209,
-        203,
-        198,
-        217,
-        219,
-        206,
-        234,
-        248,
-        158,
-        239,
-        255,
-        255,
-        255,
-        255,
-        255,
-        255,
-        255,
-        255,
-        255,
-        255,
-        255,
-        255,
-        255,
-        255,
-        255,
-        255,
-        255,
-        255,
-        255,
-        255,
-        255,
-        255,
-        255,
-        255,
-        255,
-        255,
-        255,
-        255,
-        255,
-        255,
-        255,
-        255,
-        255,
-        255,
-        255,
-        255,
-        255,
-        255,
-        255,
-        255,
-        255,
-        255,
-        255,
-        255,
-        255,
-        255,
-        255,
-        255,
-        255,
-        255,
-        255,
-        255,
-        255,
-        255,
-        255,
-        255,
-        255,
-        255,
-        255,
-        255,
-        255,
-        255,
-        255,
-        255,
-    ]
-    for b in range(128, 256):
-        t[b] = Int32(high[b - 128])
-    t[0x20] = 255  # space
-    t[0x0A] = 240  # \n
-    t[0x09] = 210  # \t
-    t[0x0D] = 200  # \r
-    var lower = "etaoinshrdlcumwfgypbvkjxqz"
-    var lb = lower.as_bytes()
-    for i in range(len(lb)):
-        t[Int(lb[i])] = Int32(250 - 4 * i)  # 250 down to 150
-        t[Int(lb[i]) - 32] = Int32(170 - 4 * i)  # uppercase: same order, rarer
-    var digits = "0123456789"
-    var db = digits.as_bytes()
-    for i in range(len(db)):
-        t[Int(db[i])] = 175
-    var punct = ".,-_'\"/:=();<>*!+%[]{}#|&@?$^~`\\"
-    var pb = punct.as_bytes()
-    for i in range(len(pb)):
-        t[Int(pb[i])] = Int32(190 - 5 * i)  # 190 down to 35
-    return t
+comptime _RANKS_HIGH = (
+    "BBBBBBBBBNPBBMBBBBBBBBBBBBBBBBBBPHKFDGEKJIHGLLLKKKKKKKKKKKJIIJHD"
+    "EKFHIKGGIJFFIHJJGEIJKHFHEGEGCFDKCPKMNPLLNOKKNMOOLJNOPMKMJLJFEFCB"
+    "NNNNOMKJIKGFGGGFMJHHJIJHGIGGHGFGHIHIHHKHFGFEGFEEKOKMLONMMNNMOPJO"
+    "PPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPP"
+)
+comptime _RANKS_LOW = (
+    "EEEEEEEEECAEEIEEEEEEEEEEEEEEEEEEPDFAHJGKBMIOJEOAPPPPPPPPPPLHCGNM"
+    "BCOOGKOKOKCGCGGOCKKCGKKCOGGEDPCPICOOGKOKOKCGCGGOCKKCGKKCOGGKLFNE"
+    "EDCFEFJPDMJACABBPBEDACJJLENOMPCMGNBBHNFFMKDIDNBPGNDHOBBLGJLOKIOP"
+    "PPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPP"
+)
 
 
-comptime PROBE_RANKS = _probe_rank_vec()
+def _probe_ranks() -> SIMD[DType.int32, 256]:
+    """Approximate background byte frequency (0 = rarest, 255 = most
+    common) over typical text and code, for prefilter probe selection. Only
+    the order counts, and even a rough one beats always probing the first
+    and the last byte (the memchr crate's heuristic).
+
+    The ranks are written down, a letter from `A` on for each half byte: made
+    from their rules at compile time (`test_probe_ranks` has these) they cost
+    every program 13 ms and 1000 lines of IR."""
+    comptime V = SIMD[DType.uint8, 256]
+    comptime HI = _RANKS_HIGH.ptr().unsafe_load[width=256]()
+    comptime LO = _RANKS_LOW.ptr().unsafe_load[width=256]()
+    return (((HI - V(65)) << V(4)) | (LO - V(65))).cast[DType.int32]()
+
+
+comptime PROBE_RANKS = _probe_ranks()
 
 
 def _probe_rank_table() -> List[Int]:
