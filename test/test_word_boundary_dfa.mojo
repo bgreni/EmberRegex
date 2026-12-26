@@ -13,6 +13,8 @@ shapes engine selection leaves on the backtracker.
 """
 
 from emberregex import Regex
+from emberregex.executor import PikeVM, _VMBuffers
+from emberregex.nfa import _build_static_nfa
 from emberregex.simd_kernels import HAS_FAST_BYTE_SHUFFLE
 from emberregex.static_bytes import int_arr, static_bytes, table_bytes
 from emberregex.static_dfa import (
@@ -21,6 +23,8 @@ from emberregex.static_dfa import (
     EagerDFA,
     _edfa_has_region,
     build_eager_dfa,
+    edfa_anchored_probe,
+    edfa_earliest_probe,
     edfa_full_match,
     edfa_id_dtype,
     edfa_match_at,
@@ -262,6 +266,60 @@ def _forced_lane_check[p: StaticString](input: String, label: String) raises:
         else:
             pos = start + 1
     assert_equal(i, len(exp_f), String(label, " match count"))
+
+
+def _probe_check[p: StaticString](texts: List[String]) raises:
+    """The probes of the classic table at every start, against the Pike VM
+    pinned to one end after another."""
+    comptime nfa = _build_static_nfa(p)
+    comptime d = build_eager_dfa(nfa, True)
+    comptime assert d.valid
+    comptime DT = edfa_id_dtype(d.num_states)
+    comptime tbl = static_bytes[table_bytes[DT](d.table, d.num_states * 256)]()
+    comptime flg = int_arr[DType.uint8, d.num_states](d.flags, 0)
+    var rt = materialize[nfa]()
+    var bufs = _VMBuffers(len(rt.states), 0)
+    var vm = PikeVM[0](rt^)
+    for text in texts:
+        var t = text.as_bytes()
+        for s in range(len(t) + 1):
+            var first = -1
+            var last = -1
+            for e in range(s, len(t) + 1):
+                if vm._execute_with_bufs(t, s, bufs, end_at=e).matched:
+                    last = e
+                    if first < 0:
+                        first = e
+            var what = String(p, " on ", text, " at ", s)
+            assert_equal(
+                edfa_anchored_probe[d=d, table=tbl, flags=flg, earliest=True](
+                    t, s
+                )[0],
+                first,
+                what,
+            )
+            assert_equal(
+                edfa_anchored_probe[d=d, table=tbl, flags=flg](t, s)[0],
+                last,
+                what,
+            )
+            var got = edfa_earliest_probe[d=d, table=tbl, flags=flg](t, s)
+            assert_equal(max(got, -1), first, what)
+            var accel = True
+            assert_equal(
+                edfa_match_at_adaptive[
+                    d=d, table=tbl, flags=flg, earliest=True
+                ](t, s, accel),
+                first,
+                what,
+            )
+
+
+def test_probes_of_the_classic_table() raises:
+    var texts: List[String] = ["", "xab", "-ab\nabb.", "ab-ab_ab ab", "\n\n"]
+    texts.append(String("ab") * 40 + "\n" + "b" * 150)
+    _probe_check["(?m)(?:ab)+\\b|b+$|\\n"](texts)
+    _probe_check["(?:ab|-)*"](texts)
 
 
 def _verb_check[p: StaticString](input: String, label: String) raises:

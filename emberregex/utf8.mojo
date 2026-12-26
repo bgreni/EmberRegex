@@ -168,8 +168,7 @@ def utf8_seq_table(ranges: List[Int]) -> Utf8SeqTable:
         while len(stk_lo) > 0:
             var l = stk_lo.pop()
             var h = stk_hi.pop()
-            if l > h:
-                continue
+            assert l <= h, "a split that leaves nothing"
             # 1. Split where the encoded length changes. Written out
             # rather than looped over a `[_MAX1, _MAX2, _MAX3]` literal:
             # the comptime interpreter rebuilds that list on every

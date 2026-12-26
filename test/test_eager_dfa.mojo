@@ -7,29 +7,18 @@ regression can't hide behind the identical-semantics lazy path.
 
 from emberregex import Regex
 from emberregex.simd_kernels import HAS_FAST_BYTE_SHUFFLE
-from emberregex.engine import _build_static_nfa
-from emberregex.ast import AnchorKind
-from emberregex.nfa import NFA, NFAStateKind
-from emberregex.nfa import NFA
 from emberregex.static_dfa import (
     ACCEL_MIN_LEFT,
     EDFA_DEAD,
     EDFA_STATE_CAP,
     EagerDFA,
-    _FlatNFA,
-    WbMode,
     _MIN_CAP,
-    _StateBits,
-    _bs_eq,
-    _closure_pool,
     _edfa_accel_skip,
     _edfa_has_accel,
-    _flat_closure,
     _minimize,
     build_eager_dfa,
     edfa_id_dtype,
 )
-from std.collections import Array
 from std.sys import simd_width_of, size_of
 from std.testing import assert_true, assert_false, assert_equal, TestSuite
 
@@ -648,52 +637,6 @@ def test_differential_table_walk_big_merge() raises:
     _differential[ALT31](_ALPHA_ANIMALS, "p21")
 
 
-def _pool_parity_impl(nfa: NFA) -> Bool:
-    """Comptime: `_closure_pool` agrees with a per-target `_flat_closure`
-    DFS for EVERY state, in both `after_newline` variants."""
-    var flat = _FlatNFA(nfa)
-    ref kinds = flat.kinds
-    ref out1s = flat.out1s
-    ref out2s = flat.out2s
-    ref anchors = flat.anchors
-    var n = len(kinds)
-    var pool_o = _closure_pool(kinds, out1s, out2s, anchors, False)
-    var pool_n = _closure_pool(kinds, out1s, out2s, anchors, True)
-    for s in range(n):
-        var ref_o = _flat_closure(
-            kinds, out1s, out2s, anchors, s, False, False, WbMode.pending
-        )
-        var ref_n = _flat_closure(
-            kinds, out1s, out2s, anchors, s, False, True, WbMode.pending
-        )
-        if not _bs_eq(pool_o.unsafe_get(s), ref_o):
-            return False
-        if not _bs_eq(pool_n.unsafe_get(s), ref_n):
-            return False
-    return True
-
-
-def _assert_pool_parity[pattern: String]() raises:
-    comptime ok = _pool_parity_impl(_build_static_nfa(pattern))
-    assert_true(ok, "closure pool diverges from per-target DFS: " + pattern)
-
-
-def test_closure_pool_parity() raises:
-    # Counted ladder (the shape the pool exists for), cyclic splits,
-    # alternations, SAVE states, multiline anchors, EOL pendings, word
-    # boundaries, lazy loops, and a UTF-8 trie with a loop back.
-    _assert_pool_parity["a{1,30}b"]()
-    _assert_pool_parity["(?:ab)+c"]()
-    _assert_pool_parity["(a|b|c)d"]()
-    _assert_pool_parity["(a)(b)+c?"]()
-    _assert_pool_parity["(?m)^ab|cd$"]()
-    _assert_pool_parity["a+$"]()
-    _assert_pool_parity["\\ba+\\b"]()
-    _assert_pool_parity["<.*?>"]()
-    _assert_pool_parity["(?:a*)*b"]()
-    _assert_pool_parity["(?u)[α-ω]+x"]()
-
-
 def test_accel_run_to_end_of_input_on_the_table_walk() raises:
     # A trailing `.*` accelerated on the eager TABLE walk (the 71-byte
     # literal arm puts the DFA past every shuffle tier; the alternation
@@ -717,83 +660,6 @@ def test_accel_run_to_end_of_input_on_the_table_walk() raises:
     assert_true(re.match("za" + String("z") * (4 * W)).matched)
     assert_false(re.match(head + String("z") * (4 * W) + "\n").matched)
     assert_false(re.match(String("x") + String("q") * 69 + "a").matched)
-
-
-def _bs_has(b: _StateBits, i: Int) -> Bool:
-    return (b[i >> 6] >> UInt64(i & 63)) & 1 != 0
-
-
-def _wb_closure(
-    p: String, wb_mode: WbMode, prev_word: Bool, next_word: Bool
-) -> Tuple[Bool, Bool]:
-    """Runtime: the closure seeded at `p`'s first word anchor, as (the
-    anchor is a member, its continuation is a member)."""
-    var nfa = _build_static_nfa(p)
-    var flat = _FlatNFA(nfa)
-    ref kinds = flat.kinds
-    ref out1s = flat.out1s
-    ref out2s = flat.out2s
-    ref anchors = flat.anchors
-    var a = -1
-    for s in range(len(kinds)):
-        if kinds[s] == NFAStateKind.anchor and (
-            anchors[s] == AnchorKind.word_boundary
-            or anchors[s] == AnchorKind.not_word_boundary
-        ):
-            a = s
-            break
-    var bits = _flat_closure(
-        kinds,
-        out1s,
-        out2s,
-        anchors,
-        a,
-        False,
-        False,
-        wb_mode,
-        prev_word,
-        next_word,
-    )
-    return (_bs_has(bits, a), _bs_has(bits, out1s[a]))
-
-
-def test_flat_closure_word_anchor_modes_at_runtime() raises:
-    # A word anchor is kept as a pending member, or resolved against the
-    # byte classes on both sides and walked past only when it holds
-    # (`\b`: classes differ; `\B`: same class).
-    var pending = _wb_closure("\\ba+\\b", WbMode.pending, False, False)
-    assert_true(pending[0])
-    assert_false(pending[1])
-    var holds = _wb_closure("\\ba+\\b", WbMode.resolve, False, True)
-    assert_false(holds[0])
-    assert_true(holds[1])
-    var fails = _wb_closure("\\ba+\\b", WbMode.resolve, True, True)
-    assert_false(fails[0])
-    assert_false(fails[1])
-    var nb_holds = _wb_closure("a\\Bb", WbMode.resolve, True, True)
-    assert_true(nb_holds[1])
-    var nb_fails = _wb_closure("a\\Bb", WbMode.resolve, True, False)
-    assert_false(nb_fails[1])
-
-
-def test_flat_closure_saves_and_out_of_range_seed_at_runtime() raises:
-    # A SAVE expands like an epsilon (the group's CHAR lands in the set);
-    # a seed outside the state range yields the empty set.
-    var nfa = _build_static_nfa("(a)b")
-    var flat = _FlatNFA(nfa)
-    ref kinds = flat.kinds
-    ref out1s = flat.out1s
-    ref out2s = flat.out2s
-    ref anchors = flat.anchors
-    var start = nfa.start
-    assert_equal(kinds[start], NFAStateKind.save)
-    var bits = _flat_closure(kinds, out1s, out2s, anchors, start, True, True)
-    assert_true(_bs_has(bits, out1s[start]))
-    assert_equal(kinds[out1s[start]], NFAStateKind.char)
-    var none = _flat_closure(
-        kinds, out1s, out2s, anchors, len(kinds), True, True
-    )
-    assert_true(_bs_eq(none, _StateBits(0)))
 
 
 def main() raises:

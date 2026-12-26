@@ -959,13 +959,10 @@ def _byte_classes(nfa: NFA, mut class_of: List[Int]) -> List[Int]:
                 var rp = Raw(cs.ranges.unsafe_ptr())
                 for r in range(len(cs.ranges)):
                     var lo = Int(rp[unsafe_offset=r].lo)
-                    var hi = Int(rp[unsafe_offset=r].hi)
-                    if lo > hi or lo > 255:
-                        continue
-                    if hi > 255:
-                        hi = 255
-                    _mark_byte(mark, lo)
-                    _mark_byte(mark, hi + 1)
+                    var hi = min(Int(rp[unsafe_offset=r].hi), 255)
+                    if lo <= hi:
+                        _mark_byte(mark, lo)
+                        _mark_byte(mark, hi + 1)
             case _:
                 # ANY accepts all but newline; newline is already marked.
                 pass
@@ -1085,20 +1082,17 @@ struct _FlatNFA:
                     var cm = SIMD[DType.uint64, 4](0)
                     for r in range(len(cs.ranges)):
                         var lo = Int(rp[unsafe_offset=r].lo)
-                        var hi = Int(rp[unsafe_offset=r].hi)
-                        if lo > hi or lo > 255:
-                            continue
-                        if hi > 255:
-                            hi = 255
+                        var hi = min(Int(rp[unsafe_offset=r].hi), 255)
                         # _byte_classes marked lo and hi+1, so the classes of
                         # lo and hi bound exactly the classes inside [lo, hi].
-                        for ci in range(
-                            class_p[unsafe_offset=lo],
-                            class_p[unsafe_offset=hi] + 1,
-                        ):
-                            cm[ci >> 6] = cm[ci >> 6] | (
-                                UInt64(1) << UInt64(ci & 63)
-                            )
+                        if lo <= hi:
+                            for ci in range(
+                                class_p[unsafe_offset=lo],
+                                class_p[unsafe_offset=hi] + 1,
+                            ):
+                                cm[ci >> 6] = cm[ci >> 6] | (
+                                    UInt64(1) << UInt64(ci & 63)
+                                )
                     if cs.negated:
                         # Classes are pure w.r.t. this charset, so negation is
                         # exact at class granularity.
@@ -1390,13 +1384,9 @@ def _minimize(
     for b0 in range(nblocks):
         wl[wl_n] = Int32(b0)
         wl_n += 1
-        # The high word is unreachable while the flag byte has <= 6 bits
-        # (at most 64 distinct values, so ids 0..63); the split is kept so
-        # a seventh bit cannot silently shift past the word.
-        if b0 < 64:
-            inwl0 |= UInt64(1) << UInt64(b0)
-        else:
-            inwl1 |= UInt64(1) << UInt64(b0 - 64)
+        # The flag byte has 6 bits at most.
+        assert b0 < 64, "more kinds of state than the flags have"
+        inwl0 |= UInt64(1) << UInt64(b0)
 
     var touched = SIMD[DType.int32, _MIN_CAP](0)
     while wl_n > 0:

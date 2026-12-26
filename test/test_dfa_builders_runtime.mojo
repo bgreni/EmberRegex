@@ -42,10 +42,14 @@ from emberregex.simd_kernels import (
     HAS_FAST_BYTE_SHUFFLE,
     NIBBLE_TABLE_SIZE,
 )
+from emberregex.static_bytes import table_bytes
 from emberregex.static_dfa import (
+    _bs_eq,
+    _closure_pool,
     _eol_continuation_crosses_anchor,
     _eol_ml_continuation_consumes,
     _flat_closure,
+    _FlatNFA,
     _minimize,
     _wb_cont_reaches_bol,
     EDFA_DEAD,
@@ -62,6 +66,7 @@ from emberregex.static_rdfa import (
     RDFA_WB_LEFT_NONWORD,
     RDFA_WB_LEFT_WORD,
 )
+from std.bit import pop_count
 from std.testing import assert_equal, assert_false, assert_true, TestSuite
 
 
@@ -360,6 +365,7 @@ def test_what_an_anchor_leads_to() raises:
     for edge in ["\\b", "\\<", "\\>", "\\b{start-half}"]:
         assert_equal(_left_context(_nfa(String(edge, "a"))), 2, edge)
     assert_equal(_left_context(_nfa("a\\b{end-half}")), 0)
+    assert_equal(_left_context(_nfa("(?m)^a$")), 1)
     assert_equal(hits("\\b(?:a|b)^"), no)  # behind a byte
     assert_equal(hits("^\\b(a|)*b"), no)
     assert_equal(hits("(?m)a$(?:|(\\n))"), (False, True, False))
@@ -436,6 +442,67 @@ def test_word_anchors_in_the_closures() raises:
             assert_false(_epsilon_closure(nfa, [at], states, True, True), p)
             assert_equal(len(states), 0, p)
             assert_false(_bit_walk(nfa, at, True, True, List[Int]()).ok, p)
+
+
+def test_closures_agree() raises:
+    # Three walks of the same epsilon edges: one state at a time over the flat
+    # views, every state at once (the pool of the leftmost-first builder), and
+    # the runtime lazy DFA's, which reports a MATCH beside the set.
+    for p in [
+        "a{1,30}b",  # the shape the pool is there for
+        "(?:ab)+c",
+        "(a)(b)+c?|d",
+        "(?m)^ab|cd$",
+        "^(?:a|(?m:^)b)*$",
+        "<.*?>",
+        "(?:a*)*b",
+        "(?u)[α-ω]+x",
+    ]:
+        var nfa = _nfa(p)
+        var flat = _FlatNFA(nfa)
+        var n = len(nfa.states)
+        for ctx in range(3):
+            var nl = ctx == 1
+            var start = ctx == 2
+            var pool = _closure_pool(
+                flat.kinds, flat.out1s, flat.out2s, flat.anchors, nl
+            )
+            for s in range(-1, n + 1):
+                var bits = _flat_closure(
+                    flat.kinds,
+                    flat.out1s,
+                    flat.out2s,
+                    flat.anchors,
+                    s,
+                    start,
+                    nl,
+                )
+                if not start and 0 <= s < n:
+                    assert_true(_bs_eq(pool[s], bits), p)
+                var out = List[Int]()
+                var ends = _epsilon_closure(nfa, [s], out, start, nl)
+                var count = 0
+                for l in range(64):
+                    count += Int(pop_count(bits[l]))
+                assert_equal(len(out), count, p)
+                for m in out:
+                    ends = ends and nfa.states[m].kind != NFAStateKind.`match`
+                    assert_true((bits[m >> 6] >> UInt64(m & 63)) & 1 != 0, p)
+                assert_false(ends, p)
+
+
+def test_table_bytes() raises:
+    # Whole rows go by vector, the rest by cell; what is asked for past the
+    # table reads -1.
+    var table = List[Int]()
+    for i in range(600):
+        table.append((i * 37) % 1000 - 1)
+    for n in [0, 1, 255, 256, 600, 700]:
+        var bytes = table_bytes[DType.int16](table, n)
+        assert_equal(bytes.byte_length(), 2 * n)
+        var p = bytes.unsafe_ptr().unsafe_bitcast[Int16]()
+        for i in range(n):
+            assert_equal(Int(p[unsafe_offset=i]), table[i] if i < 600 else -1)
 
 
 def test_reverse_dfa_eol_seed_and_newline_closure() raises:

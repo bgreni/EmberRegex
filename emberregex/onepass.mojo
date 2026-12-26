@@ -536,7 +536,18 @@ def build_onepass(nfa: NFA, enabled: Bool, out result: OnePass):
                             | .word_end
                             | .word_start_half
                             | .word_end_half
+                            | .bol_crlf
+                            | .eol_crlf
+                            | .word_boundary_u
+                            | .not_word_boundary_u
+                            | .word_start_u
+                            | .word_end_u
+                            | .word_start_half_u
+                            | .word_end_half_u
+                            | .none
                         ):
+                            # (An ASCII word anchor: the others were refused
+                            # above.)
                             var prev_word = ctx == _CTX_WORD
                             # Behind this byte an anchor holds before
                             # one of the two kinds of next byte, or, a
@@ -548,18 +559,6 @@ def build_onepass(nfa: NFA, enabled: Bool, out result: OnePass):
                                 need2 |= Int(OP_NEED_WORD)
                             elif not word:
                                 need2 |= Int(OP_NEED_NONWORD)
-                        case (
-                            .bol_crlf
-                            | .eol_crlf
-                            | .word_boundary_u
-                            | .not_word_boundary_u
-                            | .word_start_u
-                            | .word_end_u
-                            | .word_start_half_u
-                            | .word_end_half_u
-                            | .none
-                        ):
-                            live = False
                     # Contradictory conditions are dead paths.
                     if (
                         need2 & Int(OP_NEED_WORD) != 0
@@ -580,7 +579,8 @@ def build_onepass(nfa: NFA, enabled: Bool, out result: OnePass):
                         return
                     match_eps[d] = eid
                     match_flags[d] = Int(OP_MATCH) | need
-                case .char | .charset | .any:
+                case _:
+                    # Takes a byte: what does not was refused above.
                     var cm = cls_mask_p[unsafe_offset=s]
                     if need & Int(OP_NEED_EOL) != 0:
                         cm = SIMD[DType.uint64, 4](0)
@@ -618,9 +618,6 @@ def build_onepass(nfa: NFA, enabled: Bool, out result: OnePass):
                             # A lower-priority thread wants a byte an earlier
                             # one already consumes: NOT one-pass.
                             return
-                case _:
-                    # LOOKAHEAD / LOOKBEHIND / BACKREF were rejected above.
-                    return
         d += 1
 
     var num_states = len(st_nfa)

@@ -161,7 +161,6 @@ def _rev_bol_reaches_start(
     Mirrors `_bol_start_ids` for a single entry state, over the flat
     views (this runs twice per reverse state; the NFA and its nested
     predecessor lists would be copied on every call)."""
-    var n = len(kinds)
     var visited = _StateBits(0)
     var stack = List[Int]()
     for l in range(64):
@@ -181,8 +180,6 @@ def _rev_bol_reaches_start(
                     pass
     while len(stack) > 0:
         var s = stack.pop()
-        if s < 0 or s >= n:
-            continue
         if (visited[s >> 6] >> UInt64(s & 63)) & 1 != 0:
             continue
         _bs_set(visited, s)
@@ -227,7 +224,7 @@ def _bol_ml_behind(
 
     No EOL kind or word anchor can stand behind the anchor here:
     `_dfa_candidate` keeps such patterns off the DFA lanes."""
-    var out = _StateBits(0)
+    var out = members
     var stack = List[Int]()
     for l in range(64):
         var w = members[l]
@@ -236,20 +233,20 @@ def _bol_ml_behind(
             w &= w - 1
     while len(stack) > 0:
         var s = stack.pop()
-        if (out[s >> 6] >> UInt64(s & 63)) & 1 != 0:
-            continue
-        _bs_set(out, s)
         var off = pred_off.unsafe_get(s)
         for k in range(pred_len.unsafe_get(s)):
             var p = pred_data.unsafe_get(off + k)
+            var back = False
             match kinds.unsafe_get(p):
                 case .split | .save:
-                    stack.append(p)
+                    back = True
                 case .anchor:
-                    if anchors.unsafe_get(p) == AnchorKind.bol_multiline:
-                        stack.append(p)
+                    back = anchors.unsafe_get(p) == AnchorKind.bol_multiline
                 case _:
                     pass
+            if back and (out[p >> 6] >> UInt64(p & 63)) & 1 == 0:
+                _bs_set(out, p)
+                stack.append(p)
     return out
 
 
@@ -476,17 +473,14 @@ def build_reverse_dfa(nfa: NFA, enabled: Bool, out result: RDFA):
             h ^= _WB_PREV_SALT
         var found = -1
         var hs = _ht_slot(h)
-        while True:
+        while found < 0 and htab[hs] != 0:
             var e = Int(htab[hs])
-            if e == 0:
-                break
             if (
                 hashv[e - 1] == h
                 and Int(rightv[e - 1]) == Int(right)
                 and _bs_eq(sets_p[unsafe_offset=e - 1], closed)
             ):
                 found = e - 1
-                break
             hs = (hs + 1) & (_HT_CAP - 1)
         if found < 0:
             found = nsets
