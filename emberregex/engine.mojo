@@ -27,6 +27,7 @@ from .constants import (
     is_crlf_line_start,
 )
 from .nfa import (
+    nfa_bytes,
     runtime_nfa,
     apply_flags,
     _build_static_nfa,
@@ -206,6 +207,7 @@ from .executor import (
     hbt_memo_words,
     heapbt_match,
     heapbt_match_limited,
+    pike_run,
 )
 from .onepass import (
     ONEPASS_CLASS_LEN,
@@ -2692,7 +2694,7 @@ struct _SpanPike[num_slots: Int, span: Bool](Movable):
     # cost every match of every pattern 60 instructions.
     var gap: GapAt
     var loops: SbtLoopMemo
-    var vm: _LatePike[Self.num_slots] if Self.span else NoneType
+    var vm: _LatePike[Self.num_slots, False] if Self.span else NoneType
 
     @always_inline
     def __init__(
@@ -2702,7 +2704,7 @@ struct _SpanPike[num_slots: Int, span: Bool](Movable):
         self.gap = GapAt(tracks, later)
         self.loops = SbtLoopMemo(loops)
         comptime if Self.span:
-            self.vm = _LatePike[Self.num_slots]()
+            self.vm = _LatePike[Self.num_slots, False]()
         else:
             self.vm = None
 
@@ -2826,7 +2828,7 @@ struct MatchIter[
     var _loops: SbtLoopMemo
     # The Pike VM the rest of the input is left to once an engine has
     # given up (see `_each_match`); empty until then.
-    var _vm: _LatePike[Self._R._num_slots]
+    var _vm: _LatePike[Self._R._num_slots, Self._R._may_look]
     # Where the last match ended, -1 before the first (`_each_match`'s
     # `behind`); kept up only for a pattern that can match empty.
     var _behind: Int
@@ -2858,7 +2860,7 @@ struct MatchIter[
         )
         self._memo = List[UInt64]()
         self._loops = SbtLoopMemo(Self._R._bt_loops)
-        self._vm = _LatePike[Self._R._num_slots]()
+        self._vm = _LatePike[Self._R._num_slots, Self._R._may_look]()
         self._behind = -1
         self._first = pos
         self._run = RunCursor()
@@ -3092,6 +3094,8 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     # raises (see `SbtFallback`).
     comptime _has_backref = sbt_fallback(Self.nfa) != SbtFallback.pike
     comptime _group_count = Self.nfa.group_count
+    # `PikeVM.looks`: every lookaround clears the flag (as a few anchors do).
+    comptime _may_look = not Self.nfa.can_use_dfa
     comptime _num_slots = 2 * Self.nfa.group_count
     # Can a match be empty? The list verbs then have to know where the last
     # one ended (`_each_match`). True as well where it cannot be told: when
@@ -5776,11 +5780,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             assert start >= 0, "lazy reverse DFA lost the match start"
             return (start, end)
         except EngineGaveUp:
-            var nfa = runtime_nfa[Self._pat]()
-            var num_states = len(nfa.states)
-            var vm = PikeVM[Self._num_slots](nfa^)
-            var bufs = _VMBuffers(num_states, Self._num_slots)
-            var r = vm._execute_with_bufs(input, pos, bufs, unanchored=True)
+            var r = pike_run[Self._num_slots, Self._may_look](
+                nfa_bytes[Self._pat](), input, pos, unanchored=True
+            )
             return (r.start, r.end)  # no match is (-1, -1)
 
     @always_inline
@@ -6006,12 +6008,8 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 from_ = char_end(input, start)
                 refused += 1
                 if refused > LF_MID_CHAR_REFUSALS:
-                    var nfa = runtime_nfa[Self._pat]()
-                    var num_states = len(nfa.states)
-                    var vm = PikeVM[Self._num_slots](nfa^)
-                    var bufs = _VMBuffers(num_states, Self._num_slots)
-                    var r = vm._execute_with_bufs(
-                        input, from_, bufs, unanchored=True
+                    var r = pike_run[Self._num_slots, Self._may_look](
+                        nfa_bytes[Self._pat](), input, from_, unanchored=True
                     )
                     if not r.matched:
                         return (-1, -1)
@@ -10034,11 +10032,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 if end >= 0:
                     return end
             except EngineGaveUp:
-                var nfa = runtime_nfa[Self._pat]()
-                var num_states = len(nfa.states)
-                var vm = PikeVM[Self._num_slots](nfa^)
-                var bufs = _VMBuffers(num_states, Self._num_slots)
-                var result = vm._execute_with_bufs(input, start, bufs)
+                var result = pike_run[Self._num_slots, Self._may_look](
+                    nfa_bytes[Self._pat](), input, start
+                )
                 if result.matched:
                     return result.end
             return dfa_end
@@ -10049,29 +10045,27 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         """`_pike_match` for a String (the tests call it with literals)."""
         return self._pike_match(input.as_bytes(), start)
 
+    @no_inline
     def _pike_match[
         origin: Origin, //
     ](self, input: Span[Byte, origin], start: Int = 0) -> MatchResult[
         Self._num_slots
     ]:
         """PikeVM fallback for match when backtracker exhausts budget."""
-        var nfa = runtime_nfa[Self._pat]()
-        var num_states = len(nfa.states)
-        var vm = PikeVM[Self._num_slots](nfa^)
-        var bufs = _VMBuffers(num_states, Self._num_slots)
-        return vm._execute_with_bufs(input, start, bufs, full=True)
+        return pike_run[Self._num_slots, Self._may_look](
+            nfa_bytes[Self._pat](), input, start, full=True
+        )
 
+    @no_inline
     def _pike_prefix[
         origin: Origin, //
     ](self, input: Span[Byte, origin], start: Int) -> MatchResult[
         Self._num_slots
     ]:
         """`match_prefix` on the Pike VM."""
-        var nfa = runtime_nfa[Self._pat]()
-        var num_states = len(nfa.states)
-        var vm = PikeVM[Self._num_slots](nfa^)
-        var bufs = _VMBuffers(num_states, Self._num_slots)
-        return vm._execute_with_bufs(input, start, bufs)
+        return pike_run[Self._num_slots, Self._may_look](
+            nfa_bytes[Self._pat](), input, start
+        )
 
     def _pike_search(
         self, input: String, start_pos: Int = 0
@@ -10079,6 +10073,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         """`_pike_search` for a String (the tests call it with literals)."""
         return self._pike_search(input.as_bytes(), start_pos)
 
+    @no_inline
     def _pike_search[
         origin: Origin, //
     ](
@@ -10089,12 +10084,12 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     ) -> MatchResult[Self._num_slots]:
         """PikeVM fallback for search when backtracker exhausts budget;
         `earliest`: for is_match(), see `_execute_with_bufs`."""
-        var nfa = runtime_nfa[Self._pat]()
-        var num_states = len(nfa.states)
-        var vm = PikeVM[Self._num_slots](nfa^)
-        var bufs = _VMBuffers(num_states, Self._num_slots)
-        return vm._execute_with_bufs(
-            input, start_pos, bufs, unanchored=True, earliest=earliest
+        return pike_run[Self._num_slots, Self._may_look](
+            nfa_bytes[Self._pat](),
+            input,
+            start_pos,
+            unanchored=True,
+            earliest=earliest,
         )
 
     @always_inline
@@ -10136,7 +10131,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         not count."""
         var nfa = runtime_nfa[Self._pat]()
         var num_states = len(nfa.states)
-        var vm = PikeVM[Self._num_slots](nfa^)
+        var vm = PikeVM[Self._num_slots, Self._may_look](nfa^)
         var bufs = _VMBuffers(num_states, Self._num_slots)
         # One input for the whole loop: lookahead tables last it.
         bufs.look.keep = True

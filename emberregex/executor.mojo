@@ -18,7 +18,7 @@ from .constants import (
     is_word_byte,
 )
 from .utf8 import backref_icase_unicode, inside_char, word_sides_in
-from .nfa import NFA, NFAState, NFAStateKind
+from .nfa import NFA, NFAState, NFAStateKind, nfa_unpack
 from .ast import AnchorKind
 from .result import MatchResult
 from std.collections import Array
@@ -128,8 +128,14 @@ struct _VMBuffers(Copyable):
         self.next_slot_data.clear()
         unsafe_memset(self.best_slots.unsafe_ptr(), -1, self.stride)
 
+    @always_inline
+    def swap(mut self):
+        """The threads for the next position become the current ones."""
+        swap(self.current_states, self.next_states)
+        swap(self.current_slot_data, self.next_slot_data)
 
-struct _LatePike[num_slots: Int](Movable):
+
+struct _LatePike[num_slots: Int, looks: Bool = True](Movable):
     """A `PikeVM` with its buffers that is built when it is first needed:
     an address, 0 until then.
 
@@ -146,7 +152,7 @@ struct _LatePike[num_slots: Int](Movable):
     @always_inline
     def __deinit__(deinit self):
         if self._at != 0:
-            _late_pike_free[Self.num_slots](self._at)
+            _late_pike_free[Self.num_slots, Self.looks](self._at)
 
     @always_inline
     def built(self) -> Bool:
@@ -158,9 +164,11 @@ struct _LatePike[num_slots: Int](Movable):
         assert self._at == 0, "the Pike VM is already built"
         var bufs = _VMBuffers(len(nfa.states), Self.num_slots)
         bufs.look.keep = keep_look
-        var p = unsafe_alloc[_PikeStore[Self.num_slots]](1)
+        var p = unsafe_alloc[_PikeStore[Self.num_slots, Self.looks]](1)
         p.unsafe_write(
-            _PikeStore[Self.num_slots](PikeVM[Self.num_slots](nfa^), bufs^)
+            _PikeStore[Self.num_slots, Self.looks](
+                PikeVM[Self.num_slots, Self.looks](nfa^), bufs^
+            )
         )
         self._at = Int(p)
 
@@ -173,35 +181,41 @@ struct _LatePike[num_slots: Int](Movable):
     ) -> MatchResult[Self.num_slots]:
         """`PikeVM._execute_with_bufs` on the built VM."""
         assert self._at != 0, "the Pike VM is not built"
-        ref store = Pointer[_PikeStore[Self.num_slots], MutAnyOrigin](
-            unsafe_from_address=self._at
-        )[]
+        ref store = Pointer[
+            _PikeStore[Self.num_slots, Self.looks], MutAnyOrigin
+        ](unsafe_from_address=self._at)[]
         return store.vm._execute_with_bufs(
             input, pos, store.bufs, end_at=end_at, unanchored=unanchored
         )
 
 
 @fieldwise_init
-struct _PikeStore[num_slots: Int](Movable):
+struct _PikeStore[num_slots: Int, looks: Bool](Movable):
     """What `_LatePike` points at."""
 
-    var vm: PikeVM[Self.num_slots]
+    var vm: PikeVM[Self.num_slots, Self.looks]
     var bufs: _VMBuffers
 
 
 @no_inline
-def _late_pike_free[num_slots: Int](at: Int):
-    var p = Pointer[_PikeStore[num_slots], MutAnyOrigin](unsafe_from_address=at)
+def _late_pike_free[num_slots: Int, looks: Bool](at: Int):
+    var p = Pointer[_PikeStore[num_slots, looks], MutAnyOrigin](
+        unsafe_from_address=at
+    )
     p.unsafe_deinit_pointee()
     p.unsafe_free()
 
 
-struct PikeVM[num_slots: Int](Copyable):
+struct PikeVM[num_slots: Int, looks: Bool = True](Copyable):
     """Parallel NFA simulation (Pike VM) with capture group support.
 
     Parameterised on `num_slots` (= 2 * group_count) so the returned
     `MatchResult` carries an `Array` whose length is fixed at compile
     time. The NFA's runtime `group_count` must equal `num_slots // 2`.
+
+    `looks`: the NFA may have a lookaround. Without one the VM is a third of
+    the code, since each body is a walk of its own (the heap walk, its table
+    of lookahead answers, a nested simulation).
     """
 
     # Per-thread slot stride: capture slots + the thread's start position
@@ -300,22 +314,13 @@ struct PikeVM[num_slots: Int](Copyable):
         # Seed with start state. init_slots holds -1 capture slots; its
         # extra stride slot carries the thread's start position.
         bufs.gen_counter += 1
-        var curr_gen = bufs.gen_counter
-        bufs.init_slots.unsafe_set(Self.num_slots, start_pos)
-        self._add_state(
-            bufs.current_states,
-            bufs.current_slot_data,
-            bufs.gen,
-            curr_gen,
+        self._seed(
             start_state if start_state >= 0 else self.nfa.start,
-            bufs.init_slots,
             input,
-            input_len,
             start_pos,
-            bufs.work,
-            bufs.snaps,
-            bufs.look,
+            bufs,
         )
+        bufs.swap()
 
         var best_match_end = -1
         var matched = False
@@ -437,30 +442,10 @@ struct PikeVM[num_slots: Int](Copyable):
                     or not inside_char(input, pos + 1)
                 )
             ):
-                bufs.init_slots.unsafe_set(Self.num_slots, pos + 1)
-                self._add_state(
-                    bufs.next_states,
-                    bufs.next_slot_data,
-                    bufs.gen,
-                    next_gen,
-                    self.nfa.start,
-                    bufs.init_slots,
-                    input,
-                    input_len,
-                    pos + 1,
-                    bufs.work,
-                    bufs.snaps,
-                    bufs.look,
-                )
+                self._seed(self.nfa.start, input, pos + 1, bufs)
 
-            # Swap current <-> next
-            var tmp_states = bufs.current_states^
-            bufs.current_states = bufs.next_states^
-            bufs.next_states = tmp_states^
+            bufs.swap()
             bufs.next_states.clear()
-            var tmp_slot_data = bufs.current_slot_data^
-            bufs.current_slot_data = bufs.next_slot_data^
-            bufs.next_slot_data = tmp_slot_data^
             bufs.next_slot_data.clear()
 
             pos += 1
@@ -495,6 +480,35 @@ struct PikeVM[num_slots: Int](Copyable):
                 slots=result_slots^,
             )
         return MatchResult[Self.num_slots].no_match()
+
+    @no_inline
+    def _seed[
+        origin: Origin, //
+    ](
+        self,
+        state: Int,
+        input: Span[Byte, origin],
+        pos: Int,
+        mut bufs: _VMBuffers,
+    ):
+        """A thread that starts at `pos`, behind the next position's threads.
+        Out of line: only the step of a live thread is worth a copy of
+        `_add_state`."""
+        bufs.init_slots.unsafe_set(Self.num_slots, pos)
+        self._add_state(
+            bufs.next_states,
+            bufs.next_slot_data,
+            bufs.gen,
+            bufs.gen_counter,
+            state,
+            bufs.init_slots,
+            input,
+            len(input),
+            pos,
+            bufs.work,
+            bufs.snaps,
+            bufs.look,
+        )
 
     @always_inline
     def _add_state[
@@ -585,88 +599,92 @@ struct PikeVM[num_slots: Int](Copyable):
                         state_idx = state.out1
 
                     case .lookahead | .lookbehind:
-                        var matched = False
-                        var sub_slots = slots.copy()
-                        var is_ahead = kind == NFAStateKind.lookahead
-                        # Where the body may start: here for a lookahead,
-                        # every width back for a lookbehind, the longest
-                        # first (Perl's order; it decides the captures
-                        # only). A body of several widths is pinned to
-                        # end here: its first match may end elsewhere.
-                        var sub_pos = pos
-                        var last_pos = pos
-                        var pin = -1
-                        if not is_ahead:
-                            last_pos = pos - state.lookbehind_len
-                            sub_pos = max(pos - state.lookbehind_max, 0)
-                            if state.lookbehind_max != state.lookbehind_len:
-                                pin = pos
-                        while sub_pos <= last_pos and not matched:
-                            # A state whose walk already gave up in this
-                            # run skips it: the walk would spend its
-                            # allowance again at every position.
-                            var sub_end = HBT_GAVE_UP
-                            if look.state != state_idx:
-                                sub_end = _bt_try_match(
-                                    self.nfa,
-                                    input,
-                                    state.sub_start,
-                                    sub_pos,
-                                    sub_slots,
-                                    pin,
-                                )
-                                if sub_end == HBT_GAVE_UP:
-                                    look.state = state_idx
-                                    # The abandoned walk left its SAVE
-                                    # writes in `sub_slots`: start from
-                                    # the thread's again.
-                                    sub_slots = slots.copy()
-                            if sub_end == HBT_GAVE_UP:
-                                # The body is re-exploring (state, position)
-                                # pairs: decide it in polynomial time
-                                # instead. A lookahead first asks the
-                                # reverse table whether the body matches
-                                # here at all; only a positive assertion
-                                # that holds needs the nested simulation,
-                                # for the end and the capture slots.
-                                var known = -1
-                                if is_ahead:
-                                    known = self._look_ok(
-                                        input,
-                                        state_idx,
-                                        state.sub_start,
-                                        sub_pos,
-                                        look,
-                                    )
-                                if known == 0:
-                                    sub_end = -1
-                                elif known == 1 and state.negated:
-                                    sub_end = sub_pos
-                                else:
-                                    sub_end = self._look_pike(
-                                        input,
-                                        state.sub_start,
-                                        sub_pos,
-                                        -1 if is_ahead else pos,
-                                        sub_slots,
-                                    )
-                            matched = (
-                                sub_end >= 0 if is_ahead else sub_end == pos
-                            )
-                            sub_pos += 1
-                        if matched == state.negated:
+                        comptime if not Self.looks:
+                            assert False, "a lookaround was not announced"
                             break
-                        if matched:
-                            # Successful POSITIVE assertion: the continuation
-                            # sees its capture writes; the snapshot puts the
-                            # row back after the subtree so sibling threads
-                            # are unaffected (mirrors the SAVE branch above).
-                            work.append(len(snaps))
-                            work.append(_ADD_SNAP)
-                            for s in range(Self._stride):
-                                snaps.append(slots.unsafe_get(s))
-                                slots.unsafe_set(s, sub_slots.unsafe_get(s))
-                        state_idx = state.out1
+                        else:
+                            var matched = False
+                            var sub_slots = slots.copy()
+                            var is_ahead = kind == NFAStateKind.lookahead
+                            # Where the body may start: here for a lookahead,
+                            # every width back for a lookbehind, the longest
+                            # first (Perl's order; it decides the captures
+                            # only). A body of several widths is pinned to
+                            # end here: its first match may end elsewhere.
+                            var sub_pos = pos
+                            var last_pos = pos
+                            var pin = -1
+                            if not is_ahead:
+                                last_pos = pos - state.lookbehind_len
+                                sub_pos = max(pos - state.lookbehind_max, 0)
+                                if state.lookbehind_max != state.lookbehind_len:
+                                    pin = pos
+                            while sub_pos <= last_pos and not matched:
+                                # A state whose walk already gave up in this
+                                # run skips it: the walk would spend its
+                                # allowance again at every position.
+                                var sub_end = HBT_GAVE_UP
+                                if look.state != state_idx:
+                                    sub_end = _bt_try_match(
+                                        self.nfa,
+                                        input,
+                                        state.sub_start,
+                                        sub_pos,
+                                        sub_slots,
+                                        pin,
+                                    )
+                                    if sub_end == HBT_GAVE_UP:
+                                        look.state = state_idx
+                                        # The abandoned walk left its SAVE
+                                        # writes in `sub_slots`: start from
+                                        # the thread's again.
+                                        sub_slots = slots.copy()
+                                if sub_end == HBT_GAVE_UP:
+                                    # The body is re-exploring (state, position)
+                                    # pairs: decide it in polynomial time
+                                    # instead. A lookahead first asks the
+                                    # reverse table whether the body matches
+                                    # here at all; only a positive assertion
+                                    # that holds needs the nested simulation,
+                                    # for the end and the capture slots.
+                                    var known = -1
+                                    if is_ahead:
+                                        known = self._look_ok(
+                                            input,
+                                            state_idx,
+                                            state.sub_start,
+                                            sub_pos,
+                                            look,
+                                        )
+                                    if known == 0:
+                                        sub_end = -1
+                                    elif known == 1 and state.negated:
+                                        sub_end = sub_pos
+                                    else:
+                                        sub_end = self._look_pike(
+                                            input,
+                                            state.sub_start,
+                                            sub_pos,
+                                            -1 if is_ahead else pos,
+                                            sub_slots,
+                                        )
+                                matched = (
+                                    sub_end >= 0 if is_ahead else sub_end == pos
+                                )
+                                sub_pos += 1
+                            if matched == state.negated:
+                                break
+                            if matched:
+                                # Successful POSITIVE assertion: the continuation
+                                # sees its capture writes; the snapshot puts the
+                                # row back after the subtree so sibling threads
+                                # are unaffected (mirrors the SAVE branch above).
+                                work.append(len(snaps))
+                                work.append(_ADD_SNAP)
+                                for s in range(Self._stride):
+                                    snaps.append(slots.unsafe_get(s))
+                                    slots.unsafe_set(s, sub_slots.unsafe_get(s))
+                            state_idx = state.out1
 
                     case .char | .charset | .any | .match | .backref | .atomic | .cut:
                         # Commit to the flat array. (A BACKREF or an
@@ -1496,3 +1514,24 @@ def _nfa_anchor_holds[
         pos,
     )
     return (state.anchor_type.word_table() >> sides) & 1 != 0
+
+
+@no_inline
+def pike_run[
+    origin: Origin, //, num_slots: Int, looks: Bool
+](
+    nfa: Pointer[Byte, ImmStaticOrigin],
+    input: Span[Byte, origin],
+    start: Int,
+    full: Bool = False,
+    unanchored: Bool = False,
+    earliest: Bool = False,
+) -> MatchResult[num_slots]:
+    """One run of the Pike VM on the NFA behind `nfa_bytes`: what a search
+    comes to when its own engine gave up. It knows no pattern, so all of
+    those with as many slots share the code."""
+    var vm = PikeVM[num_slots, looks](nfa_unpack(nfa))
+    var bufs = _VMBuffers(len(vm.nfa.states), num_slots)
+    return vm._execute_with_bufs(
+        input, start, bufs, full=full, unanchored=unanchored, earliest=earliest
+    )

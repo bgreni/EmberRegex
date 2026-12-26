@@ -112,10 +112,20 @@ seconds per pass, and the IR in front of any pass. Rules found with it:
 - `p[unsafe_offset=i]` on a `Pointer` is 27 lines of IR, on a `Raw` (raw.mojo)
   one, and no slower in the interpreter. The passes behind it fold most of
   that, so it is worth 0.3 %, and 10-15 % of a determinizer's time.
+- **An engine that a pattern cannot need is worth a comptime flag even where a
+  run-time test already keeps it out.** The Pike VM carried the heap walk, the
+  lookahead table and a nested simulation into every program that has a
+  fallback, 9,000 lines of LLVM IR (`PikeVM.looks`): -3 % for ten searches.
 - A set of bytes is a `ByteBits` (simd_kernels.mojo), never a `List`.
+- An empty `def main()` is 960 M blocks, `import emberregex` 971 M: the floor of
+  a file is Mojo's own prelude (121,000 lines of IR), not the library.
 - What did NOT matter: the size of `Regex` as a type (fields made `NoneType`:
-  -0.1 %), the parser's `name == "alpha"` and error strings (-0.03 % for 120
-  places), `--run-parameter-verifier=false` (nothing).
+  -0.1 %), hiding an engine behind a type chosen at compile time (`Heavy if c
+  else Nothing`, a trait's method: both are compiled all the same), a loop
+  iterator of 20 lines of IR in place of std's `range` with 45 (over 550 loops:
+  -1.3 % for one search, +0.3 % for ten), the parser's `name == "alpha"` and
+  error strings (-0.03 % for 120 places), `--run-parameter-verifier=false`
+  (nothing).
 
 ## Symbolicated profiles of the compiler
 
