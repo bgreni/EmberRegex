@@ -26,6 +26,8 @@ the ones that say 1.3.0 are from Linux x86.
 - `comptime_pattern_probe.py FILE...` — every `Regex["..."]` literal of a
   test file compiled alone; ranks the file's expensive patterns.
 - `comptime_stages.py` / `compile_dashboard.py` — the set-engine equivalents.
+- `ir_passes.cpp` — a preload for the installed compiler: CPU seconds per
+  pass over the module, or the IR in front of one.
 
 ## Where the time goes (single pattern, search verbs)
 
@@ -54,7 +56,10 @@ by about 0.1 %:
     MODULAR_CACHE_DIR=$(mktemp -d) valgrind --tool=none --stats=yes \
         --smc-check=all-non-file mojo build -I PKG file.mojo -o out
 
-and take the largest "event checks" figure. It is several times slower than the
+and take the largest "event checks" figure. (Where valgrind stops at an
+"unrecognised instruction" `C5 79 D6 ..`, a register-to-register `vmovq` in
+`libLLVMSupport.so`, preload a copy of that library with the `D6` changed to
+`7F`, `vmovdqa`.) It is several times slower than the
 build, so use it on files of one to ten patterns: one with no pattern, one
 with one pattern per verb, one with ten.
 
@@ -78,6 +83,39 @@ with one pattern per verb, one with ten.
   bare `return`) adds nothing to the constructor's ~1.3 ms.
 - `Span.unsafe_get` is ~30 us, a raw pointer read ~1.
 - An unused method of `Regex` costs nothing.
+
+## What a pattern pays for lanes it does not use (Mojo 1.3.0, 2026-12)
+
+Everything a verb can reach is compiled, dead `comptime if` arms included:
+the front end imports it, inlines the `@always_inline` functions into it and
+verifies it before the pattern is looked at. For one `search()` that is half
+of the build. `tools/ir_passes.cpp` shows it from the installed compiler: CPU
+seconds per pass, and the IR in front of any pass. Rules found with it:
+
+- **An expression that everything names has to be a call that is not folded.**
+  A comptime member of `Regex` is the expression it was declared with, and
+  one that asks a condition which asks conditions is written out down to the
+  leaves, in every parameter and every type that mentions it; the types of
+  three fields ask some, so every method's type did. A function whose body is
+  `comptime v = ...; return v` does not help: the inliner folds it back into
+  the expression. One that returns from a `comptime if` stays a call. 4.4 GB
+  of printed IR became 95 MB, and -8 % of the blocks the compiler executes for
+  a file with one search (`_lane_*`, engine.mojo).
+- **Std is part of the bill.** `sort` is 3000 lines of IR after inlining,
+  `Dict` with its hasher 3500, the UTF-8 check behind `chr` and
+  `String(unsafe_from_utf8=...)` 2000. One use in the parser or in an engine,
+  and every program has it. Compare with `def main(): print(True)`.
+- **A struct without pointers should be `TrivialRegisterPassable`.** A move or
+  copy of another one is an operation per field, written out at every
+  `return x^`, and interpreted each time (30-45 us for the 14 fields of an
+  `NFAState`).
+- `p[unsafe_offset=i]` on a `Pointer` is 27 lines of IR, on a `Raw` (raw.mojo)
+  one, and no slower in the interpreter. The passes behind it fold most of
+  that, so it is worth 0.3 %, and 10-15 % of a determinizer's time.
+- A set of bytes is a `ByteBits` (simd_kernels.mojo), never a `List`.
+- What did NOT matter: the size of `Regex` as a type (fields made `NoneType`:
+  -0.1 %), the parser's `name == "alpha"` and error strings (-0.03 % for 120
+  places), `--run-parameter-verifier=false` (nothing).
 
 ## Symbolicated profiles of the compiler
 
