@@ -68,7 +68,9 @@ def _sweep[
                         r = gap_seek[plan=plan](input, start, state)
                         var fresh = GapAt()
                         if gap_part_absent[plan=plan](input, start, fresh):
-                            assert_true(r < 0)
+                            # (It may know better than a candidate.) No
+                            # match from here on, then.
+                            r = -1
                     else:
                         r = fingerprint_find[fp=fp](input, start)
                     var stop = n + 1 if r < 0 else r

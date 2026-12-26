@@ -1066,7 +1066,11 @@ def _fp_passes[
 
 @always_inline
 def fingerprint_find[
-    origin: Origin, //, fp: Fingerprint, concede: Bool = False
+    origin: Origin,
+    //,
+    fp: Fingerprint,
+    concede: Bool = False,
+    least: Int = 0,
 ](input: Span[Byte, origin], start: Int) -> Int:
     """The first position >= `start` where a match may begin, or -1 when
     there is none.
@@ -1076,15 +1080,20 @@ def fingerprint_find[
     are tested along with them: `2025-10-31 12:00:59` has every `:` and `-`
     of `\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d`, and no `T`. `concede`: `-2 - pos` when
     they still fail as often as that, with everything before `pos` ruled
-    out."""
+    out. `least`: the input has at least so many bytes, so that a scan of
+    long texts does without the code for short ones."""
     comptime adapt = fp.exact and fp.more > 0
-    var r = _fp_scan[fp=fp, count=fp.n, adapt=adapt, concede=concede](
-        input, start
-    )
+    var r = _fp_scan[
+        fp=fp, count=fp.n, adapt=adapt, concede=concede, least=least
+    ](input, start)
     comptime if adapt:
         if r < -1:
             return _fp_scan[
-                fp=fp, count=fp.n + fp.more, adapt=False, concede=concede
+                fp=fp,
+                count=fp.n + fp.more,
+                adapt=False,
+                concede=concede,
+                least=least,
             ](input, -2 - r)
     return r
 
@@ -1097,6 +1106,7 @@ def _fp_scan[
     count: Int,
     adapt: Bool,
     concede: Bool,
+    least: Int,
 ](input: Span[Byte, origin], start: Int) -> Int:
     """`fingerprint_find`'s scan on the first `count` offsets. With `adapt`,
     `-2 - pos` when its candidates kept failing: everything before `pos` is
@@ -1114,8 +1124,9 @@ def _fp_scan[
             pos = 1
     # (`word_start` also reads the byte ahead of a chunk of starts, and the
     # tail's chunk begins `n - last - W` in.)
-    if n < W + last + Int(fp.word_start):
-        return _fp_find_narrow[fp=fp, count=count](input, pos)
+    comptime if least < W + last + Int(fp.word_start):
+        if n < W + last + Int(fp.word_start):
+            return _fp_find_narrow[fp=fp, count=count](input, pos)
     # One chunk first: the next match is often close. Then four per test.
     if pos + W + last <= n:
         var m = _fp_hits[W=W, fp=fp, count=count](input, pos)
@@ -1168,6 +1179,25 @@ def _fp_scan[
         elif concede:
             if failed >= FP_CONCEDE_AFTER and failed * FP_CONCEDE > pos - start:
                 return -2 - pos
+    return _fp_tail[fp=fp, least=least](input, pos)
+
+
+@no_inline
+def _fp_tail[
+    origin: Origin, //, fp: Fingerprint, least: Int
+](input: Span[Byte, origin], start: Int) -> Int:
+    """The end of `_fp_scan`, less than four vectors of starts from `start`
+    on. Once per scan, and with every offset there is, so that one copy
+    serves both."""
+    comptime W = simd_width_of[DType.uint8]()
+    comptime count = fp.n + fp.more
+    comptime last = fp.last(count)
+    var n = len(input)
+    var pos = start
+    var failed = 0
+    comptime if least < W + last + Int(fp.word_start):
+        if n < W + last + Int(fp.word_start):
+            return _fp_find_narrow[fp=fp, count=count](input, pos)
     while pos + W + last <= n:
         var m = _fp_hits[W=W, fp=fp, count=count](input, pos)
         if m.reduce_or():

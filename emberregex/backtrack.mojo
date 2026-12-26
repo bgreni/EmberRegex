@@ -2724,6 +2724,17 @@ def sbt_state_plan(nfa: NFA, cyclic: List[Bool], needs_guard: Bool) -> String:
     # `match()` that is no reason to set up a memo: `again_rows` leaves
     # them out.
     var confirmed = _sbt_set_confirms(nfa)
+    var cyc = Raw(cyclic.unsafe_ptr())
+    var cntp = Raw(cnt_l.unsafe_ptr())
+    var donep = Raw(cnt_done.unsafe_ptr())
+    var chf = Raw(ch.flags.unsafe_ptr())
+    var chj = Raw(ch.join.unsafe_ptr())
+    var che = Raw(ch.enters.unsafe_ptr())
+    var chi = Raw(ch.inner.unsafe_ptr())
+    var chs = Raw(ch.search.unsafe_ptr())
+    var chp = Raw(ch.pinned.unsafe_ptr())
+    var nestp = Raw(nested.unsafe_ptr())
+    var againp = Raw(again.unsafe_ptr())
     for s in range(n):
         ref st = sp[unsafe_offset=s]
         var base = s * _SP_STRIDE
@@ -2742,7 +2753,7 @@ def sbt_state_plan(nfa: NFA, cyclic: List[Bool], needs_guard: Bool) -> String:
         cells[unsafe_offset=c0 + _SPC_BACKREF] = Int32(st.backref_group)
         if st.greedy:
             flags |= _SPF_GREEDY
-        if Raw(cyclic.unsafe_ptr())[unsafe_offset=s]:
+        if cyc[unsafe_offset=s]:
             flags |= _SPF_CYCLIC
         if st.negated:
             flags |= _SPF_NEGATED
@@ -2759,8 +2770,8 @@ def sbt_state_plan(nfa: NFA, cyclic: List[Bool], needs_guard: Bool) -> String:
         Pointer(to=p[unsafe_offset=base + _SPS_LB_NE]).unsafe_store(
             lb_ne[unsafe_offset=s]
         )
-        ref ct = Raw(cnt_l.unsafe_ptr())[unsafe_offset=s]
-        if Raw(cnt_done.unsafe_ptr())[unsafe_offset=s]:
+        ref ct = cntp[unsafe_offset=s]
+        if donep[unsafe_offset=s]:
             flags |= _SPF_CNT_KNOWN
         if ct.ok:
             flags |= _SPF_CNT_OK
@@ -2770,23 +2781,15 @@ def sbt_state_plan(nfa: NFA, cyclic: List[Bool], needs_guard: Bool) -> String:
         cells[unsafe_offset=c0 + _SPC_CNT_HI] = Int32(ct.hi)
         cells[unsafe_offset=c0 + _SPC_CNT_BODY] = Int32(ct.body)
         cells[unsafe_offset=c0 + _SPC_CNT_EXIT] = Int32(ct.exit)
-        cells[unsafe_offset=c0 + _SPC_CHOICE] = Int32(
-            Raw(ch.flags.unsafe_ptr())[unsafe_offset=s]
-        )
-        cells[unsafe_offset=c0 + _SPC_JOIN] = Int32(
-            Raw(ch.join.unsafe_ptr())[unsafe_offset=s]
-        )
-        cells[unsafe_offset=c0 + _SPC_ENTERS] = Int32(
-            Raw(ch.enters.unsafe_ptr())[unsafe_offset=s]
-        )
-        cells[unsafe_offset=c0 + _SPC_INNER] = Int32(
-            Raw(ch.inner.unsafe_ptr())[unsafe_offset=s]
-        )
+        cells[unsafe_offset=c0 + _SPC_CHOICE] = Int32(chf[unsafe_offset=s])
+        cells[unsafe_offset=c0 + _SPC_JOIN] = Int32(chj[unsafe_offset=s])
+        cells[unsafe_offset=c0 + _SPC_ENTERS] = Int32(che[unsafe_offset=s])
+        cells[unsafe_offset=c0 + _SPC_INNER] = Int32(chi[unsafe_offset=s])
         Pointer(to=p[unsafe_offset=base + _SPS_SEARCH]).unsafe_store(
-            Raw(ch.search.unsafe_ptr())[unsafe_offset=s]
+            chs[unsafe_offset=s]
         )
         Pointer(to=p[unsafe_offset=base + _SPS_PINNED]).unsafe_store(
-            Raw(ch.pinned.unsafe_ptr())[unsafe_offset=s]
+            chp[unsafe_offset=s]
         )
         cells[unsafe_offset=c0 + _SPC_RUN_LEN] = Int32(frun[unsafe_offset=s])
         cells[unsafe_offset=c0 + _SPC_RUN_EXIT] = Int32(fexit[unsafe_offset=s])
@@ -2850,13 +2853,13 @@ def sbt_state_plan(nfa: NFA, cyclic: List[Bool], needs_guard: Bool) -> String:
                     nfa,
                     loop_exit,
                     greedy,
-                    Raw(nested.unsafe_ptr())[unsafe_offset=s],
+                    nestp[unsafe_offset=s],
                     backrefs,
                 )
             ):
                 rows += 1
                 cells[unsafe_offset=c0 + _SPC_LOOP_ROW] = Int32(rows)
-                if Raw(again.unsafe_ptr())[unsafe_offset=s]:
+                if againp[unsafe_offset=s]:
                     flags |= _SPF_LOOP_AGAIN
                     again_rows += 1
                 elif confirmed:

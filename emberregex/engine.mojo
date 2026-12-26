@@ -5093,7 +5093,12 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             var p = pos
             var ahead = pos
             while p < n:
-                var e = fingerprint_find[fp=Self._end.fp](input, ahead) + 1
+                var e = (
+                    fingerprint_find[fp=Self._end.fp, least=Self._end_min_rest](
+                        input, ahead
+                    )
+                    + 1
+                )
                 ahead = e
                 if e == 0:
                     e = n
@@ -5326,7 +5331,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         comptime if Self._plan_walks_on:
             if r[0] == -2 and walk.pike[].gap.credit < 0:
                 # The credit went in this call.
-                var end = self._lf_find_end[earliest=earliest, plain=True](
+                var end = self._plan_leave[earliest=earliest](
                     input, r[1], walk.accel
                 )
                 if end < 0:
@@ -5507,9 +5512,17 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 if s < 0:
                     return -1
                 if gap.credit < 0:
-                    return self._lf_find_end[
-                        earliest=earliest, plain=Self._plan_walks_on
-                    ](input, s, accel)
+                    return self._plan_leave[earliest=earliest](input, s, accel)
+
+    @no_inline
+    def _plan_leave[
+        origin: Origin, //, earliest: Bool
+    ](self, input: Span[Byte, origin], pos: Int, mut accel: Bool) -> Int:
+        """`_lf_find_end` once the plan's credit is spent: the scan goes on
+        without it, over the rest of the text as a rule."""
+        return self._lf_find_end[earliest=earliest, plain=Self._plan_walks_on](
+            input, pos, accel
+        )
 
     @no_inline
     def _plan_is_match[
@@ -5556,7 +5569,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         var p: Int
         var from_ = pos
         comptime if Self._use_fp:
-            p = fingerprint_find[fp=Self._fp, concede=True](input, pos)
+            p = fingerprint_find[
+                fp=Self._fp, concede=True, least=Self._plan_min_rest
+            ](input, pos)
             if p == -1:
                 return -1
             if p < -1:
@@ -5592,7 +5607,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         nothing."""
         var p = pos
         while True:
-            p = gap_seek[plan=Self._gap](input, p, gap)
+            p = gap_seek[plan=Self._gap, least=Self._plan_min_rest](
+                input, p, gap
+            )
             if p < 0:
                 return p
             comptime if Self._strategy.start_anchor == AnchorKind.bol_multiline:
@@ -5631,7 +5648,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     def _part_ask[
         origin: Origin, //
     ](self, input: Span[Byte, origin], pos: Int, mut gap: GapAt) -> Bool:
-        return gap_part_absent[plan=Self._part](input, pos, gap)
+        return gap_part_absent[plan=Self._part, least=GAP_ASK_REST](
+            input, pos, gap
+        )
 
     @no_inline
     def _lf_retry_candidate[
