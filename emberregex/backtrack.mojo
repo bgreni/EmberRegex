@@ -1116,6 +1116,11 @@ struct SbtDepthPlan(Copyable, Movable, TrivialRegisterPassable):
     entry to EVERY state instead: correct, and measurably slower, which
     is why it is computed rather than assumed."""
 
+    @staticmethod
+    def unknown() -> Self:
+        """The plan that claims nothing."""
+        return Self(True, True, False)
+
 
 def sbt_depth_plan(nfa: NFA, cyclic: List[Bool]) -> SbtDepthPlan:
     """Comptime: whether the backtracker can recurse without bound on

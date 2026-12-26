@@ -160,6 +160,42 @@ def _boundaries(cs: CharSet) -> SIMD[DType.uint64, 4]:
     )
 
 
+def byte_classes(nfa: NFA, mut cls: List[UInt8], sides: Bool) -> Int:
+    """The bytes that no consuming state of `nfa` tells apart, as a class
+    number per byte in `cls`; how many there are. `sides`: nor may an anchor
+    beside one (`\n`, word characters)."""
+    # Bit b: some state's membership changes between bytes b - 1 and b.
+    var boundary = SIMD[DType.uint64, 4](0)
+    if sides:
+        boundary |= _bit(10) | _bit(11) | _bit(95) | _bit(96)
+        boundary |= _bit(48) | _bit(58) | _bit(65) | _bit(91)
+        boundary |= _bit(97) | _bit(123)
+    var seen = List[Bool](fill=False, length=len(nfa.charsets))
+    for s in range(len(nfa.states)):
+        ref st = nfa.states.unsafe_get(s)
+        match st.kind:
+            case .char:
+                var c = Int(st.char_value)
+                if c < 256:
+                    boundary |= _bit(c) | _bit(c + 1)
+            case .any:
+                boundary |= _bit(10) | _bit(11)
+            case .charset:
+                var ci = st.charset_index
+                if not seen[ci]:
+                    seen[ci] = True
+                    boundary |= _boundaries(nfa.charsets.unsafe_get(ci))
+            case _:
+                pass
+    cls = List[UInt8](fill=0, length=256)
+    var c = 0
+    for b in range(256):
+        if b > 0 and (boundary[b >> 6] >> UInt64(b & 63)) & 1 != 0:
+            c += 1
+        cls[b] = UInt8(c)
+    return c + 1
+
+
 def sort_ids(mut ids: List[Int]):
     """Sorts state numbers, in place: a few to a few thousand of them. A
     shell sort, because std's `sort` is 3000 lines of IR (after inlining)
@@ -307,7 +343,64 @@ struct _Cache(Copyable, Movable):
             self.table.unsafe_get(slot) = Int32(id + 1)
 
 
-struct LazyLF(Copyable, Movable):
+trait Backwards:
+    """A lazy automaton that can tell how a match got to its end."""
+
+    def back(ref self) -> ref[self] _Cache:
+        """Its reverse states."""
+        ...
+
+    def rev_trace(
+        mut self,
+        nfa: NFA,
+        input: Span[Byte, _],
+        end: Int,
+        start: Int,
+        mut trace: List[Int32],
+    ) raises EngineGaveUp -> Bool:
+        """See `LazyLF.rev_trace`."""
+        ...
+
+
+struct StartJumps(Copyable, Movable):
+    """Transitions into the start state carry LLF_START_TAG, the walk's
+    prefilter hook, until the jumps stop paying; then the tag is stripped
+    for good.
+
+    A first-byte class that holds most bytes (`\\p{L}` over Cyrillic prose)
+    jumps at every word boundary to about the next byte, and each jump costs
+    a trip out of the walk's fast loop: once LLF_JUMP_PROBATION jumps have
+    averaged under LLF_JUMP_MIN_AVG bytes the start state stops being
+    tagged, as Rust regex drops a prefilter it finds ineffective."""
+
+    var pay: Bool
+    var count: Int
+    var bytes: Int
+
+    def __init__(out self):
+        self.pay = True
+        self.count = 0
+        self.bytes = 0
+
+    def record(mut self, mut fwd: _Cache, skipped: Int):
+        """One prefilter jump from the start state."""
+        self.count += 1
+        self.bytes += skipped
+        if self.count < LLF_JUMP_PROBATION:
+            return
+        if self.bytes >= LLF_JUMP_PROBATION * LLF_JUMP_MIN_AVG:
+            self.count = 0
+            self.bytes = 0
+            return
+        self.pay = False
+        var tr = fwd.trans.unsafe_ptr()
+        for i in range(len(fwd.trans)):
+            var t = Int(tr[unsafe_offset=i])
+            if t >= 0 and (t & LLF_START_TAG) != 0:
+                tr[unsafe_offset=i] = Int32(t & ~LLF_START_TAG)
+
+
+struct LazyLF(Backwards, Copyable, Movable):
     """Forward leftmost-first and reverse set caches for one NFA."""
 
     var ready: Bool
@@ -334,12 +427,7 @@ struct LazyLF(Copyable, Movable):
     var fwd: _Cache
     var f_start: Int
     var f_run_start: Int
-    # Transitions into the start state carry LLF_START_TAG (the walk's
-    # prefilter hook) until the jumps stop paying; then the tag is
-    # stripped for good (see `f_jump_skipped`).
-    var f_start_tagged: Bool
-    var f_jumps: Int
-    var f_skipped: Int
+    var jumps: StartJumps
 
     var rev: _Cache
     var r_seed: Int
@@ -373,9 +461,7 @@ struct LazyLF(Copyable, Movable):
         self.fwd = _Cache()
         self.f_start = 0
         self.f_run_start = 0
-        self.f_start_tagged = True
-        self.f_jumps = 0
-        self.f_skipped = 0
+        self.jumps = StartJumps()
         self.rev = _Cache()
         self.r_seed = 0
         self.r_run_start = 0
@@ -385,6 +471,9 @@ struct LazyLF(Copyable, Movable):
         if to >= 0 and to < len(self.eps_head):
             self.eps_next[edge] = self.eps_head[to]
             self.eps_head[to] = Int32(edge)
+
+    def back(ref self) -> ref[self] _Cache:
+        return self.rev
 
     def ensure_init(mut self, nfa: NFA):
         if self.ready:
@@ -396,10 +485,6 @@ struct LazyLF(Copyable, Movable):
         self.eps_next = List[Int32](fill=-1, length=2 * n)
         self.con_head = List[Int32](fill=-1, length=n)
         self.con_next = List[Int32](fill=-1, length=n)
-        # Byte classes: a boundary wherever some consuming state's
-        # membership changes between adjacent bytes. Bit b: at b.
-        var boundary = SIMD[DType.uint64, 4](0)
-        var seen_cs = List[Bool](fill=False, length=len(nfa.charsets))
         for s in range(n):
             ref st = nfa.states.unsafe_get(s)
             match st.kind:
@@ -414,29 +499,7 @@ struct LazyLF(Copyable, Movable):
                     if st.out1 >= 0 and st.out1 < n:
                         self.con_next[s] = self.con_head[st.out1]
                         self.con_head[st.out1] = Int32(s)
-                    match st.kind:
-                        case .char:
-                            var c = Int(st.char_value)
-                            if c < 256:
-                                boundary |= _bit(c) | _bit(c + 1)
-                        case .any:
-                            boundary |= _bit(10) | _bit(11)
-                        case .charset:
-                            var ci = st.charset_index
-                            if not seen_cs[ci]:
-                                seen_cs[ci] = True
-                                boundary |= _boundaries(
-                                    nfa.charsets.unsafe_get(ci)
-                                )
-                        case _:
-                            pass
-        self.cls = List[UInt8](fill=0, length=256)
-        var c = 0
-        for b in range(256):
-            if b > 0 and (boundary[b >> 6] >> UInt64(b & 63)) & 1 != 0:
-                c += 1
-            self.cls[b] = UInt8(c)
-        self.ncls = c + 1
+        self.ncls = byte_classes(nfa, self.cls, False)
         if self.track_fresh:
             # Once per distinct charset, from its bitmap: the per-state
             # 256-byte `_consumes` loop this replaces was most of a fresh
@@ -519,33 +582,9 @@ struct LazyLF(Copyable, Movable):
         var t = id * self.ncls * LLF_ROW_BYTES
         if self.fwd.flag.unsafe_get(id):
             t |= LLF_MATCH_TAG
-        if id == self.f_start and self.f_start_tagged:
+        if id == self.f_start and self.jumps.pay:
             t |= LLF_START_TAG
         return t
-
-    def f_jump_skipped(mut self, skipped: Int):
-        """Record one prefilter jump from the start state. A first-byte
-        class that holds most bytes (`\\p{L}` over Cyrillic prose) jumps
-        at every word boundary to about the next byte, and each jump costs
-        a trip out of the walk's fast loop: once LLF_JUMP_PROBATION jumps
-        have averaged under LLF_JUMP_MIN_AVG bytes the start state stops
-        being tagged, as Rust regex drops a prefilter it finds
-        ineffective."""
-        self.f_jumps += 1
-        self.f_skipped += skipped
-        if self.f_jumps < LLF_JUMP_PROBATION:
-            return
-        if self.f_skipped >= LLF_JUMP_PROBATION * LLF_JUMP_MIN_AVG:
-            self.f_jumps = 0
-            self.f_skipped = 0
-            return
-        self.f_start_tagged = False
-        var n = len(self.fwd.trans)
-        var tr = self.fwd.trans.unsafe_ptr()
-        for i in range(n):
-            var t = Int(tr[unsafe_offset=i])
-            if t >= 0 and (t & LLF_START_TAG) != 0:
-                tr[unsafe_offset=i] = Int32(t & ~LLF_START_TAG)
 
     @no_inline
     def f_step(
@@ -750,3 +789,35 @@ struct LazyLF(Copyable, Movable):
                 best = pos
         self.rev.bytes += self.r_run_start - pos
         return best
+
+    def rev_trace(
+        mut self,
+        nfa: NFA,
+        input: Span[Byte, _],
+        end: Int,
+        start: Int,
+        mut trace: List[Int32],
+    ) raises EngineGaveUp -> Bool:
+        """The states of the walk back from a match's end to its start, by
+        the distance from the start: `trace[i]` lists the NFA states that go
+        on to that end from `start + i`. False when the cache was emptied on
+        the way, and the ids are of no use."""
+        var clears = self.rev.clears
+        trace.resize(end - start + 1, 0)
+        var id = self.r_seed
+        self.r_run_start = end
+        trace[end - start] = Int32(id)
+        for pos in range(end - 1, start, -1):
+            var b = input.unsafe_get(pos)
+            var t = Int(
+                self.rev.trans.unsafe_get(
+                    id * self.ncls + Int(self.cls.unsafe_get(Int(b)))
+                )
+            )
+            if t == Int(LLF_UNKNOWN):
+                t = self._r_step(nfa, id, b, pos + 1)
+            if t < 0:
+                return False
+            id = (t & LLF_ID_MASK) // (self.ncls * LLF_ROW_BYTES)
+            trace[pos - start] = Int32(id)
+        return self.rev.clears == clears

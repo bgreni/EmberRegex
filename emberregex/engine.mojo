@@ -36,6 +36,7 @@ from .nfa import (
     named_group_index,
     _nfa_has_backref,
     sbt_fallback,
+    walk_size,
     split_cycle_flags,
     NFA,
     NFAStateKind,
@@ -122,6 +123,7 @@ from .class_runs import (
     run_next,
 )
 from .backtrack import (
+    SbtDepthPlan,
     sbt_depth_plan,
     sbt_stack_bounds,
     sbt_stack_floor,
@@ -151,7 +153,16 @@ from .lazy_lf import (
     LLF_ROW_BYTES,
     LLF_START_TAG,
     LazyLF,
+    _Cache,
     lazy_lf_eligible,
+)
+from .lazy_look import (
+    LLK_BEFORE,
+    LLK_DEAD_BEFORE,
+    LazySlots,
+    LookLF,
+    _ctx_of,
+    lazy_look_eligible,
 )
 from .static_dfa import (
     EagerDFA,
@@ -208,6 +219,7 @@ from .executor import (
     heapbt_match,
     heapbt_match_limited,
     pike_run,
+    HBT_GAVE_UP,
 )
 from .onepass import (
     ONEPASS_CLASS_LEN,
@@ -1300,6 +1312,11 @@ comptime ALL_NEG_ONES[Size: Int] = Array[Int, Size](fill=-1)
 # the lane stops speculating for the rest of the walk.
 comptime LF_SBT_ATTEMPT_BUDGET = 2048
 
+comptime WALK_MAX_STATES = 2500
+"""The most states (`walk_size`) for which the backtracker is compiled. Its
+code grows with them, and LLVM's time with the code: 1500 states take a
+minute, 3000 took longer than anyone waited."""
+
 # Capture patterns whose tables overflow at compile time: failed attempts of
 # the backtracker before the lazy leftmost-first DFA is asked where the next
 # match starts (`Regex._bt_far`), the first time and once it is warm. Its
@@ -1977,6 +1994,26 @@ struct StartPlans(Copyable, Movable, TrivialRegisterPassable):
 # The `and`s keep the evaluation lazy: behind one that fails nothing is built.
 
 
+def _lane_wide[pattern: String, flags: RegexFlags]() -> Bool:
+    comptime R = Regex[pattern, flags]
+    comptime if (
+        len(R.nfa.states) > WALK_MAX_STATES
+        and walk_size(R.nfa, WALK_MAX_STATES + 1) > WALK_MAX_STATES
+    ):
+        return True
+    return False
+
+
+def _depth_plan_of[pattern: String, flags: RegexFlags]() -> SbtDepthPlan:
+    """`sbt_depth_plan`, or for a `_wide` pattern, whose walk is no code,
+    what claims nothing about it."""
+    comptime R = Regex[pattern, flags]
+    comptime if R._wide:
+        return SbtDepthPlan.unknown()
+    else:
+        return materialize[sbt_depth_plan(R.nfa, R._cyclic)]()
+
+
 def _lane_use_dfa_span[pattern: String, flags: RegexFlags]() -> Bool:
     comptime R = Regex[pattern, flags]
     comptime if (
@@ -2043,7 +2080,9 @@ def _lane_lf_anchored_classic[pattern: String, flags: RegexFlags]() -> Bool:
 
 def _lane_lf_anchored_sbt[pattern: String, flags: RegexFlags]() -> Bool:
     comptime R = Regex[pattern, flags]
-    comptime if R._use_dfa_span or (R.nfa.has_lazy and not R._sbt_general_loop):
+    comptime if not R._wide and (
+        R._use_dfa_span or (R.nfa.has_lazy and not R._sbt_general_loop)
+    ):
         return True
     return False
 
@@ -2084,7 +2123,7 @@ def _lane_near_ok[pattern: String, flags: RegexFlags]() -> Bool:
 def _lane_lf_loops[pattern: String, flags: RegexFlags]() -> Bool:
     comptime R = Regex[pattern, flags]
     comptime if (
-        R._lf_anchored_sbt or R._lf_sbt_first or R._near_ok
+        not R._wide and (R._lf_anchored_sbt or R._lf_sbt_first or R._near_ok)
     ) and _SbtSt[R._pat, R._start].info.loop_rows > 0:
         return True
     return False
@@ -2100,8 +2139,30 @@ def _lane_use_end[pattern: String, flags: RegexFlags]() -> Bool:
 def _lane_use_lazy_lf[pattern: String, flags: RegexFlags]() -> Bool:
     comptime R = Regex[pattern, flags]
     comptime if (
-        R._use_lazy_dfa and not R._use_runs and lazy_lf_eligible(R.nfa)
+        (
+            R._use_lazy_dfa
+            # Its backtracker would be the heap walk.
+            or R._wide
+            and not R._strategy.use_dfa
+            and not R._use_dfa_span
+        )
+        and not R._use_runs
+        and (lazy_lf_eligible(R.nfa) or R._wide and lazy_look_eligible(R.nfa))
     ):
+        return True
+    return False
+
+
+def _lane_use_look[pattern: String, flags: RegexFlags]() -> Bool:
+    comptime R = Regex[pattern, flags]
+    comptime if R._use_lazy_lf and R._wide and not lazy_lf_eligible(R.nfa):
+        return True
+    return False
+
+
+def _lane_use_lazy_slots[pattern: String, flags: RegexFlags]() -> Bool:
+    comptime R = Regex[pattern, flags]
+    comptime if R._use_lazy_lf and R._group_count > 0:
         return True
     return False
 
@@ -2177,6 +2238,7 @@ def _lane_may_go_far[pattern: String, flags: RegexFlags]() -> Bool:
         and not R._use_scan_filter
         and not R._use_bt_window
         and not R._can_be_empty
+        and not R._use_lazy_lf
         and lazy_lf_eligible(R.nfa)
     ):
         return True
@@ -2192,7 +2254,7 @@ def _lane_use_bt_far[pattern: String, flags: RegexFlags]() -> Bool:
 
 def _lane_has_llf[pattern: String, flags: RegexFlags]() -> Bool:
     comptime R = Regex[pattern, flags]
-    comptime if R._use_lazy_lf or R._may_go_far:
+    comptime if (R._use_lazy_lf and not R._use_look) or R._may_go_far:
         return True
     return False
 
@@ -2415,6 +2477,7 @@ def _lane_match_dfa_precheck[pattern: String, flags: RegexFlags]() -> Bool:
         and R._sbt_general_loop
         and R._dfa_shape_ok
         and R._edfa.valid
+        and not R._wide
         # One way to go at every byte is one pass as well.
         and not _SbtSt[R._pat, R._start].info.one_way
     ):
@@ -2447,7 +2510,7 @@ def _lane_bt_loops[pattern: String, flags: RegexFlags]() -> Bool:
     comptime R = Regex[pattern, flags]
     comptime if not (
         R._strategy.use_simd_literal or R._strategy.use_dfa or R._use_lf_lane
-    ) and (_SbtSt[R._pat, R._start].info.loop_rows > 0 or R._sbt_general_loop):
+    ) and (R._sbt_general_loop or _SbtSt[R._pat, R._start].info.loop_rows > 0):
         return True
     return False
 
@@ -3088,7 +3151,11 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     # and 4 Tarjan passes. Both are fields now; the walkers reach the
     # same cache entries through decl-level applies on the memoized NFA.
     comptime _cyclic = split_cycle_flags(Self.nfa)
-    comptime _sbt_plan = sbt_depth_plan(Self.nfa, Self._cyclic)
+    # Too many states for a walk that is code (WALK_MAX_STATES): the
+    # backtracker's attempts are made by the heap walk, over the NFA as data
+    # (`_bt_wide`), and the searches run on the lazy DFA where it can.
+    comptime _wide = _lane_wide[Self.pattern, Self.flags]()
+    comptime _sbt_plan = _depth_plan_of[Self.pattern, Self.flags]()
     comptime _is_unicode = Self.nfa.is_unicode
     # "The fallback is not the Pike VM": the walk is unbudgeted and never
     # raises (see `SbtFallback`).
@@ -3233,6 +3300,10 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     comptime _may_go_far = _lane_may_go_far[Self.pattern, Self.flags]()
     comptime _use_bt_far = _lane_use_bt_far[Self.pattern, Self.flags]()
     comptime _has_llf = _lane_has_llf[Self.pattern, Self.flags]()
+    # A `_wide` pattern has no backtracker to leave its anchors to, nor one
+    # for its captures (lazy_look.mojo).
+    comptime _use_look = _lane_use_look[Self.pattern, Self.flags]()
+    comptime _use_lazy_slots = _lane_use_lazy_slots[Self.pattern, Self.flags]()
     # ...and for a single-class repeat (`NFA.class_repeat`) the forward
     # walk reports the start too, so no reverse walk runs: on
     # `(?u)\\p{L}{8,13}` over Russian prose that walk was a fifth of the
@@ -3668,9 +3739,13 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     comptime _OP_NS = onepass_state_len(Self._onepass)
     comptime _OP_STATES = onepass_state_arr[Self._OP_NS](Self._onepass)
 
-    var _dfa_nfa: NFA if Self._use_lazy_dfa or Self._may_go_far else NoneType
+    var _dfa_nfa: NFA if (
+        Self._use_lazy_dfa or Self._may_go_far or Self._wide
+    ) else NoneType
     var _dfa: LazyDFA if Self._use_lazy_dfa else NoneType
     var _llf: LazyLF if Self._has_llf else NoneType
+    var _look: LookLF if Self._use_look else NoneType
+    var _lazy_slots: LazySlots if Self._use_lazy_slots else NoneType
     var _simd_lit: TypeForPrefixLength[
         Self._strategy.prefix_len
     ] if Self._strategy.use_simd_literal else NoneType
@@ -3705,7 +3780,10 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             var dfa = LazyDFA()
             self._dfa = rebind_var[type_of(self._dfa)](dfa^)
         else:
-            comptime if Self._may_go_far:
+            comptime if Self._wide:
+                var nfa = runtime_nfa[Self._pat]()
+                self._dfa_nfa = rebind_var[type_of(self._dfa_nfa)](nfa^)
+            elif Self._may_go_far:
                 # `_bt_far` puts the real one here when it is called.
                 var nfa = NFA()
                 self._dfa_nfa = rebind_var[type_of(self._dfa_nfa)](nfa^)
@@ -3719,6 +3797,14 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             self._llf = rebind_var[type_of(self._llf)](llf^)
         else:
             self._llf = rebind_var[type_of(self._llf)](None)
+        comptime if Self._use_look:
+            self._look = LookLF()
+        else:
+            self._look = None
+        comptime if Self._use_lazy_slots:
+            self._lazy_slots = LazySlots()
+        else:
+            self._lazy_slots = None
         comptime if Self._strategy.use_simd_literal:
             comptime vec = Pointer(Self._prefix.unsafe_ptr()).unsafe_load[
                 width=Self._strategy.prefix_len
@@ -3906,6 +3992,10 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             return self._bt_limited[
                 state_idx=state_idx, anchored_end=anchored_end
             ](input, pos, slots, memo, steps_addr)
+        elif Self._wide:
+            return self._bt_wide(
+                input, state_idx, pos, slots, memo, loops, anchored_end, end_at
+            )
         else:
             var loops_addr = 0
             comptime info = _SbtSt[Self._pat, state_idx].info
@@ -3930,6 +4020,69 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             )
             loops.alive()
             return end
+
+    @no_inline
+    def _bt_wide[
+        origin: Origin, //
+    ](
+        self,
+        input: Span[Byte, origin],
+        state_idx: Int,
+        pos: Int,
+        mut slots: Array[Int, Self._num_slots],
+        mut memo: List[UInt64],
+        mut loops: SbtLoopMemo,
+        anchored_end: Bool,
+        end_at: Int,
+    ) raises EngineGaveUp -> Int:
+        """`_sbt_run` for a `_wide` pattern, on the heap walk: SBT_BUDGET
+        steps, then the walk's failure memo, which the later attempts share
+        (`SbtFallback.heap_memo`'s scheme), or the Pike VM where the memo
+        would be too big. Failed attempts add up their steps, as there: past
+        SBT_WALK_STEPS per byte the search goes on with the memo."""
+        ref nfa = rebind[NFA](self._dfa_nfa)
+        comptime if sbt_fallback(Self.nfa) == SbtFallback.heap:
+            return heapbt_match[num_slots=Self._num_slots](
+                nfa, input, state_idx, pos, slots, anchored_end, end_at
+            )
+        ref spent = loops.cells[3 * SBT_LOOP_ROWS]
+        var words = hbt_memo_words(len(nfa.states), len(input))
+        if len(memo) == 0:
+            var steps = SBT_BUDGET
+            var end = heapbt_match_limited[num_slots=Self._num_slots](
+                nfa, input, state_idx, pos, slots, steps, anchored_end, end_at
+            )
+            if end != HBT_GAVE_UP:
+                if end < 0 and end_at < 0:
+                    spent += SBT_BUDGET - steps
+                    if (
+                        spent > SBT_BUDGET + SBT_WALK_STEPS * pos
+                        and not Self._has_backref
+                    ):
+                        if words == 0:
+                            raise EngineGaveUp.sbt_budget
+                        memo = List[UInt64](fill=0, length=words)
+                return end
+            slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
+        if words == 0:
+            comptime if Self._has_backref:
+                return heapbt_match[num_slots=Self._num_slots](
+                    nfa, input, state_idx, pos, slots, anchored_end, end_at
+                )
+            else:
+                raise EngineGaveUp.sbt_budget
+        if len(memo) != words:
+            memo = List[UInt64](fill=0, length=words)
+        return heapbt_match[num_slots=Self._num_slots](
+            nfa,
+            input,
+            state_idx,
+            pos,
+            slots,
+            anchored_end,
+            end_at,
+            Int(memo.unsafe_ptr()),
+        )
 
     @always_inline
     def _bt_at[
@@ -3994,27 +4147,32 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 allowance,
                 SBT_BUDGET if len(memo) == 0 else SBT_HEAP_RETRY_BUDGET,
             )
-        var budget = allowance
-        var end = _sbt_try_match[
-            pattern=Self._pat,
-            state_idx=state_idx,
-            num_slots=Self._num_slots,
-            anchored_end=anchored_end,
-            memo_on=False,
-        ](
-            input,
-            pos,
-            slots,
-            budget,
-            memo_addr=0,
-            stack_floor=sbt_stack_floor[Self._sbt_plan.needs_guard](
-                self._stack_lo, self._stack_hi
-            ),
-            end_at=-1,
-        )
-        if budget >= 0:
-            steps[] -= allowance - budget
-            return end
+        var end = -1
+        comptime if Self._wide:
+            # The heap walk is this pattern's walk.
+            allowance = 0
+        else:
+            var budget = allowance
+            end = _sbt_try_match[
+                pattern=Self._pat,
+                state_idx=state_idx,
+                num_slots=Self._num_slots,
+                anchored_end=anchored_end,
+                memo_on=False,
+            ](
+                input,
+                pos,
+                slots,
+                budget,
+                memo_addr=0,
+                stack_floor=sbt_stack_floor[Self._sbt_plan.needs_guard](
+                    self._stack_lo, self._stack_hi
+                ),
+                end_at=-1,
+            )
+            if budget >= 0:
+                steps[] -= allowance - budget
+                return end
         var left = steps[]
         var words = 0
         comptime if memoized:
@@ -4574,14 +4732,42 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             ):
                 var m = self._end_next(input, pos, walk.pike[].gap.end_open)
                 if walk.pike[].gap.end_open:
-                    comptime if Self._use_dfa_span:
+                    comptime if Self._use_lazy_slots:
+                        if fill and walk.starts and m[0] >= 0:
+                            self._lazy_fill_slots(
+                                input, m[0], m[1], slots, walk.pike
+                            )
+                    elif Self._use_dfa_span:
                         if fill and m[0] >= 0:
                             self._span_fill_slots(
                                 input, m[0], m[1], slots, walk.pike
                             )
                     return m
         comptime if Self._use_lazy_lf:
-            return self._llf_next_match(input, pos, walk.starts)
+            var m = self._llf_next_match(input, pos, walk.starts)
+            comptime if (
+                Self._use_look
+                and Self._is_unicode
+                and Self._can_be_empty
+                and not Self._refuses
+            ):
+                # An empty match inside a character, as in `_lf_scan_match`.
+                var from_ = pos
+                var refused = 0
+                while (
+                    m[0] == m[1] and m[0] > from_ and inside_char(input, m[0])
+                ):
+                    from_ = char_end(input, m[0])
+                    refused += 1
+                    if refused > LF_MID_CHAR_REFUSALS:
+                        var r = self._pike_search(input, from_)
+                        slots = r.slots.copy()
+                        return (r.start, r.end)
+                    m = self._llf_next_match(input, from_, walk.starts)
+            comptime if Self._use_lazy_slots:
+                if fill and walk.starts and m[0] >= 0:
+                    self._lazy_fill_slots(input, m[0], m[1], slots, walk.pike)
+            return m
         elif Self._strategy.start_anchor == AnchorKind.bol:
             if pos > 0:
                 return (-1, -1)
@@ -5766,19 +5952,29 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         if p < 0:
             return (-1, -1)
         try:
-            var fe = self._llf_find_end(input, p, gap)
-            var end = fe[0]
-            if end < 0:
-                return (-1, -1)
-            comptime if Self._llf_start_from_walk:
-                return (fe[1], end)
-            if not starts:
-                return (p, end)
-            ref nfa = rebind[NFA](self._dfa_nfa)
-            ref llf = rebind[LazyLF](self._llf)
-            var start = llf.rev_find_start(nfa, input, end, p)
-            assert start >= 0, "lazy reverse DFA lost the match start"
-            return (start, end)
+            comptime if Self._use_look:
+                var end = self._look_find_end(input, p, gap)
+                if end < 0 or not starts:
+                    return (min(p, end), end)
+                var start = self._look.rev_find_start(
+                    rebind[NFA](self._dfa_nfa), input, end, p
+                )
+                assert start >= 0, "lazy reverse DFA lost the match start"
+                return (start, end)
+            else:
+                var fe = self._llf_find_end(input, p, gap)
+                var end = fe[0]
+                if end < 0:
+                    return (-1, -1)
+                comptime if Self._llf_start_from_walk:
+                    return (fe[1], end)
+                if not starts:
+                    return (p, end)
+                ref nfa = rebind[NFA](self._dfa_nfa)
+                ref llf = rebind[LazyLF](self._llf)
+                var start = llf.rev_find_start(nfa, input, end, p)
+                assert start >= 0, "lazy reverse DFA lost the match start"
+                return (start, end)
         except EngineGaveUp:
             var r = pike_run[Self._num_slots, Self._may_look](
                 nfa_bytes[Self._pat](), input, pos, unanchored=True
@@ -5817,6 +6013,86 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                     return c
                 return self._llf_candidate(input, input_len, c)
         return self._llf_candidate(input, input_len, pos)
+
+    def _look_find_end[
+        origin: Origin, //, earliest: Bool = False
+    ](
+        mut self, input: Span[Byte, origin], p: Int, mut gap: GapAt
+    ) raises EngineGaveUp -> Int:
+        """`_llf_find_end` on `LookLF`."""
+        ref nfa = rebind[NFA](self._dfa_nfa)
+        ref lf = rebind[LookLF](self._look)
+        lf.ensure_init(nfa)
+        var n = len(input)
+        var row = lf.ncls * LLF_ROW_BYTES
+        var q = p
+        lf.run_start = p
+        var id = lf.f_start(nfa, _ctx_of(-1 if q == 0 else Int(input[q - 1])))
+        var last = q if lf.fwd.flag.unsafe_get(id) else -1
+        var cur = id * row
+        while True:
+            comptime if earliest:
+                if last >= 0:
+                    break
+            var trans = lf.fwd.trans.unsafe_ptr().unsafe_bitcast[UInt8]()
+            var cls = lf.cls.unsafe_ptr()
+            var t = 0
+            # Two at a time: `cur` need not move at each byte.
+            while q + 2 <= n:
+                t = _llf_step(trans, cls, input, cur, q)
+                if UInt(t) > UInt(LLF_ID_MASK):
+                    break
+                var t2 = _llf_step(trans, cls, input, t, q + 1)
+                if UInt(t2) > UInt(LLF_ID_MASK):
+                    cur = t
+                    t = t2
+                    q += 1
+                    break
+                cur = t2
+                q += 2
+            if q == n - 1:
+                t = _llf_step(trans, cls, input, cur, q)
+                if UInt(t) <= UInt(LLF_ID_MASK):
+                    cur = t
+                    q = n
+            var b = -1
+            if q < n:
+                b = Int(input.unsafe_get(q))
+            else:
+                t = Int(
+                    lf.fwd.trans.unsafe_get(cur // LLF_ROW_BYTES + lf.ncls - 1)
+                )
+            if t == -1:
+                t = lf.f_step(nfa, cur // row, b, q)
+            if t < 0:
+                if t == Int(LLK_DEAD_BEFORE):
+                    last = q
+                break
+            if (t & LLK_BEFORE) != 0:
+                last = q
+            q += 1
+            cur = t & LLF_ID_MASK
+            if (t & LLF_MATCH_TAG) != 0:
+                last = q
+            comptime if (
+                Self._use_scan_filter
+                or Self._use_fp
+                or Self._strategy.first_byte_useful
+            ):
+                if (t & LLF_START_TAG) != 0:
+                    var c = self._llf_next(input, n, q, gap)
+                    if c < 0:
+                        break
+                    lf.jumps.record(lf.fwd, c - q)
+                    if c > q:
+                        lf.fwd.bytes += q - lf.run_start
+                        lf.run_start = c
+                        q = c
+                        cur = row * lf.f_start(
+                            nfa, _ctx_of(Int(input.unsafe_get(q - 1)))
+                        )
+        lf.fwd.bytes += max(q - lf.run_start, 0)
+        return last
 
     def _llf_find_end[
         origin: Origin, //, earliest: Bool = False
@@ -5911,7 +6187,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                         if c < 0 or c >= input_len:
                             return (last, tstart)
                         comptime if not Self._llf_start_from_walk:
-                            llf.f_jump_skipped(c - q)
+                            llf.jumps.record(llf.fwd, c - q)
                         q = c
                         tstart = c
                         llf.f_begin(q)
@@ -6033,6 +6309,34 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         return (start, end)
 
     @no_inline
+    def _lazy_fill_slots[
+        origin: Origin, wo: MutOrigin, //
+    ](
+        mut self,
+        input: Span[Byte, origin],
+        start: Int,
+        end: Int,
+        mut slots: Array[Int, Self._num_slots],
+        pike: Pointer[_SpanPike[Self._num_slots, Self._span_lane], wo],
+    ):
+        """`_span_fill_slots` for a pattern on the lazy lane."""
+        ref nfa = rebind[NFA](self._dfa_nfa)
+        ref ls = rebind[LazySlots](self._lazy_slots)
+        ls.ensure_init(nfa)
+        var addr = Int(slots.unsafe_ptr())
+        comptime if Self._use_look:
+            ref lf = rebind[LookLF](self._look)
+            lf.ensure_init(nfa)
+            if ls.write(nfa, input, start, end, addr, Self._num_slots, lf):
+                return
+        else:
+            ref lf = rebind[LazyLF](self._llf)
+            lf.ensure_init(nfa)
+            if ls.write(nfa, input, start, end, addr, Self._num_slots, lf):
+                return
+        self._pike_span(input, start, end, slots, pike)
+
+    @no_inline
     def _span_fill_slots[
         origin: Origin, wo: MutOrigin, //
     ](
@@ -6152,7 +6456,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         VM's first thread to accept at `end` is Python's assignment. The
         VM and its buffers are built on the walk's first call and reused
         by every later span of the same walk."""
-        comptime if Self._span_lane and Self._use_dfa_span:
+        comptime if Self._span_lane:
             # `vm` is a `_LatePike` here: `_span_lane`, which `_use_dfa_span`
             # implies, is the condition in the field's type, and as a
             # conjunct of this branch it refines it.
@@ -6248,7 +6552,11 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 comptime sb = Self._match_suffix[i]
                 if input.unsafe_get(suffix_input_len - suffix_n + i) != sb:
                     return False
-        elif HIGH < 0 and (Self._group_count > 0 or Self._short_walk):
+        elif (
+            HIGH < 0
+            and (Self._group_count > 0 or Self._short_walk)
+            and not Self._wide
+        ):
             # The same with a set for the last byte: `(?:(\\w+)=(\\d+);)*`
             # ends in a `;`.
             comptime first = _SbtSt[Self._pat, Self._start].info
@@ -6415,6 +6723,26 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                             ](input)
                         if not full:
                             return MatchResult[Self._num_slots].no_match()
+            comptime if Self._use_lazy_slots:
+                # Mostly one way on at every byte, and that is all to know.
+                ref nfa = rebind[NFA](self._dfa_nfa)
+                ref ls = rebind[LazySlots](self._lazy_slots)
+                ls.ensure_init(nfa)
+                var slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
+                var known = ls.whole(
+                    nfa,
+                    input,
+                    start,
+                    Int(slots.unsafe_ptr()),
+                    Self._num_slots,
+                    _Cache(),
+                )
+                if known > 0:
+                    return MatchResult[Self._num_slots](
+                        matched=True, start=start, end=len(input), slots=slots^
+                    )
+                if known == 0:
+                    return MatchResult[Self._num_slots].no_match()
             try:
                 var sbt_memo = List[UInt64]()
                 var sbt_loops = SbtLoopMemo()
@@ -7660,7 +7988,14 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             if p < 0:
                 return False
             try:
-                return self._llf_find_end[earliest=True](input, p, gap)[0] >= 0
+                comptime if Self._use_look:
+                    return (
+                        self._look_find_end[earliest=True](input, p, gap) >= 0
+                    )
+                else:
+                    return (
+                        self._llf_find_end[earliest=True](input, p, gap)[0] >= 0
+                    )
             except EngineGaveUp:
                 return self._pike_search(input, start, True).matched
         else:
@@ -9721,7 +10056,10 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         out += String("nfa states: ", nfa_states, "\n")
 
         # match(): the chain of `match()` and `_dfa_full_match`.
-        var match_engine = String("backtracker")
+        comptime walk = "heap-stack backtracker" if (
+            Self._wide
+        ) else "backtracker"
+        var match_engine = String(walk)
         var match_fallback = String("none")
         comptime if Self._strategy.use_sandwich_match:
             match_engine = "literal sandwich"
@@ -9747,7 +10085,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         out += "match fallback: " + match_fallback + "\n"
 
         # The search-family verbs: the chain of `search()`.
-        var search_engine = String("backtracker")
+        var search_engine = String(walk)
         var search_fallback = String("none")
         comptime if Self._use_runs:
             search_engine = "class runs"

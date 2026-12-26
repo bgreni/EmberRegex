@@ -1163,6 +1163,61 @@ def sbt_fallback(nfa: NFA) -> SbtFallback:
     return .heap_memo if _nfa_has_atomic(nfa) else .pike
 
 
+def walk_size(nfa: NFA, most: Int) -> Int:
+    """How much code the specialized backtracker is for this NFA, roughly, in
+    states, counted no further than `most`: it instantiates its walk once per
+    state, but a class that the pattern repeats, `x{100}` or `x{1,2000}`, is
+    a loop, and so is a long run of bytes or classes (`SBT_RUN_MIN`,
+    `SBT_RUN_MIN_SETS`)."""
+    var n = len(nfa.states)
+    var st = Raw(nfa.states.unsafe_ptr())
+    var size = 0
+    # The run of consuming states that ends here, whether it has bytes only,
+    # and what it has added to `size`.
+    var run = 0
+    var bytes = True
+    var counted = 0
+    for i in range(n):
+        if size - counted >= most:
+            break
+        ref s = st[unsafe_offset=i]
+        if not s.kind.is_consuming():
+            run = 0
+            counted = 0
+        elif run > 0 and st[unsafe_offset=i - 1].out1 == i:
+            run += 1
+            bytes = bytes and s.kind == NFAStateKind.char
+        else:
+            run = 1
+            counted = 0
+            bytes = s.kind == NFAStateKind.char
+        if run >= (16 if bytes else 32):
+            size -= counted - min(counted, 1)
+            counted = min(counted, 1)
+            continue
+        if i >= 2:
+            # `CHAR CHAR`, or the `SPLIT CHAR` ladder.
+            var j = i - 2
+            if (
+                s.kind.is_consuming()
+                and st[unsafe_offset=i - 1].kind.is_consuming()
+            ):
+                j = i - 1
+            ref t = st[unsafe_offset=j]
+            if (
+                s.kind.code() == t.kind.code()
+                and s.char_value == t.char_value
+                and s.charset_index == t.charset_index
+                and s.out1 - i == t.out1 - j
+                and (s.kind.is_consuming() or s.kind == NFAStateKind.split)
+            ):
+                continue
+        size += 1
+        if run > 0:
+            counted += 1
+    return min(size, most)
+
+
 def _nfa_has_atomic(nfa: NFA) -> Bool:
     """Comptime: is some atomic group left in the NFA? (`_lower_atomics`
     drops those that cannot change a match.) No table can model one."""

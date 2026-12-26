@@ -133,6 +133,7 @@ Selected fastest-first at compile time:
 | captures, same shape, search-family verbs | DFA-bounded span + backtracker on the span (`_use_dfa_span`) | `engine.mojo` |
 | captures, CLASSIC table over the cap, no anchors, search-family verbs | specialized backtracker, and the lazy leftmost-first DFA for the next start once attempts keep failing or give up (`_use_bt_far`) | `engine.mojo`, `lazy_lf.mojo` |
 | shapes `_dfa_candidate` refuses; captures in `match()`, not one-pass; also a greedy pattern whose classic table fits but whose leftmost-first table overflowed | specialized backtracker | `backtrack.mojo` |
+| more than `WALK_MAX_STATES` (2500) states for the specialized walk and no table (`_wide`) | search verbs: the lazy leftmost-first + reverse DFA, `^`, `$` and `\b` included, and `LazySlots` for the captures; `match()`, and what those cannot run (lookaround, backreferences): heap-stack backtracker with a failure memo | `lazy_lf.mojo`, `lazy_look.mojo`, `executor.mojo` |
 | backtracker budget exhausted | Pike VM | `executor.mojo` |
 | backreference pattern (unbudgeted) whose walk exhausts the stack bound | heap-stack backtracker (`heapbt_match`) — the Pike VM has no BACKREF arm | `executor.mojo` |
 | atomic group left in the NFA, budget or stack bound exhausted | heap-stack backtracker with a failure memo (`sbt_fallback` = `heap_memo`) | `executor.mojo` |
@@ -462,6 +463,29 @@ match, or that there is none, and the backtracker goes on from there. A start
 close by sends the search back to attempts; a walk that reads far more than it
 skips is the last of its search, so that the whole stays linear. Nothing is
 allocated before the first such question.
+
+**Wide patterns** (`Regex._wide`, `lazy_look.mojo`). The specialized
+backtracker is a function per NFA state, and LLVM takes milliseconds for each:
+past `WALK_MAX_STATES` of them (`walk_size` counts what the walk would
+instantiate, so a counted loop or a long literal is one) a pattern runs on
+engines that are data. That costs a build nothing per state but the pattern's
+NFA, which travels as a string literal (`nfa_pack`) and is unpacked by the first
+`Regex`. The search verbs of a pattern without lookaround or backreferences take
+the automata above. If it has anchors that one byte on each side decides, their
+place is taken by `LookLF`: a state lists the anchors that the byte behind it
+leaves open at their place in the order, the transition decides them, and a
+match that such an anchor ends is reported on the byte after it. The slots of a
+match come from `LazySlots`, which keeps, for each (NFA state, byte class), the
+ways on in priority order, with the SAVEs on them. A wide alternation is then
+one read. Where more than one way goes on it takes the first, and if that fails
+on the span, the states of the reverse walk say which ones reach the end. The
+Pike VM is behind all of it. `match()` takes the first way at every byte
+(`LazySlots.whole`). Where that does not tell, and for every other wide
+pattern, it runs on the heap-stack backtracker with a failure memo, linear in
+states times bytes. The price is paid where the walk would have been fast:
+`(*UTF8)(*UCP)(\w+)@(\w+)\.(\w+)`, just over the limit, builds in 40 CPU
+seconds and not in 150, but its `search` and `finditer` take about 2.5 times as
+long as the walk did, and its `match()` twice.
 
 The **specialized backtracker** is comptime-specialized per NFA state: each
 `_sbt_walk[pattern, state_idx]` instantiation (the NFA is re-derived

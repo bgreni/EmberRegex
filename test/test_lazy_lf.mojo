@@ -150,15 +150,15 @@ def test_dense_prefilter_jumps_stop_being_taken() raises:
     assert_equal(ms[1].start, 21)
     assert_equal(ms[1].end, 22)
     ref llf = rebind[LazyLF](re._llf)
-    assert_false(llf.f_start_tagged)
+    assert_false(llf.jumps.pay)
     # Candidates 25 bytes apart: the jumps pay, and are counted afresh.
     var far = Regex[PREFIX]()
     var gaps = (String("hello") + " " * 20) * (LLF_JUMP_PROBATION + 7)
     assert_false(far.search(gaps + "helloab").matched)
     ref lf = rebind[LazyLF](far._llf)
-    assert_true(lf.f_start_tagged)
-    assert_equal(lf.f_jumps, 7)
-    assert_equal(lf.f_skipped, 7 * 19)
+    assert_true(lf.jumps.pay)
+    assert_equal(lf.jumps.count, 7)
+    assert_equal(lf.jumps.bytes, 7 * 19)
 
 
 def test_single_class_repeat_takes_its_start_from_the_walk() raises:
