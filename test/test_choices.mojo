@@ -10,8 +10,10 @@ from emberregex.choices import (
     CH_COMMIT,
     CH_LOOP,
     CH_SURE,
+    LINE_NEEDS,
     MATCH_LEN_MAX,
     ends_with_input,
+    line_needs,
     match_lengths,
     shortest_nonempty,
     sbt_choices,
@@ -229,6 +231,27 @@ def test_only_empty() raises:
         assert_equal(re.count(text), 1 if n >= 20 else n + 1)
         assert_equal(re.search(text).end, n if n >= 20 else 0)
         assert_equal(re.search("b" + text, 1).end, n + 1 if n >= 20 else 1)
+
+
+def test_line_needs() raises:
+    # What the lookaheads at the front ask for behind a loop on the line:
+    # not a common byte, a negated one, one that is not at the front, one
+    # whose loop or byte can be a newline, or one without a loop.
+    for c in [
+        ("(?m)^(?=.*[A-Z])(?=.*\\d).{8,}$", "M7"),
+        ("(?m)^(?=.*?#)(?!.*7)(\\w+)(?=.*M)", "#"),
+        ("(?m)^(?=.*\\w)(?=[^\\n]*=)(?=a*7)(?=.*M)x", "=7M"),
+        ("(?m)^(?=.*M)(?=.*7)(?=.*#)(?=.*=)x", "M7#"),
+        ("(?m)^(?=[^M]*M)(?=.*[^\\w])(?=7)(?=.+M)x", ""),
+        ("(?m)^(?=(.*)M)x", ""),
+    ]:
+        var got = line_needs(_nfa_with_flags(c[0]))
+        var want = c[1].as_bytes()
+        for i in range(LINE_NEEDS):
+            for b in "M7#= a\n".as_bytes():
+                assert_equal(
+                    _has(got[i], b), i < len(want) and want[i] == b, c[0]
+                )
 
 
 def main() raises:

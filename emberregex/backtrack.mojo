@@ -3125,6 +3125,8 @@ def sbt_look_rows[pattern: String]() -> SIMD[DType.int, 2 * SBT_LOOK_ROWS]:
         match st.kind:
             case .save | .anchor | .lookbehind:
                 pass
+            case .split if st.out2 < 0:
+                pass
             case .lookahead:
                 if not st.negated:
                     var b = st.sub_start

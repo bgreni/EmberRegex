@@ -226,6 +226,8 @@ def test_start_scans() raises:
     _start_scans["[a-d ]{2,9}Q[0-9]", False, True](["ab ", "Q", "7", "d-"])
     # Class runs in UTF-8 mode: characters cut off at the end of the text.
     _whole["(?u)[а-я中-龥]{2,}"](["при", "вет", " ", "中文", "é", "x"])
+    # From line to line by what the lookaheads ask for.
+    _whole["(?m)^(?=.*[A-Z])(?=.*\\d).{2,}"](["ab", "C", "7", "\n", "  "])
 
 
 def _whole[pattern: String](pieces: List[String]) raises:

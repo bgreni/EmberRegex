@@ -133,7 +133,9 @@ from std.sys import simd_width_of
 from .charset import BITMAP_WIDTH
 from .choices import (
     MATCH_LEN_MAX,
+    LINE_NEEDS,
     ends_with_input,
+    line_needs,
     match_lengths,
     shortest_nonempty,
 )
@@ -227,11 +229,13 @@ from .sheng import (
 from .simd_kernels import (
     HAS_FAST_BYTE_SHUFFLE,
     _class_contains,
+    _class_hit,
     WORD_BITS,
     bits_count,
     class_masks,
     few_bytes,
     find_in_class,
+    rfind_in_class,
     find_repeated_byte,
     find_word_start,
 )
@@ -944,6 +948,38 @@ def _scan_bump[
 # a byte that can start a match, and the bytes such a scan has to gain.
 comptime LINE_HOPS = 4
 comptime LINE_SCAN_NEAR = 128
+# `Regex._bt_next_bol`: failed attempts in front of a scan for a line that has
+# what the lookaheads ask for. Where most lines have it, every scan is lost.
+comptime LINE_TRIES = 2
+
+
+@always_inline
+def _line_with[
+    origin: Origin, //, needs: SIMD[DType.uint8, BITMAP_WIDTH]
+](input: Span[Byte, origin], pos: Int) -> Int:
+    """The start of the first line, from the line start `pos` on, that has a
+    byte of `needs`; -1 for none."""
+    comptime km = class_masks(bitcast[DType.uint64, 4](needs))
+    comptime nl = class_masks(
+        SIMD[DType.uint64, 4](UInt64(1) << UInt64(CHAR_NEWLINE), 0, 0, 0)
+    )
+    comptime V = simd_width_of[DType.uint8]()
+    if pos + V <= len(input):
+        # This line has one as a rule, and near its start: then the lowest
+        # bit of the two masks is not the newline's.
+        var v = (
+            Pointer(input.unsafe_ptr())
+            .unsafe_offset(pos)
+            .unsafe_load[width=V]()
+        )
+        var ends = lane_bits(v.eq(CHAR_NEWLINE))
+        var hits = lane_bits(_class_hit[kind=km[0], t0=km[1], t1=km[2]](v))
+        if hits & (ends ^ (ends - 1)) != 0:
+            return pos
+    var at = find_in_class[kind=km[0], t0=km[1], t1=km[2]](input, pos)
+    if at >= len(input):
+        return -1
+    return rfind_in_class[kind=nl[0], t0=nl[1], t1=nl[2]](input, at, pos)
 
 
 @always_inline
@@ -7914,6 +7950,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             comptime skip_anchor = Self._strategy.post_leading_anchor_start >= 0
             comptime crlf = Self._strategy.start_anchor == AnchorKind.bol_crlf
             var pos = start_pos
+            # Attempts that failed since the last scan for a byte that the
+            # lookaheads ask for and that gained nothing.
+            var tries = 0
             while pos <= input_len:
                 comptime if filtered and Self._use_scan_filter:
                     pos = self._scan_candidate(input, input_len, pos)
@@ -7967,6 +8006,26 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 pos = _line_start_after[crlf=crlf](input, pos)
                 if pos < 0:
                     break
+                comptime if (
+                    Self._strategy.start_anchor == AnchorKind.bol_multiline
+                    and HAS_FAST_BYTE_SHUFFLE
+                ):
+                    # On to a line that has what the lookaheads ask for.
+                    comptime NEEDS = line_needs(Self.nfa)
+                    tries += 1
+                    if tries <= LINE_TRIES:
+                        continue
+                    var line = pos
+                    comptime for i in range(LINE_NEEDS):
+                        comptime if NEEDS[i].ne(0).reduce_or():
+                            # (One of them has moved on: an attempt there
+                            # comes first.)
+                            if pos == line:
+                                pos = _line_with[NEEDS[i]](input, pos)
+                                if pos < 0:
+                                    return (-1, -1)
+                    if pos == line:
+                        tries = 0
             return (-1, -1)
 
     @always_inline

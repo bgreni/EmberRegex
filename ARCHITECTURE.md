@@ -677,7 +677,11 @@ Where fewer bytes are left than any match takes that is not empty
 A lookahead that a pattern starts with, and that starts with a loop, says as
 much of the later starts (`(?=.*x)a`, `sbt_look_skip`): when no exit of the
 run leads through it, no start does that enters the same run, and the search
-goes on behind the run (`_bt_failed`).
+goes on behind the run (`_bt_failed`). Behind `(?m)^` a failed attempt moves on
+to the next line that has a byte of every such lookahead that asks for a rare
+one (`(?m)^(?=.*[A-Z])(?=.*\d)`: a capital and a digit; `line_needs`,
+`_line_with`), with one class scan over all the lines between; where that scan
+gains nothing, the next `LINE_TRIES` lines are tried without one.
 
 A search of a short text (`NEAR_ASK_FIRST`, 64 bytes) that has no literal
 prefix asks for one byte of what every match contains before its first attempt

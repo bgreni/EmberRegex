@@ -546,5 +546,35 @@ def test_search_goes_from_literal_to_literal() raises:
     assert_false(re.is_match("Холмс и Холмса, -я Холмс"))
 
 
+def test_lines_without_what_a_lookahead_asks_for() raises:
+    # `(?m)^` goes on to a line that has a capital, a digit, and so on: the
+    # start of that line, wherever in it the byte is and whatever the lines
+    # between are.
+    comptime P = "(?m)^(?=.*[A-Z])(?=.*\\d).{2,}"
+    assert_true(Regex[P]._bt_by_line)
+    var re = Regex[P]()
+    var parts: List[String] = ["", "x", "M", "7", "xx 7", "7 M", "M x7", "\n"]
+    for n in [0, 1, 30, 31, 32, 62, 63, 64, 65, 130]:
+        for a in parts:
+            for b in parts:
+                var text = String("x\n")
+                var want = List[Int]()
+                # (Two failures first: no attempt is made in front of them.)
+                for line in [a, b + "-" * n + a, "-" * n + b, a + b]:
+                    for one in line.split("\n"):
+                        var has = 0
+                        for c in one.as_bytes():
+                            has |= 1 if Int(c) == ord("M") else 0
+                            has |= 2 if Int(c) == ord("7") else 0
+                        if has == 3:
+                            want.append(text.byte_length())
+                        text += one
+                        text += "\n"
+                var got = re.spans(text)
+                assert_equal(len(got), len(want), text)
+                for i in range(len(got)):
+                    assert_equal(got[i][0], want[i], text)
+
+
 def main() raises:
     TestSuite.discover_tests[__functions_in_module()]().run()

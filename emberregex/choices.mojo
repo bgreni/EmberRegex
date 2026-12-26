@@ -22,12 +22,15 @@ whole pattern. It reads through everything of zero width, MATCH included, which
 `first_byte_bitmap_of` has to give up on.
 """
 
+from std.memory import bitcast
+
 from .raw import Raw
 from .ast import AnchorKind
 from .charset import BITMAP_WIDTH
 from .constants import CHAR_CR, CHAR_NEWLINE
 from .nfa import NFA, NFAStateKind
-from .optimize import _any_byte_bitmap
+from .fingerprint import bits_prob
+from .optimize import _any_byte_bitmap, _state_bytes
 
 
 comptime _Set = SIMD[DType.uint8, BITMAP_WIDTH]
@@ -949,3 +952,63 @@ def shortest_nonempty(nfa: NFA) -> Int:
             now[unsafe_offset=i] = next[unsafe_offset=i]
         top = nt
     return 0
+
+
+# A byte this common is on most lines.
+comptime LINE_NEEDS_MAX = 0.1
+# How many lookaheads are asked for one.
+comptime LINE_NEEDS = 3
+
+
+def line_needs(nfa: NFA) -> Array[_Set, LINE_NEEDS]:
+    """Comptime: sets of bytes, of each of which every match has one on the
+    line it starts on, at its start or behind it: what the lookaheads at its
+    front ask for behind a loop. `(?m)^(?=.*[A-Z])(?=.*\\d).{8,}$`: a capital
+    and a digit. Only rare ones (LINE_NEEDS_MAX), the others are all zero.
+
+    The loop and the byte behind it must not take a newline."""
+    var sp = Raw(nfa.states.unsafe_ptr())
+    var n = len(nfa.states)
+    var out = Array[_Set, LINE_NEEDS](fill=_Set(0))
+    var found = 0
+    var s = nfa.start
+    for _ in range(n):
+        if s < 0 or s >= n or found == LINE_NEEDS:
+            break
+        ref st = sp[unsafe_offset=s]
+        match st.kind:
+            case .save | .anchor | .lookbehind:
+                pass
+            case .split if st.out2 < 0:
+                pass
+            case .lookahead if st.negated:
+                pass
+            case .lookahead:
+                # Greedy or lazy: one way of the SPLIT is the body, the other
+                # goes on.
+                var b = st.sub_start
+                if b >= 0 and sp[unsafe_offset=b].kind == NFAStateKind.split:
+                    var body = sp[unsafe_offset=b].out1
+                    var exit = sp[unsafe_offset=b].out2
+                    if exit >= 0 and sp[unsafe_offset=exit].out1 == b:
+                        swap(body, exit)
+                    if (
+                        body >= 0
+                        and exit >= 0
+                        and sp[unsafe_offset=body].out1 == b
+                        and sp[unsafe_offset=body].kind.is_consuming()
+                        and sp[unsafe_offset=exit].kind.is_consuming()
+                    ):
+                        var need = _state_bytes(nfa, exit)
+                        var over = need | _state_bytes(nfa, body)
+                        # (A newline is bit 2 of byte 1.)
+                        if (over[1] >> 2) & 1 == 0 and (
+                            bits_prob(bitcast[DType.uint64, 4](need))
+                            < LINE_NEEDS_MAX
+                        ):
+                            out[found] = need
+                            found += 1
+            case _:
+                break
+        s = st.out1
+    return out^
