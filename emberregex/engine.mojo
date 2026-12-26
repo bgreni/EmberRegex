@@ -8238,7 +8238,8 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         def add(
             start: Int, end: Int, var slots: Array[Int, Self._num_slots]
         ) {mut results, var input} -> Bool:
-            _first_reserve(results)
+            # (No `_first_reserve`: this loop pays for it at every match, 1.6x
+            # on 64 KB of `return ` with `\\breturn\\b`.)
             Self._findall_append(results, input, start, end, slots)
             return True
 
