@@ -2112,14 +2112,10 @@ def _llf_step[
 
 @fieldwise_init
 struct StartPlans(Copyable, Movable):
-    """What `_start_plans` chose for a pattern. Free of pointers."""
+    """What `_start_plans` chose for a pattern."""
 
-    var fp: Fingerprint
     var use_fp: Bool
-    var gap: GapPlan
     var use_gap: Bool
-    var part: GapPlan
-    """See `Regex._part_absent`."""
     var min_rest: Int
     """See PLAN_MIN_REST."""
     var scan_rest: Int
@@ -2129,15 +2125,18 @@ struct StartPlans(Copyable, Movable):
 # What the conditions between the lanes of `Regex` come to. Functions of the
 # pattern, and not expressions in the members of the same name, where each is
 # described: the compiler spells a member out in full wherever one that uses
-# it is named, so a chain of such expressions, each used in the next few,
-# costs every file that has a `Regex` a time that grows with the product of
-# their lengths. `v` keeps the evaluation lazy: behind an `and` that fails
-# nothing is built.
+# it is named, and carries that text through the parameters and the types of
+# every method (the fields' types ask some of them). A chain of such
+# expressions, each used in the next few, grew to 4.6 MB per method type.
+#
+# Each returns from a `comptime if`, and not `comptime v = ...; return v`: a
+# body that is one constant is folded back into the expression it returns.
+# The `and`s keep the evaluation lazy: behind one that fails nothing is built.
 
 
 def _lane_use_dfa_span[pattern: String, flags: RegexFlags]() -> Bool:
     comptime R = Regex[pattern, flags]
-    comptime v = (
+    comptime if (
         R._use_dfa_span_candidate
         and R._lfdfa.valid
         and R._rdfa.valid
@@ -2146,61 +2145,69 @@ def _lane_use_dfa_span[pattern: String, flags: RegexFlags]() -> Bool:
             and R._use_scan_filter
             and not _edfa_has_region(R._lfdfa)
         )
-    )
-    return v
+    ):
+        return True
+    return False
 
 
 def _lane_use_rev_literal[pattern: String, flags: RegexFlags]() -> Bool:
     comptime R = Regex[pattern, flags]
-    comptime v = (
+    comptime if (
         R._use_lf_lane and not R._use_scan_filter and R._inner_lit.valid
-    )
-    return v
+    ):
+        return True
+    return False
 
 
 def _lane_use_rev_inner[pattern: String, flags: RegexFlags]() -> Bool:
     comptime R = Regex[pattern, flags]
-    comptime v = R._rev_inner_ok and R._prdfa.valid
-    return v
+    comptime if R._rev_inner_ok and R._prdfa.valid:
+        return True
+    return False
 
 
 def _lane_use_lf_lane[pattern: String, flags: RegexFlags]() -> Bool:
     comptime R = Regex[pattern, flags]
-    comptime v = not R._use_runs and (
+    comptime if not R._use_runs and (
         R._use_lf_dfa or R._use_dfa_span or R._use_lazy_lf
-    )
-    return v
+    ):
+        return True
+    return False
 
 
 def _lane_ri_attempt[pattern: String, flags: RegexFlags]() -> Bool:
     comptime R = Regex[pattern, flags]
-    comptime v = (R._use_dfa_span and R._use_rev_inner and R._attempts_linear)
-    return v
+    comptime if R._use_dfa_span and R._use_rev_inner and R._attempts_linear:
+        return True
+    return False
 
 
 def _lane_use_lf_sheng[pattern: String, flags: RegexFlags]() -> Bool:
     comptime R = Regex[pattern, flags]
-    comptime v = (
+    comptime if (
         R._use_lf_lane and sheng_viable(R._lfdfa) and HAS_FAST_BYTE_SHUFFLE
-    )
-    return v
+    ):
+        return True
+    return False
 
 
 def _lane_lf_anchored_classic[pattern: String, flags: RegexFlags]() -> Bool:
     comptime R = Regex[pattern, flags]
-    comptime v = (R._lf_end_is_dfa_end and not R._use_dfa_span)
-    return v
+    comptime if R._lf_end_is_dfa_end and not R._use_dfa_span:
+        return True
+    return False
 
 
 def _lane_lf_anchored_sbt[pattern: String, flags: RegexFlags]() -> Bool:
     comptime R = Regex[pattern, flags]
-    comptime v = R._use_dfa_span or (R.nfa.has_lazy and not R._sbt_general_loop)
-    return v
+    comptime if R._use_dfa_span or (R.nfa.has_lazy and not R._sbt_general_loop):
+        return True
+    return False
 
 
 def _lane_lf_sbt_first[pattern: String, flags: RegexFlags]() -> Bool:
     comptime R = Regex[pattern, flags]
-    comptime v = (
+    comptime if (
         R._use_lf_dfa
         and R._lf_anchored_classic
         and len(R.nfa.states) <= LF_TRY_MAX_STATES
@@ -2212,48 +2219,53 @@ def _lane_lf_sbt_first[pattern: String, flags: RegexFlags]() -> Bool:
             not R._lead_loop[0]
             or R._strategy.start_anchor == AnchorKind.bol_multiline
         )
-    )
-    return v
+    ):
+        return True
+    return False
 
 
 def _lane_near_ok[pattern: String, flags: RegexFlags]() -> Bool:
     comptime R = Regex[pattern, flags]
-    comptime v = (
+    comptime if (
         not R._use_runs
         and R._use_lf_lane
         and not R._use_lazy_lf
         and (R._lf_anchored_sbt or R._short_walk)
         and not R._refuses
         and not (R._is_unicode and R._can_be_empty)
-    )
-    return v
+    ):
+        return True
+    return False
 
 
 def _lane_lf_loops[pattern: String, flags: RegexFlags]() -> Bool:
     comptime R = Regex[pattern, flags]
-    comptime v = (_SbtSt[R._pat, R._start].info.loop_rows > 0) if (
+    comptime if (
         R._lf_anchored_sbt or R._lf_sbt_first or R._near_ok
-    ) else False
-    return v
+    ) and _SbtSt[R._pat, R._start].info.loop_rows > 0:
+        return True
+    return False
 
 
 def _lane_use_end[pattern: String, flags: RegexFlags]() -> Bool:
     comptime R = Regex[pattern, flags]
-    comptime v = R._erdfa.valid
-    return v
+    comptime if R._erdfa.valid:
+        return True
+    return False
 
 
 def _lane_use_lazy_lf[pattern: String, flags: RegexFlags]() -> Bool:
     comptime R = Regex[pattern, flags]
-    comptime v = (
+    comptime if (
         R._use_lazy_dfa and not R._use_runs and lazy_lf_eligible(R.nfa)
-    )
-    return v
+    ):
+        return True
+    return False
 
 
 def _lane_lf_pivot_direct[pattern: String, flags: RegexFlags]() -> Bool:
     comptime R = Regex[pattern, flags]
-    comptime v = (
+    comptime if (
         R._lf_pivot[0] >= 0
         and R._lf_pivot[1] < 128
         and R._lf_anchored_classic
@@ -2262,24 +2274,513 @@ def _lane_lf_pivot_direct[pattern: String, flags: RegexFlags]() -> Bool:
         and R._edfa.start_after_nl == R._edfa.start_other
         and R._edfa.start_other
         != R._edfa.accel.nib_states[max(R._lf_pivot[0], 0)]
-    )
-    return v
+    ):
+        return True
+    return False
 
 
-def _start_plans[pattern: String, flags: RegexFlags]() -> StartPlans:
-    """Comptime: the start plan of a `Regex`. A function of the pattern, not
-    a few members of `Regex`: the compiler spells a member out in full
-    wherever one that uses it is named, and these use most of the others
-    (0.5 s per file)."""
+def _lane_refuses[pattern: String, flags: RegexFlags]() -> Bool:
     comptime R = Regex[pattern, flags]
-    comptime ok = (
+    comptime if R.nfa.byte_part and R._can_be_empty:
+        return True
+    return False
+
+
+def _lane_whole_input[pattern: String, flags: RegexFlags]() -> Bool:
+    comptime R = Regex[pattern, flags]
+    comptime if (
+        R.nfa.start_anchor == AnchorKind.bol
+        and not R._refuses
+        and not R._match_dfa_precheck
+        and (not R._use_onepass or R._short_walk)
+        and ends_with_input(R.nfa)
+    ):
+        return True
+    return False
+
+
+def _lane_build_dfas[pattern: String, flags: RegexFlags]() -> Bool:
+    comptime R = Regex[pattern, flags]
+    comptime if (R._use_dfa_candidate or R._use_dfa_span_candidate) and not (
+        R._lit_alt.valid and HAS_FAST_BYTE_SHUFFLE
+    ):
+        return True
+    return False
+
+
+def _lane_use_lf_dfa[pattern: String, flags: RegexFlags]() -> Bool:
+    comptime R = Regex[pattern, flags]
+    comptime if (
+        R._strategy.use_dfa
+        and not R._strategy.use_teddy
+        and R._lfdfa.valid
+        and R._rdfa.valid
+        and not (
+            R.nfa.has_word_boundary
+            and R._use_scan_filter
+            and not _edfa_has_region(R._lfdfa)
+        )
+    ):
+        return True
+    return False
+
+
+def _lane_may_go_far[pattern: String, flags: RegexFlags]() -> Bool:
+    comptime R = Regex[pattern, flags]
+    comptime if (
+        R._use_dfa_span_candidate
+        and not R._use_runs
+        and R._strategy.start_anchor == AnchorKind.none
+        and not R._use_scan_filter
+        and not R._use_bt_window
+        and not R._can_be_empty
+        and lazy_lf_eligible(R.nfa)
+    ):
+        return True
+    return False
+
+
+def _lane_use_bt_far[pattern: String, flags: RegexFlags]() -> Bool:
+    comptime R = Regex[pattern, flags]
+    comptime if R._may_go_far and not R._use_dfa_span:
+        return True
+    return False
+
+
+def _lane_has_llf[pattern: String, flags: RegexFlags]() -> Bool:
+    comptime R = Regex[pattern, flags]
+    comptime if R._use_lazy_lf or R._may_go_far:
+        return True
+    return False
+
+
+def _lane_llf_start_from_walk[pattern: String, flags: RegexFlags]() -> Bool:
+    comptime R = Regex[pattern, flags]
+    comptime if R._use_lazy_lf and single_class_repeat(pattern, flags.value):
+        return True
+    return False
+
+
+def _lf_start_states[
+    pattern: String, flags: RegexFlags
+]() -> SIMD[DType.int32, 4]:
+    """The leftmost-first table's bare restart states, one per start context."""
+    comptime R = Regex[pattern, flags]
+    return {
+        Int32(R._lfdfa.start_other),
+        Int32(R._lfdfa.start_after_nl),
+        Int32(R._lfdfa.start_at_0),
+        Int32(R._lfdfa.start_other_word),
+    }
+
+
+def _lane_lf_restart_stops[
+    pattern: String, flags: RegexFlags
+]() -> SIMD[DType.int32, 4]:
+    comptime R = Regex[pattern, flags]
+    comptime if (
+        R._use_scan_filter
+        or (
+            R._strategy.first_byte_useful
+            and _byte_set_weight(R._first_byte_bitmap) < LF_STOP_MAX_WEIGHT
+        )
+    ) and R._strategy.start_anchor != AnchorKind.bol:
+        return _lf_start_states[pattern, flags]()
+    return {-1}
+
+
+def _lane_use_runs[pattern: String, flags: RegexFlags]() -> Bool:
+    comptime R = Regex[pattern, flags]
+    comptime if (R.nfa.run.valid or R.nfa.box.valid) and R._runs.plan.valid:
+        return True
+    return False
+
+
+def _lane_use_lazy_dfa[pattern: String, flags: RegexFlags]() -> Bool:
+    comptime R = Regex[pattern, flags]
+    comptime if (
+        R._strategy.use_dfa
+        and not R._strategy.use_eager_dfa
+        and not R._strategy.use_teddy
+    ):
+        return True
+    return False
+
+
+def _lane_use_scan_filter[pattern: String, flags: RegexFlags]() -> Bool:
+    comptime R = Regex[pattern, flags]
+    comptime if R._strategy.fprefix_len > 0 or R._strategy.use_teddy_prefix:
+        return True
+    return False
+
+
+def _lane_scan_is_match[pattern: String, flags: RegexFlags]() -> Bool:
+    comptime R = Regex[pattern, flags]
+    comptime if (
+        R._strategy.fprefix_len > 0
+        and R._group_count == 0
+        and is_byte_chain(R.nfa, R._strategy.fprefix_len)
+    ):
+        return True
+    return False
+
+
+def _lane_rev_inner_ok[pattern: String, flags: RegexFlags]() -> Bool:
+    comptime R = Regex[pattern, flags]
+    comptime if (R._use_rev_literal and rev_inner_safe(R.nfa, R._inner_lit)):
+        return True
+    return False
+
+
+def _lane_use_plan[pattern: String, flags: RegexFlags]() -> Bool:
+    comptime R = Regex[pattern, flags]
+    comptime if R._use_fp or R._use_gap:
+        return True
+    return False
+
+
+def _lane_plan_stops[
+    pattern: String, flags: RegexFlags
+]() -> SIMD[DType.int32, 4]:
+    comptime R = Regex[pattern, flags]
+    comptime if R._use_fp or R._gap.bounded or R._gap.max_off >= 0:
+        return _lf_start_states[pattern, flags]()
+    return {-1}
+
+
+def _lane_plan_walks_on[pattern: String, flags: RegexFlags]() -> Bool:
+    comptime R = Regex[pattern, flags]
+    comptime if (
+        R._use_lf_lane
+        and not R._use_lazy_lf
+        and not R._use_scan_filter
+        and not R._use_rev_literal
+        and R._lf_pivot[0] < 0
+    ):
+        return True
+    return False
+
+
+def _lane_fp_attempts[pattern: String, flags: RegexFlags]() -> Bool:
+    comptime R = Regex[pattern, flags]
+    comptime if (
+        R._use_fp
+        and R._use_lf_dfa
+        and (R._lf_anchored_classic or not R._lf_anchored_sbt)
+    ):
+        return True
+    return False
+
+
+def _lane_fp_window[pattern: String, flags: RegexFlags]() -> Int:
+    comptime R = Regex[pattern, flags]
+    comptime if R._fp.min_len <= LF_CLASSIC_WINDOW // 2:
+        return LF_CLASSIC_WINDOW
+    return R._fp.min_len + LF_CLASSIC_WINDOW
+
+
+def _lane_tracks_gap[pattern: String, flags: RegexFlags]() -> Bool:
+    comptime R = Regex[pattern, flags]
+    comptime if R._use_plan or R._part.valid or R._use_end:
+        return True
+    return False
+
+
+def _lane_end_min_rest[pattern: String, flags: RegexFlags]() -> Int:
+    comptime R = Regex[pattern, flags]
+    comptime if R._use_plan or R._use_rev_literal or R._lf_pivot[0] >= 0:
+        return END_MIN_REST_SCAN
+    return END_MIN_REST
+
+
+def _lane_bt_by_literal[pattern: String, flags: RegexFlags]() -> Bool:
+    comptime R = Regex[pattern, flags]
+    comptime if (
+        not (R._use_lf_lane or R._use_lazy_dfa)
+        and R._use_bt_window
+        and len(R._bt_lit.bytes) >= 2
+    ):
+        return True
+    return False
+
+
+def _lane_use_word_start[pattern: String, flags: RegexFlags]() -> Bool:
+    comptime R = Regex[pattern, flags]
+    comptime if (
+        HAS_FAST_BYTE_SHUFFLE
+        and _leads_with_word_boundary(R.nfa)
+        and _bitmap_within_words(R._first_byte_bitmap)
+    ):
+        return True
+    return False
+
+
+def _lane_use_bt_window[pattern: String, flags: RegexFlags]() -> Bool:
+    comptime R = Regex[pattern, flags]
+    comptime if (
+        not R._use_scan_filter
+        and R._bt_lit.valid
+        and R._bt_lit.max_offset >= 0
+        and R._bt_lit.max_offset - R._bt_lit.min_offset <= 8
+        and (
+            len(R._bt_lit.bytes) >= 2
+            or (
+                not R._bt_lit.caseless[0]
+                and Int(PROBE_RANKS[Int(R._bt_lit.bytes[0])]) <= 170
+            )
+            # Any byte is a better question than none (`.y`).
+            or not R._strategy.first_byte_useful
+        )
+    ):
+        return True
+    return False
+
+
+def _lane_bt_by_line[pattern: String, flags: RegexFlags]() -> Bool:
+    comptime R = Regex[pattern, flags]
+    comptime if R._strategy.start_anchor.is_bol_kind() or (
+        R._strategy.start_anchor == AnchorKind.bol_crlf
+        and not R._use_scan_filter
+    ):
+        return True
+    return False
+
+
+def _lane_classic_class_scan[pattern: String, flags: RegexFlags]() -> Bool:
+    comptime R = Regex[pattern, flags]
+    comptime if (
+        R._lf_anchored_classic
+        and R._strategy.first_byte_useful
+        and not R._use_scan_filter
+        and R._lf_pivot[0] < 0
+    ):
+        return True
+    return False
+
+
+def _lane_match_dfa_precheck[pattern: String, flags: RegexFlags]() -> Bool:
+    comptime R = Regex[pattern, flags]
+    comptime if (
+        R._group_count > 0
+        and R._sbt_general_loop
+        and R._dfa_shape_ok
+        and R._edfa.valid
+        # One way to go at every byte is one pass as well.
+        and not _SbtSt[R._pat, R._start].info.one_way
+    ):
+        return True
+    return False
+
+
+def _lane_short_walk[pattern: String, flags: RegexFlags]() -> Bool:
+    comptime R = Regex[pattern, flags]
+    comptime if (
+        (
+            R._use_onepass
+            or R._group_count == 0
+            and R._strategy.use_eager_dfa
+            and not R._sbt_general_loop
+        )
+        and len(R.nfa.states) <= SHORT_WALK_STATES
+        and (
+            _SbtSt[R._pat, R._start].info.one_way
+            or R._group_count == 0
+            and 0 <= R._lengths[1] <= MATCH_LEN_MAX
+            and _SbtSt[R._pat, R._start].info.one_loop
+        )
+    ):
+        return True
+    return False
+
+
+def _lane_bt_loops[pattern: String, flags: RegexFlags]() -> Bool:
+    comptime R = Regex[pattern, flags]
+    comptime if not (
+        R._strategy.use_simd_literal or R._strategy.use_dfa or R._use_lf_lane
+    ) and (_SbtSt[R._pat, R._start].info.loop_rows > 0 or R._sbt_general_loop):
+        return True
+    return False
+
+
+def _lane_near_hop[pattern: String, flags: RegexFlags]() -> Bool:
+    comptime R = Regex[pattern, flags]
+    comptime if (
+        R._near_ok
+        and R._lf_pivot[0] >= 0
+        and R._strategy.start_anchor == AnchorKind.none
+        and not R._use_scan_filter
+    ):
+        return True
+    return False
+
+
+def _lane_near_scan[pattern: String, flags: RegexFlags]() -> Bool:
+    comptime R = Regex[pattern, flags]
+    comptime if (
+        R._near_ok
+        and R._strategy.fprefix_len > 0
+        and R._strategy.start_anchor == AnchorKind.none
+    ):
+        return True
+    return False
+
+
+def _lane_near_list[pattern: String, flags: RegexFlags]() -> Bool:
+    comptime R = Regex[pattern, flags]
+    comptime if (
+        R._near_ok
+        and R._strategy.fprefix_len == 0
+        and R._use_dfa_span
+        == (R._strategy.start_anchor != AnchorKind.bol_multiline)
+    ):
+        return True
+    return False
+
+
+def _lane_attempts_linear[pattern: String, flags: RegexFlags]() -> Bool:
+    comptime R = Regex[pattern, flags]
+    comptime if (
+        not R._sbt_general_loop
+        and _attempts_linear(R.nfa, R._lead_loop, R._first_byte_bitmap)
+    ):
+        return True
+    return False
+
+
+def _lane_line_attempts[pattern: String, flags: RegexFlags]() -> Bool:
+    comptime R = Regex[pattern, flags]
+    comptime if (
+        R._use_dfa_span
+        and R._strategy.start_anchor == AnchorKind.bol_multiline
+        and not R._use_scan_filter
+        and not R._sbt_general_loop
+        and _attempts_linear(R.nfa, R._lead_loop, R._first_byte_bitmap, 0)
+    ):
+        return True
+    return False
+
+
+def _lane_use_onepass[pattern: String, flags: RegexFlags]() -> Bool:
+    comptime R = Regex[pattern, flags]
+    comptime if R._group_count > 0 and R._onepass_shape and R._onepass.valid:
+        return True
+    return False
+
+
+def _lane_build_lf[pattern: String, flags: RegexFlags]() -> Bool:
+    comptime R = Regex[pattern, flags]
+    comptime if R._build_dfas and R._edfa.valid:
+        return True
+    return False
+
+
+def _lane_build_rdfa[pattern: String, flags: RegexFlags]() -> Bool:
+    comptime R = Regex[pattern, flags]
+    comptime if R._build_dfas and R._lfdfa.valid:
+        return True
+    return False
+
+
+def _lane_end_on[pattern: String, flags: RegexFlags]() -> Bool:
+    comptime R = Regex[pattern, flags]
+    comptime if (
+        not R._use_runs
+        and not R._strategy.start_anchor.is_bol_kind()
+        and R._strategy.start_anchor != AnchorKind.bol_crlf
+        and not R._strategy.use_teddy
+        and not R._use_scan_filter
+        and (R._use_lf_lane or not R._use_lazy_dfa)
+        and not R._refuses
+        and not R._bt_by_literal
+    ):
+        return True
+    return False
+
+
+def _lane_build_erdfa[pattern: String, flags: RegexFlags]() -> Bool:
+    comptime R = Regex[pattern, flags]
+    comptime if R._end.kind != AnchorKind.none:
+        return True
+    return False
+
+
+def _lane_plan_ok[pattern: String, flags: RegexFlags]() -> Bool:
+    comptime R = Regex[pattern, flags]
+    comptime if (
         not R._use_runs
         and not R._strategy.use_simd_literal
         and not R._strategy.use_teddy
         and R._strategy.start_anchor != AnchorKind.bol
         and R._strategy.start_anchor != AnchorKind.bol_crlf
         and (R._use_lf_lane or not R._use_lazy_dfa)
-    )
+    ):
+        return True
+    return False
+
+
+def _lane_fp_on[pattern: String, flags: RegexFlags]() -> Bool:
+    comptime R = Regex[pattern, flags]
+    comptime if (
+        R._plan_ok
+        # (It sees two classes where the scan for `(\\w)\\1` sees a pair.)
+        and R._leading_repeat == 0
+        and R._strategy.start_anchor != AnchorKind.bol_multiline
+        and not R._strategy.use_teddy_prefix
+        and R._strategy.fprefix_len < 2
+    ):
+        return True
+    return False
+
+
+def _lane_fp_ok[pattern: String, flags: RegexFlags]() -> Bool:
+    comptime R = Regex[pattern, flags]
+    comptime if R._fp.valid:
+        comptime PIVOT = R._lf_pivot[
+            1
+        ] if R._use_lf_lane and not R._use_lazy_lf else -1
+        comptime if R._fp.density < _plan_rival(
+            R._fpre.bytes,
+            R._fpre.caseless,
+            PIVOT,
+            R._inner_lit if R._use_lf_lane else R._bt_lit,
+            R._first_byte_bitmap,
+            R._use_word_start,
+        ):
+            return True
+    return False
+
+
+def _lane_gap_on[pattern: String, flags: RegexFlags]() -> Bool:
+    comptime R = Regex[pattern, flags]
+    comptime if (
+        R._plan_ok
+        and not R._use_scan_filter
+        and (not R._fp_ok or R._fp.density >= PLAN_WEAK_FP)
+        and not R._use_lazy_lf
+        and (R._use_lf_lane or not (R._bt_by_line or R._use_bt_window))
+        and not R._use_rev_inner
+    ):
+        return True
+    return False
+
+
+def _lane_part_on[pattern: String, flags: RegexFlags]() -> Bool:
+    comptime R = Regex[pattern, flags]
+    comptime if (
+        (R._use_lf_dfa or R._use_dfa_span)
+        and (R._use_scan_filter or R._lf_pivot_direct)
+        and R._strategy.start_anchor != AnchorKind.bol
+        and not R._fp_ok
+        and not R._use_gap
+    ):
+        return True
+    return False
+
+
+def _start_plans[pattern: String, flags: RegexFlags]() -> StartPlans:
+    """Comptime: which of a `Regex`'s start plans is asked, and when. The
+    plans themselves, and what they are tried for: `Regex._fp`, `._gap`."""
+    comptime R = Regex[pattern, flags]
     var first = bits_prob(bitcast[DType.uint64, 4](R._first_byte_bitmap))
     var min_rest = PLAN_MIN_REST
     comptime if not R._use_rev_literal:
@@ -2288,51 +2789,12 @@ def _start_plans[pattern: String, flags: RegexFlags]() -> StartPlans:
     comptime if not R._use_lf_lane:
         min_rest = PLAN_MIN_REST_BT
     var scan_rest = min_rest
-    comptime if R._use_lf_lane and R._lf_pivot[0] >= 0:
-        if BYTE_PROBS[max(R._lf_pivot[1], 0)] < PLAN_RARE_PIVOT:
-            scan_rest = PLAN_MIN_REST_PIVOT
-            min_rest = scan_rest
-    # The fingerprint (fingerprint.mojo): the byte sets of a few offsets of
-    # the match, tested together. For patterns that no literal scan claims,
-    # or only one for a literal that is found more often (`_plan_rival`):
-    # the pivot byte, the required literal, a prefix of one byte.
-    comptime fp = build_fingerprint(
-        R.nfa,
-        R._use_word_start,
-        ok
-        # (It sees two classes where the scan for `(\\w)\\1` sees a pair.)
-        and R._leading_repeat == 0
-        and R._strategy.start_anchor != AnchorKind.bol_multiline
-        and not R._strategy.use_teddy_prefix
-        and R._strategy.fprefix_len < 2,
-    )
-    comptime fp_ok = fp.valid and fp.density < _plan_rival(
-        R._fpre.bytes,
-        R._fpre.caseless,
-        R._lf_pivot[1] if R._use_lf_lane and not R._use_lazy_lf else -1,
-        R._inner_lit if R._use_lf_lane else R._bt_lit,
-        R._first_byte_bitmap,
-        R._use_word_start,
-    )
-    # The gap plan (gap.mojo): the start looked for from the rarest part
-    # every match passes, back to where that part's prefix can begin. For
-    # patterns that no scan for their beginning claims, unless the reverse
-    # automaton of the required literal has the start, or the pivot byte is
-    # as rare. (That byte by itself is an anchor as good for a pattern that
-    # no attempt can be made at, whose scan the plan leaves for good.)
-    comptime gap = build_gap_plan(
-        R.nfa,
-        R._cyclic,
-        ok
-        and not R._use_scan_filter
-        and (not fp_ok or fp.density >= PLAN_WEAK_FP)
-        and not R._use_lazy_lf
-        and (R._use_lf_lane or not (R._bt_by_line or R._use_bt_window))
-        and not R._use_rev_inner,
-    )
     var most = 0.5 * first
     comptime if R._use_lf_lane and R._lf_pivot[0] >= 0:
         most = BYTE_PROBS[max(R._lf_pivot[1], 0)]
+        if most < PLAN_RARE_PIVOT:
+            scan_rest = PLAN_MIN_REST_PIVOT
+            min_rest = scan_rest
         comptime if R._lf_anchored_classic or R._lf_anchored_sbt:
             most *= 0.25
         else:
@@ -2341,32 +2803,13 @@ def _start_plans[pattern: String, flags: RegexFlags]() -> StartPlans:
     # must also contain something rare further in (`/\\*.*?\\*/`): once
     # that is not in the rest of the input, nothing matches there.
     var use_gap = (
-        gap.valid
-        and gap.fp.density < most
-        and (not fp_ok or gap.fp.density * 64 < fp.density)
+        R._gap.valid
+        and R._gap.fp.density < most
+        and (not R._fp_ok or R._gap.fp.density * 64 < R._fp.density)
     )
-    var use_fp = fp_ok and not use_gap
-    var part = GapPlan()
-    comptime if (R._use_lf_dfa or R._use_dfa_span) and (
-        R._use_scan_filter or R._lf_pivot_direct
-    ) and R._strategy.start_anchor != AnchorKind.bol and not fp_ok:
-        if not use_gap:
-            comptime made = build_gap_plan(
-                R.nfa,
-                R._cyclic,
-                True,
-                R._lf_pivot[1] if R._lf_pivot_direct else -1,
-                absent=True,
-                # (Its scan has seen the prefix.)
-                past=max(1, R._strategy.fprefix_len),
-            )
-            part = materialize[made]()
     return StartPlans(
-        materialize[fp](),
-        use_fp,
-        materialize[gap](),
+        R._fp_ok and not use_gap,
         use_gap,
-        part^,
         min_rest,
         scan_rest,
     )
@@ -2808,19 +3251,13 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     comptime _can_be_empty = _min_match_len(Self.nfa, 1) == 0
     # The searches try every byte, and a match may be empty: the ones inside
     # a character have to be refused (`_refused`).
-    comptime _refuses = Self.nfa.byte_part and Self._can_be_empty
+    comptime _refuses = _lane_refuses[Self.pattern, Self.flags]()
     # The fewest and (or -1) the most bytes a match takes: what is asked of
     # the input before anything else.
     comptime _lengths = match_lengths(Self.nfa, Self._cyclic)
     # `^...$`: a match is the whole input, and search() is match() — where
     # match() is no slower than the search verbs' own attempt.
-    comptime _whole_input = (
-        Self.nfa.start_anchor == AnchorKind.bol
-        and not Self._refuses
-        and not Self._match_dfa_precheck
-        and (not Self._use_onepass or Self._short_walk)
-        and ends_with_input(Self.nfa)
-    )
+    comptime _whole_input = _lane_whole_input[Self.pattern, Self.flags]()
     comptime _scan_step = ScanStep.byte if (
         not Self._is_unicode or Self.nfa.byte_part
     ) else (ScanStep.character if Self._can_be_empty else ScanStep.lead_byte)
@@ -2855,9 +3292,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     )
     # Teddy-claimed patterns (pure literal alternations on shuffle targets)
     # never run the DFA engines, so skip their comptime determinization.
-    comptime _build_dfas = (
-        Self._use_dfa_candidate or Self._use_dfa_span_candidate
-    ) and not (Self._lit_alt.valid and HAS_FAST_BYTE_SHUFFLE)
+    comptime _build_dfas = _lane_build_dfas[Self.pattern, Self.flags]()
     # The classic table: match() (fullmatch) and the prefilter shapes.
     comptime _edfa = build_eager_dfa(Self.nfa, Self._build_dfas)
     # The leftmost-first table and its reverse companion: the search
@@ -2868,10 +3303,10 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     # of wasted comptime per such pattern). The reverse build is gated
     # on the forward one for the same reason.
     comptime _lfdfa = build_lf_dfa(
-        Self.nfa, Self._build_dfas and Self._edfa.valid
+        Self.nfa, _lane_build_lf[Self.pattern, Self.flags]()
     )
     comptime _rdfa = build_reverse_dfa(
-        Self.nfa, Self._build_dfas and Self._lfdfa.valid
+        Self.nfa, _lane_build_rdfa[Self.pattern, Self.flags]()
     )
     # The classic table is referenced through `_group_count == 0 and`
     # guards: a capture pattern's strategy never reads it (match() is
@@ -2921,17 +3356,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     # search verbs stay on the backtracker, whose scanner jumps straight
     # to the next literal occurrence (measured 3.6x slower on the lane
     # before the region skip existed).
-    comptime _use_lf_dfa = (
-        Self._strategy.use_dfa
-        and not Self._strategy.use_teddy
-        and Self._lfdfa.valid
-        and Self._rdfa.valid
-        and not (
-            Self.nfa.has_word_boundary
-            and Self._use_scan_filter
-            and not _edfa_has_region(Self._lfdfa)
-        )
-    )
+    comptime _use_lf_dfa = _lane_use_lf_dfa[Self.pattern, Self.flags]()
     # The DFA-bounded capture lane (Rust regex's meta "Core" strategy):
     # the search verbs of a capture pattern take the span from the same
     # unanchored forward scan + reverse walk as the lane above, then run
@@ -2953,59 +3378,30 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     # attempts keep failing, the same lazy DFA tells it where the next match
     # starts (`_bt_far`). Whether the tables overflow is not asked for the
     # fields, or a program that only calls match() would build them.
-    comptime _may_go_far = (
-        Self._use_dfa_span_candidate
-        and not Self._use_runs
-        and Self._strategy.start_anchor == AnchorKind.none
-        and not Self._use_scan_filter
-        and not Self._use_bt_window
-        and not Self._can_be_empty
-        and lazy_lf_eligible(Self.nfa)
-    )
-    comptime _use_bt_far = Self._may_go_far and not Self._use_dfa_span
-    comptime _has_llf = Self._use_lazy_lf or Self._may_go_far
+    comptime _may_go_far = _lane_may_go_far[Self.pattern, Self.flags]()
+    comptime _use_bt_far = _lane_use_bt_far[Self.pattern, Self.flags]()
+    comptime _has_llf = _lane_has_llf[Self.pattern, Self.flags]()
     # ...and for a single-class repeat (`single_class_repeat`) the forward
     # walk reports the start too, so no reverse walk runs: on
     # `(?u)\\p{L}{8,13}` over Russian prose that walk was a fifth of the
     # search, its 600-state cache spilling out of L1.
-    comptime _llf_start_from_walk = Self._use_lazy_lf and single_class_repeat(
-        Self.pattern, Self.flags.value
-    )
+    comptime _llf_start_from_walk = _lane_llf_start_from_walk[
+        Self.pattern, Self.flags
+    ]()
     # The leftmost-first table's bare restart states — one per start
     # context — when a candidate scanner exists (see `_lf_find_end`): a
     # literal filter, or a first-byte class rare enough that stopping to
     # scan for it beats the accelerated loop's per-byte checks; all -1
     # otherwise, and for a `^`-anchored pattern, which has no restart.
-    comptime _lf_restart_stops = (
-        SIMD[DType.int32, 4](
-            Int32(Self._lfdfa.start_other),
-            Int32(Self._lfdfa.start_after_nl),
-            Int32(Self._lfdfa.start_at_0),
-            Int32(Self._lfdfa.start_other_word),
-        ) if (
-            (
-                Self._use_scan_filter
-                or (
-                    Self._strategy.first_byte_useful
-                    and _byte_set_weight(Self._first_byte_bitmap)
-                    < LF_STOP_MAX_WEIGHT
-                )
-            )
-            and Self._strategy.start_anchor != AnchorKind.bol
-        ) else SIMD[
-            DType.int32, 4
-        ](
-            -1
-        )
-    )
+    comptime _lf_restart_stops = _lane_lf_restart_stops[
+        Self.pattern, Self.flags
+    ]()
     comptime _use_lf_lane = _lane_use_lf_lane[Self.pattern, Self.flags]()
     # One repeated class (class_runs.mojo) serves the search verbs without
     # an automaton. It comes first in each of their chains; the flags of
     # the lanes behind it are not read then, so no search table is built.
     comptime _runs = ClassRuns(Self.nfa)
-    comptime _use_runs = (
-        Self.nfa.run.valid or Self.nfa.box.valid
-    ) and Self._runs.plan.valid
+    comptime _use_runs = _lane_use_runs[Self.pattern, Self.flags]()
     comptime _RUN_PLAN = Self._runs.plan
     comptime _RUN_TABLES = static_bytes[Self._runs.tables]()
     # The `span` type parameter of the lane's per-walk state (`_SpanPike`
@@ -3027,11 +3423,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     # table overflowed runs its search verbs on the backtracker: this
     # flag types two instance fields, so it must not depend on the
     # leftmost-first tables or every instantiation would elaborate them.
-    comptime _use_lazy_dfa = (
-        Self._strategy.use_dfa
-        and not Self._strategy.use_eager_dfa
-        and not Self._strategy.use_teddy
-    )
+    comptime _use_lazy_dfa = _lane_use_lazy_dfa[Self.pattern, Self.flags]()
     # The table is the walk's hot data, so it materializes in the
     # narrowest element type the ids fit (see edfa_id_dtype), padded to
     # EDFA_TABLE_MIN_BYTES so the constant lowers to shared data instead
@@ -3093,16 +3485,12 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     # A start-of-match candidate scanner exists: the filter prefix or the
     # Teddy alternation-prefix. Search paths fetch candidates from
     # _scan_candidate and verify with the selected engine.
-    comptime _use_scan_filter = (
-        Self._strategy.fprefix_len > 0 or Self._strategy.use_teddy_prefix
-    )
+    comptime _use_scan_filter = _lane_use_scan_filter[
+        Self.pattern, Self.flags
+    ]()
     # The filter prefix is the pattern: what `_bt_candidate` finds is a
     # match, which the backtracker need not read again.
-    comptime _scan_is_match = (
-        Self._strategy.fprefix_len > 0
-        and Self._group_count == 0
-        and is_byte_chain(Self.nfa, Self._strategy.fprefix_len)
-    )
+    comptime _scan_is_match = _lane_scan_is_match[Self.pattern, Self.flags]()
     # The filter prefix as kernel comptime parameters, for
     # _find_prefix_candidate's delegation to simd_find_literal_rare
     # (List-bearing values must not ride as comptime parameters).
@@ -3147,9 +3535,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     # `rev_inner_safe` rules out an earlier match spanning an earlier
     # occurrence. `\\w+\\s+Holmes` scans from the word before each
     # "Holmes" instead of from the top of a 600 KB text.
-    comptime _rev_inner_ok = (
-        Self._use_rev_literal and rev_inner_safe(Self.nfa, Self._inner_lit)
-    )
+    comptime _rev_inner_ok = _lane_rev_inner_ok[Self.pattern, Self.flags]()
     comptime _prdfa = build_reverse_dfa(
         prefix_nfa(Self.nfa, Self._inner_lit.lit_state), Self._rev_inner_ok
     )
@@ -3172,75 +3558,69 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     # walk's credit is spent (`GapAt.credit`), runs that lane as if there
     # were no plan. Which one: `_start_plans`.
     comptime _plans = _start_plans[Self.pattern, Self.flags]()
-    comptime _fp = Self._plans.fp
+    comptime _plan_ok = _lane_plan_ok[Self.pattern, Self.flags]()
+    # The fingerprint (fingerprint.mojo): the byte sets of a few offsets of
+    # the match, tested together. For patterns that no literal scan claims,
+    # or only one for a literal that is found more often (`_plan_rival`):
+    # the pivot byte, the required literal, a prefix of one byte.
+    comptime _fp = build_fingerprint(
+        Self.nfa,
+        Self._use_word_start,
+        _lane_fp_on[Self.pattern, Self.flags](),
+    )
+    comptime _fp_ok = _lane_fp_ok[Self.pattern, Self.flags]()
     comptime _use_fp = Self._plans.use_fp
-    comptime _gap = Self._plans.gap
+    # The gap plan (gap.mojo): the start looked for from the rarest part
+    # every match passes, back to where that part's prefix can begin. For
+    # patterns that no scan for their beginning claims, unless the reverse
+    # automaton of the required literal has the start, or the pivot byte is
+    # as rare. (That byte by itself is an anchor as good for a pattern that
+    # no attempt can be made at, whose scan the plan leaves for good.)
+    comptime _gap = build_gap_plan(
+        Self.nfa, Self._cyclic, _lane_gap_on[Self.pattern, Self.flags]()
+    )
     comptime _use_gap = Self._plans.use_gap
-    comptime _part = Self._plans.part
-    comptime _use_plan = Self._use_fp or Self._use_gap
+    # See `_part_absent`.
+    comptime _part = build_gap_plan(
+        Self.nfa,
+        Self._cyclic,
+        _lane_part_on[Self.pattern, Self.flags](),
+        Self._lf_pivot[1] if Self._lf_pivot_direct else -1,
+        absent=True,
+        # (Its scan has seen the prefix.)
+        past=max(1, Self._strategy.fprefix_len),
+    )
+    comptime _use_plan = _lane_use_plan[Self.pattern, Self.flags]()
     comptime _plan_min_rest = Self._plans.min_rest
     comptime _plan_scan_rest = Self._plans.scan_rest
     # `_plan_scan` stops where nothing is alive, to go on at the plan's next
     # candidate: always for a fingerprint, for a gap when there are bytes
     # that end the way back from its anchor.
-    comptime _plan_stops = SIMD[DType.int32, 4](
-        Int32(Self._lfdfa.start_other),
-        Int32(Self._lfdfa.start_after_nl),
-        Int32(Self._lfdfa.start_at_0),
-        Int32(Self._lfdfa.start_other_word),
-    ) if Self._use_fp or Self._gap.bounded or (
-        Self._gap.max_off >= 0
-    ) else SIMD[
-        DType.int32, 4
-    ](
-        -1
-    )
+    comptime _plan_stops = _lane_plan_stops[Self.pattern, Self.flags]()
     # Where the credit runs out the call goes on with the unanchored walk and
     # its vector skips, when the lane behind the plan scans for the first byte
     # only: `[A-Z][0-9][A-Z]` in a text of such bytes stops that scan at every
     # other one. (A pivot byte or a literal it does have the better scan for.)
-    comptime _plan_walks_on = (
-        Self._use_lf_lane
-        and not Self._use_lazy_lf
-        and not Self._use_scan_filter
-        and not Self._use_rev_literal
-        and Self._lf_pivot[0] < 0
-    )
+    comptime _plan_walks_on = _lane_plan_walks_on[Self.pattern, Self.flags]()
     # Capture-free patterns with a fingerprint: attempts on the classic
     # table, one candidate after the other.
-    comptime _fp_attempts = (
-        Self._use_fp
-        and Self._use_lf_dfa
-        and (Self._lf_anchored_classic or not Self._lf_anchored_sbt)
-    )
-    comptime _fp_window = LF_CLASSIC_WINDOW if (
-        Self._fp.min_len <= LF_CLASSIC_WINDOW // 2
-    ) else Self._fp.min_len + LF_CLASSIC_WINDOW
+    comptime _fp_attempts = _lane_fp_attempts[Self.pattern, Self.flags]()
+    comptime _fp_window = _lane_fp_window[Self.pattern, Self.flags]()
     # A walk has a `GapAt` to keep from one match to the next.
-    comptime _tracks_gap = (Self._use_plan or Self._part.valid or Self._use_end)
+    comptime _tracks_gap = _lane_tracks_gap[Self.pattern, Self.flags]()
     # Every match ends at `$`: looked for from there (end_anchor.mojo),
     # over the reverse automaton, before any other scan. Not for a pattern
     # that a literal scan serves, a literal at a known offset included: most
     # texts do not have the literal, and that scan says so sooner than a walk
     # back from the end.
     comptime _end = build_end_plan(
-        Self.nfa,
-        not Self._use_runs
-        and not Self._strategy.start_anchor.is_bol_kind()
-        and Self._strategy.start_anchor != AnchorKind.bol_crlf
-        and not Self._strategy.use_teddy
-        and not Self._use_scan_filter
-        and (Self._use_lf_lane or not Self._use_lazy_dfa)
-        and not Self._refuses
-        and not Self._bt_by_literal,
+        Self.nfa, _lane_end_on[Self.pattern, Self.flags]()
     )
     comptime _erdfa = build_reverse_dfa(
-        Self.nfa, Self._end.kind != AnchorKind.none
+        Self.nfa, _lane_build_erdfa[Self.pattern, Self.flags]()
     )
     comptime _use_end = _lane_use_end[Self.pattern, Self.flags]()
-    comptime _end_min_rest = END_MIN_REST_SCAN if (
-        Self._use_plan or Self._use_rev_literal or Self._lf_pivot[0] >= 0
-    ) else END_MIN_REST
+    comptime _end_min_rest = _lane_end_min_rest[Self.pattern, Self.flags]()
     comptime _ERDFA_TN = edfa_table_len(Self._erdfa.num_states)
     comptime _ERDFA_DT = edfa_id_dtype(Self._erdfa.num_states)
     comptime _ERDFA_TABLE_S = table_bytes[Self._ERDFA_DT](
@@ -3250,9 +3630,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         Self._erdfa.flags, 0
     )
     comptime _ERDFA_TABLE = static_bytes[Self._ERDFA_TABLE_S]()
-    comptime _bt_by_literal = (
-        Self._use_bt_window and len(Self._bt_lit.bytes) >= 2
-    ) if not (Self._use_lf_lane or Self._use_lazy_dfa) else False
+    comptime _bt_by_literal = _lane_bt_by_literal[Self.pattern, Self.flags]()
     # Backtracker lane: a required literal at a SMALL bounded offset window
     # [min, max] (a single rare byte counts: `[a-q][^u-z]{13}x`) makes the
     # candidate starts `max(pos, L - max)` for each occurrence L — the
@@ -3264,26 +3642,8 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     # starts where a word does, so the candidates are word starts rather
     # than every first-byte position (`\b\w{12,}\b` in prose: one
     # attempt per word, not per letter).
-    comptime _use_word_start = (
-        HAS_FAST_BYTE_SHUFFLE
-        and _leads_with_word_boundary(Self.nfa)
-        and _bitmap_within_words(Self._first_byte_bitmap)
-    )
-    comptime _use_bt_window = (
-        not Self._use_scan_filter
-        and Self._bt_lit.valid
-        and Self._bt_lit.max_offset >= 0
-        and Self._bt_lit.max_offset - Self._bt_lit.min_offset <= 8
-        and (
-            len(Self._bt_lit.bytes) >= 2
-            or (
-                not Self._bt_lit.caseless[0]
-                and Int(PROBE_RANKS[Int(Self._bt_lit.bytes[0])]) <= 170
-            )
-            # Any byte is a better question than none (`.y`).
-            or not Self._strategy.first_byte_useful
-        )
-    )
+    comptime _use_word_start = _lane_use_word_start[Self.pattern, Self.flags]()
+    comptime _use_bt_window = _lane_use_bt_window[Self.pattern, Self.flags]()
     # `(.)\\1`: a match starts where so many bytes in a row are equal.
     comptime _leading_repeat = leading_repeat(
         Self.nfa
@@ -3292,10 +3652,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     # (`_bt_next_bol`) instead of trying every candidate `_bt_candidate`
     # names. Not under CRLF with a literal prefix to scan for: there the
     # verbs take the literal's occurrences, as they do without an anchor.
-    comptime _bt_by_line = Self._strategy.start_anchor.is_bol_kind() or (
-        Self._strategy.start_anchor == AnchorKind.bol_crlf
-        and not Self._use_scan_filter
-    )
+    comptime _bt_by_line = _lane_bt_by_line[Self.pattern, Self.flags]()
     comptime _BTL_N = len(Self._bt_lit.bytes)
     comptime _BTL_LIT = list_arr[UInt8, Self._BTL_N](Self._bt_lit.bytes, 0)
     comptime _BTL_CL = list_arr[Bool, Self._BTL_N](Self._bt_lit.caseless, False)
@@ -3317,12 +3674,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     ]()
     # A first-byte class to aim those attempts with, where no better source
     # of candidates exists (`_lf_classic_attempts`).
-    comptime _classic_class_scan = (
-        Self._lf_anchored_classic
-        and Self._strategy.first_byte_useful
-        and not Self._use_scan_filter
-        and Self._lf_pivot[0] < 0
-    )
+    comptime _classic_class_scan = _lane_classic_class_scan[
+        Self.pattern, Self.flags
+    ]()
     # ...and on the backtracker for lazy patterns whose every loop is a
     # simple (iterative, SIMD-skipping) loop — `<.*?>`, `"[^"]*?"`: the
     # attempt is a literal check plus one class scan, cheaper than the
@@ -3349,14 +3703,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     # runs). Simple-loop capture shapes stay as they are — their walk is
     # already about one step per byte — and the `_group_count > 0 and`
     # guard keeps the table unelaborated for everything else.
-    comptime _match_dfa_precheck = (
-        Self._group_count > 0
-        and Self._sbt_general_loop
-        and Self._dfa_shape_ok
-        and Self._edfa.valid
-        # One way to go at every byte is one pass as well.
-        and not _SbtSt[Self._pat, Self._start].info.one_way
-    )
+    comptime _match_dfa_precheck = _lane_match_dfa_precheck[
+        Self.pattern, Self.flags
+    ]()
     # A pattern of a table lane, small enough and with one way to go at
     # every byte, or one short repetition open (then the walk is given a
     # budget and the table has the last word): on a short text the
@@ -3365,21 +3714,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     # table: their arms are taken in the text's order, which a branch
     # predictor cannot learn, and a missed branch costs more than the DFA's
     # step (not more than the one-pass walk's, which writes the slots).
-    comptime _short_walk = (
-        (
-            Self._use_onepass
-            or Self._group_count == 0
-            and Self._strategy.use_eager_dfa
-            and not Self._sbt_general_loop
-        )
-        and len(Self.nfa.states) <= SHORT_WALK_STATES
-        and (
-            _SbtSt[Self._pat, Self._start].info.one_way
-            or Self._group_count == 0
-            and 0 <= Self._lengths[1] <= MATCH_LEN_MAX
-            and _SbtSt[Self._pat, Self._start].info.one_loop
-        )
-    )
+    comptime _short_walk = _lane_short_walk[Self.pattern, Self.flags]()
     comptime _lf_anchored_sbt = _lane_lf_anchored_sbt[
         Self.pattern, Self.flags
     ]()
@@ -3391,14 +3726,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     comptime _lf_loops = _lane_lf_loops[Self.pattern, Self.flags]()
     # Does the backtracker lane's walk look at its `SbtLoopMemo` (see
     # `_bt`)? False, and nothing elaborated, on the other lanes.
-    comptime _bt_loops = False if (
-        Self._strategy.use_simd_literal
-        or Self._strategy.use_dfa
-        or Self._use_lf_lane
-    ) else (
-        _SbtSt[Self._pat, Self._start].info.loop_rows > 0
-        or Self._sbt_general_loop
-    )
+    comptime _bt_loops = _lane_bt_loops[Self.pattern, Self.flags]()
     # `^` holds at the input's start only: the list verbs have one match at
     # most, and are a search.
     comptime _one_match = (
@@ -3409,31 +3737,17 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     comptime _near_ok = _lane_near_ok[Self.pattern, Self.flags]()
     # Every match begins at a run that leads to the pivot byte: from an
     # attempt that failed, `_near_match` goes to the next such run.
-    comptime _near_hop = (
-        Self._near_ok
-        and Self._lf_pivot[0] >= 0
-        and Self._strategy.start_anchor == AnchorKind.none
-        and not Self._use_scan_filter
-    )
+    comptime _near_hop = _lane_near_hop[Self.pattern, Self.flags]()
     # `_near_match` takes its candidates from the literal every match starts
     # with, however far that is: it is what the lane would do.
-    comptime _near_scan = (
-        Self._near_ok
-        and Self._strategy.fprefix_len > 0
-        and Self._strategy.start_anchor == AnchorKind.none
-    )
+    comptime _near_scan = _lane_near_scan[Self.pattern, Self.flags]()
     # The list verbs do it too, unless the lane is as good at it. Where a
     # match has captures its first attempt is the same one, and behind a
     # literal prefix or at a line start it knows the candidates as well: a
     # second copy of the attempt only takes the first out of line. Without
     # captures its attempts are table walks, which lose to the backtracker's
     # code over the lines of a `(?m)^` pattern only.
-    comptime _near_list = (
-        Self._near_ok
-        and Self._strategy.fprefix_len == 0
-        and Self._use_dfa_span
-        == (Self._strategy.start_anchor != AnchorKind.bol_multiline)
-    )
+    comptime _near_list = _lane_near_list[Self.pattern, Self.flags]()
     # The run a failed attempt rules out (see `_bt_fail_next`). UTF-8
     # mode: only for an ASCII class, whose run ends between characters.
     comptime _lead_class = _lead_loop_class(Self.nfa)
@@ -3442,23 +3756,14 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         or Self._lead_class[1].slice[16, offset=16]().reduce_or() == 0
     ) else (False, SIMD[DType.uint8, BITMAP_WIDTH](0), False)
     comptime _steps_to_split = _steps_to_split(Self.nfa)
-    comptime _attempts_linear = (
-        not Self._sbt_general_loop
-        and _attempts_linear(Self.nfa, Self._lead_loop, Self._first_byte_bitmap)
-    )
+    comptime _attempts_linear = _lane_attempts_linear[
+        Self.pattern, Self.flags
+    ]()
     # A `(?m)^` pattern whose attempts cost linear time, one per line: no
     # two of them read the same bytes, so they need no allowance. Not with
     # an alternation or a general loop: over short lines the arms cost more
     # than the scan (`^(?:(\w+)|(\S+)|(\w+ \w)) \d$`, 6-byte lines: 1.9x).
-    comptime _line_attempts = (
-        Self._use_dfa_span
-        and Self._strategy.start_anchor == AnchorKind.bol_multiline
-        and not Self._use_scan_filter
-        and not Self._sbt_general_loop
-        and _attempts_linear(
-            Self.nfa, Self._lead_loop, Self._first_byte_bitmap, 0
-        )
-    )
+    comptime _line_attempts = _lane_line_attempts[Self.pattern, Self.flags]()
     # The reverse-inner prefilter's start goes to that attempt directly
     # (capture lane; see `_lf_next_match`).
     comptime _ri_attempt = _lane_ri_attempt[Self.pattern, Self.flags]()
@@ -3498,9 +3803,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     comptime _onepass = build_onepass(
         Self.nfa, Self._group_count > 0 and Self._onepass_shape
     )
-    comptime _use_onepass = (
-        Self._group_count > 0 and Self._onepass_shape and Self._onepass.valid
-    )
+    comptime _use_onepass = _lane_use_onepass[Self.pattern, Self.flags]()
     comptime _OP_TN = onepass_table_len(Self._onepass)
     comptime _OP_TABLE_S = onepass_table_str[Self._OP_TN](Self._onepass)
     comptime _OP_TABLE = static_bytes[Self._OP_TABLE_S]()
