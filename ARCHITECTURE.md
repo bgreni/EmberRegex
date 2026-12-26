@@ -734,6 +734,19 @@ for the literal prefixes or a fingerprint goes ahead, on `GapAt.credit`
 table is built for such a pattern; `match()` is not affected. Not used without
 a fast byte shuffle, nor for the Unicode word edges.
 
+### Counting (`counting.mojo`)
+
+`count()` needs no positions. Where 32 matches in a row took up no more than
+`COUNT_NEAR` bytes each, it goes over from the leftmost-first lane to an
+automaton that never stops at a match: a transition on which a match state dies
+is replaced by the start state's own and marked, so the matches are the marked
+transitions taken, tallied beside a chain of one byte shuffle per input byte. It
+hands back where matches have become rare, at the last start state it passed
+(`credit`, bytes that each match earns ahead). A pattern has one if its
+leftmost-first DFA has no anchor flags, no match that may still grow behind
+bytes that do not belong to it (`\d+(?:\.\d+)?`), and at most 16 states with the
+marked ones. The tables are data; the walker is one for all patterns.
+
 ### Streaming (`RegexStream`)
 
 `stream.mojo`. The search verbs' leftmost-first table, walked in a loop that

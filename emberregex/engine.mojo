@@ -105,6 +105,14 @@ from .gap import (
     gap_part_absent,
     gap_seek,
 )
+from .counting import (
+    COUNT_ASK,
+    COUNT_NEAR,
+    COUNT_NEAR_BYTE,
+    CountPlan,
+    build_count_plan,
+    count_walk,
+)
 from .words import WordPlan, Words, words_find, word_from
 from .constants import is_word_byte
 from .fingerprint import (
@@ -2772,6 +2780,33 @@ def _lane_fp_on[pattern: String, flags: RegexFlags]() -> Bool:
     return False
 
 
+def _one_first_byte(bitmap: SIMD[DType.uint8, BITMAP_WIDTH]) -> Bool:
+    """Comptime: every match starts with one byte, or with either case of a
+    letter."""
+    var n = 0
+    for b in range(256):
+        n += Int((bitmap[b >> 3] >> UInt8(b & 7)) & 1)
+    return n <= 2
+
+
+def _lane_counts[pattern: String, flags: RegexFlags]() -> Bool:
+    """The verbs' loop of the pattern is the leftmost-first lane's."""
+    comptime R = Regex[pattern, flags]
+    comptime if (
+        R._use_lf_lane
+        and not R._use_lazy_lf
+        and not R._use_runs
+        and not R._use_words
+        and not R._one_match
+        and not R._whole_input
+        and not R._strategy.use_simd_literal
+    ):
+        comptime v = True
+        return v
+    comptime w = False
+    return w
+
+
 def _lane_fp_ok[pattern: String, flags: RegexFlags]() -> Bool:
     comptime R = Regex[pattern, flags]
     # (A candidate of the lazy automaton costs more than the scan for it.)
@@ -3566,6 +3601,19 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     )
     comptime _LFDFA_TABLE = static_bytes[Self._LFDFA_TABLE_S]()
     comptime _LF_SHENG_MASKS = static_bytes[Self._LF_SHENG_MASKS_S]()
+    # `count()` over dense matches (counting.mojo). Nothing else reads it.
+    comptime _count_plan = build_count_plan(
+        Self._lfdfa,
+        HAS_FAST_BYTE_SHUFFLE
+        and not Self._can_be_empty
+        and _lane_counts[Self.pattern, Self.flags](),
+    )
+    comptime _count_near = (
+        COUNT_NEAR_BYTE if _one_first_byte(
+            Self._first_byte_bitmap
+        ) else COUNT_NEAR
+    )
+    comptime _COUNT_MASKS = static_bytes[Self._count_plan.masks]()
     comptime _RDFA_TN = edfa_table_len(Self._rdfa.num_states)
     comptime _RDFA_DT = edfa_id_dtype(Self._rdfa.num_states)
     comptime _RDFA_TABLE_S = table_bytes[Self._RDFA_DT](
@@ -8572,18 +8620,62 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             )
         var n = 0
 
-        @always_inline
-        def add(
-            start: Int, end: Int, var slots: Array[Int, Self._num_slots]
-        ) {mut n} -> Bool:
-            n += 1
-            return True
-
         # The slots are asked for although nobody reads them: they are
         # what lets the capture lane try its anchored attempt, without
         # which short dense matches take twice the time of finditer().
-        self._each_in[True, ends_only=True](input, pos, endpos, True, add)
-        return n
+        comptime if Self._count_plan.valid:
+            var w = _window(len(input), pos, endpos)
+            var text = input[: w[1]]
+            # Where the matches began that are looked at together, and where
+            # they ended if that was near.
+            var mark = w[0]
+            var seen = 0
+            var dense = -1
+
+            @always_inline
+            def tell(
+                start: Int, end: Int, var slots: Array[Int, Self._num_slots]
+            ) {mut n, mut seen, mut mark, mut dense} -> Bool:
+                seen += 1
+                if seen != COUNT_ASK:
+                    return True
+                n += seen
+                seen = 0
+                if end - mark <= COUNT_ASK * Self._count_near:
+                    dense = end
+                    return False
+                mark = end
+                return True
+
+            while True:
+                self._each_match[ends_only=True](text, mark, True, tell)
+                if dense < 0:
+                    return n + seen
+                var r = count_walk(
+                    text,
+                    dense,
+                    Self._COUNT_MASKS.ptr().unsafe_bitcast[UInt8](),
+                    Self._count_plan.start,
+                    Self._count_plan.mark,
+                    Self._count_plan.open,
+                    Self._count_near,
+                )
+                n += r[0]
+                mark = r[1]
+                dense = -1
+                if mark >= len(text):
+                    return n
+        else:
+
+            @always_inline
+            def add(
+                start: Int, end: Int, var slots: Array[Int, Self._num_slots]
+            ) {mut n} -> Bool:
+                n += 1
+                return True
+
+            self._each_in[True, ends_only=True](input, pos, endpos, True, add)
+            return n
 
     @always_inline
     def _each_in[
