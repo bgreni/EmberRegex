@@ -70,5 +70,10 @@ def test_required_byte_before_the_first_attempt() raises:
     _asks_first["(?m)^(\\d+),(\\w+)"]("1")
 
 
+def test_line_starts_are_left_to_the_plan() raises:
+    # Every line start fails at once; the plan hops from comma to comma.
+    _asks_first["(?m)^(\\d+),(\\w+)"]("some words, and more of them\n")
+
+
 def main() raises:
     TestSuite.discover_tests[__functions_in_module()]().run()

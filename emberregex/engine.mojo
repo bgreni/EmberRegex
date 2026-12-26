@@ -1390,6 +1390,8 @@ comptime NEAR_LITERAL = 24
 # In a text with a start plan it makes its attempt only when what every match
 # contains is this close (`Regex._required_near`).
 comptime NEAR_REQUIRED = 1024
+# How many line starts it tries for a `(?m)^` pattern in one call.
+comptime NEAR_LINES = 16
 # In a longer input than this the first attempt waits for the answer to
 # whether what every match contains is there: it may walk a long run.
 comptime NEAR_ASK_FIRST = 64
@@ -4168,8 +4170,10 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                     pos = n + 1
                     return (-1, -1)
         comptime if BY_LINE:
-            # From line start to line start, however far: what is skipped
-            # is never looked at again.
+            # From line start to line start, however far the next one is:
+            # what is skipped is never looked at again. NEAR_LINES of them,
+            # for the lane may have a start plan, which goes from anchor to
+            # anchor.
             stop = n + 1
         elif HOP:
             if ask:
@@ -4180,6 +4184,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 if p < 0:
                     pos = n + 1
                     return (-1, -1)
+        var lines = NEAR_LINES
         while True:
             if p > last:
                 p = n + 1
@@ -4244,6 +4249,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                         break
                     comptime if not Self._line_attempts:
                         work -= 1
+                    lines -= 1
+                    if lines == 0:
+                        break
                 else:
                     comptime if HOP:
                         if ask and work >= 0:
