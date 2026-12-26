@@ -4219,7 +4219,10 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                         break
                     stop = p + NEAR_CLOSE
                 comptime if not Self._can_be_empty:
-                    hit = _sbt_first_byte_test[FB, FB1](input.unsafe_get(p))
+                    # (LOW is 0 for a pattern without a match, too.)
+                    hit = (LOW > 0 or p < n) and _sbt_first_byte_test[FB, FB1](
+                        input.unsafe_get(p)
+                    )
                     comptime if Self._use_word_start:
                         comptime wm = class_masks(WORD_BITS)
                         hit = hit and not (
@@ -4288,8 +4291,11 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                         # was in one: `[A-Z]*cb` can start at a `c`.
                         comptime C = Self._lead_loop[1]
                         comptime C1 = _sbt_single_byte(C)
-                        if hit and _sbt_first_byte_test[C, C1](
-                            input.unsafe_get(p)
+                        # (An attempt behind the last byte was in none.)
+                        if (
+                            hit
+                            and (LOW > 0 or p < n)
+                            and _sbt_first_byte_test[C, C1](input.unsafe_get(p))
                         ):
                             while (
                                 p + 1 < n

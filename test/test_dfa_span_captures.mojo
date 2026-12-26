@@ -395,6 +395,15 @@ def test_near_match() raises:
     assert_equal(_near[Opt]("cZcb", pos, on), 1)
     pos = 0
     assert_equal(_near[Opt]("cZcb", pos, on, True), 1)
+    # Behind the last byte an attempt that fails has no run to step over: a
+    # look for one reads past the input, which `-D ASSERT=all` refuses.
+    comptime Null = "(a*)(b*)\\b{start}"
+    assert_true(Regex[Null]._near_ok and Regex[Null]._lead_loop[0])
+    for text in ["", "ab "]:
+        for first in [False, True]:
+            pos = text.byte_length()
+            assert_equal(_near[Null](text, pos, on, first), -1)
+            assert_true(pos > text.byte_length())
     # Where matches lie apart, each miss doubles the matches sat out.
     var gate = _NearGate()
     var asked = 0
