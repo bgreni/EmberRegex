@@ -7646,6 +7646,12 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 p = self._lf_candidate(input, len(input), p)
                 if p < 0:
                     return False
+                comptime if Self._part.valid:
+                    # As in `_lf_next_match`: the walk from `p` may go to
+                    # the end of the input for what is not in it.
+                    var gap = GapAt()
+                    if self._part_absent(input, p, gap):
+                        return False
                 comptime if Self._lf_anchored_classic:
                     comptime STARTS = SIMD[DType.int32, 4](
                         Int32(Self._lfdfa.start_other),

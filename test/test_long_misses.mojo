@@ -75,5 +75,13 @@ def test_line_starts_are_left_to_the_plan() raises:
     _asks_first["(?m)^(\\d+),(\\w+)"]("some words, and more of them\n")
 
 
+def test_is_match_asks_for_the_second_part() raises:
+    # Every `foo` keeps the walk alive to the end, for a `bar` that is not
+    # there. The required byte is its `b`, with an `a` behind it, which is.
+    comptime Tail = Regex["(?s)foo.*bar"]
+    assert_equal(Tail._part.valid, HAS_FAST_BYTE_SHUFFLE)
+    _asks_first["(?s)foo.*bar"]("foo ba ")
+
+
 def main() raises:
     TestSuite.discover_tests[__functions_in_module()]().run()
