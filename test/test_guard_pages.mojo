@@ -1,0 +1,148 @@
+"""The SIMD scans stay inside the input.
+
+A load that starts before the first byte, or ends behind the last, is
+masked off as a rule and changes no answer, so neither an answer check nor
+`-D ASSERT=all` sees it: only a page that cannot be read does.
+`GuardPages` holds a text with such a page right behind it, or right in
+front of it. A test here reads one byte too many: the process dies."""
+
+from emberregex.simd_scan import (
+    _learned_scan,
+    simd_find_byte,
+    simd_find_literal_rare,
+)
+from emberregex.static_bytes import list_arr
+from std.ffi import external_call
+from std.sys.info import CompilationTarget
+from std.testing import assert_equal, TestSuite
+
+# A multiple of every page size in use (4 KB, 16 KB on Apple silicon).
+comptime GUARD_PAGE = 16384
+
+
+struct GuardPages(Movable):
+    """GUARD_PAGE bytes to write to, an unreadable page on either side."""
+
+    comptime Bytes = Pointer[UInt8, MutUntrackedOrigin]
+    var room: Self.Bytes
+
+    def __init__(out self) raises:
+        # MAP_PRIVATE | MAP_ANONYMOUS, PROT_READ | PROT_WRITE.
+        var flags = Int32(0x1002 if CompilationTarget.is_macos() else 0x22)
+        var p = external_call["mmap", Self.Bytes](
+            Int(0), Int(3 * GUARD_PAGE), Int32(3), flags, Int32(-1), Int(0)
+        )
+        assert_equal(Int(p) & (GUARD_PAGE // 4 - 1), 0, "mmap")
+        self.room = p.unsafe_offset(GUARD_PAGE)
+        for at in [0, 2 * GUARD_PAGE]:
+            assert_equal(
+                external_call["mprotect", Int32](
+                    p.unsafe_offset(at), Int(GUARD_PAGE), Int32(0)
+                ),
+                0,
+            )
+
+    def __deinit__(deinit self):
+        _ = external_call["munmap", Int32](
+            self.room.unsafe_offset(-GUARD_PAGE), Int(3 * GUARD_PAGE)
+        )
+
+    def hold(
+        self, text: List[Byte], front: Bool
+    ) -> Span[UInt8, MutUntrackedOrigin]:
+        """`text` right behind the page in front, or right ahead of the one
+        behind."""
+        var n = len(text)
+        var at = 0 if front else GUARD_PAGE - n
+        for i in range(n):
+            self.room[unsafe_offset=at + i] = text[i]
+        return Span[UInt8, MutUntrackedOrigin](
+            unsafe_ptr=self.room.unsafe_offset(at), length=n
+        )
+
+
+struct Texts(Movable):
+    """Random texts from a few pieces."""
+
+    var seed: UInt64
+
+    def __init__(out self, seed: Int):
+        self.seed = UInt64(seed)
+
+    def draw(mut self, below: Int) -> Int:
+        self.seed = self.seed * 6364136223846793005 + 1442695040888963407
+        return Int(self.seed >> 33) % below
+
+    def make(mut self, pieces: List[String], n: Int) -> List[Byte]:
+        var out = List[Byte](capacity=n + 16)
+        while len(out) < n:
+            for b in pieces[self.draw(len(pieces))].as_bytes():
+                out.append(b)
+        out.resize(n, 0)
+        return out^
+
+
+def scan_lengths() -> List[Int]:
+    """Every length to 130 (two chunks of the widest vector) and some at
+    which the unrolled loops and their aligned entries run."""
+    var out = [n for n in range(131)]
+    for n in [255, 256, 257, 263, 519, 520, 1023, 1031, 1032, 1097, 1290, 2100]:
+        out.append(n)
+    return out^
+
+
+def test_literal_scans() raises:
+    """One byte, and a literal of eight, by the scan that probes two fixed
+    offsets and by the one that learns them."""
+    comptime LIT = list_arr[UInt8, 8](
+        [0x63, 0x6F, 0x64, 0x65, 0x20, 0x31, 0x38, 0x21], 0
+    )
+    comptime CL = list_arr[Bool, 8](
+        [True, True, True, True, False, False, False, False], False
+    )
+    var lit = materialize[LIT]()
+    var folds = Array[UInt8, 8](fill=0)
+    for i in range(4):
+        folds[i] = 0x20
+    var pages = GuardPages()
+    var texts = Texts(11)
+    for n in scan_lengths():
+        for k in range(6):
+            # Matches in some, near misses only in the others.
+            var pieces: List[String] = ["code 17!", "cOdE 18?", "e", "c", "!"]
+            if k % 3 == 2:
+                pieces.append("CODe 18!")
+            var text = texts.make(pieces, n)
+            for front in [False, True]:
+                var s = pages.hold(text, front)
+                var start = texts.draw(min(n, 70) + 1)
+                var want = -1
+                for i in range(start, n - 7):
+                    var same = True
+                    for j in range(8):
+                        same = same and (s[i + j] | folds[j]) == lit[j]
+                    if same:
+                        want = i
+                        break
+                assert_equal(
+                    simd_find_literal_rare[lit=LIT, cl=CL, off_a=0, off_b=1](
+                        s, start
+                    ),
+                    want,
+                )
+                assert_equal(
+                    _learned_scan(
+                        s, start, lit.unsafe_ptr(), folds.unsafe_ptr(), 8, 0
+                    ),
+                    want,
+                )
+                want = -1
+                for i in range(start, n):
+                    if s[i] == 0x3F:
+                        want = i
+                        break
+                assert_equal(simd_find_byte(s, 0x3F, start), want)
+
+
+def main() raises:
+    TestSuite.discover_tests[__functions_in_module()]().run()

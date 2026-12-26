@@ -21,7 +21,13 @@ matches, adjacent matches, matches at 0 and EOF, newlines and bytes >=
 from emberregex import Regex
 from emberregex.static_bytes import list_arr
 from emberregex.optimize import select_probe_offsets
-from emberregex.simd_scan import LIT_VERIFY_VEC_MIN, simd_find_literal_rare
+from emberregex.simd_scan import (
+    LIT_VERIFY_VEC_MIN,
+    _fold_bytes,
+    _learned_scan,
+    _rare_scan,
+    simd_find_literal_rare,
+)
 from std.benchmark import keep
 from std.sys import simd_width_of
 from std.testing import assert_true, assert_false, assert_equal, TestSuite
@@ -344,6 +350,88 @@ def test_memmem_short_inputs_match_scalar() raises:
                 assert_equal(
                     got, expect, String("len ", length, " from ", start)
                 )
+
+
+def test_learned_scan() raises:
+    """`_learned_scan` against a byte loop at every length, over texts where
+    a chunk holds several candidates and the first ones fail, whichever
+    offsets are the probes; and that the scans before it hand over to it on
+    such a text."""
+    # The text repeats most of the literal, one case of the letters free, a
+    # byte off at one place after another.
+    comptime LIT = list_arr[UInt8, 5](
+        [0x61, 0x62, 0x20, 0x31, 0x38], 0
+    )  # "ab 18"
+    comptime CL = list_arr[Bool, 5]([True, True, False, False, False], False)
+    var lit = materialize[LIT]()
+    var folds = _fold_bytes(materialize[CL]())
+    var near = ["ab 17", "ab 28", "aB-18", "ac 18", "Xb 18", "ab"]
+    var x = UInt64(5)
+    var behind = 0
+    for n in range(560):
+        var text = List[Byte](capacity=n + 8)
+        var with_match = n % 4 != 0
+        while len(text) < n:
+            x = x * 6364136223846793005 + 1442695040888963407
+            var k = Int(x >> 33) % (64 if with_match else 63)
+            var piece = near[k % 6] if k < 63 else String("Ab 18")
+            for b in piece.as_bytes():
+                text.append(b)
+        text.resize(n, 0)
+        var start = n % 7
+        var want = -1
+        var failed = -1
+        for i in range(start, n - 4):
+            if (
+                (text[i] | 0x20) == 0x61
+                and (text[i + 1] | 0x20) == 0x62
+                and text[i + 2] == 0x20
+                and text[i + 3] == 0x31
+                and text[i + 4] == 0x38
+            ):
+                want = i
+                break
+            if (text[i] | 0x20) == 0x61 and text[i + 4] == 0x38:
+                failed = i
+        for probe in range(5):
+            var got = _learned_scan(
+                Span(text),
+                start,
+                lit.unsafe_ptr(),
+                folds.unsafe_ptr(),
+                5,
+                probe,
+            )
+            if got != want:
+                assert_equal(got, want, String("len ", n, " probe ", probe))
+        # A candidate of the first pair of probes that fails, right in front
+        # of the match.
+        behind += Int(want >= 0 and failed >= max(0, want - 12))
+    assert_true(behind > 100)
+
+    # The scans in front of it give up on such a text, and the search still
+    # finds a match at any place behind that.
+    comptime find = simd_find_literal_rare[lit=LIT, cl=CL, off_a=0, off_b=1]
+    var hay = "ab 17ab 28ab-18ac 18" * 400
+    var gate = _rare_scan[
+        lit=LIT, cl=CL, off_a=0, off_b=1, adapt=True, paired=False
+    ](hay.as_bytes(), 0)
+    assert_true(gate < -1)
+    assert_true(
+        _rare_scan[lit=LIT, cl=CL, off_a=1, off_b=0, adapt=True, paired=True](
+            hay.as_bytes(), -2 - gate
+        )
+        < -1
+    )
+    assert_equal(find(hay.as_bytes(), 0), -1)
+    var n = hay.byte_length()
+    for at in range(n % 97, n + 1, 97):
+        var text = String()
+        text += StringSpan(unsafe_from_utf8=hay.as_bytes()[:at])
+        text += "AB 18"
+        assert_equal(find(text.as_bytes()[: at + 4], 0), -1)
+        text += StringSpan(unsafe_from_utf8=hay.as_bytes()[at:])
+        assert_equal(find(text.as_bytes(), 0), at)
 
 
 def test_memmem_caseless_positions() raises:

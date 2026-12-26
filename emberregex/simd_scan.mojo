@@ -20,6 +20,7 @@ bitmask into a lane index.
 """
 
 from std.bit import count_leading_zeros, count_trailing_zeros
+from std.builtin.globals import global_constant
 from std.collections import Array
 from std.math import iota
 from std.memory import bitcast, pack_bits
@@ -196,6 +197,9 @@ def simd_find_byte[
         if any_zero_lane(chunk ^ target):
             return i + first_lane_index(lane_bits(chunk.eq(target)))
         i += W
+        # A long scan reads whole cache lines.
+        if length - i >= 8 * W:
+            i -= Int(ptr.unsafe_offset(i)) & (W - 1)
         while i + 4 * W <= length:
             var x0 = ptr.unsafe_offset(i).unsafe_load[width=W]() ^ target
             var x1 = ptr.unsafe_offset(i + W).unsafe_load[width=W]() ^ target
@@ -606,18 +610,184 @@ def simd_find_literal_rare[
     re-enters PAIRED — every chunk tests two bytes and branches only on
     a joint hit (memchr's packed pair) — on `alt` (a literal byte that
     is neither probe byte) and the gate, or on both probes when there is
-    no `alt`. One switch per call. The switch leaves the scan as a
-    sentinel and re-enters here, so the scan stays a leaf.
+    no `alt`. The switch leaves the scan as a sentinel and re-enters
+    here, so the scan stays a leaf.
+
+    When joint hits that do not verify come that often too, the text
+    repeats most of the literal (`code 17` in a log full of `code 18`),
+    and no guess made ahead helps: `_learned_scan` probes the byte the
+    failures themselves failed at.
     """
     var r = _rare_scan[
         lit=lit, cl=cl, off_a=off_a, off_b=off_b, adapt=True, paired=False
     ](input, start)
     if r >= -1:
         return r
-    comptime pa = alt if alt >= 0 else off_b
-    return _rare_scan[
-        lit=lit, cl=cl, off_a=pa, off_b=off_a, adapt=False, paired=True
+    return _rare_scan_dense[
+        lit=lit,
+        cl=cl,
+        off_a=off_a,
+        off_b=off_b,
+        alt=alt,
     ](input, -2 - r)
+
+
+@no_inline
+def _rare_scan_dense[
+    origin: Origin,
+    n: Int,
+    //,
+    lit: Array[UInt8, n],
+    cl: Array[Bool, n],
+    off_a: Int,
+    off_b: Int,
+    alt: Int,
+](input: Span[Byte, origin], start: Int) -> Int:
+    """What `simd_find_literal_rare` goes on with from `start`, where the
+    gate byte proved to be common."""
+    comptime pa = alt if alt >= 0 else off_b
+    comptime if n == 2:
+        # Both bytes are probed already.
+        return _rare_scan[
+            lit=lit, cl=cl, off_a=pa, off_b=off_a, adapt=False, paired=True
+        ](input, start)
+    else:
+        var r = _rare_scan[
+            lit=lit, cl=cl, off_a=pa, off_b=off_a, adapt=True, paired=True
+        ](input, start)
+        if r >= -1:
+            return r
+        comptime folds = _fold_bytes(cl)
+        return _learned_scan(
+            input,
+            -2 - r,
+            global_constant[lit]().unsafe_ptr(),
+            global_constant[folds]().unsafe_ptr(),
+            n,
+            off_a,
+        )
+
+
+def _fold_bytes[n: Int, //](cl: Array[Bool, n]) -> Array[UInt8, n]:
+    """Comptime: what each position's byte is OR-ed with before it is
+    compared."""
+    var out = Array[UInt8, n](fill=0)
+    for i in range(n):
+        if cl[i]:
+            out[i] = 0x20
+    return out^
+
+
+@no_inline
+def _learned_scan[
+    origin: Origin, lo: Origin, fo: Origin, //
+](
+    input: Span[Byte, origin],
+    start: Int,
+    lit: Pointer[UInt8, lo],
+    folds: Pointer[UInt8, fo],
+    n: Int,
+    first_probe: Int,
+) -> Int:
+    """The literal's first occurrence from `start` on, with two probes
+    chosen by the text: a candidate that fails names the first byte where
+    it differs from the literal, and every eighth such failure makes that
+    byte a probe in place of the older of the two. One body for all
+    literals: it only runs where the scans above got nowhere."""
+    comptime W = simd_width_of[DType.uint8]()
+    comptime V = SIMD[DType.uint8, W]
+    var ptr = Pointer(input.unsafe_ptr())
+    var stop = len(input) - n
+    var pos = start
+    var off_a = first_probe
+    var off_b = 0 if first_probe != 0 else n - 1
+    var failed = 0
+    while pos <= stop:
+        var a = V(lit[unsafe_offset=off_a])
+        var fa = V(folds[unsafe_offset=off_a])
+        var b = V(lit[unsafe_offset=off_b])
+        var fb = V(folds[unsafe_offset=off_b])
+        var learned = off_b
+
+        @always_inline
+        def hits(
+            at: Int,
+        ) {imm ptr, imm off_a, imm off_b, imm a, imm b, imm fa, imm fb} -> SIMD[
+            DType.bool, W
+        ]:
+            return (
+                ptr.unsafe_offset(at + off_a).unsafe_load[width=W]() | fa
+            ).eq(a) & (
+                ptr.unsafe_offset(at + off_b).unsafe_load[width=W]() | fb
+            ).eq(
+                b
+            )
+
+        while pos + W - 1 <= stop:
+            var hit = SIMD[DType.bool, W](fill=False)
+            while pos + 4 * W - 1 <= stop:
+                hit = hits(pos)
+                var hit1 = hits(pos + W)
+                var hit2 = hits(pos + 2 * W)
+                var hit3 = hits(pos + 3 * W)
+                if ((hit | hit1) | (hit2 | hit3)).reduce_or():
+                    # On to the first of the four that has one.
+                    if not hit.reduce_or():
+                        hit = hit1
+                        pos += W
+                        if not hit.reduce_or():
+                            hit = hit2
+                            pos += W
+                            if not hit.reduce_or():
+                                hit = hit3
+                                pos += W
+                    break
+                pos += 4 * W
+            if pos + 4 * W - 1 > stop:
+                # (Behind the last four, or a hit close to them: again.)
+                if pos + W - 1 > stop:
+                    break
+                hit = hits(pos)
+            var bits = lane_bits(hit)
+            while bits != 0:
+                var at = pos + first_lane_index(bits)
+                var d = _lit_differs(ptr.unsafe_offset(at), lit, folds, n)
+                if d < 0:
+                    return at
+                failed += 1
+                learned = d
+                bits = clear_first_lane(bits)
+            pos += W
+            if failed >= 8:
+                failed = 0
+                if learned != off_a and learned != off_b:
+                    off_a = off_b
+                    off_b = learned
+                    break
+        if pos + W - 1 > stop:
+            while pos <= stop:
+                if _lit_differs(ptr.unsafe_offset(pos), lit, folds, n) < 0:
+                    return pos
+                pos += 1
+    return -1
+
+
+@always_inline
+def _lit_differs[
+    to: Origin, lo: Origin, fo: Origin, //
+](
+    text: Pointer[UInt8, to],
+    lit: Pointer[UInt8, lo],
+    folds: Pointer[UInt8, fo],
+    n: Int,
+) -> Int:
+    """The first of `n` offsets where the text is not the literal, or -1."""
+    for i in range(n):
+        if (text[unsafe_offset=i] | folds[unsafe_offset=i]) != lit[
+            unsafe_offset=i
+        ]:
+            return i
+    return -1
 
 
 def _rare_scan[
@@ -660,6 +830,10 @@ def _rare_scan[
                     lit=lit, cl=cl, off_a=off_a, off_b=off_b
                 ](input, pos)
             return _rare_scan_hop[lit=lit, cl=cl](input, pos)
+    # A gate byte that misses costs a second load; a joint hit that fails,
+    # and the scan that learns from it, are dear only where most blocks have
+    # one.
+    comptime per_block = 3 if paired else 1
     var gate_misses = 0
     var e0 = SIMD[DType.bool, W](fill=False)
     var e1 = e0
@@ -671,6 +845,22 @@ def _rare_scan[
     # with the hit path in the same loop, LLVM if-converted the
     # `gate_misses` update into the latch of every block (+28% on 1 MB
     # without a single gate hit).
+    if input_len - pos >= 16 * W + last_off:
+        # A long scan reads whole cache lines, at the gate. One chunk comes
+        # first, so that there is something to go back over.
+        var m = probe_eq[caseless=ca, target=byte_a](
+            ptr.unsafe_offset(pos + off_a).unsafe_load[width=W]()
+        ) & probe_eq[caseless=cb, target=byte_b](
+            ptr.unsafe_offset(pos + off_b).unsafe_load[width=W]()
+        )
+        if m.reduce_or():
+            var r = _lit_first_verified_lane[
+                lit=lit, cl=cl, off_a=off_a, off_b=off_b
+            ](input, pos, m)
+            if r >= 0:
+                return r
+        pos += W
+        pos -= Int(ptr.unsafe_offset(pos + off_a)) & (W - 1)
     while True:
         while pos + 4 * W + last_off <= input_len:
             var b0 = ptr.unsafe_offset(pos + off_a).unsafe_load[width=W]()
@@ -745,7 +935,9 @@ def _rare_scan[
                 return r
         comptime if adapt:
             gate_misses += 1
-            if gate_misses >= 8 and 4 * gate_misses > (pos - start) // (4 * W):
+            if gate_misses >= 8 and 4 * gate_misses > per_block * (
+                (pos - start) // (4 * W)
+            ):
                 return -2 - (pos + 4 * W)
         pos += 4 * W
 
