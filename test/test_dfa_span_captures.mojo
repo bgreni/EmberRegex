@@ -16,12 +16,10 @@ order (see `Regex._span_fill_slots`).
 """
 
 from emberregex import Regex
-from emberregex.backtrack import SbtLoopMemo
 from emberregex.engine import (
     NEAR_BYTES,
     _LFWalk,
     _NearGate,
-    _SpanPike,
     _attempts_linear,
     _lead_loop_class,
     _steps_to_split,
@@ -314,7 +312,7 @@ def _near[
     """The start `_near_match` finds from `pos`, or -1."""
     var re = Regex[p]()
     var slots = Array[Int, Regex[p]._num_slots](fill=-1)
-    var loops = SbtLoopMemo(Regex[p]._lf_loops)
+    var loops = Regex[p]._Loops(Regex[p]._lf_loops)
     return re._near_match(input.as_bytes(), pos, slots, loops, speculate, ask)[
         0
     ]
@@ -522,7 +520,7 @@ def _spans_by_attempt[p: StaticString](input: String) raises -> Bool:
     attempt found them all: only it writes a slot in such a walk."""
     var re = Regex[p]()
     var want = re.finditer(input)
-    var pike = _SpanPike[Regex[p]._num_slots, Regex[p]._span_lane]()
+    var pike = Regex[p]._Pike()
     var walk = _LFWalk(Pointer(to=pike))
     var pos = 0
     var by_attempt = True

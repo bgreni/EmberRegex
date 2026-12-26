@@ -151,7 +151,6 @@ from .backtrack import (
     sbt_stack_floor,
     SBT_BUDGET,
     SBT_HEAP_RETRY_BUDGET,
-    SBT_LOOP_ROWS,
     SBT_MEMO_BITS,
     SBT_WALK_STEPS,
     SBT_WALK_STEPS_PIKE,
@@ -162,7 +161,10 @@ from .backtrack import (
     _sbt_arm_admits,
     _sbt_try_match,
     _SbtSt,
+    SBT_LOOK_ROWS,
     SbtLoopMemo,
+    sbt_look_rows,
+    sbt_look_skip,
     sbt_memo_budget,
     sbt_memo_ok,
     sbt_memo_rows,
@@ -415,7 +417,7 @@ def _sbt_run[
             var spent = Pointer[Int, MutAnyOrigin](
                 unsafe_from_address=loops_addr
             )
-            spent[unsafe_offset=3 * SBT_LOOP_ROWS] += SBT_BUDGET - budget
+            spent[] += SBT_BUDGET - budget
             # Where only the Pike VM is left, it has to be worth its price.
             var per_byte = SBT_WALK_STEPS
             comptime if fallback == SbtFallback.pike:
@@ -424,10 +426,7 @@ def _sbt_run[
                     or memo_rows * (len(input) + 1) > SBT_MEMO_BITS
                 ):
                     per_byte = SBT_WALK_STEPS_PIKE
-            if (
-                spent[unsafe_offset=3 * SBT_LOOP_ROWS]
-                > SBT_BUDGET + per_byte * pos
-            ):
+            if spent[] > SBT_BUDGET + per_byte * pos:
                 comptime if memo_rows > 0:
                     if memo_rows * (len(input) + 1) <= SBT_MEMO_BITS:
                         memo = List[UInt64](
@@ -2678,6 +2677,30 @@ def _lane_near_byte[pattern: String, flags: RegexFlags]() -> SIMD[DType.int, 2]:
     return SIMD[DType.int, 2](-1)
 
 
+def _lane_loop_rows[pattern: String, flags: RegexFlags]() -> Int:
+    comptime R = Regex[pattern, flags]
+    # Where no attempt is made that takes a memo (a class run has one loop,
+    # entered once; the heap walk of a wide pattern has its own) the
+    # per-state plan is not even built.
+    comptime if R._wide or R._use_runs or R._strategy.use_simd_literal or (
+        R._strategy.use_dfa and not (R._lf_loops or R._use_lazy_dfa)
+    ):
+        return 0
+    else:  # (Behind the `comptime if` it would be built all the same.)
+        return _SbtSt[R._pat, R._start].info.loop_rows
+
+
+def _lane_match_rows[pattern: String, flags: RegexFlags]() -> Int:
+    comptime R = Regex[pattern, flags]
+    # Not `_loop_rows`, which asks for the search lanes: a program that only
+    # calls match() would compile the start plans (4 % of its build).
+    comptime if R._wide:
+        return 0
+    elif _SbtSt[R._pat, R._start].info.loops_again > 0:
+        return _SbtSt[R._pat, R._start].info.loop_rows
+    return 0
+
+
 def _lane_bt_loops[pattern: String, flags: RegexFlags]() -> Bool:
     comptime R = Regex[pattern, flags]
     comptime if not (
@@ -2946,7 +2969,7 @@ def _start_plans[pattern: String, flags: RegexFlags]() -> StartPlans:
     )
 
 
-struct _SpanPike[num_slots: Int, span: Bool](Movable):
+struct _SpanPike[num_slots: Int, span: Bool, rows: Int](Movable):
     """The capture lane's per-walk span-confirm state, declared by the
     verbs and reached through `_LFWalk.pike` — a pointer, never the
     struct by value (see `_LFWalk`).
@@ -2974,7 +2997,7 @@ struct _SpanPike[num_slots: Int, span: Bool](Movable):
     # Here for the pointer: passed by value (as any `mut` argument is) it
     # cost every match of every pattern 60 instructions.
     var gap: GapAt
-    var loops: SbtLoopMemo
+    var loops: SbtLoopMemo[Self.rows]
     var vm: _LatePike[Self.num_slots, False] if Self.span else NoneType
 
     @always_inline
@@ -2983,7 +3006,7 @@ struct _SpanPike[num_slots: Int, span: Bool](Movable):
     ):
         self.sbt_ok = True
         self.gap = GapAt(tracks, later)
-        self.loops = SbtLoopMemo(loops)
+        self.loops = SbtLoopMemo[Self.rows](loops)
         comptime if Self.span:
             self.vm = _LatePike[Self.num_slots, False]()
         else:
@@ -3022,7 +3045,7 @@ struct _NearGate(Copyable):
             self.skip = self.backoff
 
 
-struct _LFWalk[num_slots: Int, span: Bool, origin: MutOrigin](
+struct _LFWalk[num_slots: Int, span: Bool, rows: Int, origin: MutOrigin](
     Copyable, Movable
 ):
     """Per-walk state of the leftmost-first lane (one per search / finditer
@@ -3049,7 +3072,9 @@ struct _LFWalk[num_slots: Int, span: Bool, origin: MutOrigin](
     var speculate: Bool
     # What `_lf_try_sbt` may still lose in this walk: none, no attempt.
     var credit: Int
-    var pike: Pointer[_SpanPike[Self.num_slots, Self.span], Self.origin]
+    var pike: Pointer[
+        _SpanPike[Self.num_slots, Self.span, Self.rows], Self.origin
+    ]
     # The forward walker's acceleration still pays on this input; the
     # first walk that finds it does not clears it for the rest of the verb
     # (`edfa_match_at_adaptive`), so a findall over prose stops re-probing
@@ -3064,7 +3089,9 @@ struct _LFWalk[num_slots: Int, span: Bool, origin: MutOrigin](
     @always_inline
     def __init__(
         out self,
-        pike: Pointer[_SpanPike[Self.num_slots, Self.span], Self.origin],
+        pike: Pointer[
+            _SpanPike[Self.num_slots, Self.span, Self.rows], Self.origin
+        ],
     ):
         self.speculate = True
         self.credit = LF_TRY_CREDIT
@@ -3104,9 +3131,9 @@ struct MatchIter[
     var _retried: Bool
     var _near: _NearGate
     var _accel: Bool
-    var _pike: _SpanPike[Self._R._num_slots, Self._R._span_lane]
+    var _pike: Self._R._Pike
     var _memo: List[UInt64]
-    var _loops: SbtLoopMemo
+    var _loops: Self._R._Loops
     # The Pike VM the rest of the input is left to once an engine has
     # given up (see `_each_match`); empty until then.
     var _vm: _LatePike[Self._R._num_slots, Self._R._may_look]
@@ -3117,7 +3144,7 @@ struct MatchIter[
     # character (`Regex._refused`).
     var _first: Int
     # The block of text the class-run lane is in (class_runs.mojo).
-    var _run: RunCursor
+    var _run: RunCursor if Self._R._use_runs else NoneType
 
     def __init__(
         out self,
@@ -3134,19 +3161,21 @@ struct MatchIter[
         self._retried = False
         self._near = re[]._near_gate(input, pos)
         self._accel = True
-        self._pike = _SpanPike[Self._R._num_slots, Self._R._span_lane](
+        self._pike = Self._R._Pike(
             Self._R._lf_loops,
             Self._R._tracks_gap,
             Self._R._use_plan,
         )
         self._memo = List[UInt64]()
-        self._loops = SbtLoopMemo(Self._R._bt_loops)
+        self._loops = Self._R._Loops(Self._R._bt_loops)
         self._vm = _LatePike[Self._R._num_slots, Self._R._may_look]()
         self._behind = -1
         self._first = pos
-        self._run = RunCursor()
         comptime if Self._R._use_runs:
+            self._run = RunCursor()
             Self._R._run_start(input, pos, self._run)
+        else:
+            self._run = None
 
     def __iter__(var self) -> Self:
         return self^
@@ -3295,7 +3324,9 @@ struct MatchIter[
                             return Self.Element(
                                 matched=True, start=pos, end=end, slots=slots^
                             )
-                        pos = re._bt_failed(input, pos, self._far_at)
+                        pos = re._bt_failed(
+                            input, pos, self._far_at, self._loops
+                        )
                     return Self.Element.no_match()
             except EngineGaveUp:
                 # See match(): dead for a backreference pattern, gated so
@@ -3313,7 +3344,7 @@ struct MatchIter[
                                 # Its next candidate may be the same start.
                                 self._pike.gap.stop()
                             self._memo = List[UInt64]()
-                            self._loops = SbtLoopMemo()
+                            self._loops = Self._R._Loops()
                             return self._step_again()
                     return self._hand_over()
 
@@ -3921,6 +3952,13 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     # Do the attempts that share a walk's memo read or write it?
     comptime _lf_loops = _lane_lf_loops[Self.pattern, Self.flags]()
     comptime _near_byte = _lane_near_byte[Self.pattern, Self.flags]()
+    # The rows of this pattern's `SbtLoopMemo`: none, no walk is given one.
+    comptime _loop_rows = _lane_loop_rows[Self.pattern, Self.flags]()
+    comptime _Loops = SbtLoopMemo[Self._loop_rows]
+    comptime _match_rows = _lane_match_rows[Self.pattern, Self.flags]()
+    comptime _Pike = _SpanPike[
+        Self._num_slots, Self._span_lane, Self._loop_rows
+    ]
     # Does the backtracker lane's walk look at its `SbtLoopMemo` (see
     # `_bt`)? False, and nothing elaborated, on the other lanes.
     comptime _bt_loops = _lane_bt_loops[Self.pattern, Self.flags]()
@@ -3945,6 +3983,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     # captures its attempts are table walks, which lose to the backtracker's
     # code over the lines of a `(?m)^` pattern only.
     comptime _near_list = _lane_near_list[Self.pattern, Self.flags]()
+    # The list verbs make one attempt right behind each match in their own
     # The run a failed attempt rules out (see `_bt_fail_next`). UTF-8
     # mode: only for an ASCII class, whose run ends between characters.
     comptime _lead_class = _lead_loop_class(Self.nfa)
@@ -4244,6 +4283,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     @always_inline
     def _bt[
         origin: Origin,
+        rows: Int,
         //,
         state_idx: Int = Self._start,
         anchored_end: Bool = False,
@@ -4254,7 +4294,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         pos: Int,
         mut slots: Array[Int, Self._num_slots],
         mut memo: List[UInt64],
-        mut loops: SbtLoopMemo,
+        mut loops: SbtLoopMemo[rows],
         end_at: Int = -1,
         steps_addr: Int = 0,
     ) raises EngineGaveUp -> Int:
@@ -4273,8 +4313,8 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             var loops_addr = 0
             comptime info = _SbtSt[Self._pat, state_idx].info
             comptime if (
-                info.loops_again if anchored_end else info.loop_rows
-            ) > 0 or (Self._sbt_general_loop and not anchored_end):
+                rows > 0 and (info.loops_again > 0 or not anchored_end)
+            ) or (Self._sbt_general_loop and not anchored_end):
                 loops_addr = loops.addr()
             var end = _sbt_run[
                 pattern=Self._pat,
@@ -4296,7 +4336,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
 
     @no_inline
     def _bt_wide[
-        origin: Origin, //
+        origin: Origin, rows: Int, //
     ](
         self,
         input: Span[Byte, origin],
@@ -4304,7 +4344,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         pos: Int,
         mut slots: Array[Int, Self._num_slots],
         mut memo: List[UInt64],
-        mut loops: SbtLoopMemo,
+        mut loops: SbtLoopMemo[rows],
         anchored_end: Bool,
         end_at: Int,
     ) raises EngineGaveUp -> Int:
@@ -4318,7 +4358,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             return heapbt_match[num_slots=Self._num_slots](
                 nfa, input, state_idx, pos, slots, anchored_end, end_at
             )
-        ref spent = loops.cells[3 * SBT_LOOP_ROWS]
+        ref spent = loops.cells[0]
         var words = hbt_memo_words(len(nfa.states), len(input))
         if len(memo) == 0:
             var steps = SBT_BUDGET
@@ -4366,7 +4406,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         pos: Int,
         mut slots: Array[Int, Self._num_slots],
         mut memo: List[UInt64],
-        mut loops: SbtLoopMemo,
+        mut loops: Self._Loops,
         steps_addr: Int = 0,
     ) raises EngineGaveUp -> Int:
         """`_bt` at a position that `_bt_candidate` found. A `try_` verb
@@ -4487,7 +4527,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         LF_SBT_ATTEMPT_BUDGET."""
         var slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
         var budget = LF_SBT_ATTEMPT_BUDGET
-        var loops = SbtLoopMemo()
+        var loops = Self._Loops()
         return self._sbt_match_at(input, start, slots, budget, loops)
 
     @always_inline
@@ -4499,7 +4539,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         start: Int,
         mut slots: Array[Int, Self._num_slots],
         mut budget: Int,
-        mut loops: SbtLoopMemo,
+        mut loops: Self._Loops,
     ) -> Int:
         """Speculative anchored attempt at `start` on the specialized
         backtracker: the leftmost-first end, -1 when nothing matches
@@ -4522,7 +4562,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         one walk over one input.
         """
         var loops_addr = 0
-        comptime if _SbtSt[Self._pat, Self._start].info.loop_rows > 0:
+        comptime if Self._loop_rows > 0:
             loops_addr = loops.addr()
         var end = _sbt_try_match[
             pattern=Self._pat,
@@ -4554,7 +4594,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         input: Span[Byte, origin],
         mut pos: Int,
         mut slots: Array[Int, Self._num_slots],
-        mut loops: SbtLoopMemo,
+        mut loops: Self._Loops,
         mut speculate: Bool,
         first: Bool = False,
     ) -> Tuple[Int, Int]:
@@ -4782,6 +4822,31 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         return (-1, -1)
 
     @always_inline
+    def _short_absent[
+        origin: Origin, //
+    ](self, input: Span[Byte, origin], pos: Int) -> Bool:
+        """Is something that every match contains missing from a short text
+        (NEAR_ASK_FIRST) from `pos` on?"""
+        comptime B = Self._near_byte
+        comptime if B[0] < 0:
+            return False
+        elif B[1] < 0:
+            return (
+                len(input) - pos <= NEAR_ASK_FIRST
+                and simd_find_byte(input, UInt8(B[0]), pos) < 0
+            )
+        else:
+            return (
+                len(input) - pos <= NEAR_ASK_FIRST
+                and simd_find_then[
+                    first=UInt8(B[0]),
+                    n=1,
+                    nexts=SIMD[DType.uint8, 4](UInt8(B[1])),
+                ](input, pos)
+                < 0
+            )
+
+    @always_inline
     def _near_absent[
         origin: Origin, //
     ](self, input: Span[Byte, origin], pos: Int, mut work: Int) -> Bool:
@@ -4873,31 +4938,6 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         return -1
 
     @always_inline
-    def _short_absent[
-        origin: Origin, //
-    ](self, input: Span[Byte, origin], pos: Int) -> Bool:
-        """Is something that every match contains missing from a short text
-        (NEAR_ASK_FIRST) from `pos` on?"""
-        comptime B = Self._near_byte
-        comptime if B[0] < 0:
-            return False
-        elif B[1] < 0:
-            return (
-                len(input) - pos <= NEAR_ASK_FIRST
-                and simd_find_byte(input, UInt8(B[0]), pos) < 0
-            )
-        else:
-            return (
-                len(input) - pos <= NEAR_ASK_FIRST
-                and simd_find_then[
-                    first=UInt8(B[0]),
-                    n=1,
-                    nexts=SIMD[DType.uint8, 4](UInt8(B[1])),
-                ](input, pos)
-                < 0
-            )
-
-    @always_inline
     def _lf_candidate[
         origin: Origin, //
     ](self, input: Span[Byte, origin], input_len: Int, pos: Int) -> Int:
@@ -4963,7 +5003,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         mut self,
         input: Span[Byte, origin],
         pos: Int,
-        mut walk: _LFWalk[Self._num_slots, Self._span_lane, wo],
+        mut walk: _LFWalk[
+            Self._num_slots, Self._span_lane, Self._loop_rows, wo
+        ],
         mut slots: Array[Int, Self._num_slots],
         fill: Bool,
         lit_hint: Int = -1,
@@ -5468,7 +5510,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         self,
         input: Span[Byte, origin],
         pos: Int,
-        mut walk: _LFWalk[Self._num_slots, Self._span_lane, wo],
+        mut walk: _LFWalk[
+            Self._num_slots, Self._span_lane, Self._loop_rows, wo
+        ],
         mut slots: Array[Int, Self._num_slots],
     ) -> Tuple[Int, Int]:
         """`_lf_next_match` for a `_lf_pivot_direct` pattern (`\\w+ \\d+`).
@@ -5513,7 +5557,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         self,
         input: Span[Byte, origin],
         pos: Int,
-        mut walk: _LFWalk[Self._num_slots, Self._span_lane, wo],
+        mut walk: _LFWalk[
+            Self._num_slots, Self._span_lane, Self._loop_rows, wo
+        ],
         mut slots: Array[Int, Self._num_slots],
         once: Bool = False,
     ) -> Tuple[Int, Int]:
@@ -5568,7 +5614,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         self,
         input: Span[Byte, origin],
         pos: Int,
-        mut walk: _LFWalk[Self._num_slots, Self._span_lane, wo],
+        mut walk: _LFWalk[
+            Self._num_slots, Self._span_lane, Self._loop_rows, wo
+        ],
         mut slots: Array[Int, Self._num_slots],
     ) -> Tuple[Int, Int]:
         """`_lf_next_match` past the walk's first match, for a
@@ -5741,7 +5789,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         self,
         input: Span[Byte, origin],
         pos: Int,
-        mut walk: _LFWalk[Self._num_slots, Self._span_lane, wo],
+        mut walk: _LFWalk[
+            Self._num_slots, Self._span_lane, Self._loop_rows, wo
+        ],
         mut slots: Array[Int, Self._num_slots],
         mut from_: Int,
     ) -> Tuple[Int, Int]:
@@ -5777,7 +5827,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         self,
         input: Span[Byte, origin],
         pos: Int,
-        mut walk: _LFWalk[Self._num_slots, Self._span_lane, wo],
+        mut walk: _LFWalk[
+            Self._num_slots, Self._span_lane, Self._loop_rows, wo
+        ],
         mut slots: Array[Int, Self._num_slots],
         fill: Bool,
     ) -> Tuple[Int, Int]:
@@ -5834,7 +5886,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         self,
         input: Span[Byte, origin],
         failed: Int,
-        mut walk: _LFWalk[Self._num_slots, Self._span_lane, wo],
+        mut walk: _LFWalk[
+            Self._num_slots, Self._span_lane, Self._loop_rows, wo
+        ],
         mut slots: Array[Int, Self._num_slots],
         fill: Bool,
     ) -> Tuple[Int, Int]:
@@ -5856,7 +5910,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         self,
         input: Span[Byte, origin],
         pos: Int,
-        mut walk: _LFWalk[Self._num_slots, Self._span_lane, wo],
+        mut walk: _LFWalk[
+            Self._num_slots, Self._span_lane, Self._loop_rows, wo
+        ],
         mut slots: Array[Int, Self._num_slots],
         fill: Bool,
     ) -> Tuple[Int, Int]:
@@ -5900,7 +5956,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         input: Span[Byte, origin],
         first: Int,
         end: Int,
-        mut walk: _LFWalk[Self._num_slots, Self._span_lane, wo],
+        mut walk: _LFWalk[
+            Self._num_slots, Self._span_lane, Self._loop_rows, wo
+        ],
         mut slots: Array[Int, Self._num_slots],
         fill: Bool,
     ) -> Tuple[Int, Int]:
@@ -5932,7 +5990,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         self,
         input: Span[Byte, origin],
         pos: Int,
-        mut walk: _LFWalk[Self._num_slots, Self._span_lane, wo],
+        mut walk: _LFWalk[
+            Self._num_slots, Self._span_lane, Self._loop_rows, wo
+        ],
         mut slots: Array[Int, Self._num_slots],
         fill: Bool,
     ) -> Tuple[Int, Int]:
@@ -6081,9 +6141,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     ](mut self, input: Span[Byte, origin], start: Int) -> Int:
         """The start plan's part of `_lf_is_match`: -2 when there is a
         match, -1 when there is none, else where the lane goes on from."""
-        var pike = _SpanPike[Self._num_slots, Self._span_lane](
-            Self._lf_loops, True
-        )
+        var pike = Self._Pike(Self._lf_loops, True)
         var walk = _LFWalk(Pointer(to=pike))
         var slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
         var p = start
@@ -6266,7 +6324,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         input: Span[Byte, origin],
         pos: Int,
         starts: Bool,
-        pike: Pointer[_SpanPike[Self._num_slots, Self._span_lane], wo],
+        pike: Pointer[Self._Pike, wo],
     ) -> Tuple[Int, Int]:
         """`_lf_next_match` on the lazy leftmost-first engine
         (`_use_lazy_lf`): the forward walk from the first candidate for
@@ -6436,7 +6494,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         self,
         input: Span[Byte, origin],
         pos: Int,
-        pike: Pointer[_SpanPike[Self._num_slots, Self._span_lane], wo],
+        pike: Pointer[Self._Pike, wo],
     ) -> Tuple[Int, Int]:
         """The backtracker at the start plan's candidates from `pos` on,
         while they pay: a match, (-1, -1) when there is none, or (-2, p) when
@@ -6698,7 +6756,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         input: Span[Byte, origin],
         first: Int,
         found: Tuple[Int, Int],
-        mut walk: _LFWalk[Self._num_slots, Self._span_lane, wo],
+        mut walk: _LFWalk[
+            Self._num_slots, Self._span_lane, Self._loop_rows, wo
+        ],
         mut slots: Array[Int, Self._num_slots],
     ) -> Tuple[Int, Int]:
         """The first match from `found` on that is not `_refused`: what
@@ -6724,7 +6784,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         self,
         input: Span[Byte, origin],
         s0: Int,
-        pike: Pointer[_SpanPike[Self._num_slots, Self._span_lane], wo],
+        pike: Pointer[Self._Pike, wo],
         mut slots: Array[Int, Self._num_slots],
         fill: Bool,
         mut accel: Bool,
@@ -6811,7 +6871,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         start: Int,
         end: Int,
         mut slots: Array[Int, Self._num_slots],
-        pike: Pointer[_SpanPike[Self._num_slots, Self._span_lane], wo],
+        pike: Pointer[Self._Pike, wo],
     ):
         """`_span_fill_slots` for a pattern on the lazy lane."""
         ref nfa = rebind[NFA](self._dfa_nfa)
@@ -6839,7 +6899,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         start: Int,
         end: Int,
         mut slots: Array[Int, Self._num_slots],
-        pike: Pointer[_SpanPike[Self._num_slots, Self._span_lane], wo],
+        pike: Pointer[Self._Pike, wo],
     ):
         """Capture slots of the leftmost-first match `[start, end)` —
         step three of the DFA-bounded capture lane: the one-pass DFA
@@ -6892,7 +6952,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             if pike[].sbt_ok:
                 try:
                     var memo = List[UInt64]()
-                    var loops = SbtLoopMemo()
+                    var loops = Self._Loops()
                     var got = self._bt[anchored_end=True](
                         input, start, slots, memo, loops, end_at=end
                     )
@@ -6941,7 +7001,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         start: Int,
         end: Int,
         mut slots: Array[Int, Self._num_slots],
-        pike: Pointer[_SpanPike[Self._num_slots, Self._span_lane], wo],
+        pike: Pointer[Self._Pike, wo],
     ):
         """Pike VM on the exact span `[start, end)`: anchored at `start`,
         MATCH accepted only at `end`, anchors resolved against the whole
@@ -7239,7 +7299,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                     return MatchResult[Self._num_slots].no_match()
             try:
                 var sbt_memo = List[UInt64]()
-                var sbt_loops = SbtLoopMemo()
+                var sbt_loops = SbtLoopMemo[Self._match_rows]()
                 var slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
                 # anchored_end: MATCH only accepts at end of input, so
                 # alternatives that prefer a shorter match (e.g. `(a|ab)`
@@ -7384,7 +7444,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             # slots, and nothing has to be determinized for it.
             try:
                 var sbt_memo = List[UInt64]()
-                var sbt_loops = SbtLoopMemo()
+                var sbt_loops = Self._Loops()
                 var slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
                 var end = self._bt(input, start, slots, sbt_memo, sbt_loops)
                 if end < 0:
@@ -7532,7 +7592,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             return self._match_in[ranged=False](input, 0)
         elif Self._near_ok:
             var slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
-            var loops = SbtLoopMemo(Self._lf_loops)
+            var loops = Self._Loops(Self._lf_loops)
             var speculate = True
             var rng = self._near_match(
                 input, start_pos, slots, loops, speculate, True
@@ -7605,7 +7665,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             # verb: the walk's state lives in the verb's frame and the
             # walk carries a pointer to it — see `_LFWalk`'s docstring
             # for why it is shaped this way.
-            var pike = _SpanPike[Self._num_slots, Self._span_lane](
+            var pike = Self._Pike(
                 Self._lf_loops,
                 Self._tracks_gap,
                 Self._use_plan,
@@ -7676,7 +7736,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         """search() on the backtracker lane."""
         comptime if Self._bt_by_line:
             var sbt_memo = List[UInt64]()
-            var sbt_loops = SbtLoopMemo()
+            var sbt_loops = Self._Loops()
             var slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
             var rng = self._bt_next_bol[filtered=True](
                 input, start_pos, slots, sbt_memo, sbt_loops
@@ -7697,7 +7757,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         backtracker decides."""
         # One (state, pos) memo for this whole walk — see _sbt_run.
         var sbt_memo = List[UInt64]()
-        var sbt_loops = SbtLoopMemo()
+        var sbt_loops = Self._Loops()
         var gap = GapAt(Self._use_plan or Self._use_end, True)
         var pos = start_pos
         var far_at = 0
@@ -7715,7 +7775,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 return MatchResult[Self._num_slots](
                     matched=True, start=pos, end=end, slots=slots^
                 )
-            pos = self._bt_failed(input, pos, far_at)
+            pos = self._bt_failed(input, pos, far_at, sbt_loops)
         return MatchResult[Self._num_slots].no_match()
 
     @always_inline
@@ -7727,7 +7787,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         start_pos: Int,
         mut slots: Array[Int, Self._num_slots],
         mut sbt_memo: List[UInt64],
-        mut sbt_loops: SbtLoopMemo,
+        mut sbt_loops: Self._Loops,
         steps_addr: Int = 0,
     ) raises EngineGaveUp -> Tuple[Int, Int]:
         """The leftmost-first match starting at or after `start_pos` of a
@@ -8017,7 +8077,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                     return
         elif Self._use_lf_lane:
             # Per-walk state in this frame, see `_LFWalk`.
-            var pike = _SpanPike[Self._num_slots, Self._span_lane](
+            var pike = Self._Pike(
                 Self._lf_loops,
                 Self._tracks_gap,
                 Self._use_plan,
@@ -8088,7 +8148,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             #
             # One (state, pos) memo for this whole walk — see _sbt_run.
             var sbt_memo = List[UInt64]()
-            var sbt_loops = SbtLoopMemo()
+            var sbt_loops = Self._Loops()
             var far_at = 0
             comptime if limited and Self._use_bt_far:
                 # Its steps are not counted.
@@ -8122,7 +8182,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                             steps_addr=steps_addr,
                         )
                         if end < 0:
-                            pos = self._bt_failed(input, pos, far_at)
+                            pos = self._bt_failed(input, pos, far_at, sbt_loops)
                             continue
                         comptime if Self._use_plan:
                             gap.matched()
@@ -8158,7 +8218,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         gave up: once more with `_bt_far` in front of it, and the Pike VM if
         it gives up again."""
         var memo = List[UInt64]()
-        var loops = SbtLoopMemo()
+        var loops = Self._Loops()
         var far_at = FAR_NOW
         var pos = start
         try:
@@ -8171,7 +8231,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 var slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
                 var end = self._bt(input, pos, slots, memo, loops)
                 if end < 0:
-                    pos = self._bt_failed(input, pos, far_at)
+                    pos = self._bt_failed(input, pos, far_at, loops)
                     continue
                 if not f(pos, end, slots^):
                     return
@@ -8339,7 +8399,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 )
             ):
                 var slots = Array[Int, Self._num_slots](fill=-1)
-                var loops = SbtLoopMemo(Self._lf_loops)
+                var loops = Self._Loops(Self._lf_loops)
                 var speculate = True
                 if (
                     self._near_match(
@@ -8431,10 +8491,13 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                     unsafe_ptr=input.unsafe_ptr(), length=min(n, pos + WIN)
                 )
                 # Memos belong to one input, and every window is another one.
-                var sbt_loops = SbtLoopMemo()
+                var sbt_loops = Self._Loops()
                 if self._bt(near, pos, slots, sbt_memo, sbt_loops) >= 0:
                     return True
-                pos = self._bt_failed(input, pos, far_at)
+                # Not `_bt_failed`: what the memo knows ends at the window.
+                comptime if Self._use_bt_far:
+                    far_at -= 1
+                pos = self._bt_fail_next(input, pos)
                 # An attempt that needed the memo had spent its whole budget
                 # first, and would again in the next window. search()'s loop
                 # shares one memo among all of its attempts.
@@ -8488,7 +8551,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             and Self.nfa.has_word_boundary
             and _min_match_len(Self.nfa, 1) == 0
         ):
-            var pike = _SpanPike[Self._num_slots, Self._span_lane](
+            var pike = Self._Pike(
                 Self._lf_loops,
                 Self._tracks_gap,
                 Self._use_plan,
@@ -8502,7 +8565,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 rng = self._lf_unrefused(input, start, rng, walk, slots)
             return rng[0] >= 0
         elif Self._use_lazy_lf:
-            var pike = _SpanPike[Self._num_slots, Self._span_lane](
+            var pike = Self._Pike(
                 Self._lf_loops, Self._tracks_gap, Self._use_plan
             )
             return (
@@ -10271,10 +10334,29 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     @always_inline
     def _bt_failed[
         origin: Origin, //
-    ](self, input: Span[Byte, origin], pos: Int, mut far_at: Int) -> Int:
-        """`_bt_fail_next` in a loop over `_bt_candidate`."""
+    ](
+        self,
+        input: Span[Byte, origin],
+        pos: Int,
+        mut far_at: Int,
+        mut loops: Self._Loops,
+    ) -> Int:
+        """`_bt_fail_next` in a loop over `_bt_candidate`. What the attempts
+        found out about a leading lookahead rules out more than one start."""
         comptime if Self._use_bt_far:
             far_at -= 1
+        comptime if Self._loop_rows > 0:
+            comptime ROWS = sbt_look_rows[Self._pat]()
+            comptime if ROWS[0] >= 0:
+                var p = pos
+                comptime for i in range(SBT_LOOK_ROWS):
+                    comptime if ROWS[2 * i] >= 0:
+                        p = sbt_look_skip[ROWS[2 * i], ROWS[2 * i + 1]](
+                            loops.addr(), p
+                        )
+                loops.alive()
+                if p > pos:
+                    return _scan_bump[Self._scan_step](input, p)
         return self._bt_fail_next(input, pos)
 
     @no_inline
@@ -10952,7 +11034,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 # the DFA lanes, and an empty List still costs a few stores
                 # and a destructor edge on a path that never uses it.
                 var sbt_memo = List[UInt64]()
-                var sbt_loops = SbtLoopMemo()
+                var sbt_loops = Self._Loops()
                 var slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
                 var end = self._bt(input, start, slots, sbt_memo, sbt_loops)
                 if end >= 0:

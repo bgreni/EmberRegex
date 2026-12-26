@@ -16,6 +16,8 @@ from emberregex.backtrack import (
     SBT_LOOP_ROWS,
     SBT_MEMO_BUDGET_MIN,
     SbtLoopMemo,
+    sbt_look_rows,
+    sbt_look_skip,
     _SbtSt,
     _sbt_single_byte,
     _sbt_try_match,
@@ -580,6 +582,51 @@ def test_loop_memo_answers_once_per_run() raises:
     assert_equal(
         comptime (_loop_rows["a*b" * (SBT_LOOP_ROWS + 1)]()), SBT_LOOP_ROWS
     )
+
+
+def test_failed_lookahead_rules_out_its_run() raises:
+    # `(?=.*x)a`: the first attempt at a line without an x answers for every
+    # start in the line, which no attempt is made at then.
+    comptime LOOK = "(?=(\\w*1)x)a"
+    comptime R = Regex[LOOK]
+    comptime ROWS = sbt_look_rows[LOOK]()
+    assert_equal(ROWS[0], 0)
+    assert_equal(ROWS[1], 0)
+    assert_equal(ROWS[2], -1)
+    var text = String("a1") * 40 + "x" + String("a1") * 40 + " a1x"
+    var bytes = text.as_bytes()
+    var loops = R._Loops()
+    var slots = Array[Int, R._num_slots](fill=-1)
+    # No memo, no news.
+    var skip = sbt_look_skip[ROWS[0], ROWS[1]](loops.addr(), 5)
+    loops.alive()
+    assert_equal(skip, 5)
+    for s in [81, 0, 1]:
+        var budget = SBT_BUDGET
+        var end = _sbt_try_match[
+            pattern=LOOK, state_idx=R._start, num_slots=R._num_slots
+        ](bytes, s, slots, budget, loops.addr(), 0, -1)
+        skip = sbt_look_skip[ROWS[0], ROWS[1]](loops.addr(), s)
+        loops.alive()
+        # Behind the x nothing leads on up to the blank. In front of it the
+        # run from 0 has an exit that does, so the start at 1 is asked too.
+        assert_equal(end, 1 if s == 0 else -1)
+        assert_equal(skip, 161 if s == 81 else s)
+    var re = R()
+    assert_equal(re.search(text).start, 0)
+    assert_equal(re.search(text, 80).start, 162)
+    # What the lookahead takes in front of its loop counts, a negated one
+    # and a bounded loop say nothing, and the walk stops at the first byte
+    # the match takes.
+    comptime FAR = sbt_look_rows["^(?!\\w*3)(?=ab\\w*1x)(?=.{2,}y)a(?=.*z)"]()
+    assert_equal(FAR[1], 2)
+    assert_true(FAR[0] >= 0 and FAR[2] >= 0)
+    assert_equal(FAR[3], 2)
+    assert_equal(FAR[4], -1)
+    # An x is not looked for from every a: linear in the line's length.
+    var line = Regex["(?=.*x)a"]()
+    for n in [20, 100, 5000]:
+        assert_false(line.is_match(String("a") * n + "\nx"))
 
 
 def _loop_rows[p: String]() -> Int:

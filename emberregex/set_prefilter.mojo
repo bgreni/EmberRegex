@@ -859,14 +859,11 @@ def confirm_span[
     # in front of `end` was walked from each of its n starts, each a pass
     # over the run (`a+(?!a)`: a pass per byte handed back, too).
     # A pattern without such a loop sets none up: `foo(?!bar)` 1.1x with it.
-    comptime ROWS = _SbtSt[pattern, nfa.start].info.loop_rows > 0
-    var loops: SbtLoopMemo if ROWS else NoneType
+    comptime ROWS = _SbtSt[pattern, nfa.start].info.loop_rows
+    var loops = SbtLoopMemo[ROWS](ROWS > 0)
     var loops_addr = 0
-    comptime if ROWS:
-        loops = SbtLoopMemo()
+    comptime if ROWS > 0:
         loops_addr = loops.addr()
-    else:
-        loops = None
     var spent = 0
     var last = confirm_last_start[pattern=pattern](input, end)
     for s in range(lo, last + 1):
@@ -897,7 +894,7 @@ def confirm_span[
             stack_floor=stack_floor,
             end_at=end,
         )
-        comptime if ROWS:
+        comptime if ROWS > 0:
             loops.alive()
         if budget < 0:
             comptime if fallback == SbtFallback.heap_memo:
@@ -1015,20 +1012,17 @@ def confirm_span_limited[
     comptime plan = sbt_depth_plan(nfa, cyclic)
     comptime NS = 2 if nfa.group_count <= 0 else 2 * nfa.group_count
     comptime memoized = sbt_fallback(nfa) != SbtFallback.heap
-    comptime ROWS = _SbtSt[pattern, nfa.start].info.loop_rows > 0
+    comptime ROWS = _SbtSt[pattern, nfa.start].info.loop_rows
     var memo = List[UInt64]()
     var words = 0
     comptime if memoized:
         comptime NST = len(nfa.states)
         words = hbt_memo_words(NST, len(input))
     var stack_floor = sbt_stack_floor[plan.needs_guard](stack_lo, stack_hi)
-    var loops: SbtLoopMemo if ROWS else NoneType
+    var loops = SbtLoopMemo[ROWS](ROWS > 0)
     var loops_addr = 0
-    comptime if ROWS:
-        loops = SbtLoopMemo()
+    comptime if ROWS > 0:
         loops_addr = loops.addr()
-    else:
-        loops = None
     var lo = max(leftmost, 0)
     var spent = 0
     var last = confirm_last_start[pattern=pattern](input, end)
@@ -1055,7 +1049,7 @@ def confirm_span_limited[
             stack_floor=stack_floor,
             end_at=end,
         )
-        comptime if ROWS:
+        comptime if ROWS > 0:
             loops.alive()
         if budget >= 0:
             steps[] -= allowance - budget

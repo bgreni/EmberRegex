@@ -1621,7 +1621,7 @@ comptime SBT_LOOP_SMALL = 10
 comptime SBT_LOOP_ROWS = 8
 
 
-struct SbtLoopMemo(Movable):
+struct SbtLoopMemo[rows: Int = SBT_LOOP_ROWS](Movable):
     """What the attempts on one input have found out about the exits of the
     pattern's single-byte loops, one row per loop (`SbtInfo.loop_row`).
 
@@ -1647,20 +1647,22 @@ struct SbtLoopMemo(Movable):
     rows through an address (its `memo_addr`, when `memo_on` is off): 0
     means no memo."""
 
-    var cells: Array[Int, 3 * SBT_LOOP_ROWS + 1]
-    """The rows, column by column, and behind them the steps the failed
-    attempts of this walk have spent (`_sbt_run`)."""
+    var cells: Array[Int, 3 * Self.rows + 1]
+    """The steps the failed attempts of this walk have spent (`_sbt_run`),
+    and behind them the rows (`_sbt_row_addr`). `rows` is what the pattern
+    has: the memo lives in the frame of every search, and `iter()` hands it
+    on by value."""
 
     @always_inline
     def __init__(out self, used: Bool = True):
         """An empty memo; with `used` False (a constant at every caller)
         one that no walk will look at, which costs nothing to set up."""
         # `end` = -1 is an empty row; `low` and `top` are read behind it.
-        self.cells = Array[Int, 3 * SBT_LOOP_ROWS + 1](uninitialized=True)
+        self.cells = Array[Int, 3 * Self.rows + 1](uninitialized=True)
         if used:
-            self.cells[3 * SBT_LOOP_ROWS] = 0
-            for i in range(SBT_LOOP_ROWS):
-                self.cells[i] = -1
+            self.cells[0] = 0
+            comptime for i in range(Self.rows):
+                self.cells[3 * i + 1] = -1
 
     @always_inline
     def addr(mut self) -> Int:
@@ -1736,12 +1738,18 @@ def _sbt_eat_run[
 
 
 @always_inline
+def _sbt_row_addr(memo_addr: Int, row: Int) -> Int:
+    """The address of row `row` of the `SbtLoopMemo` at `memo_addr`."""
+    return memo_addr + (3 * row + 1) * size_of[Int]()
+
+
+@always_inline
 def _sbt_row_set(row_addr: Int, end: Int, low: Int, top: Int):
     """Writes a row of `SbtLoopMemo`."""
     var row = _sbt_at(row_addr)
     row[unsafe_offset=0] = end
-    row[unsafe_offset=SBT_LOOP_ROWS] = low
-    row[unsafe_offset=2 * SBT_LOOP_ROWS] = top
+    row[unsafe_offset=1] = low
+    row[unsafe_offset=2] = top
 
 
 @always_inline
@@ -1749,9 +1757,9 @@ def _sbt_lazy_known(row_addr: Int, pos: Int) -> Int:
     """What a lazy loop entered at `pos` finds in its row: the first exit
     that leads to a match, -1 when none does, -2 when it is not known."""
     var row = _sbt_at(row_addr)
-    if pos > row[unsafe_offset=0] or pos < row[unsafe_offset=SBT_LOOP_ROWS]:
+    if pos > row[unsafe_offset=0] or pos < row[unsafe_offset=1]:
         return -2
-    return row[unsafe_offset=2 * SBT_LOOP_ROWS]
+    return row[unsafe_offset=2]
 
 
 @no_inline
@@ -3097,6 +3105,74 @@ struct _SbtSt[pattern: String, idx: Int]:
     )
 
 
+comptime SBT_LOOK_ROWS = 4
+
+
+def sbt_look_rows[pattern: String]() -> SIMD[DType.int, 2 * SBT_LOOK_ROWS]:
+    """Comptime: the loops at the front of the positive lookaheads that a
+    match starts with (`(?=.*x)`, `^(?=.*[A-Z])(?=\\w+\\d)`), as pairs of a
+    row of the loop memo and the bytes the lookahead takes in front of the
+    loop; row -1 for none. See `sbt_look_skip`."""
+    comptime n = _SbtPlanOf[pattern].n
+    var out = SIMD[DType.int, 2 * SBT_LOOK_ROWS](-1)
+    var plan = _SbtPlanOf[pattern].plan.ptr()
+    var found = 0
+    var s = _SbtPlanOf[pattern].nfa.start
+    for _ in range(n):
+        if s < 0 or s >= n:
+            break
+        var st = sbt_info_at(plan.unsafe_offset(s * _SP_STRIDE))
+        match st.kind:
+            case .save | .anchor | .lookbehind:
+                pass
+            case .lookahead:
+                if not st.negated:
+                    var b = st.sub_start
+                    var ahead = 0
+                    while b >= 0 and b < n and ahead <= n:
+                        var sub = sbt_info_at(
+                            plan.unsafe_offset(b * _SP_STRIDE)
+                        )
+                        if sub.kind.is_consuming():
+                            ahead += 1
+                        elif sub.kind != NFAStateKind.save:
+                            if (
+                                (sub.simple_loop or sub.simple_lazy)
+                                and sub.loop_row >= 0
+                                and found < SBT_LOOK_ROWS
+                            ):
+                                out[2 * found] = sub.loop_row
+                                out[2 * found + 1] = ahead
+                                found += 1
+                            break
+                        b = sub.out1
+            case _:
+                break
+        s = st.out1
+    return out
+
+
+@always_inline
+def sbt_look_skip[row: Int, ahead: Int](memo_addr: Int, pos: Int) -> Int:
+    """The first start behind the failed one at `pos` that the loop with
+    this row, at the front of a lookahead, does not rule out: no exit above
+    `top` leads through the lookahead, so all the starts that enter the run
+    above it fail, up to its end. `pos` itself when the memo knows nothing.
+    That makes `(?=.*x)a` one pass over a line of `a`s, not one attempt per
+    `a`."""
+    var m = _sbt_at(_sbt_row_addr(memo_addr, row))
+    var end = m[unsafe_offset=0]
+    # A run is recorded from SBT_LOOP_NEAR bytes on, so -1 is the only end
+    # that is no run's.
+    if (
+        pos + ahead <= end
+        and pos + ahead >= m[unsafe_offset=1]
+        and pos + ahead > m[unsafe_offset=2]
+    ):
+        return end - ahead
+    return pos
+
+
 @always_inline
 def _sbt_greedy_loop[
     origin: Origin,
@@ -3205,15 +3281,15 @@ def _sbt_greedy_loop[
             var scan = True
             comptime if ROW >= 0:
                 if memo_addr != 0:
-                    row_addr = memo_addr + ROW * size_of[Int]()
+                    row_addr = _sbt_row_addr(memo_addr, ROW)
                     var m = _sbt_at(row_addr)
                     if max_pos <= m[unsafe_offset=0]:
                         known_end = m[unsafe_offset=0]
-                        top = m[unsafe_offset=2 * SBT_LOOP_ROWS]
+                        top = m[unsafe_offset=2]
                         # Inside the recorded run, or in front of it, or in
                         # an earlier run.
-                        scan = lo_pos < m[unsafe_offset=SBT_LOOP_ROWS]
-                        lim = m[unsafe_offset=SBT_LOOP_ROWS]
+                        scan = lo_pos < m[unsafe_offset=1]
+                        lim = m[unsafe_offset=1]
             if scan:
                 comptime if _sbt_body_count(body) == 256:
                     # `(?s).*`: there is nothing to look for.
@@ -4432,7 +4508,7 @@ def _sbt_walk[
                 var row_addr = 0
                 comptime if ROW >= 0:
                     if memo_addr != 0:
-                        row_addr = memo_addr + ROW * size_of[Int]()
+                        row_addr = _sbt_row_addr(memo_addr, ROW)
                         var known = _sbt_lazy_known(row_addr, pos)
                         if known == -1:
                             return -1

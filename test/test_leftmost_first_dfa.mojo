@@ -15,7 +15,6 @@ from emberregex import Regex
 from emberregex.constants import is_word_byte
 from emberregex.engine import (
     _LFWalk,
-    _SpanPike,
     LF_CLASSIC_WINDOW,
     LF_TRY_CREDIT,
 )
@@ -380,7 +379,7 @@ def test_short_token_attempts() raises:
         returns whether the walk still speculates at its end."""
         var re = S()
         var want = re._pike_finditer(input)
-        var pike = _SpanPike[S._num_slots, S._span_lane]()
+        var pike = S._Pike()
         var walk = _LFWalk(Pointer(to=pike))
         var slots = Array[Int, S._num_slots](fill=-1)
         var pos = 0
@@ -414,7 +413,7 @@ def test_short_token_attempts() raises:
     def credit(input: String) raises -> Int:
         var re = T()
         var want = re._pike_finditer(input)
-        var pike = _SpanPike[T._num_slots, T._span_lane]()
+        var pike = T._Pike()
         var walk = _LFWalk(Pointer(to=pike))
         var slots = Array[Int, T._num_slots](fill=-1)
         var pos = 0

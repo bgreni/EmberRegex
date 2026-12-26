@@ -664,6 +664,11 @@ Where fewer bytes are left than any match takes that is not empty
 (`shortest_nonempty`: 20 for `(?:A+){20}|`), the match is the empty one at once
 (`_only_empty`): else each empty match ahead of the end is a walk to the end.
 
+A lookahead that a pattern starts with, and that starts with a loop, says as
+much of the later starts (`(?=.*x)a`, `sbt_look_skip`): when no exit of the
+run leads through it, no start does that enters the same run, and the search
+goes on behind the run (`_bt_failed`).
+
 A search of a short text (`NEAR_ASK_FIRST`, 64 bytes) that has no literal
 prefix asks for one byte of what every match contains before its first attempt
 (`_short_absent`), where a quarter or more of a text's bytes could start one:
