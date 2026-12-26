@@ -53,6 +53,7 @@ from .simd_kernels import (
 )
 from .teddy import _alt_rare_plan
 from .simd_scan import (
+    simd_find_byte,
     any_zero_lane,
     clear_first_lane,
     first_lane_index,
@@ -90,6 +91,8 @@ comptime FP_ALT_GAIN = 0.75
 # better than it is estimated: `Sher[a-z]+|Hol[a-z]+` at 0.41 lost a quarter,
 # `Huck[a-z]+|Saw[a-z]+` at 0.35 won a half.
 comptime FP_ALT_GAIN_RARE = 0.4
+# How far ahead `_fp_far` looks for a byte before it takes it to be rare.
+comptime FP_FAR = 1024
 # Offsets one block of the candidate check covers.
 comptime FP_VERIFY = 32
 # Branches of a leading alternation it asks one by one, over that block: text
@@ -1192,7 +1195,7 @@ def fingerprint_find[
     The offsets are picked by a static guess of what is rare. Where more
     than one candidate in four vectors fails the check, two more offsets
     are tested along with them: `2025-10-31 12:00:59` has every `:` and `-`
-    of `\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d`, and no `T`. `concede`: `-2 - pos` when
+    of `\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d`, and no `T` (`_fp_far`). `concede`: `-2 - pos` when
     they still fail as often as that, with everything before `pos` ruled
     out. `least`: the input has at least so many bytes, so that a scan of
     long texts does without the code for short ones."""
@@ -1202,14 +1205,44 @@ def fingerprint_find[
     ](input, start)
     comptime if adapt:
         if r < -1:
+            var pos = _fp_far[fp=fp](input, -2 - r)
+            if pos < 0:
+                return -1
             return _fp_scan[
                 fp=fp,
                 count=fp.n + fp.more,
                 adapt=False,
                 concede=concede,
                 least=least,
-            ](input, -2 - r)
+            ](input, pos)
     return r
+
+
+@no_inline
+def _fp_far[
+    origin: Origin, //, fp: Fingerprint
+](input: Span[Byte, origin], pos: Int) -> Int:
+    """The first start >= `pos` that every tested offset with a single byte
+    leaves open, one after the other, or -1. The text decides which of them is
+    rare; each is looked for near by, and the one that is not there in the
+    rest of the input."""
+    var n = len(input)
+    var near = min(n, pos + FP_FAR)
+    var best = pos
+    comptime for k in range(fp.n + fp.more):
+        comptime p = _set_plan(_slice4(fp.sets, k))
+        comptime if p.test == _SetTest.bytes and p.n == 1:
+            comptime off = Int(fp.off[k])
+            if best + off < near:
+                var at = simd_find_byte(input[:near], p.b[0], best + off)
+                if at < 0:
+                    at = simd_find_byte(input, p.b[0], near)
+                    if at < 0:
+                        return -1
+                best = max(best, at - off)
+            elif best + off >= n:
+                return -1
+    return best
 
 
 @always_inline

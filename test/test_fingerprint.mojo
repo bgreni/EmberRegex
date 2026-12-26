@@ -7,6 +7,7 @@ from emberregex.engine import PREFIX_NEAR
 from emberregex.end_anchor import build_end_plan
 from emberregex.executor import heapbt_match
 from emberregex.fingerprint import (
+    _fp_far,
     FP_VERIFY,
     Fingerprint,
     alt_fingerprint,
@@ -103,6 +104,50 @@ def test_exact_offsets() raises:
     _sweep["[a-q][^u-z]{40}#[0-9]", False, False, True](
         "abcuqz", ["a", "abcabcabcabcabcabcabcabcabcabcabcabcabcabc#1", "#1"]
     )
+
+
+def test_far_byte() raises:
+    """Text full of near misses: `_fp_far` goes to the byte that they lack,
+    or finds that there is none."""
+    comptime P = "\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d"
+    comptime fp = build_fingerprint(_build_static_nfa(P))
+    comptime if HAS_FAST_BYTE_SHUFFLE:
+        var seed = UInt64(9)
+        for n in range(1, 260, 3):
+            var text = "2025-12-17 22:00 " * (n // 2)
+            assert_equal(fingerprint_find[fp=fp](text.as_bytes(), 0), -1)
+            var want = List[Int]()
+            # (More misses than one look near by covers, or a few.)
+            for _ in range(1 + _next(seed) % 3):
+                want.append(text.byte_length())
+                text += "2025-12-17T22:00 T, T " + "2025-12-17 22:00 " * (
+                    _next(seed) % (4 * n)
+                )
+            var at = -1
+            for w in want:
+                at = fingerprint_find[fp=fp](text.as_bytes(), at + 1)
+                assert_equal(at, w)
+            assert_equal(fingerprint_find[fp=fp](text.as_bytes(), at + 1), -1)
+
+        # (That one tests the `T` from the start. Here it is one of the
+        # offsets that the scan changes over to.)
+        comptime late = build_fingerprint(
+            _build_static_nfa("\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\d")
+        )
+        for n in range(1, 260, 3):
+            var text = "2025-12-17 22:00:11 " * (n // 2)
+            assert_equal(_fp_far[fp=late](text.as_bytes(), 0), -1)
+            var want = List[Int]()
+            for _ in range(1 + _next(seed) % 3):
+                want.append(text.byte_length())
+                text += "2025-12-17T22:00:11 " + "2025-12-17 22:00:11 " * (
+                    _next(seed) % (4 * n)
+                )
+            var at = -1
+            for w in want:
+                at = _fp_far[fp=late](text.as_bytes(), at + 1)
+                assert_equal(at, w)
+            assert_equal(_fp_far[fp=late](text.as_bytes(), at + 1), -1)
 
 
 def test_branches() raises:

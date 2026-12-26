@@ -643,7 +643,6 @@ def _fold_bytes[n: Int, //](cl: Array[Bool, n]) -> Array[UInt8, n]:
     return out^
 
 
-@no_inline
 def _learned_scan[
     origin: Origin, lo: Origin, fo: Origin, //
 ](
@@ -657,15 +656,52 @@ def _learned_scan[
     """The literal's first occurrence from `start` on, with two probes
     chosen by the text: a candidate that fails names the first byte where
     it differs from the literal, and every eighth such failure makes that
-    byte a probe in place of the older of the two. One body for all
-    literals: it only runs where the scans above got nowhere."""
+    byte a probe in place of the older of the two, from its next occurrence
+    on, unless that was close by twice. One body for all literals: it only
+    runs where the scans above got nowhere."""
+    var pos = start
+    var probes = (first_probe, 0 if first_probe != 0 else n - 1)
+    var looks = 2
+    while True:
+        var r = _learned_pair(input, pos, lit, folds, n, probes, looks > 0)
+        if r[0] > -2:
+            return r[0]
+        # The new probe may be nowhere near: alone it finds out faster.
+        pos = -2 - r[0]
+        probes = (r[1], r[2])
+        var at = simd_find_byte(input, lit[unsafe_offset=r[2]], pos + r[2])
+        if at < 0:
+            return -1
+        comptime W = simd_width_of[DType.uint8]()
+        if at - r[2] - pos < 4 * W:
+            looks -= 1
+        # Some bytes back, so that this probe's loads are aligned: loads that
+        # all cross a cache line are 1.2x slower.
+        var over = (Int(input.unsafe_ptr()) + at) & (W - 1)
+        pos = max(pos, at - r[2] - over)
+
+
+@no_inline
+def _learned_pair[
+    origin: Origin, lo: Origin, fo: Origin, //
+](
+    input: Span[Byte, origin],
+    start: Int,
+    lit: Pointer[UInt8, lo],
+    folds: Pointer[UInt8, fo],
+    n: Int,
+    probes: Tuple[Int, Int],
+    look: Bool,
+) -> Tuple[Int, Int, Int]:
+    """`_learned_scan` from `start` on with these two probes. `look`: it stops
+    at a new one, with (-2 - pos, probe, probe), the new one last."""
     comptime W = simd_width_of[DType.uint8]()
     comptime V = SIMD[DType.uint8, W]
     var ptr = Pointer(input.unsafe_ptr())
     var stop = len(input) - n
     var pos = start
-    var off_a = first_probe
-    var off_b = 0 if first_probe != 0 else n - 1
+    var off_a = probes[0]
+    var off_b = probes[1]
     var failed = 0
     while pos <= stop:
         var a = V(lit[unsafe_offset=off_a])
@@ -718,7 +754,7 @@ def _learned_scan[
                 var at = pos + first_lane_index(bits)
                 var d = _lit_differs(ptr.unsafe_offset(at), lit, folds, n)
                 if d < 0:
-                    return at
+                    return (at, 0, 0)
                 failed += 1
                 learned = d
                 bits = clear_first_lane(bits)
@@ -728,13 +764,15 @@ def _learned_scan[
                 if learned != off_a and learned != off_b:
                     off_a = off_b
                     off_b = learned
+                    if look and folds[unsafe_offset=learned] == 0:
+                        return (-2 - pos, off_a, off_b)
                     break
         if pos + W - 1 > stop:
             while pos <= stop:
                 if _lit_differs(ptr.unsafe_offset(pos), lit, folds, n) < 0:
-                    return pos
+                    return (pos, 0, 0)
                 pos += 1
-    return -1
+    return (-1, 0, 0)
 
 
 @always_inline
