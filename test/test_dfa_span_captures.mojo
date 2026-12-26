@@ -356,6 +356,13 @@ def test_near_match() raises:
         pos = 0
         assert_equal(_near[R](words, pos, on, first), -1)
         assert_true(pos <= NEAR_BYTES)
+    # In a short text the literal is the first question, where most bytes can
+    # start a match; a pivot byte is found before the first attempt, and
+    # digits answer for themselves.
+    assert_equal(Regex[R]._near_byte[0], ord("."))
+    assert_equal(Regex[R]._near_byte[1], ord("c"))
+    assert_equal(Regex["\\w+\\[\\w+\\]"]._near_byte[0], ord("["))
+    assert_equal(Regex["(\\d+)-\\d+"]._near_byte[0], -1)
     # An attempt that spends its budget decides nothing, and is the last.
     assert_true(on)
     pos = 0

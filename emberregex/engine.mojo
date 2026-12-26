@@ -1505,6 +1505,9 @@ comptime NEAR_LINES = 16
 # In a longer input than this the first attempt waits for the answer to
 # whether what every match contains is there: it may walk a long run.
 comptime NEAR_ASK_FIRST = 64
+# In a shorter one it waits for one byte of that where this share of the
+# text's bytes can start a match (`Regex._near_byte`).
+comptime NEAR_COMMON = 0.25
 # The capture-free lane's attempts at short tokens (see
 # Regex._lf_classic_attempts): the longest one, in bytes, and the bytes the
 # failed ones of one call may walk, each counted with
@@ -2640,6 +2643,39 @@ def _lane_short_walk[pattern: String, flags: RegexFlags]() -> Bool:
     ):
         return True
     return False
+
+
+def _lane_near_byte[pattern: String, flags: RegexFlags]() -> SIMD[DType.int, 2]:
+    """Comptime: the byte that `Regex._short_absent` looks for, and the one
+    that is always behind it or -1; (-1, -1) for nothing. Every match
+    contains them, and an attempt is no better first question, because most
+    positions of a text can start a match. (`\\d+-\\d+` has its answer from
+    the first bytes.)"""
+    comptime R = Regex[pattern, flags]
+    comptime if (
+        R._near_ok
+        and not R._strategy.start_anchor.is_bol_kind()
+        and bits_prob(bitcast[DType.uint64, 4](R._first_byte_bitmap))
+        >= NEAR_COMMON
+    ):
+        comptime if R._use_rev_literal:
+            # The rarest byte of the literal, with a neighbour.
+            comptime at = R._IL_PROBES[0]
+            comptime a = at - 1 if at + 1 == R._IL_N and at > 0 else at
+            comptime b = min(a + 1, R._IL_N - 1)
+            comptime if R._IL_CL[at]:
+                return SIMD[DType.int, 2](-1)
+            elif a == b or R._IL_CL[a] or R._IL_CL[b]:
+                return SIMD[DType.int, 2](comptime (Int(R._IL_LIT[at])), -1)
+            else:
+                return SIMD[DType.int, 2](
+                    comptime (Int(R._IL_LIT[a])), comptime (Int(R._IL_LIT[b]))
+                )
+        elif R._strategy.required_byte >= 0:
+            return SIMD[DType.int, 2](R._strategy.required_byte, -1)
+        else:
+            return SIMD[DType.int, 2](R._lf_pivot[1], -1)
+    return SIMD[DType.int, 2](-1)
 
 
 def _lane_bt_loops[pattern: String, flags: RegexFlags]() -> Bool:
@@ -3884,6 +3920,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     comptime _lf_sbt_first = _lane_lf_sbt_first[Self.pattern, Self.flags]()
     # Do the attempts that share a walk's memo read or write it?
     comptime _lf_loops = _lane_lf_loops[Self.pattern, Self.flags]()
+    comptime _near_byte = _lane_near_byte[Self.pattern, Self.flags]()
     # Does the backtracker lane's walk look at its `SbtLoopMemo` (see
     # `_bt`)? False, and nothing elaborated, on the other lanes.
     comptime _bt_loops = _lane_bt_loops[Self.pattern, Self.flags]()
@@ -4583,7 +4620,14 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             if ask:
                 work = 0
         var asked = not ask
-        if ask and n - p > NEAR_ASK_FIRST:
+        comptime if not Self._lf_pivot_direct:
+            # A miss is one look at the input then, not an attempt and two.
+            if ask and self._short_absent(input, p):
+                pos = n + 1
+                return (-1, -1)
+        # (The hop to the first pivot is the question and the candidate.)
+        comptime ASK_FIRST = 0 if Self._lf_pivot_direct else NEAR_ASK_FIRST
+        if ask and n - p > ASK_FIRST:
             asked = True
             if self._near_absent(input, p, work):
                 pos = n + 1
@@ -4827,6 +4871,31 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 if p < 0:
                     return -1
         return -1
+
+    @always_inline
+    def _short_absent[
+        origin: Origin, //
+    ](self, input: Span[Byte, origin], pos: Int) -> Bool:
+        """Is something that every match contains missing from a short text
+        (NEAR_ASK_FIRST) from `pos` on?"""
+        comptime B = Self._near_byte
+        comptime if B[0] < 0:
+            return False
+        elif B[1] < 0:
+            return (
+                len(input) - pos <= NEAR_ASK_FIRST
+                and simd_find_byte(input, UInt8(B[0]), pos) < 0
+            )
+        else:
+            return (
+                len(input) - pos <= NEAR_ASK_FIRST
+                and simd_find_then[
+                    first=UInt8(B[0]),
+                    n=1,
+                    nexts=SIMD[DType.uint8, 4](UInt8(B[1])),
+                ](input, pos)
+                < 0
+            )
 
     @always_inline
     def _lf_candidate[
@@ -7885,6 +7954,11 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         else:
             if start > input_len or self._verb_absent(input, start):
                 return
+            comptime if Self._strategy.required_byte < 0 or (
+                Self._use_rev_literal
+            ):
+                if self._short_absent(input, start):
+                    return
         comptime if Self._near_hop and Self._strategy.required_byte < 0:
             # The same for the pivot byte: the first attempt may walk a long
             # run for nothing.

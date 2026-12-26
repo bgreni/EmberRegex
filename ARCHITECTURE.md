@@ -664,6 +664,12 @@ Where fewer bytes are left than any match takes that is not empty
 (`shortest_nonempty`: 20 for `(?:A+){20}|`), the match is the empty one at once
 (`_only_empty`): else each empty match ahead of the end is a walk to the end.
 
+A search of a short text (`NEAR_ASK_FIRST`, 64 bytes) that has no literal
+prefix asks for one byte of what every match contains before its first attempt
+(`_short_absent`), where a quarter or more of a text's bytes could start one:
+`(\w+), (\w+)` on a line without a comma is one look at the line. In a longer
+text an attempt goes first, because the match often starts at the front.
+
 Two DFA-admission rules are worth knowing because they cut against the
 "no alternation, no suffix → backtracker" default. A word-boundary
 pattern whose every match is at least `WB_DFA_MIN_LEN` (8) bytes rides
