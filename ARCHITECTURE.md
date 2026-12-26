@@ -122,6 +122,7 @@ Selected fastest-first at compile time:
 | Condition | Engine | File |
 | --- | --- | --- |
 | pattern is one repeated class, alone or between `\b` / `(?m)` line anchors, such a class and a literal of its bytes (`\w+ing`), or a class between two bytes (`<[^>]*>`, `<.*?>`, with escapes `"(?:[^"\\]\|\\.)*"`), search-family verbs | class runs (`_use_runs`) | `class_runs.mojo` |
+| `\b(?:...)\b` over a list of at least 8 strings (options, small sets and `(?i)` included), alone or in groups that hold the whole match, search-family verbs | word list (`_use_words`) | `words.mojo` |
 | pattern is a literal string, its length a power of two up to twice the SIMD width | SIMD literal scan | `simd_scan.mojo` |
 | `prefix + .* + suffix` under `(?s)`, `match()` | sandwich (startswith/endswith) | `optimize.mojo` |
 | alternation of literals | Teddy nibble shuffles | `teddy.mojo` |
@@ -711,6 +712,23 @@ distinct lead byte, with a 16-byte row over the second byte, and only what
 that leaves open (`\p{L}` inside U+2000..2FFF) goes through a bitmap, one
 character at a time. Not used without a fast byte shuffle. `match()` is not
 affected.
+
+### Word lists (`words.mojo`)
+
+`\b(?:break|case|colou?r|order by|...)\b` needs no automaton either: a match is
+a whole word of the text that is on the list. `Words` (comptime) enumerates the
+strings, 8 to 1024 of up to 64 bytes, and writes one string literal: a hash
+table over the first word's first eight bytes (folded with 0x20), and a row per
+entry with those bytes, the bits that may be of either case, and the lengths.
+`words_find` turns 64 bytes into a mask of word bytes and takes each word's
+start and length from it; a set of the lengths on the list, one load, one
+multiply and one compare decide it. An entry of several words is found by its
+first one, `word_at` compares the rest, and entries that share a first word
+stand in the pattern's order. Where the words of the list are rare, the scan
+for the literal prefixes or a fingerprint goes ahead, on `GapAt.credit`
+(`Regex._words_next`), and is asked again after `GAP_WAIT` bytes. No search
+table is built for such a pattern; `match()` is not affected. Not used without
+a fast byte shuffle, nor for the Unicode word edges.
 
 ### Streaming (`RegexStream`)
 

@@ -105,6 +105,8 @@ from .gap import (
     gap_part_absent,
     gap_seek,
 )
+from .words import WordPlan, Words, words_find, word_from
+from .constants import is_word_byte
 from .fingerprint import (
     BYTE_PROBS,
     FP_MAX_BUCKETS,
@@ -1407,6 +1409,15 @@ comptime LF_TRY_MAX_STATES = 64
 # Bytes `Regex._scan_candidate` looks through with Teddy before it changes to
 # the fingerprint.
 comptime PREFIX_NEAR = 512
+# `Regex._words_next`: what is left of a text for the scan to be asked while
+# it pays, and for it to be asked so many times; from what density on its
+# fingerprint looks for the start of a word too; and
+# what a candidate of it costs in bytes looked at word by word.
+comptime WORDS_SCAN_REST = 256
+comptime WORDS_SCAN_MIN = 48
+comptime WORDS_SCAN_SHORT = 2
+comptime WORDS_FP_DENSITY = 0.002
+comptime WORDS_SCAN_COST = 24
 # `Regex._only_empty` is worth the question from here on.
 comptime ONLY_EMPTY_MIN = 8
 # `_tries_first`.
@@ -2083,7 +2094,8 @@ def _depth_plan_of[pattern: String, flags: RegexFlags]() -> SbtDepthPlan:
 def _lane_use_dfa_span[pattern: String, flags: RegexFlags]() -> Bool:
     comptime R = Regex[pattern, flags]
     comptime if (
-        R._use_dfa_span_candidate
+        not R._use_words
+        and R._use_dfa_span_candidate
         and R._lfdfa.valid
         and R._rdfa.valid
         and not (
@@ -2208,7 +2220,8 @@ def _lane_use_end[pattern: String, flags: RegexFlags]() -> Bool:
 def _lane_use_lazy_lf[pattern: String, flags: RegexFlags]() -> Bool:
     comptime R = Regex[pattern, flags]
     comptime if (
-        (
+        not R._use_words
+        and (
             R._use_lazy_dfa
             # Its backtracker would be the heap walk.
             or R._wide
@@ -2305,7 +2318,8 @@ def _lane_build_dfas[pattern: String, flags: RegexFlags]() -> Bool:
 def _lane_use_lf_dfa[pattern: String, flags: RegexFlags]() -> Bool:
     comptime R = Regex[pattern, flags]
     comptime if (
-        R._strategy.use_dfa
+        not R._use_words
+        and R._strategy.use_dfa
         and not R._strategy.use_teddy
         and R._lfdfa.valid
         and R._rdfa.valid
@@ -2396,6 +2410,20 @@ def _alt_longest(alt: LiteralAlt) -> Int:
     for i in range(len(alt.lits)):
         n = max(n, len(alt.lits[i]))
     return n
+
+
+def _lane_use_words[pattern: String, flags: RegexFlags]() -> Bool:
+    comptime R = Regex[pattern, flags]
+    comptime if R.nfa.has_word_boundary and R._words.plan.valid:
+        return True
+    return False
+
+
+def _lane_words_scan[pattern: String, flags: RegexFlags]() -> Bool:
+    comptime R = Regex[pattern, flags]
+    comptime if R._use_words and (R._use_scan_filter or R._words_fp.valid):
+        return True
+    return False
 
 
 def _lane_use_lazy_dfa[pattern: String, flags: RegexFlags]() -> Bool:
@@ -2490,7 +2518,9 @@ def _lane_fp_window[pattern: String, flags: RegexFlags]() -> Int:
 
 def _lane_tracks_gap[pattern: String, flags: RegexFlags]() -> Bool:
     comptime R = Regex[pattern, flags]
-    comptime if R._use_plan or R._part.valid or R._use_end:
+    comptime if R._use_words:
+        return R._words_scan
+    elif R._use_plan or R._part.valid or R._use_end:
         return True
     return False
 
@@ -3091,6 +3121,10 @@ struct MatchIter[
             return Self.Element(
                 matched=rng[0] >= 0, start=rng[0], end=rng[1], slots=slots^
             )
+        elif Self._R._use_words:
+            return Self._R._words_result(
+                re._words_next(input, self._pos, Pointer(to=self._pike.gap))
+            )
         elif Self._R._one_match:
             if self._pos > 0:
                 return Self.Element.no_match()
@@ -3462,6 +3496,24 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     # `_use_lf_lane` holds.
     comptime _span_lane = Self._group_count > 0
     comptime _use_lf_sheng = _lane_use_lf_sheng[Self.pattern, Self.flags]()
+    # A list of whole words (words.mojo) serves the search verbs without one
+    # either, and comes second in their chains.
+    comptime _words = Words(
+        Self.nfa, Self.nfa.has_word_boundary and HAS_FAST_BYTE_SHUFFLE
+    )
+    comptime _use_words = _lane_use_words[Self.pattern, Self.flags]()
+    comptime _WORD_PLAN = Self._words.plan
+    comptime _WORD_TABLES = static_bytes[Self._words.tables]()
+    # The scan that passes a text with few words of the list: for the literal
+    # prefixes, or else for the byte sets of the first offsets.
+    # A weak one also asks for the start of a word.
+    comptime _words_fp0 = build_fingerprint(
+        Self.nfa, False, Self._use_words and not Self._use_scan_filter
+    )
+    comptime _words_fp = Self._words_fp0 if (
+        not Self._words_fp0.valid or Self._words_fp0.density <= WORDS_FP_DENSITY
+    ) else build_fingerprint(Self.nfa, True)
+    comptime _words_scan = _lane_words_scan[Self.pattern, Self.flags]()
     # LazyDFA only backs DFA patterns whose CLASSIC comptime
     # determinization overflowed EDFA_STATE_CAP — and that Teddy didn't
     # claim. Lazy patterns never reach it (see _compute_strategy), and a
@@ -6150,6 +6202,107 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             return (r.start, r.end)  # no match is (-1, -1)
 
     @no_inline
+    def _words_next[
+        origin: Origin, go: MutOrigin, //
+    ](
+        self,
+        input: Span[Byte, origin],
+        pos: Int,
+        gap_at: Pointer[GapAt, go],
+    ) -> Tuple[Int, Int]:
+        """The first match from `pos` on (`_use_words`), or (-1, -1): a look
+        at every word, or the scan for how the words of the list begin, from
+        candidate to candidate, while it pays (`GapAt.credit`; a byte passed
+        by it is worth 3/4 of one that is looked at)."""
+        var n = len(input)
+        comptime TABLES = Self._WORD_TABLES
+        comptime if not Self._words_scan:
+            var r = words_find[Self._WORD_PLAN](input, TABLES.ptr(), pos, n)
+            return (r[0], r[1] if r[0] >= 0 else -1)
+        else:
+            ref gap = gap_at[]
+            # The word at `pos` first, or, in a search from behind a word, the
+            # one a blank further on: no scan is set up for a match there. (A
+            # verb for all matches has its scan already.)
+            var p = pos
+            if (
+                gap.credit == GAP_NOT_BEGUN
+                and pos > 0
+                and pos < n
+                and is_word_byte(input.unsafe_get(pos - 1))
+            ):
+                p += 1
+            var now = word_from[Self._WORD_PLAN](input, TABLES.ptr(), p)
+            if now >= 0:
+                return (p, now)
+            gap.begin()
+            p += 1
+            while p < n:
+                var upto = n
+                var ask = False
+                if n - p >= WORDS_SCAN_REST:
+                    ask = gap.on(p)
+                    if not ask:
+                        upto = gap.again
+                elif n - p >= WORDS_SCAN_MIN and gap.near < WORDS_SCAN_SHORT:
+                    # Most short texts have none.
+                    gap.near += 1
+                    ask = True
+                if ask:
+                    var c = self._words_scan_from(input, p)
+                    if c == -1:
+                        return (-1, -1)
+                    if c < -1:
+                        c = -2 - c
+                        gap.credit = -1
+                    gap.earn((c - p) * 3 // 4, WORDS_SCAN_COST)
+                    if gap.credit < 0:
+                        gap.pause(c)
+                    var end = word_from[Self._WORD_PLAN](input, TABLES.ptr(), c)
+                    if end >= 0:
+                        return (c, end)
+                    p = c + 1
+                    continue
+                var r = words_find[Self._WORD_PLAN](
+                    input, TABLES.ptr(), p, upto
+                )
+                if r[0] >= 0:
+                    return r
+                p = r[1]
+            return (-1, -1)
+
+    @always_inline
+    def _words_scan_from[
+        origin: Origin, //
+    ](self, input: Span[Byte, origin], pos: Int) -> Int:
+        """Where a match may begin, from `pos` on, -1 for nowhere, or
+        `-2 - q`: the scan gives up at q."""
+        comptime if Self._use_scan_filter:
+            return self._scan_candidate(input, len(input), pos)
+        else:
+            return fingerprint_find[fp=Self._words_fp, concede=True](input, pos)
+
+    @staticmethod
+    @always_inline
+    def _words_slots(rng: Tuple[Int, Int]) -> Array[Int, Self._num_slots]:
+        """Every group of a word list holds the whole match."""
+        var slots = Array[Int, Self._num_slots](uninitialized=True)
+        comptime for g in range(Self._group_count):
+            slots.unsafe_get(2 * g) = rng[0]
+            slots.unsafe_get(2 * g + 1) = rng[1]
+        return slots^
+
+    @staticmethod
+    @always_inline
+    def _words_result(rng: Tuple[Int, Int]) -> MatchResult[Self._num_slots]:
+        return MatchResult[Self._num_slots](
+            matched=rng[0] >= 0,
+            start=rng[0],
+            end=rng[1],
+            slots=Self._words_slots(rng),
+        )
+
+    @no_inline
     def _llf_try[
         origin: Origin, wo: MutOrigin, //
     ](
@@ -7238,6 +7391,11 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             return MatchResult[Self._num_slots](
                 matched=rng[0] >= 0, start=rng[0], end=rng[1], slots=slots^
             )
+        elif Self._use_words:
+            var gap = GapAt(Self._words_scan, True)
+            return self._words_result(
+                self._words_next(input, start_pos, Pointer(to=gap))
+            )
         elif Self._whole_input:
             if start_pos > 0:
                 return MatchResult[Self._num_slots].no_match()
@@ -7696,6 +7854,15 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 Self._run_slots(rng, slots)
                 if not f(rng[0], rng[1], slots^):
                     return
+        elif Self._use_words:
+            var gap = GapAt(Self._words_scan, True)
+            while True:
+                var rng = self._words_next(input, pos, Pointer(to=gap))
+                if rng[0] < 0:
+                    return
+                pos = rng[1]
+                if not f(rng[0], pos, Self._words_slots(rng)):
+                    return
         elif Self._whole_input:
             if start == 0:
                 var m = self._match_in[ranged=False, limited=limited](
@@ -8005,6 +8172,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             var cur = RunCursor()
             Self._run_start(input, start, cur)
             return Self._run_step[start_only=True](input, start, cur)[0] >= 0
+        elif Self._use_words:
+            var gap = GapAt(Self._words_scan, True)
+            return self._words_next(input, start, Pointer(to=gap))[0] >= 0
         elif Self._whole_input:
             if start > 0:
                 return False
@@ -10316,6 +10486,8 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         var search_fallback = String("none")
         comptime if Self._use_runs:
             search_engine = "class runs"
+        elif Self._use_words:
+            search_engine = String("word list (", Self._WORD_PLAN.n, ")")
         elif Self._strategy.use_simd_literal:
             search_engine = "SIMD literal"
         elif Self._use_lf_lane:
@@ -10375,12 +10547,19 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             or Self._strategy.start_anchor == AnchorKind.bol
         ):
             pass
+        elif Self._use_words:
+            pass
         elif Self._use_fp:
             prefilter.append("fingerprint")
         elif Self._use_gap:
             prefilter.append("gap before a rare part")
         # ...and the scan of the lane behind it.
-        comptime if (
+        comptime if Self._use_words:
+            comptime if Self._use_scan_filter:
+                prefilter.append(prefix_scan)
+            elif Self._words_scan:
+                prefilter.append("fingerprint")
+        elif (
             Self._strategy.use_simd_literal
             or Self._strategy.start_anchor == AnchorKind.bol
         ):
