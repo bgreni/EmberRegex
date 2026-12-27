@@ -1119,9 +1119,11 @@ def _inner_set(mut bits: SIMD[DType.uint8, _INNER_BITS], s: Int):
     bits[s >> 3] = bits[s >> 3] | (UInt8(1) << UInt8(s & 7))
 
 
-def _arm_reaches(nfa: NFA, arm: Int, target: Int) -> Bool:
-    """Comptime: does the subgraph entered at `arm` reach `target`
-    (following out1/out2; MATCH is a dead end)? Distinguishes a
+def _arm_reaches(
+    nfa: NFA, arm: Int, target: Int, never: Int = -1, nor: Int = -1
+) -> Bool:
+    """Comptime: does the subgraph entered at `arm` reach `target`, or MATCH
+    for -1 (following out1/out2), without `never` and `nor`? Distinguishes a
     quantifier SPLIT's looping arm from its exit arm — seeded per arm."""
     var sp = Raw(nfa.states.unsafe_ptr())
     var n = len(nfa.states)
@@ -1143,13 +1145,14 @@ def _arm_reaches(nfa: NFA, arm: Int, target: Int) -> Bool:
             continue
         if s == target:
             return True
-        if visited[unsafe_offset=s]:
+        if visited[unsafe_offset=s] or s == never or s == nor:
             continue
         visited[unsafe_offset=s] = True
         ref st = sp[unsafe_offset=s]
         match st.kind:
             case .match:
-                pass
+                if target < 0:
+                    return True
             case .split:
                 stack[unsafe_offset=top] = st.out1
                 stack[unsafe_offset=top + 1] = st.out2
@@ -1158,6 +1161,14 @@ def _arm_reaches(nfa: NFA, arm: Int, target: Int) -> Bool:
                 stack[unsafe_offset=top] = st.out1
                 top += 1
     return False
+
+
+def _leaves_loop(nfa: NFA, split: Int, body: Int, exit: Int) -> Bool:
+    """Comptime: does a way lead out of the loop at `split` beside its exit?
+    Then the exit is on no path for sure. `_lower_conditionals` builds such
+    loops: `(a)?(?:(?(1)b|c)(a)?)*(?(2)a|b)` goes on in the copy of the
+    pattern that has group 2, in the middle of a round."""
+    return _arm_reaches(nfa, body, -1, split, exit)
 
 
 @fieldwise_init
@@ -1240,12 +1251,12 @@ def _seg_walk(
                         # An alternation inside a loop body: neither arm is
                         # mandatory and there is no single exit to follow.
                         return _seg_fail()
-                    elif l1:
+                    elif l1 or l2:
                         unbounded = True
-                        s = o2
-                    elif l2:
-                        unbounded = True
-                        s = o1
+                        var exit = o2 if l1 else o1
+                        if _leaves_loop(nfa, s, o1 if l1 else o2, exit):
+                            return _seg_fail()
+                        s = exit
                     else:
                         var j = _alt_join(nfa, s, stops, oncycle, depth, work)
                         if not j.ok:
@@ -1439,12 +1450,12 @@ def extract_inner_literal[
                     l2 = _arm_reaches(nfa, o2, s)
                 if l1 and l2:
                     break  # alternation inside a loop body
-                elif l1:
+                elif l1 or l2:
                     unbounded = True
-                    s = o2
-                elif l2:
-                    unbounded = True
-                    s = o1
+                    var exit = o2 if l1 else o1
+                    if _leaves_loop(nfa, s, o1 if l1 else o2, exit):
+                        break
+                    s = exit
                 else:
                     var j = _alt_join(
                         nfa,

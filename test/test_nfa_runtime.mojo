@@ -2295,6 +2295,10 @@ def test_inner_literal_behind_options_and_alternations() raises:
     # row are more than _INNER_MAX_WORK.
     assert_equal(_inner("[xy](?:a|bc)?(?:d|ef)+foo"), (-9, -9))
     assert_equal(_inner("[xy]" + "(?:a|bc)" * 20 + "foo"), (-9, -9))
+    # The loop goes on in the copy of the pattern that has group 2 as well,
+    # and there it ends in `aa`; an empty round leads to the exit itself.
+    assert_equal(_inner("(a)?(?:(?(1)bb|cc)(a)?)*?(?(2)aa|foo)"), (-9, -9))
+    assert_equal(_inner("[xy](?:a*b*)*foo"), (1, -1))
 
 
 def test_literals_that_a_branch_begins_with() raises:
