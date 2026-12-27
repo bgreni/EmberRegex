@@ -385,6 +385,12 @@ def test_gap_in_stretches() raises:
         # The blank leaves the start in the word but is everywhere: not the
         # anchor. What it leaves open is still a sign that nothing matches.
         assert_true(_plan("(\\w)\\w* \\1\\w*mes").valid)
+        # One loop ahead of the anchor bounds the start, unless there is a way
+        # round it: that one began 40 bytes ahead, not 3.
+        var one = _plan("(?s).{1,3}\\s+.{0,2}foo")
+        assert_equal((one.ahead, one.behind), (3, 2))
+        for p in ["(?s)(?:.{1,3}\\s+|.{40})foo", "(?s).{1,3}(?:.\\s*)?.foo"]:
+            assert_true(_plan(p).valid and _plan(p).behind < 0, p)
     _sweep["(?<!-)[a-c]+ +[0-9]?xyz", True, False, False](
         "abc- x", ["abc xyz", "-a  1xyz", "xyz", " xyz"]
     )

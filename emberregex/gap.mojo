@@ -558,10 +558,12 @@ def _one_loop_gap[
     o: Origin
 ](nfa: NFA, cyc: Raw[Bool, o], v: Int, mut plan: GapPlan):
     """Comptime: `plan.run`, `.ahead` and `.behind`, when what is ahead of
-    the anchor `v` has one loop, over one consuming state."""
+    the anchor `v` has one loop, over one consuming state, and no way leads
+    round it: `(?:.{1,3}\\s+|.{40})foo` begins where its second arm says."""
     var n = len(nfa.states)
     var sp = Raw(nfa.states.unsafe_ptr())
-    var seen_l = List[Bool](fill=False, length=n)
+    # 1: seen, 2: seen on a way that has not come by the loop.
+    var seen_l = List[UInt8](fill=0, length=n)
     var seen = Raw(seen_l.unsafe_ptr())
     var stack_l = List[Int](unsafe_uninit_length=2 * n + 2)
     var stack = Raw(stack_l.unsafe_ptr())
@@ -571,9 +573,9 @@ def _one_loop_gap[
     while top > 0:
         top -= 1
         var s = stack[unsafe_offset=top]
-        if s < 0 or s >= n or s == v or seen[unsafe_offset=s]:
+        if s < 0 or s >= n or s == v or seen[unsafe_offset=s] != 0:
             continue
-        seen[unsafe_offset=s] = True
+        seen[unsafe_offset=s] = 1
         ref st = sp[unsafe_offset=s]
         match st.kind:
             case .split:
@@ -591,6 +593,22 @@ def _one_loop_gap[
                 top += 1
     if loop < 0:
         return
+    top = 1
+    stack[unsafe_offset=0] = nfa.start
+    while top > 0:
+        top -= 1
+        var s = stack[unsafe_offset=top]
+        if s == v:
+            return
+        if s < 0 or s >= n or s == loop or seen[unsafe_offset=s] == 2:
+            continue
+        seen[unsafe_offset=s] = 2
+        ref st = sp[unsafe_offset=s]
+        if st.kind == NFAStateKind.split:
+            stack[unsafe_offset=top] = st.out2
+            top += 1
+        stack[unsafe_offset=top] = st.out1
+        top += 1
     ref lp = sp[unsafe_offset=loop]
     var body = lp.out1
     var exit = lp.out2
