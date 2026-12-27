@@ -1319,6 +1319,10 @@ def explain_text(case, s, ours):
         rx = re.compile(case.py, re.A)
         if not nullable_loop(case.py):
             return None
+        rxs = [rx]
+        if rx.flags & re.I and not case.py.isascii():
+            # Under re.A Python does not fold `è`.
+            rxs.append(re.compile(case.py))
     except (re.error, RecursionError, OverflowError):
         return None
     text = s.decode()
@@ -1326,10 +1330,11 @@ def explain_text(case, s, ours):
     for ch in text:
         at.append(at[-1] + len(ch.encode()))
     spans = lambda m: ";".join("%d,%d" % tuple(at[x] if x >= 0 else -1 for x in m.span(g)) for g in range(rx.groups + 1))
-    m = rx.fullmatch(text)
-    items = ["[" + spans(x) + "]" for x in ro.matches(lambda p: rx.search(text, p), len(text))]
-    if ours["M"] == (spans(m) if m else "-") and ours["I"] == "".join(items):
-        return "a loop whose body can match empty"
+    for r in rxs:
+        m = r.fullmatch(text)
+        items = ["[" + spans(x) + "]" for x in ro.matches(lambda p: r.search(text, p), len(text))]
+        if ours["M"] == (spans(m) if m else "-") and ours["I"] == "".join(items):
+            return "a loop whose body can match empty"
     return None
 
 
