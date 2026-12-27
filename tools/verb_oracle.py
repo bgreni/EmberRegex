@@ -385,7 +385,8 @@ def generate(seed, npat, outdir, prof_name, pike, as_bytes):
                 continue
             seen.add(lib)
             ins = [s for s in ro.gen_inputs(node, flags, body, rng, 12) if len(s) < 400]
-            pats.append((lib, py, ctx.has_backref or ctx.has_look, ins[:12]))
+            # (A template may write its reference without saying so.)
+            pats.append((lib, py, ctx.has_backref or ctx.has_look or "\\1" in lib, ins[:12]))
     ins, exp, dropped, inside = [], [], 0, 0
     for pid, (lib, py, _, inputs) in enumerate(pats):
         rx = Rx(lib, py, prof_name == "parts")
