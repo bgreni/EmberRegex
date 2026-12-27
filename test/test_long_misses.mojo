@@ -13,6 +13,7 @@ from emberregex import Regex
 from emberregex.gap import GapAt
 from emberregex.simd_scan import simd_find_byte
 from emberregex.simd_kernels import HAS_FAST_BYTE_SHUFFLE
+from emberregex.static_dfa import PIVOT_SPAN, pivot_first_run
 
 comptime SIZE = 128 * 1024
 # In scans for one byte. The verbs take 1 to 3, and took 25 at the least
@@ -147,6 +148,20 @@ def test_a_verb_leaves_the_pivot_after_a_few() raises:
             assert_equal(begin, 6 * k if k < 8 else 45)
             assert_equal(re.search(text).start, 6 * k)
             assert_equal(re.count(text), 1)
+
+
+def test_pivots_a_span_apart() raises:
+    # Behind two close pivots without a run the next ones are looked for with
+    # the run in front of them, PIVOT_SPAN bytes at a time.
+    comptime R = Regex["[a-z]+=\\d+"]
+    for gap in range(PIVOT_SPAN - 6, PIVOT_SPAN + 4):
+        for more in ["", " =", " =" + " " * 600 + "="]:
+            var text = String("==") + " " * gap + "abc=1" + more
+            var got = pivot_first_run[d=R._edfa](text.as_bytes(), 0)
+            assert_equal(got[0], gap + 2)
+            assert_equal(got[1], gap + 5)
+            text = String("==") + " " * gap + "=" + more
+            assert_equal(pivot_first_run[d=R._edfa](text.as_bytes(), 0)[0], -1)
 
 
 def _first_run[p: StaticString, direct: Bool]() raises:
