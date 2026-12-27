@@ -636,8 +636,9 @@ on one, before it misses that byte. Where the lane hops between occurrences of a
 byte, the plan waits for `PLAN_MIN_REST_PIVOT` bytes. After that it
 pays from a credit (`GapAt.credit`): bytes skipped earn (a quarter of the
 others where that lane skips them with a vector scan too, `PLAN_HOP_SHIFT`),
-candidates and the attempts at them cost, and below 0 the walk goes on as if
-there were no plan. The backtracker lane and the lazy automaton ask it again
+candidates and the attempts at them cost, one that found a match too where the
+table is as fast between matches that lie close, and below 0 the walk goes on
+as if there were no plan. It is asked again
 `GAP_WAIT` bytes further on, and twice as far each time after that
 (`GapAt.pause`): what spent the credit may have been one table in a long text.
 On the lazy automaton the starts a plan names go to the backtracker first

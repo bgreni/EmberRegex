@@ -104,6 +104,11 @@ def test_start_plans() raises:
     _long["([a-z]+)[=:](\\d+)"](["ab ", "a", "=", "ab=", "1 ", "a=1 "], "ab:12")
     _long["[a-z]+=\\d+"](["ab ", "a", "=", "ab=", "1 ", "a=1 "], "ab=12")
     _long["((\\w+)(-(\\w+))*)@(\\w+)"](["ab-", "a", "-", "@", "a@ "], "x-y@z")
+    # Matches so close that the plan is left, and far apart again.
+    comptime W = Regex["[a-z]+\\d+"]
+    assert_true(W._lf_anchored_classic)
+    assert_equal(W._use_gap, HAS_FAST_BYTE_SHUFFLE)
+    _long["[a-z]+\\d+"](["a1 ", "ab", "-- ", "7 a1b2 "], "xyz9")
     # A fingerprint, and candidates that go on for longer than an attempt.
     _long["[0-9][0-9]:[0-9][0-9][a-z]*[!;]"](
         ["12:34 ", "12:34" + "a" * 200, "1", ":", "12:34a;"], "12:34ab!"

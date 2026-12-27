@@ -3077,7 +3077,10 @@ def _start_plans[pattern: String, flags: RegexFlags]() -> StartPlans:
     var first = bits_prob(bitcast[DType.uint64, 4](R._first_byte_bitmap))
     var min_rest = PLAN_MIN_REST
     comptime if not R._use_rev_literal:
-        if first >= 0.25:
+        # (Not where the lane goes from line start to line start.)
+        if first >= 0.25 and (
+            R._strategy.start_anchor != AnchorKind.bol_multiline
+        ):
             min_rest = PLAN_MIN_REST_COMMON
     comptime if not R._use_lf_lane:
         min_rest = PLAN_MIN_REST_BT
@@ -5437,7 +5440,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                     # ...and so the first time: a match is very often there.
                     walk.pike[].gap.near = 1
                     pending = True
-                elif self._plan_worth(input, p) and walk.pike[].gap.credit >= 0:
+                elif self._plan_worth(input, p) and walk.pike[].gap.on(p):
                     var r = self._plan_lane(input, p, walk, slots, fill)
                     if r[0] > -2:
                         return r
@@ -6309,6 +6312,12 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             elif Self._lf_anchored_classic and not earliest:
                 var end = self._edfa_match_at(input, s)
                 if end >= 0:
+                    # Between matches that lie close the table steps over
+                    # less than all this costs.
+                    ref gap = walk.pike[].gap
+                    gap.earn(0, PLAN_ATTEMPT_COST)
+                    if gap.credit < 0:
+                        gap.pause(end)
                     return (s, end)
                 s = self._plan_candidate(
                     input,
