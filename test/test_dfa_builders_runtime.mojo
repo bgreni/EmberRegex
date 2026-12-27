@@ -461,7 +461,8 @@ def test_closures_agree() raises:
         "(?m)^ab|cd$",
         "^(?:a|(?m:^)b)*$",
         "<.*?>",
-        "(?:a*)*b",
+        "(?:a*b*)*c",
+        "(?:(?:a*|-)*b*)*c",
         "(?u)[α-ω]+x",
     ]:
         var nfa = _nfa(p)
@@ -899,6 +900,10 @@ def test_leftmost_first_tables_agree_with_the_pike_vm() raises:
         "(?m)$|ab",
         "(?m)[ab]*$|-+",
         "\\b$|a\\b|-\\B",
+        # Two ends in one state: either word class, or one beside an open end.
+        "a(?:\\b|\\B)|-",
+        "a(?:\\b|b??)|--",
+        "(?:(?:a*|-)*b*)*\\n",
         bits,
     ]
     var texts = List[List[Byte]]()

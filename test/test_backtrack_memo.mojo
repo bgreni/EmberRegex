@@ -25,7 +25,9 @@ from emberregex.backtrack import (
     sbt_memo_rows_of,
     sbt_saves_eagerly,
 )
+from emberregex.choices import CH_LOOP, sbt_choices
 from emberregex.engine import _sbt_memo_words, _sbt_run
+from emberregex.nfa import split_cycle_flags
 from emberregex.set_prefilter import (
     confirm_end_holds,
     confirm_guarded,
@@ -429,21 +431,18 @@ def test_memo_reused_for_same_length_dropped_for_another() raises:
     assert_equal(len(memo), 0)
 
 
-def test_loops_and_joins_mark_their_failures() raises:
-    # A loop that is walked as one and an alternation walked up to where its
-    # arms meet have no walk of their own per pass, so they mark by hand
-    # what failed. With a memo from the start, every attempt has to end as it
-    # does without: `\\w?\\w` comes back to the places `\\w` failed from.
-    comptime P = "(?:\\w|\\w?\\w)(?:(ab|cd)x)*c"
+def _marks_its_failures[
+    P: StaticString
+](leads: List[String], round: String, tails: List[String]) raises:
     comptime R = Regex[P]
     comptime ROWS = sbt_memo_rows_of(R.nfa)
     assert_true(ROWS > 0)
     var marked = 0
     var found = 0
-    for lead in ["", "x", "xa", "ab"]:
+    for lead in leads:
         for passes in range(4):
-            for tail in ["", "c", "a", "ab", "abc", "cd", "abd", "cdxc", "-"]:
-                var text = String(lead, "abxcdx" * passes, tail)
+            for tail in tails:
+                var text = lead + round * passes + tail
                 var b = text.as_bytes()
                 var memo = List[UInt64](
                     fill=0, length=_sbt_memo_words(ROWS, len(b))
@@ -472,8 +471,34 @@ def test_loops_and_joins_mark_their_failures() raises:
                     assert_equal(with_memo[1], without[1], text)
                 for k in range(len(memo)):
                     marked += Int(memo[k] != 0)
-    assert_true(found > 100)
-    assert_true(marked > 100)
+    assert_true(found > 100, String(found))
+    assert_true(marked > 100, String(marked))
+
+
+def test_loops_and_joins_mark_their_failures() raises:
+    # A loop that is walked as one and an alternation walked up to where its
+    # arms meet have no walk of their own per pass, so they mark by hand
+    # what failed. With a memo from the start, every attempt has to end as it
+    # does without: `\\w?\\w` comes back to the places `\\w` failed from.
+    _marks_its_failures["(?:\\w|\\w?\\w)(?:(ab|cd)x)*c"](
+        ["", "x", "xa", "ab"],
+        "abxcdx",
+        ["", "c", "a", "ab", "abc", "cd", "abd", "cdxc", "-"],
+    )
+    # Here the second loop is the one walked as one (`CH_LOOP`).
+    comptime L = "(?:a|ab)*(?:(\\d)x)*;"
+    comptime R = Regex[L]
+    var loops = 0
+    var nfa = materialize[R.nfa]()
+    var choices = sbt_choices(nfa, split_cycle_flags(nfa))
+    for f in choices.flags:
+        loops += Int(f & CH_LOOP != 0)
+    assert_equal(loops, 1)
+    _marks_its_failures[L](
+        ["", "a", "ab", "aab", "-ab"],
+        "1x2x",
+        ["", ";", "1", "1x;", "x-", "a;", "3x"],
+    )
 
 
 def test_backreference_gives_back_when_the_reference_overruns() raises:

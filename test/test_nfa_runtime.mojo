@@ -2299,6 +2299,7 @@ def test_inner_literal_behind_options_and_alternations() raises:
     # and there it ends in `aa`; an empty round leads to the exit itself.
     assert_equal(_inner("(a)?(?:(?(1)bb|cc)(a)?)*?(?(2)aa|foo)"), (-9, -9))
     assert_equal(_inner("[xy](?:a*b*)*foo"), (1, -1))
+    assert_equal(_inner("(?:(?(1)bb|cc)(a)?)*?(?(1)aa|foo)"), (-9, -9))
 
 
 def test_literals_that_a_branch_begins_with() raises:

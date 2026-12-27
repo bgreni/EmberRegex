@@ -114,6 +114,9 @@ def test_a_plan_of_lines_gives_way_where_every_line_has_its_byte() raises:
                 (pad + ("a" * 199 + "\n") * 6).as_bytes(), k + 1
             )
             assert_equal(few, R._plan_hop_shift)
+        # An attempt that its budget ends has walked that far.
+        var long = re._line_rate(("\n" + ("1" * 2000 + "\n") * 9).as_bytes(), 1)
+        assert_equal(long, 3)
 
 
 def test_is_match_asks_for_the_second_part() raises:
@@ -187,6 +190,13 @@ def test_plan_gives_way_to_a_scan_that_hops() raises:
             assert_equal(
                 re._verb_begin(none.as_bytes()[:n], 0), -1 if n < 8192 else 0
             )
+            # search() begins with that question too, and makes the attempt.
+            assert_false(re.search(none.as_bytes()[:n]).matched)
+            for hit in ["ab=12", "ab=x cd=12"]:
+                var m = re.search(
+                    (none[byte = : n - 11] + " " + hit).as_bytes()
+                )
+                assert_equal(m.end, n - 10 + hit.byte_length())
 
 
 def test_a_verb_leaves_the_pivot_after_a_few() raises:
