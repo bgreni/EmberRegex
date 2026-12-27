@@ -7,15 +7,18 @@ masked off as a rule and changes no answer, so neither an answer check nor
 front of it. A test here reads one byte too many: the process dies."""
 
 from emberregex import Regex
+from emberregex.class_runs import ByteSet, _skip_short
 from emberregex.fingerprint import build_fingerprint, fingerprint_find
 from emberregex.gap import GapAt, build_gap_plan, gap_seek
 from emberregex.nfa import _build_static_nfa, split_cycle_flags
+from emberregex.simd_kernels import bits_between, class_masks
 from emberregex.simd_scan import (
     _learned_scan,
     simd_find_byte,
     simd_find_literal_rare,
 )
 from emberregex.static_bytes import list_arr
+from emberregex.static_dfa import _find_behind_run
 from emberregex.template import append_piece
 from std.ffi import external_call
 from std.sys.info import CompilationTarget
@@ -147,6 +150,48 @@ def test_literal_scans() raises:
                         want = i
                         break
                 assert_equal(simd_find_byte(s, 0x3F, start), want)
+
+
+def test_pairs_of_bytes() raises:
+    """The pivot byte behind a class, and two class bytes in a row."""
+    comptime STOPS = class_masks(~bits_between(0x61, 0x63))
+    comptime CLASS = ByteSet(bits_between(0x61, 0x63), 255)
+    var pages = GuardPages()
+    var texts = Texts(15)
+    for n in scan_lengths():
+        for k in range(6):
+            var pieces: List[String] = [".", ". ", "=x.", "a", "- "]
+            if k % 3 == 2:
+                pieces.append("bc.")
+            var text = texts.make(pieces, n)
+            for front in [False, True]:
+                var s = pages.hold(text, front)
+                var start = 1 + texts.draw(min(n, 70) + 1)
+                var want = -1
+                for i in range(start, n):
+                    if s[i] == 0x2E and 0x61 <= s[i - 1] <= 0x63:
+                        want = i
+                        break
+                assert_equal(
+                    _find_behind_run[
+                        pivot=0x2E, kind=STOPS[0], t0=STOPS[1], t1=STOPS[2]
+                    ](s, start),
+                    want,
+                )
+                # Blocks of 64 while there are 257 bytes.
+                var at = start
+                while at + 257 <= n:
+                    var some = False
+                    for i in range(at, at + 64):
+                        some = some or (
+                            0x61 <= s[i] <= 0x63 and 0x61 <= s[i + 1] <= 0x63
+                        )
+                    if some:
+                        break
+                    at += 64
+                var got = _skip_short[CLASS](s, start)
+                # (It looks at four at a time.)
+                assert_true(got == at or (got < at and n - got < 257))
 
 
 def _start_scans[

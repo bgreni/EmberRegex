@@ -2,7 +2,13 @@
 repeated class, whose matches are read out of a 64-bit mask per 64 bytes."""
 
 from emberregex import Regex
-from emberregex.class_runs import ClassRuns, RunCursor, count_runs, run_next
+from emberregex.class_runs import (
+    ClassRuns,
+    RunCursor,
+    _long_runs,
+    count_runs,
+    run_next,
+)
 from emberregex.executor import PikeVM, _VMBuffers
 from emberregex.nfa import _build_static_nfa
 from emberregex.simd_kernels import HAS_FAST_BYTE_SHUFFLE
@@ -98,6 +104,38 @@ def test_byte_kernels_agree_with_pike() raises:
     _against_pike["(?m)^\\w+"](lines)
     _against_pike["(?m)^\\w"](lines)
     _against_pike["(?m)^.{2,70}"](lines)
+    # Blocks without a run that is long enough, and runs over their edges.
+    _against_pike["-{3,}"](
+        ["some words, and more of them", "-", "--", "---", " -", "-------- "]
+    )
+
+
+def _check_long_runs[L: Int]() raises:
+    var x = UInt64(99)
+    for k in range(4000):
+        x = x * 6364136223846793005 + 1442695040888963407
+        var bits = x ^ (x >> 23)
+        # Longer runs, and shorter ones.
+        bits = [bits, bits | (bits >> 5) | (bits << 3), bits & (bits >> 9)][
+            k % 3
+        ]
+        var before = UInt64(k // 3 % 2)
+        var want = UInt64(0)
+        var i = 0
+        while i < 64:
+            var j = i
+            while j < 64 and (bits >> UInt64(j)) & 1 != 0:
+                j += 1
+            if j - i >= L or (j == 64 and j > i) or (i == 0 and before != 0):
+                for b in range(i, j):
+                    want |= UInt64(1) << UInt64(b)
+            i = j + 1
+        assert_equal(_long_runs[L](bits, before), want)
+
+
+def test_runs_too_short_leave_the_mask() raises:
+    comptime for L in [2, 3, 4, 7, 16]:
+        _check_long_runs[L]()
 
 
 def _reads[p: String](text: String) raises -> Int:

@@ -718,7 +718,9 @@ mask. Matches are runs of set bits, so a match costs two bit scans and the
 mask stays in a register between them (`RunCursor`); `count` is a population
 count where every run, or every member, is a match. Some
 blocks without a member switch the scan to four blocks at a time, and so does a
-run that fills a block. A run is read to its end only where the end matters
+run that fills a block. Under a lower bound (`\s{2,}`) the runs of a block that
+are too short leave the mask in a few shifts (`_long_runs`), not one branch
+each, and a block without a longer one counts as empty (`_skip_short`). A run is read to its end only where the end matters
 (`_enough`): `is_match` stops at the bytes that make a match (and looks at the
 first one to four of them one by one, `run_at_once`, before it loads a block),
 a match cut off by an upper bound at that bound. Behind `(?m)^` the scan goes from newline to

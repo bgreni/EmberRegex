@@ -735,7 +735,7 @@ def _block_bits[
     return _short_bits[S, U](p.unsafe_offset(base), n - base)
 
 
-comptime _IDLE = 8
+comptime _IDLE = 4
 """After so many blocks without a member, four are looked at together. In a
 text with a member every few blocks that costs more than it saves."""
 
@@ -761,6 +761,70 @@ def _skip_blocks[S: ByteSet](input: Span[Byte, _], base: Int) -> Int:
         var b = _hit[S](q.unsafe_offset(64).unsafe_load[width=64]())
         var c = _hit[S](q.unsafe_offset(128).unsafe_load[width=64]())
         var d = _hit[S](q.unsafe_offset(192).unsafe_load[width=64]())
+        if _any(a | b | c | d):
+            if _any(a):
+                return at
+            if _any(b):
+                return at + 64
+            return at + 128 if _any(c) else at + 192
+        at += 256
+    return at
+
+
+# A run of this many bytes is long enough for `_long_runs`, whatever the
+# pattern asks for.
+comptime _LONG_RUN = 16
+
+
+@always_inline
+def _long_runs[L: Int](bits: UInt64, before: UInt64) -> UInt64:
+    """The runs of ones in a block without those shorter than `L`. One at an
+    edge of the block may be longer than it looks: it stays at the top, and at
+    the bottom if `before`, the last bit of the block in front, is set. (In
+    text `\\s{2,}` and `[A-Z]{2,}` have ten short runs to a block, and a branch
+    for each.)"""
+    comptime if L == 2:
+        # Ones beside another one.
+        return bits & ((bits << 1) | before | (bits >> 1) | (UInt64(1) << 63))
+    # The places from which L ones follow, those behind the block being ones;
+    # then all that such a stretch covers. Both by doubling.
+    var out = bits
+    comptime for k in _steps_to[L]():
+        out &= (out >> UInt64(k)) | (~UInt64(0) << UInt64(64 - k))
+    comptime for k in _steps_to[L]():
+        out |= out << UInt64(k)
+    return out | (bits & ~(bits + 1) & (0 - before))
+
+
+def _steps_to[n: Int]() -> List[Int]:
+    """Comptime: the shifts that make a stretch of one into one of `n`."""
+    var out = List[Int]()
+    var have = 1
+    while have < n:
+        out.append(min(have, n - have))
+        have += out[len(out) - 1]
+    return out^
+
+
+@no_inline
+def _skip_short[S: ByteSet](input: Span[Byte, _], base: Int) -> Int:
+    """`_skip_blocks` for two bytes of the set in a row, the first of them in
+    the block."""
+    var n = len(input)
+    var p = Pointer(input.unsafe_ptr())
+    var at = base
+
+    @always_inline
+    def pairs(q: Int) {p} -> _M64:
+        return _hit[S](p.unsafe_offset(q).unsafe_load[width=64]()) & _hit[S](
+            p.unsafe_offset(q + 1).unsafe_load[width=64]()
+        )
+
+    while at + 257 <= n:
+        var a = pairs(at)
+        var b = pairs(at + 64)
+        var c = pairs(at + 128)
+        var d = pairs(at + 192)
         if _any(a | b | c | d):
             if _any(a):
                 return at
@@ -1517,6 +1581,13 @@ struct RunCursor(ImplicitlyCopyable, Movable, TrivialRegisterPassable):
                 self.marks &= ok
         elif _by_starts[P]():
             self.marks = self.bits & ~moved & behind
+        elif P.lo > 1:
+            var before = moved & 1
+            var runs = _long_runs[min(P.lo, _LONG_RUN)](self.bits, before)
+            self.marks = runs ^ ((runs << 1) | before)
+            comptime if not P.wide:
+                # A block of short runs is as idle as an empty one.
+                self.bits = runs
         else:
             self.marks = self.bits ^ moved
 
@@ -1525,6 +1596,7 @@ struct RunCursor(ImplicitlyCopyable, Movable, TrivialRegisterPassable):
         P: RunPlan
     ](mut self, input: Span[Byte, _], tables: Pointer[UInt8, _]) -> Bool:
         """Loads blocks until one has a mark; False at the end."""
+        comptime PAIRS = P.lo > 1 and not (P.wide or _by_edge[P]())
         var idle = 0
         while self.marks == 0:
             if self.base + 64 >= len(input):
@@ -1536,8 +1608,15 @@ struct RunCursor(ImplicitlyCopyable, Movable, TrivialRegisterPassable):
             var base = self.base + 64
             if self.bits != 0:
                 idle = 0
-            elif idle >= _IDLE and base + 256 <= len(input):
-                base = _skip_blocks[P.first](input, base)
+            elif idle >= (3 if PAIRS else _IDLE) and base + 256 <= len(input):
+                comptime if PAIRS:
+                    var at = base
+                    base = _skip_short[P.low](input, base)
+                    if base == at:
+                        # Pairs in every other block.
+                        idle = 0
+                else:
+                    base = _skip_blocks[P.first](input, base)
                 comptime if _by_starts[P]() and P.before.n > 0:
                     self.left_ok = UInt64(
                         _edge_open[P.left, False](input, base)
@@ -1555,6 +1634,12 @@ struct RunCursor(ImplicitlyCopyable, Movable, TrivialRegisterPassable):
                             return False
             self.load[P](input, tables, base)
         return True
+
+
+@always_inline
+def _by_edge[P: RunPlan]() -> Bool:
+    comptime YES = _by_ends[P]() or _by_starts[P]()
+    return YES
 
 
 @always_inline
