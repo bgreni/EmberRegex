@@ -530,6 +530,17 @@ def test_is_match_window() raises:
     assert_true(re.is_match("abc xab-" + "y" * 100))
     assert_true(re.is_match("abc ab"))
     assert_false(re.is_match("abc ab", 5))
+    # In front of a start plan: the match at the first position is found
+    # without it, one that a longer walk would find is not missed.
+    comptime L = Regex["\\S+@\\S+"]
+    comptime assert L._use_lf_lane and L._im_plan[0]
+    var lane = L()
+    for n in [0, 95, 96, 200, 5000]:
+        assert_true(lane.is_match("me@x" + " y" * n))
+        assert_true(lane.is_match("m" * n + "me@x"))
+        assert_true(lane.is_match("y " * n + "@ me@x"))
+        assert_false(lane.is_match("me@ x" + " y" * n))
+        assert_false(lane.is_match(" y" * n + " @x"))
     # An attempt that ran its budget out inside its window (2^16 ways to
     # deal 15 letters out) needed the memo: the rest of the input is then
     # searched like search() does it, one memo for all attempts. (`$\\n`

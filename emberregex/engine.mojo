@@ -8843,6 +8843,15 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         var from_ = start
         comptime if Self._use_plan and not Self._use_lazy_lf:
             if len(input) - start >= Self._plan_scan_rest:
+                comptime if Self._im_plan[0] and not (
+                    Self._fp_attempts
+                    or Self._lf_anchored_classic
+                    or Self._lf_anchored_sbt
+                ):
+                    # `_plan_near_match` makes no attempt for these, and a
+                    # match in front needs no plan.
+                    if self._plan_attempt[True](input, start) >= 0:
+                        return True
                 # The verdict, or where to go on from.
                 from_ = self._plan_is_match(input, start)
                 if from_ < 0:
