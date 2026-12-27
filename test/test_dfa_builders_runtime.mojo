@@ -44,6 +44,11 @@ from emberregex.simd_kernels import (
 )
 from emberregex.static_bytes import table_bytes
 from emberregex.static_dfa import (
+    EagerDFA,
+    EDFA_EOL_AT_END,
+    EDFA_EOL_AT_NEWLINE,
+    EDFA_MATCH_IF_NONWORD,
+    EDFA_MATCH_IF_WORD,
     _bs_eq,
     _closure_pool,
     _eol_continuation_crosses_anchor,
@@ -56,6 +61,7 @@ from emberregex.static_dfa import (
     EDFA_NFA_CAP,
     WbMode,
 )
+from emberregex.static_lfdfa import build_lf_dfa
 from emberregex.static_rdfa import (
     build_reverse_dfa,
     RDFA,
@@ -818,6 +824,137 @@ def test_onepass_anchors_agree_with_the_pike_vm() raises:
                         for k in range(8):
                             assert_equal(got[k], want.slots[k], p)
         assert_true(hits > 0, p)
+
+
+def _lf_end(d: EagerDFA, t: Span[Byte, _], start: Int) -> Int:
+    """`edfa_match_at` over a runtime leftmost-first table, a byte at a
+    time: the end of the leftmost-first match at or after `start`, or -1."""
+    var cur = d.start_at_0
+    if start > 0:
+        if t[start - 1] == CHAR_NEWLINE:
+            cur = d.start_after_nl
+        elif is_word_byte(t[start - 1]):
+            cur = d.start_other_word
+        else:
+            cur = d.start_other
+    var last = -1
+    for pos in range(start, len(t) + 1):
+        if cur == EDFA_DEAD:
+            break
+        var f = d.flags[cur]
+        var word = pos < len(t) and is_word_byte(t[pos])
+        if (
+            cur < d.num_match_states
+            or (pos == len(t) and f & Int(EDFA_EOL_AT_END) != 0)
+            or (
+                pos < len(t)
+                and t[pos] == CHAR_NEWLINE
+                and f & Int(EDFA_EOL_AT_NEWLINE) != 0
+            )
+            or (word and f & Int(EDFA_MATCH_IF_WORD) != 0)
+            or (not word and f & Int(EDFA_MATCH_IF_NONWORD) != 0)
+        ):
+            last = pos
+        if pos < len(t):
+            cur = d.table[cur * 256 + Int(t[pos])]
+    return last
+
+
+def test_leftmost_first_tables_agree_with_the_pike_vm() raises:
+    """Every start context, pending anchor and way to keep the ordered lists:
+    the ends that the table's walk finds are the Pike VM's."""
+    # Eight sets, one per bit of a byte: 256 byte classes.
+    var bits = String()
+    for k in range(8):
+        bits += "["
+        for b in range(256):
+            if (b >> k) & 1 == 1:
+                var h = "0123456789abcdef".as_bytes()
+                bits += "\\x" + chr(Int(h[b >> 4])) + chr(Int(h[b & 15]))
+        bits += "]" + ("+" if k == 2 else "?" if k & 1 == 1 else "")
+    var many = String("ab")
+    for b in "cdefghijklmnopqrstuvwxyz0123456789ABCDEF".as_bytes():
+        many += "|a" + chr(Int(b)) + "|b" + chr(Int(b))
+    # As many, over as many classes.
+    var high = String("ab")
+    for b in range(130, 256):
+        var h = "0123456789abcdef".as_bytes()
+        high += "|a\\x" + chr(Int(h[b >> 4])) + chr(Int(h[b & 15]))
+    var patterns: List[String] = [
+        "ab?|b+a",
+        "^a|b$",
+        "(?m)^a|b$|-",
+        "(?:^|a)b$|(?:a|-)+?b",
+        "(?m)a$|b-?$|-\\n",
+        "\\ba+b?\\b|--",
+        "a\\B-|\\<b|a\\>",
+        "\\Bb(?:a|\\b)|\\b{start-half}a-|b\\b{end-half}",
+        "(?m)\\b(?:a|b)$|^-",
+        # More members than a class signature has bits.
+        many,
+        "(?m)^(?:" + many + ")$|b\\b",
+        high,
+        # An end that is open where the search begins, or behind a loop.
+        "$|ab",
+        "(?m)$|ab",
+        "(?m)[ab]*$|-+",
+        "\\b$|a\\b|-\\B",
+        bits,
+    ]
+    var texts = List[List[Byte]]()
+    var seed = UInt64(31)
+    for k in range(120):
+        var t = List[Byte]()
+        for _ in range(k % 13 if k % 5 != 0 else 90 + k):
+            seed = seed * 6364136223846793005 + 1442695040888963407
+            var r = Int(seed >> 33)
+            if k % 3 == 2:
+                t.append(Byte(r % 256))
+            else:
+                t.append("ab-a\n"[byte=r % 5].as_bytes()[0])
+        texts.append(t^)
+    for p in patterns:
+        var nfa = _nfa(p)
+        var d = build_lf_dfa(nfa, True)
+        assert_true(d.valid, p)
+        var bufs = _VMBuffers(len(nfa.states), 0)
+        var vm = PikeVM[0](nfa^)
+        var hits = 0
+        for t in texts:
+            for start in range(0, len(t) + 1, 1 + len(t) // 8):
+                var want = vm._execute_with_bufs(
+                    Span(t), start, bufs, unanchored=True
+                )
+                assert_equal(_lf_end(d, Span(t), start), want.end, p)
+                hits += Int(want.matched)
+        assert_true(hits > 9, p)
+
+
+def test_anchors_that_no_table_decides() raises:
+    """Line anchors in CRLF mode and word anchors under UCP: `can_use_dfa`
+    keeps them away, and the builder that is given one all the same follows
+    it nowhere."""
+    for p in [
+        "(?mR)^b|a",
+        "(?mR)$b|a",
+        "(*UTF8)(*UCP)\\bb|a",
+        "(*UTF8)(*UCP)\\Bb|a",
+        "(*UTF8)(*UCP)\\<b|a",
+        "(*UTF8)(*UCP)\\>b|a",
+        "(*UTF8)(*UCP)\\b{start-half}b|a",
+        "(*UTF8)(*UCP)\\b{end-half}b|a",
+    ]:
+        var nfa = _nfa(p)
+        assert_false(nfa.can_use_dfa, p)
+        var lf = build_lf_dfa(nfa, True)
+        assert_equal(_lf_end(lf, "b b\nb".as_bytes(), 0), -1, p)
+        assert_equal(_lf_end(lf, "b a\nb".as_bytes(), 0), 3, p)
+
+
+def test_what_has_no_leftmost_first_table() raises:
+    for p in ["(?:a|b)*a(?:a|b){12}", "[ab]{4200}"]:
+        assert_false(build_lf_dfa(_nfa(p), True).valid, p)
+    assert_false(build_lf_dfa(_nfa("a"), False).valid)
 
 
 def main() raises:

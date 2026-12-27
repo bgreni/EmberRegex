@@ -354,6 +354,8 @@ def test_what_a_plan_starts_from() raises:
         assert_equal(show("(?m)\\S[=B]", True), "no")
         assert_equal(show("(?m)\\S[=B]c", True), "1..1")
         assert_equal(show("[a-c]+xyz", False, False), "no")
+    # What is no plan costs an attempt at every byte.
+    assert_equal(fingerprint_cost(Fingerprint()), 1.0)
     # An empty match: no byte to look for.
     for p in ["(?m)^$", "(?:b|\\w|)(?=ab)$"]:
         assert_false(build_fingerprint(_build_static_nfa(p)).valid, p)
@@ -607,6 +609,10 @@ def test_plans_hold_for_every_match() raises:
             "[A-Za-z]{2,4}\\s+[^z]{0,5}Yield[^z]{0,4}\\s+[A-Z][a-z]",
             "abcde   uv Yield w  Xy ab Yieldx Az",
         ),
+        # A lazy one; a loop of two bytes, and two loops, which bound nothing.
+        ("[A-Z][a-z]+?[0-9]{0,3}@@x", "Ab12@@x Cd@@x Qe1@@x"),
+        ("(?:ab)+.{0,5}@@x", "ababz@@x ab@@x aab-@@x"),
+        ("[a-z]+[0-9]+.{0,3}@@x", "ab12-@@x c3@@x d44==@@x"),
     ]
     comptime if HAS_FAST_BYTE_SHUFFLE:
         var seed = UInt64(20261226)

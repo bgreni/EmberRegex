@@ -63,6 +63,7 @@ from emberregex.optimize import (
     PROBE_RANKS,
     TEDDY_MAX_LITERALS,
     _state_bytes,
+    extract_alt_prefix,
     extract_first_byte_bitmap,
     extract_inner_literal,
     extract_required_byte,
@@ -2283,10 +2284,52 @@ def test_inner_literal_behind_options_and_alternations() raises:
         ),
         (9, -1),
     )
+    # What takes nothing or an unknown number of bytes on the way there.
+    assert_equal(_inner("[xy]-\\b(?=f)foo"), (2, 2))
+    assert_equal(_inner("([xy])(?:)(?>ab|a)(?>b)\\1(?i)foo[ab]"), (3, -1))
+    # The rarest run, of two bytes at least.
+    assert_equal(_inner("[xy]e[ab]foo[ab]ee"), (3, 3))
+    assert_equal(_inner("[xy](?:(?:a|b)+|c)foo"), (-9, -9))
+    assert_equal(_inner("[xy]a{600}foo"), (-9, -9))
     # A loop over an alternation has no single way on, and twenty of them in a
     # row are more than _INNER_MAX_WORK.
     assert_equal(_inner("[xy](?:a|bc)?(?:d|ef)+foo"), (-9, -9))
     assert_equal(_inner("[xy]" + "(?:a|bc)" * 20 + "foo"), (-9, -9))
+
+
+def test_literals_that_a_branch_begins_with() raises:
+    """`extract_alt_prefix`: at most eight bytes of each, with the bit that
+    they are compared without (`b/2` is a `b` or a `` ` ``)."""
+    var none = String()
+    for pattern, want in [
+        ("(?:cat|do[gt]|(fi)sh)x", "catx do fishx"),
+        ("(?i)(?:a1-|bc)\\d", "a/32 1- b/32 c/32"),
+        ("(?:abcdefghij|kl+)m", "abcdefgh kl"),
+        # Two arms of one length that differ in a bit at each place.
+        ("(?:ab|cd)(?:e|g)x", "abg/2 x cdg/2 x"),
+        ("(?:ab|cd)(?:pq|rs)x", "abr/2 s/2 x cdr/2 s/2 x"),
+        # ...in more than one, and none beside a byte.
+        ("(?:ab|cd)(?:a|b)x", "ab cd"),
+        ("(?:ab|cd)(?:e|[xy])x", "ab cd"),
+        # The whole pattern, one byte, a loop, an anchor, one branch, many.
+        ("ab|cd", none),
+        ("(?:a|bcd)\\d", none),
+        ("(?:ab|cd)*x", none),
+        ("(?:^ab|cd)x", none),
+        ("abc\\d", none),
+        ("(?:ab" + "|cd" * 8 + ")\\d", none),
+        ("(?:ab" + "|cd" * 90 + ")\\d", none),
+    ]:
+        var alt = extract_alt_prefix(_nfa(pattern))
+        var got = String()
+        for i in range(len(alt.lits) if alt.valid else 0):
+            for k in range(len(alt.lits[i])):
+                got += chr(alt.lits[i][k])
+                if alt.fold[i][k] != 0:
+                    got += String("/", alt.fold[i][k], " ")
+            got += " "
+        got = String(got.replace("  ", " ").strip())
+        assert_equal(got, want, pattern)
 
 
 def main() raises:

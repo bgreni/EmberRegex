@@ -92,12 +92,16 @@ def test_what_is_a_list() raises:
         ("(\\b((?:" + EIGHT + "))\\b)", True),
         ("\\<(?:" + EIGHT + ")\\>", True),
         ("(?i)\\b(?:" + EIGHT + ")\\b", True),
+        ("\\b(?:" + EIGHT + "|left-hand side|international)\\b", True),
         # Too few, and too much for a list.
         ("\\b(?:aa|bb|cc)\\b", False),
         ("\\b[a-z]{3}\\b", False),
         ("\\b[ab]{12}\\b", False),
         ("\\b(?:" + EIGHT + "|x+)\\b", False),
+        ("\\b(?:" + EIGHT + "|" + "x" * 70 + ")\\b", False),
         # A word's edge is missing, or somewhere else.
+        ("\\B(?:" + EIGHT + ")\\b", False),
+        ("(?:" + EIGHT + ")", False),
         ("\\b(?:" + EIGHT + ")", False),
         ("(?:" + EIGHT + ")\\b", False),
         ("\\b(?:" + EIGHT + "|-x)\\b", False),

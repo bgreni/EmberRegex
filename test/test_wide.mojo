@@ -6,12 +6,17 @@ from emberregex import Regex
 from emberregex.executor import PikeVM, _VMBuffers
 from emberregex.lazy_lf import (
     LLF_ID_MASK,
+    LLF_MIN_BYTES_PER_STATE,
+    LLF_MIN_CLEARS,
+    LLF_STATE_CAP,
+    _Cache,
     LLF_MATCH_TAG,
     LLF_ROW_BYTES,
     LazyLF,
     lazy_lf_eligible,
 )
 from emberregex.lazy_look import (
+    LSL_CELLS,
     LLK_BEFORE,
     LLK_DEAD_BEFORE,
     LazySlots,
@@ -21,7 +26,13 @@ from emberregex.lazy_look import (
 )
 from emberregex.nfa import NFA, _build_static_nfa, walk_size
 from std.collections import Array
-from std.testing import assert_equal, assert_false, assert_true, TestSuite
+from std.testing import (
+    assert_equal,
+    assert_false,
+    assert_raises,
+    assert_true,
+    TestSuite,
+)
 
 
 def _walk(
@@ -143,6 +154,46 @@ def test_anchors_and_slots_agree_with_the_pike_vm() raises:
         assert_false(lazy_look_eligible(_build_static_nfa(p)), p)
 
 
+def test_caches_that_are_full() raises:
+    """States are dropped when there are LLF_STATE_CAP of them, and the search
+    given up when that brought it no further; the tables of the slots begin
+    again when they have grown too big."""
+    var cache = _Cache()
+    assert_true(LookLF._room(cache, 0))
+    for clears in range(LLF_MIN_CLEARS + 1):
+        for i in range(LLF_STATE_CAP):
+            assert_equal(cache.intern([i], False, False, 2), i)
+        if clears < LLF_MIN_CLEARS:
+            assert_false(LookLF._room(cache, 0))
+            assert_equal(cache.count(), 0)
+    # Five bytes for each state are too few, and as many as it takes are not.
+    with assert_raises():
+        _ = LookLF._room(cache, 5 * LLF_STATE_CAP)
+    assert_false(LookLF._room(cache, cache.built * LLF_MIN_BYTES_PER_STATE))
+
+    var nfa = _build_static_nfa("(a)|(b)(c)")
+    var slots = LazySlots()
+    slots.ensure_init(nfa)
+    for _ in range(2):
+        for case_ in [("a", 0, 1), ("bc", 2, 4)]:
+            var text = String(case_[0])
+            var got = Array[Int, 6](fill=-1)
+            var known = slots.whole(
+                nfa,
+                text.as_bytes(),
+                0,
+                Int(got.unsafe_ptr()),
+                6,
+                cache,
+            )
+            assert_equal(known, 1)
+            assert_equal(got[case_[1]], 0)
+            assert_equal(
+                got[case_[2]], text.byte_length() if case_[2] == 1 else 1
+            )
+        slots.cells.resize(LSL_CELLS + 1, 0)
+
+
 def test_walk_size() raises:
     # What a class repeats is a loop of the walk and not code.
     assert_true(walk_size(_build_static_nfa("a{1,2000}b"), 1 << 20) < 10)
@@ -196,6 +247,45 @@ def test_a_wide_pattern_runs_on_data() raises:
     m = re.match("ABCDEFGHIJKL!")
     assert_equal(m.group_span(2), (12, 13))
     assert_false(re.match("ABCDEFGHIJKL!!").matched)
+
+
+def test_a_wide_pattern_with_a_lookahead_is_the_heap_walk() raises:
+    """`_bt_wide`: no automaton takes the lookahead."""
+    comptime R = Regex[
+        "(?u)(\\p{L})1(\\p{L})2(\\p{L})3(\\p{L})4(\\p{L})5(\\p{L})(?!6)"
+    ]
+    assert_true(R._wide)
+    assert_false(R._use_lf_lane or R._strategy.use_dfa)
+    var re = R()
+    var m = re.search("xa1b2c3d4e5f6 a1é2c3d4e5f7")
+    assert_equal(m.span(), (14, 26))
+    assert_equal(m.group_span(2), (16, 18))
+    assert_true(re.match("a1é2c3d4e5я").matched)
+    assert_false(re.match("a1é2c3d4e5f6").matched)
+    for n in [3, 100]:
+        var misses = String("𞤀1𞤀2𞤀3𞤀4𞤀5𞤀6 ") * n
+        assert_false(re.is_match(misses))
+        assert_equal(re.search(misses + "a1b2c3d4e5f").start, 31 * n)
+        assert_equal(re.count(misses + "a1b2c3d4e5f-" + misses), 1)
+        assert_equal(len(re.findall_groups("a1b2c3d4e5f " + misses)), 1)
+    # Attempts that fail add up their steps, and a search that has spent more
+    # than SBT_WALK_STEPS a byte goes on with the failure memo.
+    var text = String("𞤀1𞤀2𞤀3𞤀4𞤀5𞤀6 ") * 700 + "a1b2c3d4e5f"
+    var memo = List[UInt64]()
+    var loops = R._Loops()
+    var turned = -1
+    var end = -1
+    for pos in range(text.byte_length()):
+        var slots = Array[Int, R._num_slots](fill=-1)
+        end = re._bt(text.as_bytes(), pos, slots, memo, loops)
+        if turned < 0 and len(memo) > 0:
+            turned = pos
+        if end >= 0:
+            assert_equal(pos, 31 * 700)
+            assert_equal(slots[0], pos)
+            break
+    assert_equal(end, text.byte_length())
+    assert_true(5000 < turned < 20000)
 
 
 def main() raises:
