@@ -129,6 +129,21 @@ def test_is_match_asks_for_the_second_part() raises:
     assert_false(tail._required_byte_absent((some + "bar").as_bytes(), 0))
 
 
+def test_a_bounded_prefix_is_not_asked_twice() raises:
+    # The scan for `http` says as much as one for `:/`, so the verb asks for
+    # the `:` alone and does not read a long text that has one twice. On a
+    # short one the question costs less than the lane's set-up.
+    comptime R = Regex["https?://[^\\s/]+"]
+    comptime assert R._prefix_bounded and R._strategy.required_byte == 58
+    var re = R()
+    var text = String("at 12:30 ") * 300
+    assert_true(re._required_byte_absent("no such byte".as_bytes(), 0))
+    assert_false(re._required_byte_absent(text.as_bytes(), 0))
+    assert_true(re._required_byte_absent(text.as_bytes()[:900], 0))
+    assert_equal(re.count(text), 0)
+    assert_equal(re.search(text + "http://a.b/").span(), (2700, 2710))
+
+
 def test_plan_gives_way_to_a_scan_that_hops() raises:
     # Without its plan this pattern goes from `=` to `=`, so the bytes that
     # the plan skips earn it less than where a table steps through them: it

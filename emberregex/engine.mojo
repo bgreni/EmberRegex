@@ -1606,6 +1606,10 @@ comptime PIVOT_HOPS = 8
 # as rare as PREFIX_RARE at the least and rarer than the required one.
 comptime PREFIX_ASKS_FIRST = 1024
 comptime PREFIX_RARE = 150
+# A required byte of this rank or below (most punctuation) is asked for alone
+# where a literal prefix with a bounded gap leads the pattern; a commoner one
+# (`d` of `id=`) says nothing without the byte behind it.
+comptime REQUIRED_TELLS = 165
 # A pattern tied to the end is tried from there (Regex._use_end) with this
 # many bytes to go: on fewer the forward lane has walked them in the time the
 # reverse walk needs, with the confirm of the captures behind it. The second
@@ -2844,6 +2848,18 @@ def _lane_pivot_plan[pattern: String, flags: RegexFlags]() -> Bool:
         and R._strategy.start_anchor == AnchorKind.none
     ):
         return True
+    return False
+
+
+def _lane_prefix_bounded[pattern: String, flags: RegexFlags]() -> Bool:
+    comptime R = Regex[pattern, flags]
+    comptime if (
+        R._use_scan_filter
+        and R._inner_lit.valid
+        and R._inner_lit.max_offset >= 0
+        and R._strategy.required_byte >= 0
+    ):
+        return Int(PROBE_RANKS[R._strategy.required_byte]) <= REQUIRED_TELLS
     return False
 
 
@@ -4166,6 +4182,10 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     # with, however far that is: it is what the lane would do.
     comptime _near_scan = _lane_near_scan[Self.pattern, Self.flags]()
     comptime _pivot_plan = _lane_pivot_plan[Self.pattern, Self.flags]()
+    # A literal prefix with the required literal a bounded number of bytes
+    # behind it, so that no candidate of its scan leads far; and a required
+    # byte that is worth asking for by itself (REQUIRED_TELLS).
+    comptime _prefix_bounded = _lane_prefix_bounded[Self.pattern, Self.flags]()
     comptime _prefix_first = _lane_prefix_first[Self.pattern, Self.flags]()
     # The list verbs do it too, unless the lane is as good at it. Where a
     # match has captures its first attempt is the same one, and behind a
@@ -10672,6 +10692,11 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 var at = simd_find_byte(
                     input, UInt8(Self._strategy.required_byte), start
                 )
+                comptime if Self._prefix_bounded:
+                    # The prefix scan of `https?://` says as much, and a long
+                    # text with a `:` in it would be read twice.
+                    if len(input) - start >= PLAN_ASKS_FIRST:
+                        return at < 0
                 if at >= 0:
                     at = simd_find_then[
                         first=UInt8(Self._strategy.required_byte),
