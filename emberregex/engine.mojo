@@ -7900,9 +7900,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                     if end >= 0:
                         return Self._span_result(run[0], end)
                     from_ = run[1] + 1
-        var start_pos = self._verb_begin(input, from_)
-        if start_pos < 0:
+        if self._verb_misses(input, from_):
             return MatchResult[Self._num_slots].no_match()
+        var start_pos = from_
         var lit_hint = -1
         comptime if Self._pivot_first and not Self._near_ok:
             # (`_near_match` has asked.) The answer goes down to the lane.
@@ -8321,8 +8321,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         else:
             if start > input_len:
                 return
-            pos = self._verb_begin(input, start)
-            if pos < 0:
+            if self._verb_misses(input, pos):
                 return
             comptime if Self._strategy.required_byte < 0 or (
                 Self._use_rev_literal
@@ -8729,8 +8728,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                     return True
                 if start > len(input):
                     return False
-            start = self._verb_begin(input, start)
-            return start >= 0 and self._lf_is_match(input, start)
+            if self._verb_misses(input, start):
+                return False
+            return self._lf_is_match(input, start)
         elif Self._strategy.use_teddy or Self._use_lazy_dfa:
             comptime if Self._strategy.use_teddy:
                 return (
@@ -8747,8 +8747,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 except EngineGaveUp:
                     return self._pike_search(input, start, True).matched
         else:
-            start = self._verb_begin(input, start)
-            if start < 0:
+            if self._verb_misses(input, start):
                 return False
             try:
                 return self._bt_is_match(input, start)
@@ -9427,10 +9426,8 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         var w = _window(len(input), pos, endpos)
         var cut = input[: w[1]]
         var start = w[0]
-        if start <= w[1]:
-            start = self._verb_begin(cut, start)
-            if start < 0:
-                start = w[1] + 1
+        if start <= w[1] and self._verb_misses(cut, start):
+            start = w[1] + 1
         return MatchIter[Self.pattern, Self.flags, origin_of(self), origin](
             Pointer(to=self), cut, start
         )
@@ -10512,6 +10509,20 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                     < 0
                 )
         return self._required_byte_absent(input, start)
+
+    @always_inline
+    def _verb_misses[
+        origin: Origin, //
+    ](self, input: Span[Byte, origin], mut start: Int) -> Bool:
+        """Is there no match from `start` on? Else `start` goes to where the
+        verb looks for the first (`_verb_begin`). Where a pattern has no such
+        place `start` is not written: as a constant it takes the test of a
+        leading `^` with it (13 ns of 25 on a version number)."""
+        comptime if Self._prefix_first or Self._pivot_plan:
+            start = self._verb_begin(input, start)
+            return start < 0
+        else:
+            return self._verb_absent(input, start)
 
     @always_inline
     def _verb_begin[
