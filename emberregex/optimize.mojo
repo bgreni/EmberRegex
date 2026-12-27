@@ -1064,6 +1064,10 @@ comptime INNER_LIT_MAX_STATES = 512
 comptime INNER_LIT_MAX_LEN = 16
 # Alternation nesting the walk resolves before giving up.
 comptime _INNER_MAX_DEPTH = 12
+# ...and the states it may step through: an alternation is walked more than
+# once with everything behind it, so one after the other they multiply. (One
+# to two seconds in the interpreter.)
+comptime _INNER_MAX_WORK = 1 << 16
 
 comptime _INNER_BITS = INNER_LIT_MAX_STATES // 8
 
@@ -1179,6 +1183,7 @@ def _seg_walk(
     stops: SIMD[DType.uint8, _INNER_BITS],
     oncycle: List[Bool],
     depth: Int,
+    mut work: Int,
 ) -> _SegRes:
     """Comptime: walk the mandatory spine from `s0` until reaching MATCH
     or a state in `stops` (the walk stops ON a stop state without
@@ -1195,7 +1200,8 @@ def _seg_walk(
     var steps = 0
     while True:
         steps += 1
-        if steps > 2 * n + 8 or s < 0 or s >= n:
+        work -= 1
+        if steps > 2 * n + 8 or work < 0 or s < 0 or s >= n:
             return _seg_fail()
         if _inner_bit(stops, s):
             res.end = s
@@ -1241,7 +1247,7 @@ def _seg_walk(
                         unbounded = True
                         s = o1
                     else:
-                        var j = _alt_join(nfa, s, stops, oncycle, depth)
+                        var j = _alt_join(nfa, s, stops, oncycle, depth, work)
                         if not j.ok:
                             return _seg_fail()
                         res.minb += j.minb
@@ -1261,27 +1267,34 @@ def _alt_join(
     stops: SIMD[DType.uint8, _INNER_BITS],
     oncycle: List[Bool],
     depth: Int,
+    mut work: Int,
 ) -> _SegRes:
     """Comptime: resolve an alternation SPLIT to (join state, min/max
     bytes across both arms). Thompson arms are disjoint subgraphs patched
     to a common continuation, so the first arm-1 spine state that arm 2
     reaches is the join; arm 1 is then re-walked bounded at it for its
-    own byte counts. `end` is the join; `spine` is left empty."""
+    own byte counts. An option (`x?`, and each step of `x{0,9}`) joins where
+    arm 2 begins, and one walk of arm 1 says so. `end` is the join; `spine`
+    is left empty."""
     var sp = Raw(nfa.states.unsafe_ptr())
     if depth <= 0:
         return _seg_fail()
     var o1 = sp[unsafe_offset=split_idx].out1
     var o2 = sp[unsafe_offset=split_idx].out2
-    var r1 = _seg_walk(nfa, o1, stops, oncycle, depth - 1)
+    var ends = stops
+    _inner_set(ends, o2)
+    var r1 = _seg_walk(nfa, o1, ends, oncycle, depth - 1, work)
     if not r1.ok:
         return _seg_fail()
-    var r2 = _seg_walk(nfa, o2, stops | r1.spine, oncycle, depth - 1)
+    if r1.end == o2:
+        return _SegRes(True, o2, 0, r1.maxb, SIMD[DType.uint8, _INNER_BITS](0))
+    var r2 = _seg_walk(nfa, o2, stops | r1.spine, oncycle, depth - 1, work)
     if not r2.ok:
         return _seg_fail()
     var join = r2.end
     var jstops = stops
     _inner_set(jstops, join)
-    var r1b = _seg_walk(nfa, o1, jstops, oncycle, depth - 1)
+    var r1b = _seg_walk(nfa, o1, jstops, oncycle, depth - 1, work)
     if not r1b.ok or r1b.end != join:
         return _seg_fail()
     var minb = min(r1b.minb, r2.minb)
@@ -1340,6 +1353,7 @@ def extract_inner_literal[
         visited[unsafe_offset=i] = False
     var s = nfa.start
     var steps = 0
+    var work = _INNER_MAX_WORK
     while True:
         steps += 1
         if steps > 2 * n + 8 or s < 0 or s >= n:
@@ -1438,6 +1452,7 @@ def extract_inner_literal[
                         SIMD[DType.uint8, _INNER_BITS](0),
                         oncycle,
                         _INNER_MAX_DEPTH,
+                        work,
                     )
                     if not j.ok:
                         break

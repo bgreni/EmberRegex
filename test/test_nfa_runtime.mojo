@@ -64,6 +64,7 @@ from emberregex.optimize import (
     TEDDY_MAX_LITERALS,
     _state_bytes,
     extract_first_byte_bitmap,
+    extract_inner_literal,
     extract_required_byte,
     extract_required_literals,
     extract_required_next,
@@ -2253,6 +2254,39 @@ def test_two_loops_in_a_row_are_one() raises:
     # Of the 16 pairs of quantifiers 14 over one class, 12 with the smaller
     # class first and 6 with it behind; twice, for the two tails.
     assert_equal(one, 2 * (3 * 14 + 12 + 6))
+
+
+def _inner(pattern: String) raises -> Tuple[Int, Int]:
+    """The gap in front of the required literal `foo`, (-9, -9) for none."""
+    var nfa = _nfa(pattern)
+    var lit = extract_inner_literal(nfa, split_cycle_flags(nfa))
+    if not lit.valid:
+        return (-9, -9)
+    assert_equal(String(StringSpan(unsafe_from_utf8=lit.bytes)), "foo")
+    return (lit.min_offset, lit.max_offset)
+
+
+def test_inner_literal_behind_options_and_alternations() raises:
+    """How far a required literal can lie behind the start. Options in a row
+    are one alternation each, not one inside the other: thirteen of them went
+    past the depth that the walk resolves, and ten rounds of a loop between
+    two words took 25 s of a build."""
+    assert_equal(_inner("xa?b?c?d?e?f?g?h?i?j?k?l?m?foo"), (1, 14))
+    assert_equal(_inner("[xy]a??b??foo"), (1, 3))
+    assert_equal(_inner("[xy](?:a|b(?:c|d(?:e|f(?:gh|i))))foo"), (2, 6))
+    assert_equal(_inner("[xy](?:(?:a|b)*c|(?>a|ab))foo"), (2, -1))
+    assert_equal(_inner("[xy](?:(\\d)\\1|(?=a)a)foo"), (2, -1))
+    assert_equal(
+        _inner(
+            "[xy](?:Wats(?:\\s*.+\\s*){0,10}Holm|Holm(?:\\s*.+\\s*){0,10}Wats)"
+            "foo"
+        ),
+        (9, -1),
+    )
+    # A loop over an alternation has no single way on, and twenty of them in a
+    # row are more than _INNER_MAX_WORK.
+    assert_equal(_inner("[xy](?:a|bc)?(?:d|ef)+foo"), (-9, -9))
+    assert_equal(_inner("[xy]" + "(?:a|bc)" * 20 + "foo"), (-9, -9))
 
 
 def main() raises:
