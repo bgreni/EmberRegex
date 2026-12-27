@@ -387,6 +387,8 @@ def test_near_match() raises:
     # attempts the same ones.
     assert_true(Regex[R]._near_list and Regex[Line]._near_list)
     assert_false(Regex["(?m)^(\\w+) (\\w+)"]._near_list)
+    # The lane's scan for the literals finds the first match as soon.
+    assert_false(Regex["(?:GET|POST|PUT) (\\S+)"]._near_list)
     on = True
     pos = 0
     var ini = String("# a=") + "-" * 60 + "\n\n#ope\nk = v\nx=1"

@@ -110,6 +110,13 @@ def test_start_plans() raises:
     )
 
 
+def test_line_starts_with_a_literal() raises:
+    """From the first line on by its literal, until that stands elsewhere."""
+    comptime L = Regex["(?m)^\\[(\\w+)\\]$"]
+    assert_true(L._near_ok and L._use_scan_filter)
+    _sweep["(?m)^\\[(\\w+)\\]$"](["[ab]", "\n", "[", "a", "]", " ", "x [a]\n"])
+
+
 def test_attempts_behind_a_match() raises:
     """They are made on credit, which failures and long ones use up."""
     comptime T = Regex["(?:[a-z][0-9]){1,9}"]

@@ -1543,6 +1543,9 @@ comptime NEAR_LITERAL = 24
 # In a text with a start plan it makes its attempt only when what every match
 # contains is this close (`Regex._required_near`).
 comptime NEAR_REQUIRED = 1024
+# Bytes it looks at one by one before it asks for the next that can begin a
+# match.
+comptime NEAR_STEPS = 4
 # How many line starts it tries for a `(?m)^` pattern in one call.
 comptime NEAR_LINES = 16
 # In a longer input than this the first attempt waits for the answer to
@@ -2863,7 +2866,8 @@ def _lane_near_list[pattern: String, flags: RegexFlags]() -> Bool:
     comptime R = Regex[pattern, flags]
     comptime if (
         R._near_ok
-        and R._strategy.fprefix_len == 0
+        # (Nor behind an alternation of them.)
+        and not R._use_scan_filter
         and R._use_dfa_span
         == (R._strategy.start_anchor != AnchorKind.bol_multiline)
     ):
@@ -4839,6 +4843,13 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         )
         comptime HOP = Self._near_hop
         comptime SCAN = Self._near_scan
+        comptime HURRY = (
+            Self._strategy.first_byte_useful
+            and bits_prob(bitcast[DType.uint64, 4](Self._first_byte_bitmap))
+            < NEAR_COMMON
+            and not (SCAN or BY_LINE or Self._can_be_empty)
+            and Self._strategy.start_anchor == AnchorKind.none
+        )
         var p = pos
         # The last position with room for a match, which with a prefix takes
         # a byte whatever `_lengths` knows.
@@ -4897,6 +4908,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                     pos = n + 1
                     return (-1, -1)
         var lines = NEAR_LINES
+        var by_literal = True
         while True:
             if p > last:
                 p = n + 1
@@ -4958,7 +4970,19 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                         p = n + 1
                         break
                 comptime if BY_LINE:
-                    p = _line_start_after[crlf=False](input, p)
+                    comptime if Self._strategy.fprefix_len > 0:
+                        # On to a line that has the literal, until one has it
+                        # further on (`[` in a log).
+                        if by_literal:
+                            p = self._find_prefix_candidate(input, n, p + 1)
+                            if p < 0 or p > last:
+                                p = n + 1
+                                break
+                            by_literal = input.unsafe_get(p - 1) == CHAR_NEWLINE
+                        if not by_literal:
+                            p = _line_start_after[crlf=False](input, p)
+                    else:
+                        p = _line_start_after[crlf=False](input, p)
                     if p < 0:
                         p = n + 1
                         break
@@ -5015,6 +5039,11 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                                 stop = p + NEAR_CLOSE
                                 p -= 1
                     p += 1
+                    comptime if HURRY:
+                        # Nothing in the first few of NEAR_BYTES: the others in one
+                        # look.
+                        if not (hit or first) and p - pos > NEAR_STEPS:
+                            p = self._near_next(input[: min(n, stop)], p)
                 if work < 0:
                     break
         pos = p
@@ -5085,6 +5114,16 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         if failed:
             p = self._bt_fail_next(input, p)
         return pivot_first_candidate[d=Self._edfa](input, p)
+
+    @no_inline
+    def _near_next[
+        origin: Origin, //
+    ](self, input: Span[Byte, origin], pos: Int) -> Int:
+        """The next byte that a match can begin with, or the end."""
+        comptime km = class_masks(
+            bitcast[DType.uint64, 4](Self._first_byte_bitmap)
+        )
+        return find_in_class[kind=km[0], t0=km[1], t1=km[2]](input, pos)
 
     @no_inline
     def _near_candidate[
@@ -6624,9 +6663,11 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             var p = pos
             if (
                 gap.credit == GAP_NOT_BEGUN
-                and pos > 0
                 and pos < n
-                and is_word_byte(input.unsafe_get(pos - 1))
+                and (
+                    not is_word_byte(input.unsafe_get(pos))
+                    or (pos > 0 and is_word_byte(input.unsafe_get(pos - 1)))
+                )
             ):
                 p += 1
             var now = word_from[Self._WORD_PLAN](input, TABLES.ptr(), p)
