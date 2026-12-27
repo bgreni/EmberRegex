@@ -691,6 +691,28 @@ def _loop_rows[p: String]() -> Int:
     return _SbtSt[p, 0].info.loop_rows
 
 
+def test_every_loop_has_its_row() raises:
+    """A pattern whose match() has a table and whose searches do not: the walk
+    wrote its loops' rows behind a memo that had been given none, and iter()
+    read them before anything was written."""
+    comptime R = Regex["b(?:\\B\\d*){2,}c"]
+    assert_true(R._strategy.use_dfa and not R._use_lf_lane)
+    assert_equal(R._loop_rows, _SbtSt[R._pat, R._start].info.loop_rows, "rows")
+    assert_true(R._loop_rows > 0 and R._bt_loops)
+    var re = R()
+    var text = (
+        String("b01991119901001119901c\nb0123456789012345678901 b9c ") * 9
+    )
+    var want = re._pike_finditer(text)
+    assert_equal(len(want), 18)
+    var i = 0
+    for m in re.iter(text):
+        assert_equal((m.start, m.end), (want[i].start, want[i].end))
+        i += 1
+    assert_equal(i, len(want))
+    assert_equal(re.count(text), len(want))
+
+
 def test_failing_attempts_add_up() raises:
     # No attempt of this search spends its budget, but each is a pass over
     # the words in front of it. The walk counts them together, and goes on

@@ -2738,9 +2738,12 @@ def _lane_loop_rows[pattern: String, flags: RegexFlags]() -> Int:
     comptime R = Regex[pattern, flags]
     # Where no attempt is made that takes a memo (a class run has one loop,
     # entered once; the heap walk of a wide pattern has its own) the
-    # per-state plan is not even built.
+    # per-state plan is not even built. (A pattern with a table for match() may
+    # still search on the backtracker: `b(?:\\B\\d*){2,}c`.)
     comptime if R._wide or R._use_runs or R._strategy.use_simd_literal or (
-        R._strategy.use_dfa and not (R._lf_loops or R._use_lazy_dfa)
+        R._strategy.use_dfa
+        and (R._strategy.use_teddy or R._use_lf_lane or R._use_words)
+        and not (R._lf_loops or R._use_lazy_dfa)
     ):
         return 0
     else:  # (Behind the `comptime if` it would be built all the same.)
@@ -2761,7 +2764,10 @@ def _lane_match_rows[pattern: String, flags: RegexFlags]() -> Int:
 def _lane_bt_loops[pattern: String, flags: RegexFlags]() -> Bool:
     comptime R = Regex[pattern, flags]
     comptime if not (
-        R._strategy.use_simd_literal or R._strategy.use_dfa or R._use_lf_lane
+        R._strategy.use_simd_literal
+        or R._use_lf_lane
+        or R._strategy.use_teddy
+        or R._use_lazy_dfa
     ) and (R._sbt_general_loop or _SbtSt[R._pat, R._start].info.loop_rows > 0):
         return True
     return False
@@ -4431,9 +4437,12 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         else:
             var loops_addr = 0
             comptime info = _SbtSt[Self._pat, state_idx].info
-            comptime if (
-                rows > 0 and (info.loops_again > 0 or not anchored_end)
-            ) or (Self._sbt_general_loop and not anchored_end):
+            # (The walk writes to every row that its loops have: a memo with
+            # fewer is not handed to it.)
+            comptime if rows >= info.loop_rows and (
+                (rows > 0 and (info.loops_again > 0 or not anchored_end))
+                or (Self._sbt_general_loop and not anchored_end)
+            ):
                 loops_addr = loops.addr()
             var end = _sbt_run[
                 pattern=Self._pat,
