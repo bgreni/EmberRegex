@@ -28,7 +28,10 @@ from .dfa import _reaches_match
 from .charset import BITMAP_WIDTH
 from .simd_scan import first_lane_index, lane_bits, simd_find_byte
 from .simd_kernels import (
+    AccelKind,
     AccelSet,
+    _NibbleTable,
+    _class_hit,
     _ShuffleIndex,
     _class_contains,
     _sheng_step,
@@ -3543,9 +3546,59 @@ def pivot_first_candidate[
     return pivot_first_run[d](input, start)[0]
 
 
+# After so many pivots without a run in front the two are looked for together:
+# the full stops of prose, for `\\d+\\.\\d+`.
+comptime PIVOT_BARE = 2
+
+
+@no_inline
+def _find_behind_run[
+    origin: Origin,
+    //,
+    pivot: UInt8,
+    kind: AccelKind,
+    t0: _NibbleTable,
+    t1: _NibbleTable,
+](input: Span[Byte, origin], start: Int) -> Int:
+    """The first `pivot` from `start` >= 1 on behind a byte that is not in the
+    encoded stop set, or -1."""
+    comptime W = simd_width_of[DType.uint8]()
+    var ptr = Pointer(input.unsafe_ptr())
+    var n = len(input)
+
+    @always_inline
+    def hits(pos: Int) {ptr} -> UInt64:
+        var out = _class_hit[kind=kind, t0=t0, t1=t1](
+            ptr.unsafe_offset(pos - 1).unsafe_load[width=W]()
+        )
+        var here = ptr.unsafe_offset(pos).unsafe_load[width=W]().eq(pivot)
+        return lane_bits(here & ~out)
+
+    var pos = start
+    while pos + W <= n:
+        var bits = hits(pos)
+        if bits != 0:
+            return pos + first_lane_index(bits)
+        pos += W
+    if pos < n and n > W:
+        # The rest as one more vector, without the lanes in front of `pos`.
+        var base = n - W
+        var bits = hits(base) & lane_bits(
+            iota[DType.uint8, W]().ge(UInt8(pos - base))
+        )
+        return base + first_lane_index(bits) if bits != 0 else -1
+    while pos < n:
+        if input.unsafe_get(pos) == pivot and not _class_contains[
+            kind=kind, t0=t0, t1=t1
+        ](input.unsafe_get(pos - 1)):
+            return pos
+        pos += 1
+    return -1
+
+
 @always_inline
 def pivot_first_run[
-    origin: Origin, //, d: EagerDFA
+    origin: Origin, //, d: EagerDFA, hops: Int = 0
 ](input: Span[Byte, origin], start: Int) -> Tuple[Int, Int]:
     """First plausible match start >= `start` under the pivot-anchored
     prefilter (the `[class]+ P …` shape, see _pivot_prefilter), and the
@@ -3558,7 +3611,9 @@ def pivot_first_run[
     (the run-skip argument in _start_run_skip_idx), so an unanchored
     leftmost-first scan from the returned position finds the same match
     a scan from `start` would — minus the prefix the prefilter skipped.
-    Only meaningful when `_pivot_prefilter(d)[0] >= 0`.
+    Only meaningful when `_pivot_prefilter(d)[0] >= 0`. With `hops` it gives
+    up at the occurrence with that number: (p, -1), and nothing begins in
+    front of `p`.
     """
     comptime pv = _pivot_prefilter(d)
     comptime assert pv[0] >= 0
@@ -3575,8 +3630,21 @@ def pivot_first_run[
     )
     var input_len = len(input)
     var ppos = start
+    var left = hops
+    # Pivots that had no byte of the class in front of them.
+    var bare = 0
     while True:
-        var p = simd_find_byte(input, pivot_byte, ppos)
+        comptime if hops > 0:
+            if left == 0:
+                return (ppos, -1)
+            left -= 1
+        var p: Int
+        if needs_run and bare >= PIVOT_BARE:
+            p = _find_behind_run[pivot=pivot_byte, kind=pk, t0=pt0, t1=pt1](
+                input, ppos
+            )
+        else:
+            p = simd_find_byte(input, pivot_byte, ppos)
         if p < 0:
             return (-1, -1)
         # Forced-chain rejection: bytes required right after the pivot
@@ -3604,5 +3672,6 @@ def pivot_first_run[
         comptime if needs_run:
             if s == p:
                 ppos = p + 1
+                bare += 1
                 continue
         return (s, p)

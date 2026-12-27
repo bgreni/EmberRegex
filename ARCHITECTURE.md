@@ -300,7 +300,9 @@ chains is required too (`extract_required_literals`): for the AWS-key
 pattern that is `ASIA|AKIA|AROA|AIDA` rather than the `A` in every other
 line, checked with one Teddy scan. The upgrade is skipped for a single
 chain, and where the reverse-literal memmem runs anyway: a set scan over
-a miss would only repeat it.
+a miss would only repeat it. Behind a literal prefix with a byte rarer than the
+required one a text of `PREFIX_ASKS_FIRST` (1024) bytes is asked from the first
+prefix on (`_prefix_first`): where there is none, one scan is the answer.
 
 Two loops over one byte in a row, one of which takes every byte that the
 other can, are built as one (`_merge_loops`, nfa.mojo): `.*.*=`, `\s*\s+`,
@@ -600,7 +602,9 @@ one turns out common in the input, memchr's packed pair), an alternation
 of literals at the start drives a Teddy scan, required-byte and
 first-byte bitmaps drive shufti/truffle skips, and the `[class]+ P …`
 shape gets a pivot-anchored search that hops between occurrences of a
-rare byte.
+rare byte (from the third one on that has no byte of the class in front, it
+looks for the two together, `_find_behind_run`: the full stops of prose, for
+`\d+\.\d+`).
 
 In front of these, a pattern without a literal prefix may have a start plan
 (`_use_plan`): the byte sets of its first offsets, up to four tested together
@@ -644,8 +648,10 @@ question whether the required byte or literal is there at all
 is left until then on `VERB_ASKS_FIRST` (8192) bytes or more; on fewer a verb
 asks before it sets up its walk. Below `PLAN_ASKS_FIRST` (2048) the plan does
 not go before the lane either, and where a pivot byte stands in for the
-required one, `_pivot_first`, the walk begins at the run that leads to it. At
-the same
+required one, `_pivot_first`, the walk begins at the run that leads to it.
+Between the two the verb asks for the byte alone, one memchr, not for what
+stands beside it; and where that byte is the pivot (`_pivot_plan`) it goes on to
+the first run in front of one, tries that, and begins there. At the same
 point a plan with a second anchor (`GapPlan.other`) asks once whether the
 input has that one: lines that all have the first part and lack a later one.
 

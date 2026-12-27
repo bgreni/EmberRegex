@@ -122,7 +122,31 @@ def test_plan_gives_way_to_a_scan_that_hops() raises:
         assert_false(re._plan_first(input[:2000], 0))
         for n in [2048, 8191, 8192]:
             assert_true(re._plan_first(input[:n], 0))
-            assert_equal(re._asks_first(input[:n], 0), n < 8192)
+        # It goes on to the run in front of the byte, however many have none,
+        # not to the byte alone, and begins there.
+        for k in range(1, 12):
+            var last = String(" 12" * 1000 + "=" * k + " ab=12")
+            assert_equal(re._verb_begin(last.as_bytes(), 0), 3001 + k)
+        for n in [2048, 8191, 8192]:
+            var none = " 12" * 2731
+            assert_equal(
+                re._verb_begin(none.as_bytes()[:n], 0), -1 if n < 8192 else 0
+            )
+
+
+def test_a_verb_leaves_the_pivot_after_a_few() raises:
+    # Runs that lead to the byte and not on from it: PIVOT_HOPS of them, then
+    # the verb begins behind the last one.
+    comptime R = Regex["[a-z]+=(?:ab|ac)\\d"]
+    comptime if HAS_FAST_BYTE_SHUFFLE:
+        comptime assert R._pivot_plan
+        var re = R()
+        for k in range(6, 11):
+            var text = String("ab=xy " * k + "abcd=ab2 " + "zz " * 800)
+            var begin = re._verb_begin(text.as_bytes(), 0)
+            assert_equal(begin, 6 * k if k < 8 else 45)
+            assert_equal(re.search(text).start, 6 * k)
+            assert_equal(re.count(text), 1)
 
 
 def _first_run[p: StaticString, direct: Bool]() raises:

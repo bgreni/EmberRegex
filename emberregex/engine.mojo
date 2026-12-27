@@ -55,6 +55,7 @@ from .template import (
 from .fallback import EngineGaveUp, MatchLimitExceeded, SbtFallback
 from .flags import RegexFlags
 from .optimize import (
+    FilterPrefix,
     InnerLiteral,
     first_byte_bitmap_of,
     LiteralAlt,
@@ -1590,10 +1591,18 @@ comptime PLAN_NEAR = 8
 # long text that question is another scan as long as the plan's.
 comptime PLAN_ASKS_FIRST = 2048
 # ...but the verb itself asks on up to this many bytes, before it sets up its
-# walk (Regex._asks_first): a miss there is one memchr. The plan still goes
+# walk (Regex._verb_absent): a miss there is one memchr. The plan still goes
 # before the lane from PLAN_ASKS_FIRST on, for a byte that is there and says
 # nothing (`\\d+\\.\\d+` over prose).
 comptime VERB_ASKS_FIRST = 8192
+# ...or, where that byte ends the run a match begins with, to this many of
+# them: the first that has such a run in front.
+comptime PIVOT_HOPS = 8
+# With this many bytes to go a verb asks for them behind the first literal
+# prefix, not in front of it (Regex._verb_begin), where the prefix has a byte
+# as rare as PREFIX_RARE at the least and rarer than the required one.
+comptime PREFIX_ASKS_FIRST = 1024
+comptime PREFIX_RARE = 150
 # A pattern tied to the end is tried from there (Regex._use_end) with this
 # many bytes to go: on fewer the forward lane has walked them in the time the
 # reverse walk needs, with the confirm of the captures behind it. The second
@@ -2797,6 +2806,45 @@ def _lane_pivot_first[pattern: String, flags: RegexFlags]() -> Bool:
         and not R._use_rev_literal
     ):
         return True
+    return False
+
+
+def _rarest(prefix: FilterPrefix) -> Int:
+    """Comptime: the rank of its rarest byte (PROBE_RANKS)."""
+    var least = 255
+    for i in range(len(prefix.bytes)):
+        if not prefix.caseless[i]:
+            least = min(least, Int(PROBE_RANKS[Int(prefix.bytes[i])]))
+    return least
+
+
+def _lane_pivot_plan[pattern: String, flags: RegexFlags]() -> Bool:
+    comptime R = Regex[pattern, flags]
+    comptime if (
+        R._use_lf_lane
+        and not R._use_lazy_lf
+        and R._use_plan
+        and R._lf_pivot[0] >= 0
+        # (Else a rarer byte is asked for.)
+        and R._strategy.required_byte in (-1, R._lf_pivot[1])
+        and R._strategy.start_anchor == AnchorKind.none
+    ):
+        return True
+    return False
+
+
+def _lane_prefix_first[pattern: String, flags: RegexFlags]() -> Bool:
+    comptime R = Regex[pattern, flags]
+    comptime if (
+        R._strategy.fprefix_len > 0
+        and R._strategy.required_byte >= 0
+        and R._use_scan_filter
+        and not R._use_plan
+        and R._strategy.start_anchor == AnchorKind.none
+    ):
+        comptime least = _rarest(R._fpre)
+        comptime mine = Int(PROBE_RANKS[R._strategy.required_byte])
+        return least <= min(PREFIX_RARE, mine - 1)
     return False
 
 
@@ -4099,6 +4147,8 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     # `_near_match` takes its candidates from the literal every match starts
     # with, however far that is: it is what the lane would do.
     comptime _near_scan = _lane_near_scan[Self.pattern, Self.flags]()
+    comptime _pivot_plan = _lane_pivot_plan[Self.pattern, Self.flags]()
+    comptime _prefix_first = _lane_prefix_first[Self.pattern, Self.flags]()
     # The list verbs do it too, unless the lane is as good at it. Where a
     # match has captures its first attempt is the same one, and behind a
     # literal prefix or at a line start it knows the candidates as well: a
@@ -4766,7 +4816,19 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         var work = NEAR_WORK_SCAN if Self._near_scan else NEAR_WORK
         if first and self._plan_first(input, pos):
             # The one attempt may walk a long run for nothing.
-            if not self._required_near(input, pos):
+            var here = False
+            comptime if Self._pivot_plan:
+                if n - pos < VERB_ASKS_FIRST:
+                    # (See `_verb_begin`.) It is made at the run that leads to
+                    # the byte.
+                    var run = pivot_first_run[d=Self._edfa, hops=PIVOT_HOPS](
+                        input, pos
+                    )
+                    pos = run[0] if run[0] >= 0 else n + 1
+                    if run[1] < 0:
+                        return (-1, -1)
+                    here = True
+            if not here and not self._required_near(input, pos):
                 return (-1, -1)
             ask = False
             work = 0
@@ -4797,6 +4859,15 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         comptime ASK_FIRST = 0 if Self._lf_pivot_direct else NEAR_ASK_FIRST
         if ask and n - p > ASK_FIRST:
             asked = True
+            comptime if SCAN and Self._prefix_first:
+                # (See `_verb_begin`.)
+                if n - p >= PREFIX_ASKS_FIRST and not (
+                    _sbt_first_byte_test[FB, FB1](input.unsafe_get(p))
+                ):
+                    p = self._find_prefix_candidate(input, n, p)
+                    if p < 0 or p > last:
+                        pos = n + 1
+                        return (-1, -1)
             if self._near_absent(input, p, work):
                 pos = n + 1
                 return (-1, -1)
@@ -7763,9 +7834,25 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     ) -> MatchResult[Self._num_slots]:
         """search() from `start` on the pattern's engine. `speculate`:
         `_LFWalk`'s flag."""
-        if self._verb_absent(input, start):
+        var from_ = start
+        comptime if Self._pivot_plan and Self._lf_pivot_direct:
+            if PLAN_ASKS_FIRST <= len(input) - start < VERB_ASKS_FIRST:
+                # `_verb_begin` goes to the first run with the pivot byte. It
+                # is a match very often, for which no plan need be set up.
+                var run = pivot_first_run[d=Self._edfa, hops=PIVOT_HOPS](
+                    input, start
+                )
+                if run[0] < 0:
+                    return MatchResult[Self._num_slots].no_match()
+                from_ = run[0]
+                if run[1] >= 0:
+                    var end = self._edfa_match_at(input, run[1] - 1)
+                    if end >= 0:
+                        return Self._span_result(run[0], end)
+                    from_ = run[1] + 1
+        var start_pos = self._verb_begin(input, from_)
+        if start_pos < 0:
             return MatchResult[Self._num_slots].no_match()
-        var start_pos = start
         var lit_hint = -1
         comptime if Self._pivot_first and not Self._near_ok:
             # (`_near_match` has asked.) The answer goes down to the lane.
@@ -8177,11 +8264,15 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         comptime if Self._lengths[0] > 0:
             if input_len - start < Self._lengths[0]:
                 return
+        var pos = start
         comptime if Self._use_runs:
             if start > input_len:
                 return
         else:
-            if start > input_len or self._verb_absent(input, start):
+            if start > input_len:
+                return
+            pos = self._verb_begin(input, start)
+            if pos < 0:
                 return
             comptime if Self._strategy.required_byte < 0 or (
                 Self._use_rev_literal
@@ -8195,7 +8286,6 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                     if m.matched:
                         _ = f(m.start, m.end, m.slots.copy())
                 return
-        var pos = start
         comptime if Self._pivot_first:
             # The same for the pivot byte, and the walk begins at the run
             # that leads to it. (`_short_absent` has asked a short text.)
@@ -8589,9 +8679,8 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                     return True
                 if start > len(input):
                     return False
-            if self._verb_absent(input, start):
-                return False
-            return self._lf_is_match(input, start)
+            start = self._verb_begin(input, start)
+            return start >= 0 and self._lf_is_match(input, start)
         elif Self._strategy.use_teddy or Self._use_lazy_dfa:
             comptime if Self._strategy.use_teddy:
                 return (
@@ -8608,7 +8697,8 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 except EngineGaveUp:
                     return self._pike_search(input, start, True).matched
         else:
-            if self._verb_absent(input, start):
+            start = self._verb_begin(input, start)
+            if start < 0:
                 return False
             try:
                 return self._bt_is_match(input, start)
@@ -9287,8 +9377,10 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         var w = _window(len(input), pos, endpos)
         var cut = input[: w[1]]
         var start = w[0]
-        if start <= w[1] and self._verb_absent(cut, start):
-            start = w[1] + 1
+        if start <= w[1]:
+            start = self._verb_begin(cut, start)
+            if start < 0:
+                start = w[1] + 1
         return MatchIter[Self.pattern, Self.flags, origin_of(self), origin](
             Pointer(to=self), cut, start
         )
@@ -10355,21 +10447,49 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     def _verb_absent[
         origin: Origin, //
     ](self, input: Span[Byte, origin], start: Int) -> Bool:
-        """`_required_byte_absent`, asked where a verb begins."""
-        return self._asks_first(input, start) and self._required_byte_absent(
-            input, start
-        )
+        """`_required_byte_absent`, asked where a verb begins. In front of a
+        start plan a long text is only asked for the byte: the scans for
+        what stands beside it read as much as the plan does. See
+        VERB_ASKS_FIRST."""
+        comptime if Self._use_plan and Self._strategy.required_byte >= 0:
+            var rest = len(input) - start
+            if rest >= PLAN_ASKS_FIRST:
+                return (
+                    rest < VERB_ASKS_FIRST
+                    and simd_find_byte(
+                        input, UInt8(Self._strategy.required_byte), start
+                    )
+                    < 0
+                )
+        return self._required_byte_absent(input, start)
 
     @always_inline
-    def _asks_first[
+    def _verb_begin[
         origin: Origin, //
-    ](self, input: Span[Byte, origin], start: Int) -> Bool:
-        """Does a verb ask for what every match contains before it sets up
-        its walk? See VERB_ASKS_FIRST."""
-        comptime if Self._use_plan:
-            return len(input) - start < VERB_ASKS_FIRST
-        else:
-            return True
+    ](self, input: Span[Byte, origin], start: Int) -> Int:
+        """Where a verb that begins at `start` looks for its first match, or
+        -1 when there is none. `_verb_absent`; but a longer text is searched
+        for a rare literal prefix first, and asked from there on: where that
+        prefix is not there its scan is the whole answer, and what stands in
+        front of it need not be read twice."""
+        comptime if Self._prefix_first:
+            comptime FB = Self._first_byte_bitmap
+            comptime FB1 = _sbt_single_byte(FB)
+            if len(input) - start >= PREFIX_ASKS_FIRST and not (
+                _sbt_first_byte_test[FB, FB1](input.unsafe_get(start))
+            ):
+                var c = self._scan_candidate(input, len(input), start)
+                if c < 0 or self._required_byte_absent(input, c):
+                    return -1
+                return c
+        elif Self._pivot_plan:
+            # Runs up to a rare byte are found as fast as the byte: the first
+            # one, however far, is where the plan would begin as well.
+            if PLAN_ASKS_FIRST <= len(input) - start < VERB_ASKS_FIRST:
+                return pivot_first_run[d=Self._edfa, hops=PIVOT_HOPS](
+                    input, start
+                )[0]
+        return -1 if self._verb_absent(input, start) else start
 
     @always_inline
     def _required_byte_absent[
