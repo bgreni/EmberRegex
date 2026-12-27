@@ -37,7 +37,7 @@ from std.math import iota
 from std.memory import bitcast, pack_bits, unsafe_memcpy
 from std.sys import simd_width_of
 from std.sys.info import CompilationTarget
-from std.sys.intrinsics import llvm_intrinsic
+from std.sys.intrinsics import likely, llvm_intrinsic
 
 from .raw import Raw
 from .charset import BITMAP_WIDTH
@@ -1583,7 +1583,11 @@ struct RunCursor(ImplicitlyCopyable, Movable, TrivialRegisterPassable):
             self.marks = self.bits & ~moved & behind
         elif P.lo > 1:
             var before = moved & 1
-            var runs = _long_runs[min(P.lo, _LONG_RUN)](self.bits, before)
+            var runs = self.bits
+            # (None or all: nothing to take out, inside a long run or far from
+            # any.)
+            if likely(runs + 1 > 1):
+                runs = _long_runs[min(P.lo, _LONG_RUN)](runs, before)
             self.marks = runs ^ ((runs << 1) | before)
             comptime if not P.wide:
                 # A block of short runs is as idle as an empty one.
