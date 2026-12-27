@@ -3546,13 +3546,12 @@ def pivot_first_candidate[
     return pivot_first_run[d](input, start)[0]
 
 
-# After so many pivots without a run in front, one within PIVOT_CLOSE bytes of
-# the other, the two are looked for together: the full stops of prose, for
-# `\\d+\\.\\d+`. A rare one (`@` in code) is found faster alone.
+# After so many pivots without a run in front the two are looked for together:
+# the full stops of prose, for `\\d+\\.\\d+`.
 comptime PIVOT_BARE = 2
-comptime PIVOT_CLOSE = 512
-# ...for so many bytes at a time.
-comptime PIVOT_SPAN = 4096
+# But for no more than so many bytes: a rare pivot (`@` in code) is found
+# faster alone.
+comptime PIVOT_SPAN = 2048
 
 
 @no_inline
@@ -3600,6 +3599,27 @@ def _find_behind_run[
     return -1
 
 
+@no_inline
+def _find_pivot[
+    origin: Origin,
+    //,
+    pivot: UInt8,
+    kind: AccelKind,
+    t0: _NibbleTable,
+    t1: _NibbleTable,
+](input: Span[Byte, origin], start: Int) -> Int:
+    """`_find_behind_run` for PIVOT_SPAN bytes, and behind them the first
+    `pivot` whatever is in front of it. Out of line: the loop it is called
+    from is part of every search."""
+    var upto = min(len(input), start + PIVOT_SPAN)
+    var p = _find_behind_run[pivot=pivot, kind=kind, t0=t0, t1=t1](
+        input[:upto], start
+    )
+    if p < 0 and upto < len(input):
+        return simd_find_byte(input, pivot, upto)
+    return p
+
+
 @always_inline
 def pivot_first_run[
     origin: Origin, //, d: EagerDFA, hops: Int = 0
@@ -3644,16 +3664,9 @@ def pivot_first_run[
             left -= 1
         var p: Int
         if needs_run and bare >= PIVOT_BARE:
-            var upto = min(input_len, ppos + PIVOT_SPAN)
-            p = _find_behind_run[pivot=pivot_byte, kind=pk, t0=pt0, t1=pt1](
-                input[:upto], ppos
+            p = _find_pivot[pivot=pivot_byte, kind=pk, t0=pt0, t1=pt1](
+                input, ppos
             )
-            if p < 0 and upto < input_len:
-                ppos = upto
-                bare = 0
-                # (No pivot, no hop.)
-                left += 1
-                continue
         else:
             p = simd_find_byte(input, pivot_byte, ppos)
         if p < 0:
@@ -3682,7 +3695,7 @@ def pivot_first_run[
             s = rfind_in_class[kind=pk, t0=pt0, t1=pt1](input, s, start)
         comptime if needs_run:
             if s == p:
-                bare = bare + 1 if p - ppos < PIVOT_CLOSE else 0
                 ppos = p + 1
+                bare += 1
                 continue
         return (s, p)

@@ -603,8 +603,8 @@ of literals at the start drives a Teddy scan, required-byte and
 first-byte bitmaps drive shufti/truffle skips, and the `[class]+ P …`
 shape gets a pivot-anchored search that hops between occurrences of a
 rare byte (from the third one on that has no byte of the class in front, it
-looks for the two together, `_find_behind_run`: the full stops of prose, for
-`\d+\.\d+`).
+looks for the two together for PIVOT_SPAN bytes, `_find_pivot`: the full stops
+of prose, for `\d+\.\d+`).
 
 In front of these, a pattern without a literal prefix may have a start plan
 (`_use_plan`): the byte sets of its first offsets, up to four tested together
