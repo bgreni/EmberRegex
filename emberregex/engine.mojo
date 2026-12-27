@@ -1617,6 +1617,13 @@ comptime END_MIN_REST_SCAN = 1024
 comptime PLAN_ATTEMPT_COST = 32
 # ...and what the search for one costs by itself.
 comptime PLAN_FIND_COST = 24
+# ...and what one costs that ends at a line's start behind its anchor: three
+# scans, for the anchor, back from it and on to the end of the line.
+comptime PLAN_LINE_COST = 48
+# The lines that `Regex._line_rate` looks at, and what the lane pays for one
+# beside the steps of its attempt.
+comptime PLAN_RATE_LINES = 8
+comptime PLAN_LINE_STEPS = 16
 # What a skipped byte is worth to `GapAt.credit`, as a shift, where the lane
 # without the plan does not step through them: `[a-z]+=\d+` goes from `=` to
 # `=` a vector at a time (`Regex._lf_pivot_direct`), at a quarter of a table
@@ -2562,6 +2569,8 @@ def _lane_plan_hop_shift[pattern: String, flags: RegexFlags]() -> Int:
     comptime R = Regex[pattern, flags]
     comptime if R._use_lf_lane and R._lf_pivot_direct:
         return PLAN_HOP_SHIFT
+    elif R._strategy.start_anchor == AnchorKind.bol_multiline:
+        return PLAN_HOP_SHIFT
     return 0
 
 
@@ -2573,6 +2582,8 @@ def _lane_plan_walks_on[pattern: String, flags: RegexFlags]() -> Bool:
         and not R._use_scan_filter
         and not R._use_rev_literal
         and R._lf_pivot[0] < 0
+        # (That lane goes from line to line.)
+        and R._strategy.start_anchor != AnchorKind.bol_multiline
     ):
         return True
     return False
@@ -6427,7 +6438,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         input: Span[Byte, origin],
         pos: Int,
         mut gap: GapAt,
-        cost: Int,
+        var cost: Int,
     ) -> Int:
         """The first position >= `pos` where the start plan lets a match
         begin, or -1. `cost` is what `pos` cost, with the search from it
@@ -6448,17 +6459,50 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 gap.credit = -1
                 p = -2 - p
         else:
-            p = self._gap_candidate(input, pos, gap, from_)
+            p = self._gap_candidate(input, pos, gap, from_, cost)
             if p == -1:
                 return -1
             if p < -1:
                 p = pos
-        gap.earn((p - from_) >> Self._plan_hop_shift, cost)
+        gap.earn((p - from_) >> self._hop_shift(gap), cost)
         if gap.credit < 0:
             gap.pause(p)
             if self._ask_required(input, p, gap):
                 return -1
         return p
+
+    @always_inline
+    def _hop_shift(self, gap: GapAt) -> Int:
+        comptime if Self._strategy.start_anchor == AnchorKind.bol_multiline:
+            if gap.rate >= 0:
+                return gap.rate
+        return Self._plan_hop_shift
+
+    @no_inline
+    def _line_rate[
+        origin: Origin, //
+    ](self, input: Span[Byte, origin], first: Int) -> Int:
+        """What a byte that the start plan of a `(?m)^` pattern skips is
+        worth, as a shift: the steps of the lane without it, which makes an
+        attempt at each line start, over the lines from `first` on. It is
+        2 steps for `(\\w+)=` on a line of a log, and the whole indentation of a
+        line of code for `\\s*(\\w+):`."""
+        var p = first
+        var steps = 0
+        for _ in range(PLAN_RATE_LINES):
+            var end = self._plan_attempt[True](input, p)
+            if end == EDFA_UNDECIDED:
+                steps += Self._fp_window
+            else:
+                steps += (end if end >= 0 else -2 - end) - p
+            steps += PLAN_LINE_STEPS
+            p = _line_start_after[crlf=False](input, p)
+            if p < 0:
+                return Self._plan_hop_shift
+        var rate = 0
+        while rate < 3 and ((p - first) >> rate) > steps + (steps >> 1):
+            rate += 1
+        return rate
 
     @always_inline
     def _gap_candidate[
@@ -6469,13 +6513,16 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         pos: Int,
         mut gap: GapAt,
         mut from_: Int,
+        mut cost: Int,
     ) -> Int:
         """`gap_seek`, and from its answer on the first position that also
         has a byte a match can begin with, or a line's start under `(?m)^`,
         with the next anchor when that lies too close to this one. -2, with
         the credit spent, when the anchors fail their own check too often.
         `from_`: where the scan without the plan would go from `pos` for
-        nothing."""
+        nothing. `cost` grows with every anchor that has no line's start in
+        front of it: the scan without the plan passes such a line with one
+        search for its end."""
         var p = pos
         while True:
             p = gap_seek[plan=Self._gap, least=Self._plan_min_rest](
@@ -6493,6 +6540,15 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                     # goes from one start to the next too.
                     if pos != 0 and input.unsafe_get(pos - 1) != CHAR_NEWLINE:
                         from_ = _line_start_after[crlf=False](input, pos)
+                    return p
+                cost += PLAN_LINE_COST
+                if cost > gap.credit + ((p - pos) >> self._hop_shift(gap)):
+                    comptime if Self._use_lf_lane and not Self._use_lazy_lf:
+                        if gap.rate < 0 and len(input) - p >= PLAN_ASKS_FIRST:
+                            gap.rate = self._line_rate(input, p)
+                            if cost <= gap.credit + ((p - pos) >> gap.rate):
+                                continue
+                    # Nothing begins before `p` all the same.
                     return p
             elif Self._gap_fp:
                 # The starts between here and the anchor.

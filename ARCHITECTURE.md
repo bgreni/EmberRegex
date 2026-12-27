@@ -636,7 +636,9 @@ on one, before it misses that byte. Where the lane hops between occurrences of a
 byte, the plan waits for `PLAN_MIN_REST_PIVOT` bytes. After that it
 pays from a credit (`GapAt.credit`): bytes skipped earn (a quarter of the
 others where that lane skips them with a vector scan too, `PLAN_HOP_SHIFT`),
-candidates and the attempts at them cost, one that found a match too where the
+candidates and the attempts at them cost, and under `(?m)^` an anchor whose
+line begins too late for it (`PLAN_LINE_COST`; what a byte of such lines earns
+is measured, `_line_rate`), one that found a match too where the
 table is as fast between matches that lie close, and below 0 the walk goes on
 as if there were no plan. It is asked again
 `GAP_WAIT` bytes further on, and twice as far each time after that

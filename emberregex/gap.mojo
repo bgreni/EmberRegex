@@ -764,6 +764,9 @@ struct GapAt(TrivialRegisterPassable):
     """The position where they do."""
     var wait: Int
     """How many bytes further on they do the time after that."""
+    var rate: Int
+    """What a skipped byte earns under `(?m)^`, once that is known
+    (`Regex._line_rate`), or -1."""
 
     var near: Int
     """Whether the first candidate behind the last match is the next one
@@ -805,6 +808,7 @@ struct GapAt(TrivialRegisterPassable):
         self.credit = GAP_CREDIT
         self.again = 0
         self.wait = GAP_WAIT
+        self.rate = -1
         self.near_skip = 0
         self.near_backoff = 0
 

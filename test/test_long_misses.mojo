@@ -77,6 +77,45 @@ def test_line_starts_are_left_to_the_plan() raises:
     _asks_first["(?m)^(\\d+),(\\w+)"]("some words, and more of them\n")
 
 
+def test_a_plan_of_lines_gives_way_where_every_line_has_its_byte() raises:
+    # The comma of each line is behind the start of its own line and in front
+    # of the next one's: the plan passes line after line and names none, for
+    # more than the lane pays, which goes from line to line itself.
+    comptime R = Regex["(?m)^(\\d+),(\\w+)"]
+    comptime if HAS_FAST_BYTE_SHUFFLE:
+        assert_true(R._use_gap)
+        assert_false(R._plan_walks_on)
+        var re = R()
+        for unit in [
+            "item 12,and more\n",
+            "a log line (a,b),200,30 ms\n",
+        ]:
+            var text = unit * 400
+            var gap = GapAt(True)
+            gap.begin()
+            var p = re._plan_candidate(text.as_bytes(), 0, gap, 32)
+            assert_true(gap.credit < 0)
+            assert_true(0 < p < 40 * unit.byte_length(), String(p))
+            assert_equal(p % unit.byte_length(), 0)
+        # A skipped byte earns what the lane pays for one: next to nothing
+        # where an attempt fails at once on long lines, a table step where it
+        # walks the line. Near the end nobody measures.
+        for k in [0, 1, 7]:
+            var pad = "x" * k + "\n"
+            var far = re._line_rate(
+                (pad + ("a" * 199 + "\n") * 9).as_bytes(), k + 1
+            )
+            assert_equal(far, 3)
+            var all = re._line_rate(
+                (pad + ("1" * 31 + "\n") * 9).as_bytes(), k + 1
+            )
+            assert_equal(all, 0)
+            var few = re._line_rate(
+                (pad + ("a" * 199 + "\n") * 6).as_bytes(), k + 1
+            )
+            assert_equal(few, R._plan_hop_shift)
+
+
 def test_is_match_asks_for_the_second_part() raises:
     # Every `foo` keeps the walk alive to the end, for a `bar` that is not
     # there. The required byte is its `b`, with an `a` behind it, which is.
