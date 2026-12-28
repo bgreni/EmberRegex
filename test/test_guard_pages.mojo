@@ -18,6 +18,7 @@ from emberregex.simd_kernels import bits_between, class_masks
 from emberregex.simd_scan import (
     _learned_scan,
     simd_find_byte,
+    simd_find_literal_lone,
     simd_find_literal_rare,
 )
 from emberregex.static_bytes import list_arr
@@ -142,6 +143,14 @@ def test_literal_scans() raises:
                     ),
                     want,
                 )
+                # (Its gate: a letter of either case, the blank, the last.)
+                comptime for gate in [0, 4, 7]:
+                    assert_equal(
+                        simd_find_literal_lone[
+                            lit=LIT, cl=CL, off_a=gate, off_b=5
+                        ](s, start),
+                        want,
+                    )
                 assert_equal(
                     _learned_scan(
                         s, start, lit.unsafe_ptr(), folds.unsafe_ptr(), 8, 0

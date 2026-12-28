@@ -10,6 +10,7 @@ tests hold down is the work, against one scan for a byte over the same text.
 from std.testing import assert_equal, assert_false, assert_true, TestSuite
 from std.time import perf_counter_ns
 from emberregex import Regex
+from emberregex.engine import ASK_FAR, _Ask
 from emberregex.gap import GapAt
 from emberregex.simd_scan import simd_find_byte
 from emberregex.simd_kernels import HAS_FAST_BYTE_SHUFFLE
@@ -133,19 +134,30 @@ def test_is_match_asks_for_the_second_part() raises:
     assert_false(tail._required_byte_absent((some + "bar").as_bytes(), 0))
 
 
-def test_a_bounded_prefix_is_not_asked_twice() raises:
-    # The scan for `http` says as much as one for `:/`, so the verb asks for
-    # the `:` alone and does not read a long text that has one twice. On a
-    # short one the question costs less than the lane's set-up.
+def test_one_question() raises:
+    # Where a search begins, and where the thing is that every match has: the
+    # rarer of a prefix and what is behind it goes first, and one scan is all
+    # that a text without a match pays.
     comptime R = Regex["https?://[^\\s/]+"]
-    comptime assert R._prefix_bounded and R._strategy.required_byte == 58
+    comptime assert R._ask_kind == _Ask.byte
     var re = R()
-    var text = String("at 12:30 ") * 300
-    assert_true(re._required_byte_absent("no such byte".as_bytes(), 0))
-    assert_false(re._required_byte_absent(text.as_bytes(), 0))
-    assert_true(re._required_byte_absent(text.as_bytes()[:900], 0))
+    var text = String("at 12:30 http ") * 200
+    assert_equal(re._ask(text.as_bytes(), 0)[0], -1)
     assert_equal(re.count(text), 0)
-    assert_equal(re.search(text + "http://a.b/").span(), (2700, 2710))
+    assert_equal(re._ask((text + "http://a.b/").as_bytes(), 5)[1], 2804)
+    assert_equal(re.search(text + "http://a.b/").span(), (2800, 2810))
+    comptime Tail = Regex["(?s)zip.*bar"]
+    comptime assert Tail._ask_kind == _Ask.prefix
+    var tail = Tail()
+    var some = "bar " + String("zip ba ") * 9
+    assert_equal(tail._ask(some.as_bytes(), 0)[0], -1)
+    assert_equal(tail._ask((some + "bar").as_bytes(), 0)[0], 4)
+    # In front of a plan only the next bytes of a long text are looked at.
+    var long = some + String("zip ba ") * 1200
+    var q = tail._ask(long.as_bytes(), 0)
+    assert_equal(q[0], 4 if Tail._use_plan else -1)
+    assert_equal(q[1], ASK_FAR if Tail._use_plan else -1)
+    assert_equal(tail.count(long), 0)
 
 
 def test_the_part_is_not_the_literal_again() raises:
@@ -154,6 +166,33 @@ def test_the_part_is_not_the_literal_again() raises:
     assert_equal(Url._part.valid, HAS_FAST_BYTE_SHUFFLE)
     assert_true(Url._use_rev_literal)
     assert_false(Url._asks_part)
+
+
+def test_the_question_of_an_anchored_pattern() raises:
+    # `^` has one attempt, which says no at the first byte or in the first
+    # line: a question that reads the whole text would cost what that never
+    # does.
+    comptime assert Regex["^\\s*import:\\s*"]._ask_kind == _Ask.nothing
+    comptime R = Regex["^\\w+ .*level=(\\w)"]
+    comptime assert R._ask_kind == _Ask.literal
+    var re = R()
+    var text = "a line\n" * 2000
+    assert_equal(re._ask(text.as_bytes(), 0)[0], 0)
+    assert_equal(re._ask(text.as_bytes(), 0)[1], ASK_FAR)
+    assert_equal(re._ask(text.as_bytes()[:900], 0)[0], -1)
+    assert_equal(re._ask((" " + text + "level=1").as_bytes(), 0)[0], -1)
+    assert_equal(re.search("a" + " " * 2000 + "level=1").end, 2008)
+    # And `(?m)^` goes from line to line, although the `#` is far away, where
+    # the lane would step its table over all of a long line.
+    comptime Note = Regex["(?m)^\\s*#.*$"]
+    comptime assert Note._near_ahead == ASK_FAR
+    var note = Note()
+    var long = "x y " * 5000 + "\n  # z"
+    assert_equal(note.search(long).span(), (20001, 20006))
+    # So do the list verbs, where the token lane leaves off.
+    comptime assert not HAS_FAST_BYTE_SHUFFLE or Note._TOK.ok
+    comptime assert Note._near_walks
+    assert_equal(note.count(long + "\n" + long), 2)
 
 
 def test_plan_gives_way_to_a_scan_that_hops() raises:
@@ -193,11 +232,11 @@ def test_plan_gives_way_to_a_scan_that_hops() raises:
         # not to the byte alone, and begins there.
         for k in range(1, 12):
             var last = String(" 12" * 1000 + "=" * k + " ab=12")
-            assert_equal(re._verb_begin(last.as_bytes(), 0), 3001 + k)
+            assert_equal(re._ask(last.as_bytes(), 0)[0], 3001 + k)
         for n in [2048, 8191, 8192]:
             var none = " 12" * 2731
             assert_equal(
-                re._verb_begin(none.as_bytes()[:n], 0), -1 if n < 8192 else 0
+                re._ask(none.as_bytes()[:n], 0)[0], -1 if n < 8192 else 0
             )
             # search() begins with that question too, and makes the attempt.
             assert_false(re.search(none.as_bytes()[:n]).matched)
@@ -213,11 +252,11 @@ def test_a_verb_leaves_the_pivot_after_a_few() raises:
     # the verb begins behind the last one.
     comptime R = Regex["[a-z]+=(?:ab|ac)\\d"]
     comptime if HAS_FAST_BYTE_SHUFFLE:
-        comptime assert R._pivot_plan
+        comptime assert R._ask_kind == _Ask.pivot
         var re = R()
         for k in range(6, 11):
             var text = String("ab=xy " * k + "abcd=ab2 " + "zz " * 800)
-            var begin = re._verb_begin(text.as_bytes(), 0)
+            var begin = re._ask(text.as_bytes(), 0)[0]
             assert_equal(begin, 6 * k if k < 8 else 45)
             assert_equal(re.search(text).start, 6 * k)
             assert_equal(re.count(text), 1)
@@ -241,7 +280,7 @@ def _first_run[p: StaticString, direct: Bool]() raises:
     """The run that the verb found in front of its pivot is where the lane
     begins, once, though it may lead nowhere."""
     comptime R = Regex[p]
-    comptime assert R._pivot_first and not R._near_ok
+    comptime assert R._ask_kind == _Ask.pivot and not R._near_ok
     comptime assert R._lf_pivot_direct == direct
     var re = R()
     for lead in ["", "@ ", "a@ ", "a@b ", "a@. b@ c d@", "a@b@"]:

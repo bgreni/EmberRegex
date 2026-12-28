@@ -780,6 +780,9 @@ struct GapAt(TrivialRegisterPassable):
     where they lie far apart: `near_backoff` of them behind each that it
     did not find, up to 63, and half as many behind each that it did."""
     var near_backoff: Int
+    var known: Int
+    """What every match contains was seen here, or looked for from here on
+    (`Regex._ask_again`)."""
     var end_open: Bool
     """The walk from the end of the input (end_anchor.mojo) has not run into
     its limit."""
@@ -793,6 +796,7 @@ struct GapAt(TrivialRegisterPassable):
         if not tracks:
             return
         self.near = 0
+        self.known = -1
         self.end_open = True
         self.credit = GAP_NOT_BEGUN
         if not later:

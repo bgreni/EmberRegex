@@ -300,9 +300,49 @@ chains is required too (`extract_required_literals`): for the AWS-key
 pattern that is `ASIA|AKIA|AROA|AIDA` rather than the `A` in every other
 line, checked with one Teddy scan. The upgrade is skipped for a single
 chain, and where the reverse-literal memmem runs anyway: a set scan over
-a miss would only repeat it. Behind a literal prefix with a byte rarer than the
-required one a text of `PREFIX_ASKS_FIRST` (1024) bytes is asked from the first
-prefix on (`_prefix_first`): where there is none, one scan is the answer.
+a miss would only repeat it. A byte that has the same one behind it wherever a
+match has it is looked for with that one, or with the whole literal it is part
+of (`_required_literal`).
+
+**The order of questions** (`Regex._ask`). Every search verb asks one question
+before it sets anything up, and asks it once: where is the thing that every
+match contains? What it looks for is chosen at compile time (`_Ask`,
+`_lane_ask`): a literal prefix, unless the required byte is much rarer
+(`ASK_RARER`: most texts have the letters of `return`, not its `;`), else the
+inner literal, else the first class run that ends in the pivot byte, else the
+required byte with what must follow it. A
+lane that is itself one scan for a literal has no question, and neither has a
+`^` in front of a match of bounded length or without a loop over most bytes,
+whose one attempt reads less than the question would, or `^...$`, which is a
+`match()`. Any other `^` looks at its first byte and then at the next
+`NEAR_REQUIRED` bytes only: `^.*foo` may be decided by the first line of a long
+text. So:
+
+1. Not there: no match, for the price of one memchr. A literal is asked for by
+   its rarest byte alone first (`simd_find_literal_lone`), and only where that
+   byte turns up without the literal does the two-byte scan take over.
+2. A prefix is there: the search begins at it, and what else a match contains is
+   looked for from there on, if an attempt could walk far without it (a match of
+   unbounded length) or it is much rarer (`_ask_behind`).
+3. There, and close (`_near_ahead`: `NEAR_REQUIRED` bytes, `NEAR_LITERAL` for an
+   inner literal, from which the lane starts better): `search` and `is_match`
+   make the first attempts in place (`_near_match`). A `(?m)^` pattern whose lane
+   has only its table to go from line to line does so however far the thing is.
+4. There, further away or after a few attempts that failed: the lane, which is
+   told where the thing is (`_hint`) and does not look for it again. The question
+   comes back only once the search has passed that place (`_passed_absent`, and
+   `_ask_again` where a start plan is about to be asked).
+
+Three exceptions. In a text of at most `NEAR_ASK_FIRST` (64) bytes whose first byte
+can start a match, where less than a quarter of a text's bytes can
+(`_near_eager`), the attempt is made first: the answer is most often right there.
+And in front of a start plan only the next `NEAR_REQUIRED` bytes of a text of
+`ASK_WHOLE` (8192) bytes or more are looked at, because the plan's own scan is as
+long as this one.
+
+The class runs ask too, but not in `iter()`, and only in texts of 64 to 2048
+bytes unless they end in a literal (`\w+ing`): in longer ones their kernel reads
+a text without a match as fast as the question does.
 
 Two loops over one byte in a row, one of which takes every byte that the
 other can, are built as one (`_merge_loops`, nfa.mojo): `.*.*=`, `\s*\s+`,
@@ -643,15 +683,8 @@ as if there were no plan. It is asked again
 On the lazy automaton the starts a plan names go to the backtracker first
 (`_llf_try`), where the pattern is little code for it and holds a counted
 window over most bytes (`_tries_first`): such a window makes that automaton a
-new state at nearly every byte, each as dear as a walk over hundreds. The
-question whether the required byte or literal is there at all
-is left until then on `VERB_ASKS_FIRST` (8192) bytes or more; on fewer a verb
-asks before it sets up its walk. Below `PLAN_ASKS_FIRST` (2048) the plan does
-not go before the lane either, and where a pivot byte stands in for the
-required one, `_pivot_first`, the walk begins at the run that leads to it.
-Between the two the verb asks for the byte alone, one memchr, not for what
-stands beside it; and where that byte is the pivot (`_pivot_plan`) it goes on to
-the first run in front of one, tries that, and begins there. At the same
+new state at nearly every byte, each as dear as a walk over hundreds. Below
+`PLAN_ASKS_FIRST` (2048) bytes the plan does not go before the lane. At the same
 point a plan with a second anchor (`GapPlan.other`) asks once whether the
 input has that one: lines that all have the first part and lack a later one.
 
@@ -690,12 +723,6 @@ to the next line that has a byte of every such lookahead that asks for a rare
 one (`(?m)^(?=.*[A-Z])(?=.*\d)`: a capital and a digit; `line_needs`,
 `_line_with`), with one class scan over all the lines between; where that scan
 gains nothing, the next `LINE_TRIES` lines are tried without one.
-
-A search of a short text (`NEAR_ASK_FIRST`, 64 bytes) that has no literal
-prefix asks for one byte of what every match contains before its first attempt
-(`_short_absent`), where a quarter or more of a text's bytes could start one:
-`(\w+), (\w+)` on a line without a comma is one look at the line. In a longer
-text an attempt goes first, because the match often starts at the front.
 
 Two DFA-admission rules are worth knowing because they cut against the
 "no alternation, no suffix → backtracker" default. A word-boundary

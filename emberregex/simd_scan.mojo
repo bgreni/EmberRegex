@@ -599,6 +599,54 @@ def simd_find_literal_rare[
     ](input, -2 - r)
 
 
+@always_inline
+def simd_find_literal_lone[
+    origin: Origin,
+    n: Int,
+    //,
+    lit: Array[UInt8, n],
+    cl: Array[Bool, n],
+    off_a: Int,
+    off_b: Int,
+    alt: Int = -1,
+](input: Span[Byte, origin], start: Int) -> Int:
+    """`simd_find_literal_rare` for a literal that is probably not there, or
+    close by: the gate byte is looked for by itself first. Most texts without
+    the literal have none, which one memchr says, and the first one there is
+    is very often the literal's. Then, out of line, the scan for both."""
+    var from_ = start
+    comptime if not cl[off_a]:
+        comptime gate = lit[off_a]
+        from_ = simd_find_byte(input, gate, start + off_a) - off_a
+        if from_ < start:
+            return -1
+        if from_ + n <= len(input) and _lit_verify_rest[
+            lit=lit, cl=cl, off_a=off_a, off_b=-1
+        ](input, from_):
+            return from_
+        from_ += 1
+    return _rare_scan_far[lit=lit, cl=cl, off_a=off_a, off_b=off_b, alt=alt](
+        input, from_
+    )
+
+
+@no_inline
+def _rare_scan_far[
+    origin: Origin,
+    n: Int,
+    //,
+    lit: Array[UInt8, n],
+    cl: Array[Bool, n],
+    off_a: Int,
+    off_b: Int,
+    alt: Int,
+](input: Span[Byte, origin], start: Int) -> Int:
+    """`simd_find_literal_rare` out of line."""
+    return simd_find_literal_rare[
+        lit=lit, cl=cl, off_a=off_a, off_b=off_b, alt=alt
+    ](input, start)
+
+
 @no_inline
 def _rare_scan_dense[
     origin: Origin,
