@@ -40,7 +40,7 @@ quantified in every spelling; the other grammar profiles have a few; best
 with `--allbytes`), `nl` / `nlc` / `nlmix` (nullable loop bodies), `cata` / `cata2`
 / `lookcata` (budget and stack exhaustion, Pike fallback), `real` /
 `idiom` / `idiomcap` (real-world shapes), `lanes2` / `sandwich` /
-`run` / `lead` / `shortlit` / `longlit` / `scan` / `window` / `heads` / `words` / `ends` / `wbm` / `capbt` / `bigalt` / `look` (one lane or
+`run` / `lead` / `shortlit` / `longlit` / `scan` / `window` / `heads` / `words` / `lists` / `ends` / `wbm` / `capbt` / `bigalt` / `look` (one lane or
 one hazard each), `parts` ((?u) patterns with parts in byte mode, over
 whole, truncated and stray sequences; Python gets the pattern spelled out
 in bytes, and its matches go through the rule of tools/byte_parts.py), and the hand-written tables `misc` / `edge` / `bytes`
@@ -1878,6 +1878,11 @@ def t_words(ctx):
     return Node("cat", [Node("anc", "\\b"), body, Node("anc", "\\b")])
 
 
+def t_lists(ctx):
+    """The same lists with nothing around them (literal_list.mojo)."""
+    return t_words(ctx).a[1]
+
+
 def t_ends(ctx):
     """Patterns tied to the end of the input or of a line: what a search
     from there must refuse or answer as the forward engines do."""
@@ -1924,6 +1929,7 @@ TEMPLATES = {
     "window": t_window,
     "heads": t_heads,
     "words": t_words,
+    "lists": t_lists,
     "misc": t_raw_from(MISC),
     "edge": t_raw_from(EDGE),
     "bytes": t_raw_from(BYTES),
@@ -1964,6 +1970,7 @@ PROFILES = {
     "window": dict(tw=dict(window=1), p_i=0.1, p_s=0.2, p_m=0.05, maxlen=400),
     "heads": dict(tw=dict(heads=1), p_i=0.1, p_s=0.1, p_m=0.05, maxlen=400),
     "words": dict(tw=dict(words=1), p_i=0.3, p_s=0.0, p_m=0.0, maxlen=400),
+    "lists": dict(tw=dict(lists=1), p_i=0.3, p_s=0.0, p_m=0.0, maxlen=400),
     "scan": dict(tw=dict(scan=1), p_i=0.12, p_s=0.1, p_m=0.12, maxlen=300),
     "parts": dict(tw=dict(parts=1)),
     "misc": dict(tw=dict(misc=1), p_i=0.0, p_s=0.0, p_m=0.0, raw=True),

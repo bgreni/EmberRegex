@@ -123,6 +123,7 @@ Selected fastest-first at compile time:
 | --- | --- | --- |
 | pattern is one repeated class, alone or between `\b` / `(?m)` line anchors, such a class and a literal of its bytes (`\w+ing`), or a class between two bytes (`<[^>]*>`, `<.*?>`, with escapes `"(?:[^"\\]\|\\.)*"`), search-family verbs | class runs (`_use_runs`) | `class_runs.mojo` |
 | `\b(?:...)\b` over a list of at least 8 strings (options, small sets and `(?i)` included), alone or in groups that hold the whole match, search-family verbs | word list (`_use_words`) | `words.mojo` |
+| a bare list of 9 to 8192 strings (options, small sets and `(?i)` included), alone or in groups that hold the whole match, search-family verbs | literal list (`_use_list`) | `literal_list.mojo` |
 | pattern is a literal string, its length a power of two up to twice the SIMD width | SIMD literal scan | `simd_scan.mojo` |
 | `prefix + .* + suffix` under `(?s)`, `match()` | sandwich (startswith/endswith) | `optimize.mojo` |
 | alternation of literals | Teddy nibble shuffles | `teddy.mojo` |
@@ -756,6 +757,25 @@ for the literal prefixes or a fingerprint goes ahead, on `GapAt.credit`
 (`Regex._words_next`), and is asked again after `GAP_WAIT` bytes. No search
 table is built for such a pattern; `match()` is not affected. Not used without
 a fast byte shuffle, nor for the Unicode word edges.
+
+### Literal lists (`literal_list.mojo`)
+
+A list of 9 to 8192 strings with nothing around it (`there|which|about|...`,
+`(?i)` or not, options and small sets included) builds no search table either.
+`LiteralList` (comptime) enumerates the strings as the word lists do and writes
+one string literal. Its filter is the cheaper of two by an estimate from byte
+frequencies: *masks*, the bytes at the two to four rarest offsets in eight
+buckets (Teddy's test), or, for long lists of long strings,
+*grams*, the hash of four to eight bytes at every `step`-th position. Both name
+the places where a match may begin, in order. At such a place the first bytes,
+as many as the shortest string has, are hashed; that names a slice of the list
+in the pattern's order, and all of its strings are compared at once, eight a
+vector (`list_at`). Where the strings share a rare byte (`user_id|user_name|...`),
+a kilobyte without a place is left to the scan for that byte (`_skip_far`,
+`LIST_FP_BAR`). Up to eight strings are Teddy's, a class with literals
+beside it (`é|è|ê`) is left to the start plans, and a list whose filter would
+let more than an estimated 0.9 ns per byte through stays on the automata.
+`match()` is not affected.
 
 ### Counting (`counting.mojo`)
 

@@ -40,6 +40,8 @@ comptime WORDS_MAX_LEN = 64
 comptime WORDS_SET_MAX = 4
 # Multipliers tried for the hash.
 comptime WORDS_TRIES = 12
+# (`_expand`: added to the length of a string that a word's edge ended.)
+comptime _EDGE = 1 << 16
 comptime _FOLD8 = UInt64(0x2020202020202020)
 comptime _WORD = ByteSet(WORD_BITS, 255)
 # Bytes of a row of the table: see `Words.tables`.
@@ -244,10 +246,12 @@ def _is_last(nfa: NFA, frm: Int) -> Bool:
     return s >= 0 and s < n and sp[unsafe_offset=s].kind == NFAStateKind.`match`
 
 
-def _expand(nfa: NFA) -> _Entries:
+def _expand(nfa: NFA, bare: Bool = False, limit: Int = WORDS_MAX) -> _Entries:
     """Comptime. Refuses whatever is not a word's edge, a list of strings
     that begin and end with a word byte, and a word's edge; and one that is
-    long (WORDS_MAX) or has long strings (WORDS_MAX_LEN), a loop's too."""
+    long (`limit`) or has long strings (WORDS_MAX_LEN), a loop's too. `bare`:
+    a list of any strings but the empty one, and nothing around it
+    (literal_list.mojo)."""
     var res = _Entries()
     var n = len(nfa.states)
     var sp = Raw(nfa.states.unsafe_ptr())
@@ -257,19 +261,22 @@ def _expand(nfa: NFA) -> _Entries:
     match sp[unsafe_offset=s].kind:
         case .anchor:
             match sp[unsafe_offset=s].anchor_type:
-                case .word_boundary | .word_start | .word_start_half:
-                    pass
+                case .word_boundary | .word_start | .word_start_half if (
+                    not bare
+                ):
+                    s = _past_saves(nfa, sp[unsafe_offset=s].out1, 0)
                 case _:
                     return res^
         case _:
-            return res^
+            if not bare:
+                return res^
     # Depth first, a string at a time: the states still to try, each with the
     # length of the string that leads to it.
     var todo_l = List[Int](unsafe_uninit_length=4 * n + 64)
     var todo = Raw(todo_l.unsafe_ptr())
     var room = (4 * n + 64) // 2 - 3 - WORDS_SET_MAX
     var top = 1
-    todo[unsafe_offset=0] = _past_saves(nfa, sp[unsafe_offset=s].out1, 0)
+    todo[unsafe_offset=0] = s
     todo[unsafe_offset=1] = 0
     var text_l = List[Int](unsafe_uninit_length=WORDS_MAX_LEN + 1)
     var text = Raw(text_l.unsafe_ptr())
@@ -277,6 +284,10 @@ def _expand(nfa: NFA) -> _Entries:
     var fold = Raw(fold_l.unsafe_ptr())
     var steps = 16 * n + 1024
     res.at.append(0)
+    var used = 0
+    var room_text = 1024
+    res.bytes = List[Int](unsafe_uninit_length=room_text)
+    res.fold = List[Int](unsafe_uninit_length=room_text)
     while top > 0:
         top -= 1
         steps -= 1
@@ -363,19 +374,34 @@ def _expand(nfa: NFA) -> _Entries:
                         return res^
                 var e = _past_saves(nfa, st.out1, 1)
                 if (
-                    e < 0
+                    bare
+                    or e < 0
                     or e >= n
                     or sp[unsafe_offset=e].kind != NFAStateKind.`match`
                     or got == 0
-                    or res.n == WORDS_MAX
                     or not is_word_byte(UInt8(text[unsafe_offset=0]))
                     or not is_word_byte(UInt8(text[unsafe_offset=got - 1]))
                 ):
                     return res^
+                todo[unsafe_offset=2 * top] = e
+                todo[unsafe_offset=2 * top + 1] = got + _EDGE
+                top += 1
+            case .`match`:
+                # Reached through a word's edge, or no string has one.
+                if (got >= _EDGE) == bare or got == 0 or res.n == limit:
+                    return res^
+                got &= _EDGE - 1
+                if used + got > room_text:
+                    room_text = 4 * room_text
+                    res.bytes.resize(unsafe_uninit_length=room_text)
+                    res.fold.resize(unsafe_uninit_length=room_text)
+                var bp = Raw(res.bytes.unsafe_ptr()).unsafe_offset(used)
+                var fp = Raw(res.fold.unsafe_ptr()).unsafe_offset(used)
                 for k in range(got):
-                    res.bytes.append(text[unsafe_offset=k])
-                    res.fold.append(fold[unsafe_offset=k])
-                res.at.append(len(res.bytes))
+                    bp[unsafe_offset=k] = text[unsafe_offset=k]
+                    fp[unsafe_offset=k] = fold[unsafe_offset=k]
+                used += got
+                res.at.append(used)
                 res.n += 1
             case _:
                 return res^

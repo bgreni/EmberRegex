@@ -735,9 +735,9 @@ print(Regex["(\\d+)-(\\d+)"].explain())
 | `mode` | `bytes`, or `UTF-8` under `(?u)` / `(*UTF8)` |
 | `group names` | `1=year 2=month`, or `none` |
 | `match engine` | what `match()` runs: `literal sandwich`, `SIMD literal`, `Teddy`, `Sheng DFA (N lanes)`, `eager DFA`, `lazy DFA`, `backtracker`, `heap-stack backtracker` (a pattern too wide for the other) |
-| `search engine` | what `search` / `finditer` / `findall` / `spans` / `replace` / `split` run: `class runs`, `word list (N)`, `SIMD literal`, `leftmost-first DFA`, `leftmost-first DFA + backtracker captures`, `lazy leftmost-first DFA` (each of these three may end ` (Sheng, N lanes)`), `Teddy`, `backtracker`, `heap-stack backtracker` |
+| `search engine` | what `search` / `finditer` / `findall` / `spans` / `replace` / `split` run: `class runs`, `word list (N)`, `literal list (N)`, `SIMD literal`, `leftmost-first DFA`, `leftmost-first DFA + backtracker captures`, `lazy leftmost-first DFA` (each of these three may end ` (Sheng, N lanes)`), `Teddy`, `backtracker`, `heap-stack backtracker` |
 | `match fallback`, `search fallback` | the engine a verb continues on when the first gives up: `Pike VM`, `heap-stack backtracker` (patterns with a backreference or an atomic group), or `none` |
-| `prefilter` | how the search verbs find candidate starts, comma-separated: `literal prefix ".."`, `Teddy prefix`, `inner literal ".."`, `reverse-inner literal ".."`, `pivot byte`, `line starts`, `literal window ".."`, `repeated byte`, `word starts`, `first-byte set`, `fingerprint`, `gap before a rare part`, `from the end`, or `none` |
+| `prefilter` | how the search verbs find candidate starts, comma-separated: `literal prefix ".."`, `Teddy prefix`, `inner literal ".."`, `reverse-inner literal ".."`, `pivot byte`, `line starts`, `literal window ".."`, `repeated byte`, `word starts`, `first-byte set`, `fingerprint`, `bucket masks` or `grams` (of a literal list), `gap before a rare part`, `from the end`, or `none` |
 | `required byte` | a byte every match contains (an input without it fails at once), or `none` |
 | `start anchor` | `^`, `(?m)^`, `(?mR)^` or `none` |
 | `dfa states` | sizes of the classic, leftmost-first and reverse tables; `-` for one the pattern does not build |
@@ -1423,6 +1423,7 @@ At compile time, EmberRegex selects the fastest engine for the pattern:
 | pattern is a literal string whose length is a power of two, up to twice the SIMD width | SIMD literal scan |
 | `prefix + .* + suffix` under `(?s)`, `match()` | sandwich (startswith/endswith) |
 | `\b(?:if\|else\|while\|...)\b`: whole words from a list of 8 or more, `(?i)` or not (search verbs) | a mask of the word bytes, and one hash per word of the text |
+| `there\|which\|about\|...`: a list of 9 to 8192 strings, `(?i)` or not (search verbs) | byte masks at the rarest offsets, or hashed grams, then one hash per place where a string may begin |
 | alternation of literals | Teddy nibble shuffles |
 | DFA fits a shuffle tier (16/32/64 states on NEON, 16 on x86) | Sheng |
 | no captures; an alternation, an optional part (`x?`, `x{1,3}`), a repeated group, a loop with something behind it, or `\b` around at least 8 bytes; at most 128 DFA states; `match()` | eager comptime DFA |

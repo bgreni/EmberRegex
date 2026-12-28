@@ -116,6 +116,13 @@ from .counting import (
     count_walk,
 )
 from .words import WordPlan, Words, words_find, word_from
+from .literal_list import (
+    LIST_KINDS,
+    LIST_SPLITS,
+    LiteralList,
+    list_find,
+    splits_and_last_kind,
+)
 from .constants import is_word_byte
 from .fingerprint import (
     BYTE_PROBS,
@@ -2483,12 +2490,30 @@ def _lane_use_words[pattern: String, flags: RegexFlags]() -> Bool:
     comptime R = Regex[pattern, flags]
     comptime if R.nfa.has_word_boundary and R._words.plan.valid:
         return True
+    elif R._use_list:
+        return True
+    return False
+
+
+def _lane_use_list[pattern: String, flags: RegexFlags]() -> Bool:
+    comptime R = Regex[pattern, flags]
+    comptime if (
+        not (R._lit_alt.valid and HAS_FAST_BYTE_SHUFFLE)
+        and R._kinds[0] >= LIST_SPLITS
+        and R._kinds[1] <= LIST_KINDS
+        and R._list.plan.valid
+    ):
+        return True
     return False
 
 
 def _lane_words_scan[pattern: String, flags: RegexFlags]() -> Bool:
     comptime R = Regex[pattern, flags]
-    comptime if R._use_words and (R._use_scan_filter or R._words_fp.valid):
+    comptime if (
+        R._use_words
+        and not R._use_list
+        and (R._use_scan_filter or R._words_fp.valid)
+    ):
         return True
     return False
 
@@ -2589,7 +2614,9 @@ def _lane_fp_window[pattern: String, flags: RegexFlags]() -> Int:
 
 def _lane_tracks_gap[pattern: String, flags: RegexFlags]() -> Bool:
     comptime R = Regex[pattern, flags]
-    comptime if R._use_words:
+    comptime if R._use_list:
+        return R._LIST_PLAN.k > 0
+    elif R._use_words:
         return R._words_scan
     elif R._use_plan or R._asks_part or R._use_end:
         return True
@@ -3796,6 +3823,13 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     comptime _words = Words(
         Self.nfa, Self.nfa.has_word_boundary and HAS_FAST_BYTE_SHUFFLE
     )
+    # Nor does a list of strings with nothing around it (literal_list.mojo), in
+    # the same place.
+    comptime _kinds = splits_and_last_kind(Self.nfa)
+    comptime _list = LiteralList(Self.nfa)
+    comptime _use_list = _lane_use_list[Self.pattern, Self.flags]()
+    comptime _LIST_PLAN = Self._list.plan
+    comptime _LIST_TABLES = static_bytes[Self._list.tables]()
     comptime _use_words = _lane_use_words[Self.pattern, Self.flags]()
     comptime _WORD_PLAN = Self._words.plan
     comptime _WORD_TABLES = static_bytes[Self._words.tables]()
@@ -6662,6 +6696,11 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         at every word, or the scan for how the words of the list begin, from
         candidate to candidate, while it pays (`GapAt.credit`; a byte passed
         by it is worth 3/4 of one that is looked at)."""
+        comptime if Self._use_list:
+            comptime LIST = Self._LIST_TABLES
+            return list_find[Self._LIST_PLAN, Self._words_fp0](
+                input, LIST.ptr(), pos, gap_at[]
+            )
         var n = len(input)
         comptime TABLES = Self._WORD_TABLES
         comptime if not Self._words_scan:
@@ -7777,7 +7816,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 matched=rng[0] >= 0, start=rng[0], end=rng[1], slots=slots^
             )
         elif Self._use_words:
-            var gap = GapAt(Self._words_scan, True)
+            var gap = GapAt(Self._tracks_gap, True)
             return self._words_result(
                 self._words_next(input, start_pos, Pointer(to=gap))
             )
@@ -8237,7 +8276,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 if not f(rng[0], rng[1], slots^):
                     return
         elif Self._use_words:
-            var gap = GapAt(Self._words_scan, True)
+            var gap = GapAt(Self._tracks_gap, True)
             while True:
                 var rng = self._words_next(input, pos, Pointer(to=gap))
                 if rng[0] < 0:
@@ -8556,7 +8595,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             Self._run_start(input, start, cur)
             return Self._run_step[start_only=True](input, start, cur)[0] >= 0
         elif Self._use_words:
-            var gap = GapAt(Self._words_scan, True)
+            var gap = GapAt(Self._tracks_gap, True)
             return self._words_next(input, start, Pointer(to=gap))[0] >= 0
         elif Self._whole_input:
             if start > 0:
@@ -11059,7 +11098,10 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         comptime if Self._use_runs:
             search_engine = "class runs"
         elif Self._use_words:
-            search_engine = String("word list (", Self._WORD_PLAN.n, ")")
+            comptime if Self._use_list:
+                search_engine = String("literal list (", Self._LIST_PLAN.n, ")")
+            else:
+                search_engine = String("word list (", Self._WORD_PLAN.n, ")")
         elif Self._strategy.use_simd_literal:
             search_engine = "SIMD literal"
         elif Self._use_lf_lane:
@@ -11121,7 +11163,11 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         elif Self._use_gap:
             prefilter.append("gap before a rare part")
         # ...and the scan of the lane behind it.
-        comptime if Self._use_words:
+        comptime if Self._use_list:
+            prefilter.append(
+                "bucket masks" if Self._LIST_PLAN.k > 0 else "grams"
+            )
+        elif Self._use_words:
             comptime if Self._use_scan_filter:
                 prefilter.append(prefix_scan)
             elif Self._words_scan:
