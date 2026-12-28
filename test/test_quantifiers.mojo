@@ -127,6 +127,7 @@ def test_lazy_star_minimal() raises:
 
 def test_greedy_star_maximal() raises:
     var re = Regex["a.*b"]()
+    assert_false(re._one_walk)
     var result = re.search("aXbYb")
     assert_true(result.matched)
     assert_equal(result.start, 0)
@@ -144,6 +145,7 @@ def test_not_digit() raises:
 
 def test_whitespace() raises:
     var re = Regex["\\s+"]()
+    assert_true(re._one_walk)  # no captures, but no table either
     assert_true(re.match(" \t\n").matched)
     assert_false(re.match("abc").matched)
 

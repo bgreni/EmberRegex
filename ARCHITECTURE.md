@@ -384,8 +384,9 @@ backtracker.
 **One walk** (`Regex._one_walk`): where the next byte leaves one way on at
 every decision of a walk to a known end (`SbtChoices.single`) and every
 general loop is walked as a loop (`CH_LOOP`), the walk is linear whatever the
-input. `match()` with captures and the span confirm are then that walk alone:
-no budget, no stack guard, no memo, no Pike VM in the binary. That holds for
+input. `match()` of a pattern with captures or without a table (`\s+`), and the
+span confirm, are then that walk alone: no budget, no stack guard, no memo, no
+Pike VM in the binary. That holds for
 most capture patterns (`(\d+)-(\d+)`, `(?:([a-z]+)=(\d+);)*`, `(?:(x)|(y)|z)+`);
 not for `(a|ab)(c|bcd)`, `(a*)(a*)`, `(?:(a)|b)+\b`, whose loop can end only
 where the byte behind it says so, or `(?:(a)|(b))+?`, a lazy loop at the very

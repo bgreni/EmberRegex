@@ -32,7 +32,7 @@ def test_one_walk_selection() raises:
     # One way, but a loop that calls itself (its exit can fail behind any
     # pass where no end is given).
     assert_false(Regex["(?:(a)|b)+\\b"]._one_walk)
-    # Reads a capture; has none.
+    # Reads a capture; has none, and a table.
     assert_false(Regex["(\\d+)\\1"]._one_walk)
     assert_false(Regex["(?:x|y)+"]._one_walk)
 

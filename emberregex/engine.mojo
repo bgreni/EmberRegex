@@ -2913,7 +2913,7 @@ def _lane_line_attempts[pattern: String, flags: RegexFlags]() -> Bool:
 def _lane_one_walk[pattern: String, flags: RegexFlags]() -> Bool:
     comptime R = Regex[pattern, flags]
     comptime if (
-        R._group_count > 0
+        (R._group_count > 0 or not R._strategy.use_dfa)
         and not R._wide
         and not R._sbt_plan.needs_guard
         and _SbtSt[R._pat, R._start].info.single
@@ -4181,10 +4181,10 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     # Backtracker (state, pos) memoization is only sound when a subtree's
     # outcome is a function of (state, pos) — see sbt_memo_ok.
     comptime _sbt_memo_ok = sbt_memo_ok(Self.nfa)
-    # A capture pattern whose walk to a known end has one way to go at every
-    # byte and calls itself nowhere: `match()` and the span confirm of the
-    # capture lane (`_span_fill_slots`) are that walk, with no budget, no
-    # stack guard and no engine behind it.
+    # A pattern with captures or without a table whose walk to a known end has
+    # one way to go at every byte and calls itself nowhere: `match()` and the
+    # span confirm of the capture lane (`_span_fill_slots`) are that walk,
+    # with no budget, no stack guard and no engine behind it.
     comptime _one_walk = _lane_one_walk[Self.pattern, Self.flags]()
 
     var _dfa_nfa: NFA if (
