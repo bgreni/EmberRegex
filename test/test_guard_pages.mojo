@@ -7,6 +7,7 @@ masked off as a rule and changes no answer, so neither an answer check nor
 front of it. A test here reads one byte too many: the process dies."""
 
 from emberregex import Regex
+from emberregex.bit_starts import bits_find, build_bit_plan
 from emberregex.class_runs import ByteSet, _skip_short
 from emberregex.fingerprint import build_fingerprint, fingerprint_find
 from emberregex.gap import GapAt, build_gap_plan, gap_seek
@@ -269,6 +270,9 @@ def test_start_scans() raises:
     )
     _start_scans["[a-c]+xyz", False, True](["ab", "xyz", "xy", "z ", "."])
     _start_scans["[a-d ]{2,9}Q[0-9]", False, True](["ab ", "Q", "7", "d-"])
+    _start_masks["\\b\\d{1,3}(?:\\.\\d{1,3}){3}\\b"](
+        ["1.2", ".", "25", " ", "x"]
+    )
     # Class runs in UTF-8 mode: characters cut off at the end of the text.
     _whole["(?u)[а-я中-龥]{2,}"](["при", "вет", " ", "中文", "é", "x"])
     # Lists of strings, by masks and by grams.
@@ -281,6 +285,18 @@ def test_start_scans() raises:
     ](["characteris", "tic", "gumption", "understand", "ing", " "])
     # From line to line by what the lookaheads ask for.
     _whole["(?m)^(?=.*[A-Z])(?=.*\\d).{2,}"](["ab", "C", "7", "\n", "  "])
+
+
+def _start_masks[pattern: String](pieces: List[String]) raises:
+    comptime P = build_bit_plan(_build_static_nfa(pattern))
+    var pages = GuardPages()
+    var texts = Texts(15)
+    for n in range(64, 200):
+        var text = texts.make(pieces, n)
+        for from_ in [0, 1, n // 2]:
+            var want = bits_find[P](Span(text), from_)
+            for front in [False, True]:
+                assert_equal(bits_find[P](pages.hold(text, front), from_), want)
 
 
 def _whole[pattern: String](pieces: List[String]) raises:

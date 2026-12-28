@@ -116,6 +116,15 @@ from .counting import (
     count_walk,
 )
 from .words import WordPlan, Words, words_find, word_from
+from .bit_starts import (
+    BIT_MAX_DENSITY,
+    BIT_MIN_FIRST,
+    BIT_MIN_STEPS,
+    BIT_NEAR,
+    BIT_REST,
+    bits_find,
+    build_bit_plan,
+)
 from .literal_list import (
     LIST_KINDS,
     LIST_SPLITS,
@@ -2118,6 +2127,9 @@ struct StartPlans(Copyable, Movable, TrivialRegisterPassable):
 
     var use_fp: Bool
     var use_gap: Bool
+    var use_bits: Bool
+    """The start masks (bit_starts.mojo): alone, or with `use_fp` where the
+    fingerprint's candidates are too many."""
     var min_rest: Int
     """See PLAN_MIN_REST."""
     var scan_rest: Int
@@ -2556,7 +2568,7 @@ def _lane_rev_inner_ok[pattern: String, flags: RegexFlags]() -> Bool:
 
 def _lane_use_plan[pattern: String, flags: RegexFlags]() -> Bool:
     comptime R = Regex[pattern, flags]
-    comptime if R._use_fp or R._use_gap:
+    comptime if R._use_fp or R._use_gap or R._use_bits:
         return True
     return False
 
@@ -2565,7 +2577,7 @@ def _lane_plan_stops[
     pattern: String, flags: RegexFlags
 ]() -> SIMD[DType.int32, 4]:
     comptime R = Regex[pattern, flags]
-    comptime if R._use_fp or R._gap.narrows():
+    comptime if R._use_fp or R._use_bits or R._gap.narrows():
         return _lf_start_states[pattern, flags]()
     return {-1}
 
@@ -2597,7 +2609,7 @@ def _lane_plan_walks_on[pattern: String, flags: RegexFlags]() -> Bool:
 def _lane_fp_attempts[pattern: String, flags: RegexFlags]() -> Bool:
     comptime R = Regex[pattern, flags]
     comptime if (
-        R._use_fp
+        (R._use_fp or R._use_bits)
         and R._use_lf_dfa
         and (R._lf_anchored_classic or not R._lf_anchored_sbt)
     ):
@@ -3012,6 +3024,26 @@ def _lane_fp_on[pattern: String, flags: RegexFlags]() -> Bool:
     return False
 
 
+def _lane_bits_on[pattern: String, flags: RegexFlags]() -> Bool:
+    comptime R = Regex[pattern, flags]
+    comptime if (
+        R._use_lf_lane
+        and not R._use_lazy_lf
+        and _lane_fp_on[pattern, flags]()
+        and not R._use_rev_literal
+    ):
+        # (Before the plan is made: a program pays for `build_bit_plan` as
+        # soon as it is named.)
+        comptime if R._fp_ok:
+            return R._kinds[0] > 0
+        elif R._lf_pivot[0] < 0:
+            return comptime (
+                bits_prob(bitcast[DType.uint64, 4](R._first_byte_bitmap))
+                >= BIT_MIN_FIRST
+            )
+    return False
+
+
 def _one_first_byte(bitmap: SIMD[DType.uint8, BITMAP_WIDTH]) -> Bool:
     """Comptime: every match starts with one byte, or with either case of a
     letter."""
@@ -3156,9 +3188,28 @@ def _start_plans[pattern: String, flags: RegexFlags]() -> StartPlans:
             )
         )
     )
+    # Alone where most bytes can begin a match and nothing else says where;
+    # behind a fingerprint that ends where the pattern's parts begin to have
+    # more than one length.
+    var use_bits = False
+    comptime if _lane_bits_on[pattern, flags]():
+        if R._fp_ok:
+            use_bits = (
+                R._bits.valid
+                and not use_gap
+                and R._bits.least >= BIT_MIN_STEPS
+                and not R._bits.fixed
+            )
+        else:
+            use_bits = (
+                R._bits.valid
+                and not use_gap
+                and R._bits.density <= BIT_MAX_DENSITY
+            )
     return StartPlans(
         R._fp_ok and not use_gap,
         use_gap,
+        use_bits,
         min_rest,
         scan_rest,
     )
@@ -4020,6 +4071,10 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         Self.nfa, Self._cyclic, _lane_gap_on[Self.pattern, Self.flags]()
     )
     comptime _use_gap = Self._plans.use_gap
+    # The start masks (bit_starts.mojo): the whole pattern asked at once,
+    # parts without a fixed place included.
+    comptime _bits = build_bit_plan(Self.nfa)
+    comptime _use_bits = Self._plans.use_bits
     # What is ahead of its anchor is looked over with the fingerprint, too
     # weak for a plan of its own (`[A-Za-z]{10}\\s`), before an attempt.
     comptime _gap_fp = _lane_gap_fp[Self.pattern, Self.flags]()
@@ -6429,7 +6484,38 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         do not ask."""
         var p: Int
         var from_ = pos
-        comptime if Self._use_fp:
+        comptime if Self._use_bits:
+            var q = pos
+            while True:
+                comptime if Self._use_fp:
+                    if not gap.masks:
+                        p = fingerprint_find[
+                            fp=Self._fp, concede=True, least=Self._plan_min_rest
+                        ](input, q)
+                        if p == -1:
+                            return -1
+                        # (A failed attempt says what a candidate costs, and
+                        # the masks read two bytes in the time of a step.
+                        # Where a match has just ended nothing is known yet.)
+                        if p - q >= (
+                            2 * cost if cost > PLAN_FIND_COST else BIT_NEAR
+                        ):
+                            break
+                        q = p if p >= 0 else -2 - p
+                # The masks read a byte in ten times what a scan for one
+                # takes.
+                if not gap.asked and self._ask_required(input, q, gap):
+                    return -1
+                p = bits_find[Self._bits](
+                    input, q, BIT_REST if Self._use_fp else Int.max
+                )
+                if p == -1:
+                    return -1
+                gap.masks = p >= 0
+                if p >= 0:
+                    break
+                q = -2 - p
+        elif Self._use_fp:
             p = fingerprint_find[
                 fp=Self._fp, concede=True, least=Self._plan_min_rest
             ](input, pos)
@@ -11160,6 +11246,10 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             pass
         elif Self._use_fp:
             prefilter.append("fingerprint")
+            comptime if Self._use_bits:
+                prefilter.append("start masks")
+        elif Self._use_bits:
+            prefilter.append("start masks")
         elif Self._use_gap:
             prefilter.append("gap before a rare part")
         # ...and the scan of the lane behind it.

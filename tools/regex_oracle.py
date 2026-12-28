@@ -40,7 +40,7 @@ quantified in every spelling; the other grammar profiles have a few; best
 with `--allbytes`), `nl` / `nlc` / `nlmix` (nullable loop bodies), `cata` / `cata2`
 / `lookcata` (budget and stack exhaustion, Pike fallback), `real` /
 `idiom` / `idiomcap` (real-world shapes), `lanes2` / `sandwich` /
-`run` / `lead` / `shortlit` / `longlit` / `scan` / `window` / `heads` / `words` / `lists` / `ends` / `wbm` / `capbt` / `bigalt` / `look` (one lane or
+`run` / `lead` / `shortlit` / `longlit` / `scan` / `window` / `heads` / `words` / `lists` / `fields` / `ends` / `wbm` / `capbt` / `bigalt` / `look` (one lane or
 one hazard each), `parts` ((?u) patterns with parts in byte mode, over
 whole, truncated and stray sequences; Python gets the pattern spelled out
 in bytes, and its matches go through the rule of tools/byte_parts.py), and the hand-written tables `misc` / `edge` / `bytes`
@@ -1883,6 +1883,51 @@ def t_lists(ctx):
     return t_words(ctx).a[1]
 
 
+def t_fields(ctx):
+    """Tokens of several fields, small classes a few bytes long with separators
+    between them: addresses, dates, card and phone numbers, `x://y|z@y`. What
+    bit_starts.mojo is for."""
+    rng = ctx.rng
+    cls = ["\\d", "[0-9]", "\\d", "[a-f0-9]", "[A-Z]", "[ab]", "[^ @]", "[^ /]", "\\w", "[a-z]"]
+
+    def field(c):
+        r = rng.random()
+        if r < 0.6:
+            lo = rng.randint(1, 4)
+            return Node("rep", Node("set", c), lo, lo + rng.choice([0, 1, 2, 3]), False)
+        if r < 0.8:
+            return Node("rep", Node("set", c), rng.randint(1, 2), None, rng.random() < 0.15)
+        x = Node("cat", [Node("lit", rng.choice("12a")), Node("set", rng.choice(["[0-4]", "[a-c]"])), Node("set", c)])
+        return Node("grp", Node("alt", [x, Node("rep", Node("set", c), 1, 2, False)]), "non")
+
+    def token():
+        c = rng.choice(cls)
+        sep = Node("lit", rng.choice(".-:/@ =")) if rng.random() < 0.7 else Node("set", rng.choice(["[-. ]", "[:/]", "\\s"]))
+        if rng.random() < 0.3:
+            sep = Node("rep", sep, 0, 1, False)
+        if rng.random() < 0.5:
+            n = rng.randint(1, 4)
+            return Node("cat", [Node("rep", Node("grp", Node("cat", [field(c), sep]), "non"), n, n, False), field(c)])
+        out = [field(c)]
+        for _ in range(rng.randint(1, 3)):
+            out += [sep, field(rng.choice(cls) if rng.random() < 0.5 else c)]
+        return Node("cat", out)
+
+    body = token()
+    if rng.random() < 0.2:
+        body = Node("grp", Node("alt", [body, token()]), "non")
+    if rng.random() < 0.2:
+        ctx.ngroups += 1
+        ctx.closed.append(ctx.ngroups)
+        body = Node("grp", body, "cap", ctx.ngroups)
+    parts = [body]
+    if rng.random() < 0.4:
+        parts.insert(0, Node("anc", "\\b"))
+    if rng.random() < 0.4:
+        parts.append(Node("anc", rng.choice(["\\b", "\\b", "\\B", "$"])))
+    return Node("cat", parts)
+
+
 def t_ends(ctx):
     """Patterns tied to the end of the input or of a line: what a search
     from there must refuse or answer as the forward engines do."""
@@ -1930,6 +1975,7 @@ TEMPLATES = {
     "heads": t_heads,
     "words": t_words,
     "lists": t_lists,
+    "fields": t_fields,
     "misc": t_raw_from(MISC),
     "edge": t_raw_from(EDGE),
     "bytes": t_raw_from(BYTES),
@@ -1971,6 +2017,7 @@ PROFILES = {
     "heads": dict(tw=dict(heads=1), p_i=0.1, p_s=0.1, p_m=0.05, maxlen=400),
     "words": dict(tw=dict(words=1), p_i=0.3, p_s=0.0, p_m=0.0, maxlen=400),
     "lists": dict(tw=dict(lists=1), p_i=0.3, p_s=0.0, p_m=0.0, maxlen=400),
+    "fields": dict(tw=dict(fields=1), p_i=0.1, p_s=0.0, p_m=0.05, maxlen=400),
     "scan": dict(tw=dict(scan=1), p_i=0.12, p_s=0.1, p_m=0.12, maxlen=300),
     "parts": dict(tw=dict(parts=1)),
     "misc": dict(tw=dict(misc=1), p_i=0.0, p_s=0.0, p_m=0.0, raw=True),

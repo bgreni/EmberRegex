@@ -598,6 +598,21 @@ Byte sets that are common in themselves are a plan, too, where the check of the
 offsets behind them leaves few starts (`fingerprint_cost`:
 `(?:[A-Z][a-z]+\s*){10,100}`). A scan whose candidates keep failing goes on from
 the next occurrence of a byte that they lack (`_fp_far`, `_learned_scan`).
+
+Where the offsets say little, because the parts have no fixed place
+(`[a-z]+://`, `\d{1,3}(?:\.\d{1,3}){3}` in a log full of numbers), the plan may
+be start masks (`bit_starts.mojo`): each byte set of the pattern as a mask of 64
+bytes, and the NFA walked backwards over them, one AND, OR or addition per state,
+a loop over one set being the addition whose carry walks the run. What comes out
+names the places a match can begin at, 48 bytes at a time. Up to seven sets and
+64 operations; what is beyond them, and what a mask cannot say, is taken to
+match. They stand alone where a quarter of the bytes or more can begin a match
+and no pivot helps, and behind a fingerprint they take over where its candidates
+lie close together (closer than two bytes for each step that a failed attempt
+took, or than `BIT_NEAR` behind a match) or where it gives up, for `BIT_REST`
+bytes without a candidate at most: a text without one is read ten times as fast
+by the fingerprint. Not for branches of fixed parts (`[cgt]ggg|ttt[acg]`), which
+the fingerprint asks apart.
 The patterns that no table can run (lookaround, backreferences, `\b`
 under `(*UCP)`) get these plans, too, from fewer bytes on
 (`PLAN_MIN_REST_BT`). A plan takes

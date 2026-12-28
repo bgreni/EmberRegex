@@ -768,6 +768,10 @@ struct GapAt(TrivialRegisterPassable):
     """What a skipped byte earns under `(?m)^`, once that is known
     (`Regex._line_rate`), or -1."""
 
+    var masks: Bool
+    """The candidates come from bit_starts.mojo, behind a fingerprint whose
+    own were too many."""
+
     var near: Int
     """Whether the first candidate behind the last match is the next one
     (`Regex._plan_near`): 0 to be asked, 1 tried, 2 not any more."""
@@ -809,6 +813,7 @@ struct GapAt(TrivialRegisterPassable):
         self.again = 0
         self.wait = GAP_WAIT
         self.rate = -1
+        self.masks = False
         self.near_skip = 0
         self.near_backoff = 0
 
