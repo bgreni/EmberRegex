@@ -797,6 +797,49 @@ beside it (`é|è|ê`) is left to the start plans, and a list whose filter would
 let more than an estimated 0.9 ns per byte through stays on the automata.
 `match()` is not affected.
 
+### Tokens (`tokens.mojo`)
+
+The list verbs, `split`, `replace` and `iter()` spend their time on short
+matches side by side: a field, a `key=value`, a number, a quoted string. An
+attempt on the backtracker reads such a match byte by byte, and each byte class
+and each length is a branch to predict. Where nothing in the pattern has to be
+taken back once the bytes are known, the matches are read out of masks:
+`TokWindow` turns the 63 bytes from the search position on into one 64-bit mask
+per byte set of the pattern, and `_tok_walk` is the walk of the backtracker with
+a run's length as one `ctz`. `tok_plan` (comptime, over the per-state plan)
+decides whether a pattern is one of these: every loop is over bytes that what
+follows cannot begin with, or what follows cannot fail; where arms meet again
+the next byte has decided between them; general loops, one-byte lookbehind, a
+lookahead's body and references to a group are walked too. A body of one class
+(`(?:\d{3})+`) takes as many whole passes as the run has, and the passes of
+`(?:\\.|(?!\1).)*` over plain bytes come out of one mask. A pattern with more
+than `TOK_SETS` (6) sets or `TOK_CODE` states on its ways has no plan.
+
+A walk that comes to byte 63 knows nothing: it asks again with a window that
+begins at the candidate, and a match longer than that is left to the pattern's
+own search lane, as is the text after `TOK_FAILS` failed attempts.
+`_NearGate` then leaves the token lane out for longer and longer. So it goes in
+front of the leftmost-first lane and of the backtracker and replaces their
+attempts in the verb's loop (`_near_list`, `_near_token`); single searches and
+`match()` do not use it. Not used without a fast byte shuffle.
+
+What it must not do is stand in front of something quicker: the candidates of
+`[a-q][^u-z]{13}x` cost 160 times the pattern's own scan. A pattern without a
+loop, or whose every match has more than `TOK_LONG` bytes, has no plan. In a
+text of more than `TOK_FIRST` bytes the search lane finds the first match, and
+in any text where it has a scan for something rare (a literal prefix of two
+bytes or more, a pivot, one byte or two in front of one loop: `_tok_second`) or
+a byte to ask for that is not there. `(?m)^` without captures goes from line to
+line there (`_near_walks`): the table of `(?m)^\s*#.*$` reads every byte of a
+line without a `#`. A match that ends more than `TOK_FAR` bytes on counts for
+the gate as none would, so that in a text of few matches the search lane does
+the work. So does one that begins more than `TOK_GAP` (16) bytes and twice its
+length on, where that lane scans for one or two bytes and has one loop to walk
+(`_lane_tok_gap`): `,\s*` over prose took 1.8 times as long in masks. Only
+where that lane is the bare backtracker with a wide set of start bytes and
+nothing to scan for (`_lane_tok_patient`: `\b(\w+)\s+\1\b`) the tokens go on
+however many attempts fail.
+
 ### Counting (`counting.mojo`)
 
 `count()` needs no positions. Where 32 matches in a row took up no more than

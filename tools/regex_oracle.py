@@ -40,7 +40,7 @@ quantified in every spelling; the other grammar profiles have a few; best
 with `--allbytes`), `nl` / `nlc` / `nlmix` (nullable loop bodies), `cata` / `cata2`
 / `lookcata` (budget and stack exhaustion, Pike fallback), `real` /
 `idiom` / `idiomcap` (real-world shapes), `lanes2` / `sandwich` /
-`run` / `lead` / `shortlit` / `longlit` / `scan` / `window` / `heads` / `words` / `lists` / `fields` / `ahead` / `ends` / `wbm` / `capbt` / `bigalt` / `look` (one lane or
+`run` / `tokens` / `lead` / `shortlit` / `longlit` / `scan` / `window` / `heads` / `words` / `lists` / `fields` / `ahead` / `ends` / `wbm` / `capbt` / `bigalt` / `look` (one lane or
 one hazard each), `parts` ((?u) patterns with parts in byte mode, over
 whole, truncated and stray sequences; Python gets the pattern spelled out
 in bytes, and its matches go through the rule of tools/byte_parts.py), and the hand-written tables `misc` / `edge` / `bytes`
@@ -1998,7 +1998,91 @@ def t_ends(ctx):
     return Node("cat", parts)
 
 
+def t_tokens(ctx):
+    """Short matches side by side, read without a choice to come back to
+    (tokens.mojo): loops over sets that what follows them cannot begin with,
+    options, arms, one-byte lookaround, captures around any of it."""
+    rng = ctx.rng
+    fams = [
+        (["\\w", "[a-c]", "[a-zA-Z_]", "\\d", "[0-9a-f]"], "=:;,&-. \t\"<>\n"),
+        (["[^,\\n]", "[^&=]", "[^\"\\n]", "[^<>]", "\\S"], "&=\"<>\n "),
+        (["\\s", "[ \\t]"], "ab,;=0\n"),
+        (["\\d", "[1-9]", "[a-f\\d]"], ".-eE+:, "),
+    ]
+
+    def cap(x):
+        if rng.random() < 0.35 and ctx.ngroups < 6:
+            ctx.ngroups += 1
+            ctx.closed.append(ctx.ngroups)
+            return Node("grp", x, "cap", ctx.ngroups)
+        return x
+
+    def item(depth):
+        sets, seps = rng.choice(fams)
+        x = Node("set", rng.choice(sets))
+        r = rng.random()
+        if r < 0.55:
+            x = Node("rep", x, rng.choice([0, 1, 1, 2]), rng.choice([None, None, None, 3, 5]), rng.random() < 0.12)
+        elif r < 0.7:
+            n = rng.randint(2, 6)
+            x = Node("rep", x, n, n, False)
+        out = [cap(x)]
+        r = rng.random()
+        if r < 0.75:
+            out.append(Node("lit", rng.choice(seps)))
+        elif r < 0.85:
+            out.append(Node("rep", Node("set", "[-+ ]"), 0, 1, False))
+        x = Node("cat", out)
+        r = rng.random()
+        if depth and r < 0.15:
+            x = Node("rep", Node("grp", item(0), "non"), 0, 1, rng.random() < 0.2)
+        elif depth and 0.4 < r < 0.55:
+            # a loop over more than one byte
+            x = Node("rep", Node("grp", item(0), "non"), rng.choice([0, 1]), None, False)
+        elif depth and r < 0.3:
+            x = cap(Node("grp", Node("alt", [item(0) for _ in range(rng.randint(2, 3))]), "non"))
+        elif depth and r < 0.36:
+            x = Node("rep", Node("grp", item(0), "non"), 2, 2, False)
+        return x
+
+    parts = [item(1) for _ in range(rng.randint(1, 3))]
+    ctx.has_look = True
+    r = rng.random()
+    if r < 0.12:
+        parts.insert(0, Node("anc", "\\b"))
+    elif r < 0.26:
+        parts.insert(0, Node("anc", "^"))
+    elif r < 0.36:
+        parts.insert(0, Node("grp", Node("alt", [Node("anc", "^"), Node("lit", ",")]), "non"))
+    elif r < 0.44:
+        parts.insert(0, Node("look", Node("set", rng.choice(["\\w", "[a-c]", "\\d"])), False, rng.random() < 0.4))
+    if ctx.closed and rng.random() < 0.15:
+        ctx.has_backref = True
+        g = rng.choice(ctx.closed)
+        if rng.random() < 0.4:
+            # `(["'])(?:(?!\\1).)*\\1`
+            body = Node("cat", [Node("look", Node("ref", g), True, True), Node("set", rng.choice(["[^\\n]", "\\w", "[a-c,;]"]))])
+            parts.append(Node("rep", Node("grp", body, "non"), 0, None, False))
+        parts.append(Node("ref", g))
+    r = rng.random()
+    if r < 0.36 and rng.random() < 0.7:
+        # the end right behind a loop, which a window may cut off
+        parts.append(cap(Node("rep", Node("set", rng.choice(["\\w", "[a-c]", "[^,\\n]", "[^\"\\n]", "\\d", "[ \\t]"])), rng.choice([0, 1]), None, False)))
+    if r < 0.24:
+        parts.append(Node("anc", rng.choice(["\\b", "$", "$"])))
+    elif r < 0.29:
+        # `(?=(?:\\d{3})+(?!\\d))`
+        n = rng.randint(1, 3)
+        x = rng.choice(["\\d", "[a-c]"])
+        unit = Node("rep", Node("grp", Node("rep", Node("set", x), n, n, False), "non"), rng.choice([0, 1]), None, False)
+        parts.append(Node("look", Node("cat", [unit, Node("look", Node("set", x), True, True)]), True, rng.random() < 0.2))
+    elif r < 0.36:
+        parts.append(Node("look", Node("set", rng.choice(["\\w", "[a-c]", "\\d", "[,;]"])), True, rng.random() < 0.5))
+    return Node("cat", parts)
+
+
 TEMPLATES = {
+    "tokens": t_tokens,
     "scan": t_scan,
     "ends": t_ends,
     "window": t_window,
@@ -2043,6 +2127,7 @@ TEMPLATES = {
 }
 
 PROFILES = {
+    "tokens": dict(tw=dict(tokens=1), p_i=0.08, p_s=0.1, p_m=0.35, maxlen=400, dense=True),
     "ends": dict(tw=dict(ends=1), p_i=0.05, p_s=0.15, p_m=0.6, maxlen=400),
     "window": dict(tw=dict(window=1), p_i=0.1, p_s=0.2, p_m=0.05, maxlen=400),
     "heads": dict(tw=dict(heads=1), p_i=0.1, p_s=0.1, p_m=0.05, maxlen=400),
@@ -2244,6 +2329,20 @@ def gen_inputs(node, flags, patstr, rng, m):
         parts.append(x)
         tot += len(x) + 1
     outs.append(rng.choice([" ", "", "\n"]).join(parts))
+    if DENSE[0]:
+        # matches side by side, some of them broken
+        sep = rng.choice(["", "", " ", ",", "\n"])
+        for n in (3, 12, 60):
+            outs.append(sep.join(smp() if rng.random() < 0.85 else mutate(smp(), rng) for _ in range(n)))
+        # one run that ends about where a window of 63 bytes does, or goes
+        # past it, in front of the end, of a newline or of the next match
+        for k in range(40):
+            x = smp()
+            if not x:
+                continue
+            at = len(x) - 1 if k % 2 else rng.randrange(len(x))
+            x = x[:at] + x[at] * rng.choice([56, 58, 59, 60, 61, 62, 63, 64, 65, 66, 90, 126, 130]) + x[at:]
+            outs.append(rng.choice(["", "", "\n", sep + smp() + sep]) + x + rng.choice(["", "\n", "\n" + x, sep + smp()]))
     # huge input (stack-depth / budget / cache paths)
     if rng.random() < HUGE_P[0]:
         target = rng.choice([9000, 20000, 70000])
@@ -2275,6 +2374,7 @@ def gen_inputs(node, flags, patstr, rng, m):
 
 
 HUGE_P = [0.5]
+DENSE = [False]
 PIKELOOK = [False]
 SHORT_MODE = [False]
 SHORT_PADS = [0, 0, 1, 2, 3, 4, 5, 7, 9, 11, 14, 15, 16, 17, 20, 24, 31, 32, 33, 40, 47, 48, 63, 64, 65, 70]
@@ -2599,6 +2699,7 @@ def generate(seed, npat, outdir, profname, pike, pikelook, huge, m_inputs, allby
     rng = random.Random(seed)
     prof = dict(PROFILES[profname])
     SHORT_MODE[0] = bool(prof.get("short"))
+    DENSE[0] = bool(prof.get("dense"))
     parts = profname == "parts"
     signal.signal(signal.SIGALRM, _alarm)
 

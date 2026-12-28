@@ -52,6 +52,7 @@ from .template import (
     static_template,
     template_error,
 )
+from .tokens import TOK_STATES, TokPlan, TokWindow, tok_next, tok_plan
 from .fallback import EngineGaveUp, MatchLimitExceeded, SbtFallback
 from .flags import RegexFlags
 from .optimize import (
@@ -96,6 +97,7 @@ from .simd_scan import (
     simd_find_literal_rare,
     simd_find_then,
 )
+from std.bit import pop_count
 from std.memory import bitcast
 from .end_anchor import END_WINDOW, build_end_plan
 from .gap import (
@@ -180,6 +182,7 @@ from .backtrack import (
     _sbt_single_byte,
     _sbt_arm_admits,
     _sbt_try_match,
+    _SbtPlanOf,
     _SbtSt,
     SBT_LOOK_ROWS,
     SbtLoopMemo,
@@ -1548,6 +1551,16 @@ comptime NEAR_LITERAL = 24
 # In a text with a start plan it makes its attempt only when what every match
 # contains is this close (`Regex._required_near`).
 comptime NEAR_REQUIRED = 1024
+# The token lane looks for the first match of a text of up to so many bytes,
+comptime TOK_FIRST = 128
+# has done well when a match ends so many bytes on or fewer,
+comptime TOK_FAR = 128
+# with no more than so many bytes and two for each of its own in front of it,
+# where the search lane has a scan for the one or two a match can begin with
+# and one loop to walk (`_lane_tok_gap`),
+comptime TOK_GAP = 16
+# and is not for patterns whose every match has more than so many.
+comptime TOK_LONG = 8
 # Bytes it looks at one by one before it asks for the next that can begin a
 # match.
 comptime NEAR_STEPS = 4
@@ -2927,6 +2940,75 @@ def _lane_near_token[pattern: String, flags: RegexFlags]() -> Bool:
     return False
 
 
+def _lane_tok_plan[pattern: String, flags: RegexFlags]() -> TokPlan:
+    """The plan of the token lane (tokens.mojo), which goes in front of the
+    leftmost-first lane and the backtracker in the list verbs."""
+    comptime R = Regex[pattern, flags]
+    comptime if (
+        HAS_FAST_BYTE_SHUFFLE
+        and len(R.nfa.states) <= TOK_STATES
+        and not (R._use_runs or R._use_words or R._one_match)
+        and not R._strategy.use_simd_literal
+        and not (R._strategy.use_teddy or R._use_lazy_dfa or R._use_lazy_lf)
+        and not R._refuses
+        and not (R._is_unicode and R._can_be_empty)
+        # (`(\\w)\\1` has a scan for bytes that repeat.)
+        and R._leading_repeat == 0
+        # Without a loop there is no run whose end a mask would know, and what
+        # finds the candidates of `[a-z]shing` or of a date is quicker than
+        # windows; one window holds few matches of many bytes.
+        and True in R._cyclic
+        and R._lengths[0] <= TOK_LONG
+    ):
+        return tok_plan(
+            _SbtPlanOf[R._pat].plan,
+            _SbtPlanOf[R._pat].n,
+            R._start,
+            R._lead_loop,
+            R._use_word_start,
+        )
+    else:
+        return TokPlan.none()
+
+
+def _lane_tok_patient[pattern: String, flags: RegexFlags]() -> Bool:
+    """Does the token lane go on however many attempts fail? Where the search
+    lane is the backtracker from one start to the next, more than 32 bytes can
+    be one and none is required, it has nothing quicker: `\\b(\\w+)\\s+\\1\\b`
+    fails at every word of a text, in masks at twice the speed."""
+    comptime R = Regex[pattern, flags]
+    comptime if (
+        not R._use_lf_lane
+        and not R._use_plan
+        and not R._use_scan_filter
+        and not R._use_end
+        and R._strategy.required_byte < 0
+    ):
+        comptime FB = R._first_byte_bitmap
+        return comptime (Int(pop_count(FB).reduce_add()) > 32)
+    return False
+
+
+def _lane_tok_gap[pattern: String, flags: RegexFlags]() -> Int:
+    """`_NearGate.token`'s `gap`. `,\\s*` over prose, one match in 40 bytes, is
+    one or two bytes to scan for and a loop of a byte: 1.5 to 1.8 times as long
+    in masks. With a second loop behind it the walk is what takes the time."""
+    comptime R = Regex[pattern, flags]
+    comptime if Int(pop_count(R._first_byte_bitmap).reduce_add()) <= 2:
+        comptime n = _splits(R.nfa)
+        return TOK_GAP if n == 1 else R._tok_close
+    return R._tok_close
+
+
+def _splits(nfa: NFA) -> Int:
+    """Comptime: how many SPLITs the pattern has."""
+    var sp = Raw(nfa.states.unsafe_ptr())
+    var n = 0
+    for i in range(len(nfa.states)):
+        n += Int(sp[unsafe_offset=i].kind == NFAStateKind.split)
+    return n
+
+
 def _lane_attempts_linear[pattern: String, flags: RegexFlags]() -> Bool:
     comptime R = Regex[pattern, flags]
     comptime if (
@@ -3299,6 +3381,18 @@ struct _NearGate(Copyable):
             self.skip = self.backoff
 
     @always_inline
+    def token(mut self, rng: Tuple[Int, Int], since: Int, gap: Int, close: Int):
+        """The token lane, asked at `since`, has found the match `rng`, or
+        none (< 0). One that ends more than `close` bytes on, or begins more
+        than `gap` (`Regex._tok_gap`) and twice its length, is no success: the
+        search lane is as good where matches lie far apart, or better, and
+        the masks gain by the bytes of the matches."""
+        self.answer(
+            0 <= rng[0] <= since + gap + 2 * (rng[1] - rng[0])
+            and rng[1] - since <= close
+        )
+
+    @always_inline
     def failed(mut self, steps: Int):
         """An attempt of so many steps came to nothing: the longer it was,
         the longer until the next."""
@@ -3406,6 +3500,8 @@ struct MatchIter[
     var _first: Int
     # The block of text the class-run lane is in (class_runs.mojo).
     var _run: RunCursor if Self._R._use_runs else NoneType
+    # The window of text the token lane is in (tokens.mojo).
+    var _tok: TokWindow
 
     def __init__(
         out self,
@@ -3432,6 +3528,7 @@ struct MatchIter[
         self._vm = _LatePike[Self._R._num_slots, Self._R._may_look]()
         self._behind = -1
         self._first = pos
+        self._tok = TokWindow()
         comptime if Self._R._use_runs:
             self._run = RunCursor()
             Self._R._run_start(input, pos, self._run)
@@ -3485,6 +3582,21 @@ struct MatchIter[
         """One turn of `_each_match`'s loop on the pattern's lane."""
         ref re = self._re[]
         var input = self._input
+        comptime if Self._R._TOK.ok:
+            if self._near.asked():
+                var slots = materialize[ALL_NEG_ONES[Self._R._num_slots]]()
+                var since = self._pos
+                var rng = re._tok_next(input, self._pos, self._tok, slots)
+                self._near.token(
+                    rng, since, Self._R._tok_gap, Self._R._tok_close
+                )
+                if rng[0] >= 0 or self._pos > len(input):
+                    return Self.Element(
+                        matched=rng[0] >= 0,
+                        start=rng[0],
+                        end=rng[1],
+                        slots=slots^,
+                    )
         comptime if Self._R._use_runs:
             var rng = Self._R._run_step(input, self._pos, self._run)
             var slots = materialize[ALL_NEG_ONES[Self._R._num_slots]]()
@@ -3511,8 +3623,8 @@ struct MatchIter[
             walk.credit = self._credit
             walk.accel = self._accel
             var slots = materialize[ALL_NEG_ONES[Self._R._num_slots]]()
-            comptime if Self._R._near_list:
-                if self._speculate and self._near.asked():
+            comptime if Self._R._near_walks:
+                if self._speculate and (Self._R._TOK.ok or self._near.asked()):
                     var rng = re._near_match(
                         input,
                         self._pos,
@@ -3520,7 +3632,8 @@ struct MatchIter[
                         self._pike.loops,
                         self._speculate,
                     )
-                    self._near.answer(rng[0] >= 0)
+                    comptime if not Self._R._TOK.ok:
+                        self._near.answer(rng[0] >= 0)
                     if rng[0] >= 0 or self._pos > len(input):
                         return Self.Element(
                             matched=rng[0] >= 0,
@@ -3529,7 +3642,7 @@ struct MatchIter[
                             slots=slots^,
                         )
                     walk.speculate = self._speculate
-            elif Self._R._near_tokens:
+            elif Self._R._near_behind:
                 if self._speculate and self._near.asked():
                     var rng = re._near_token(
                         input,
@@ -4278,6 +4391,25 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     # The list verbs make one attempt right behind each match in their own
     # code (`_near_token`).
     comptime _near_tokens = _lane_near_token[Self.pattern, Self.flags]()
+    comptime _TOK = _lane_tok_plan[Self.pattern, Self.flags]()
+    # The token lane takes the place of both. But `(?m)^` without captures goes
+    # from line to line where the tokens leave off: its search lane would step
+    # the table over all of a long line.
+    comptime _near_walks = Self._near_list and not (
+        Self._TOK.ok and Self._use_dfa_span
+    )
+    comptime _near_behind = Self._near_tokens and not Self._TOK.ok
+    # Its search lane looks for the first match all the same.
+    comptime _tok_second = (
+        Self._strategy.fprefix_len > 1
+        or Self._strategy.use_teddy_prefix
+        or Self._pivot_first
+        # (`,\s*`.)
+        or Self._tok_gap == TOK_GAP
+    )
+    comptime _tok_patient = _lane_tok_patient[Self.pattern, Self.flags]()
+    comptime _tok_close = 1 << 62 if Self._tok_patient else TOK_FAR
+    comptime _tok_gap = _lane_tok_gap[Self.pattern, Self.flags]()
     # The run a failed attempt rules out (see `_bt_fail_next`). UTF-8
     # mode: only for an ASCII class, whose run ends between characters.
     comptime _lead_class = _lead_loop_class(Self.nfa)
@@ -8421,24 +8553,34 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             comptime if ends_only and not Self._can_be_empty:
                 walk.starts = False
             var near = self._near_gate(input, start)
+            var tok = TokWindow()
             while pos <= input_len:
                 var slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
                 var rng = (-1, -1)
-                comptime if Self._near_list:
+                comptime if Self._TOK.ok:
+                    if near.asked():
+                        var since = pos
+                        rng = self._tok_next(input, pos, tok, slots)
+                        near.token(rng, since, Self._tok_gap, Self._tok_close)
+                        if pos > input_len:
+                            return
+                comptime if Self._near_walks:
                     # As in `_lf_next_match`: without slots to fill, only
                     # attempts that are a cheap bet.
                     if (
                         walk.speculate
+                        and rng[0] < 0
                         and (fill or Self._attempts_linear)
-                        and near.asked()
+                        and (Self._TOK.ok or near.asked())
                     ):
                         rng = self._near_match(
                             input, pos, slots, pike.loops, walk.speculate
                         )
-                        near.answer(rng[0] >= 0)
+                        comptime if not Self._TOK.ok:
+                            near.answer(rng[0] >= 0)
                         if pos > input_len:
                             return
-                elif Self._near_tokens:
+                elif Self._near_behind:
                     if walk.speculate and near.asked():
                         rng = self._near_token(
                             input,
@@ -8460,10 +8602,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                     continue
                 if not f(rng[0], rng[1], slots^):
                     return
-                if rng[1] > rng[0]:
-                    pos = rng[1]
-                else:
-                    pos = _scan_bump[Self._scan_step](input, rng[0])
+                pos = Self._go_on(input, rng[0], rng[1])
         elif Self._strategy.use_teddy:
             while pos <= input_len:
                 var rng = self._teddy_next(input, pos)
@@ -8475,10 +8614,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                     continue
                 if not f(rng[0], rng[1], Array[Int, Self._num_slots](fill=-1)):
                     return
-                if rng[1] > rng[0]:
-                    pos = rng[1]
-                else:
-                    pos = _scan_bump[Self._scan_step](input, rng[0])
+                pos = Self._go_on(input, rng[0], rng[1])
         else:
             # `else`, not a trailing fallthrough (see match()).
             #
@@ -8490,48 +8626,73 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 # Its steps are not counted.
                 far_at = FAR_OFF
             var gap = GapAt(Self._use_plan or Self._use_end, True)
+            var near = self._near_gate(input, start)
+            var tok = TokWindow()
             try:
                 while pos <= input_len:
                     var slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
-                    var end: Int
-                    comptime if Self._bt_by_line:
-                        var rng = self._bt_next_bol[
-                            filtered=False, limited=limited
-                        ](input, pos, slots, sbt_memo, sbt_loops, steps_addr)
-                        if rng[0] < 0:
-                            return
-                        pos = rng[0]
-                        end = rng[1]
+                    var end = -1
+                    var token = -1
+                    comptime if Self._TOK.ok and not limited:
+                        if near.asked():
+                            var since = pos
+                            var rng = self._tok_next(input, pos, tok, slots)
+                            near.token(
+                                rng, since, Self._tok_gap, Self._tok_close
+                            )
+                            if pos > input_len:
+                                return
+                            token = rng[0]
+                            end = rng[1]
+                    if token >= 0:
+                        pos = token
                     else:
-                        # `_search_general`'s loop, folded into this one:
-                        # as a step returning a tuple it cost 5-10% on
-                        # short inputs.
-                        pos = self._bt_next(input, input_len, pos, gap, far_at)
-                        if pos < 0:
-                            return
-                        end = self._bt_at[limited=limited](
-                            input,
-                            pos,
-                            slots,
-                            sbt_memo,
-                            sbt_loops,
-                            steps_addr=steps_addr,
-                        )
-                        if end < 0:
-                            pos = self._bt_failed(input, pos, far_at, sbt_loops)
-                            continue
-                        comptime if Self._use_plan:
-                            gap.matched()
+                        comptime if Self._bt_by_line:
+                            var rng = self._bt_next_bol[
+                                filtered=False, limited=limited
+                            ](
+                                input,
+                                pos,
+                                slots,
+                                sbt_memo,
+                                sbt_loops,
+                                steps_addr,
+                            )
+                            if rng[0] < 0:
+                                return
+                            pos = rng[0]
+                            end = rng[1]
+                        else:
+                            # `_search_general`'s loop, folded into this one:
+                            # as a step returning a tuple it cost 5-10% on
+                            # short inputs.
+                            pos = self._bt_next(
+                                input, input_len, pos, gap, far_at
+                            )
+                            if pos < 0:
+                                return
+                            end = self._bt_at[limited=limited](
+                                input,
+                                pos,
+                                slots,
+                                sbt_memo,
+                                sbt_loops,
+                                steps_addr=steps_addr,
+                            )
+                            if end < 0:
+                                pos = self._bt_failed(
+                                    input, pos, far_at, sbt_loops
+                                )
+                                continue
+                            comptime if Self._use_plan:
+                                gap.matched()
                     if Self._skip_empty(
                         input, end == pos, end, pos, behind, start
                     ):
                         continue
                     if not f(pos, end, slots^):
                         return
-                    if end > pos:
-                        pos = end
-                    else:
-                        pos = _scan_bump[Self._scan_step](input, pos)
+                    pos = Self._go_on(input, pos, end)
             except EngineGaveUp:
                 # See match(): dead for a backreference pattern, gated so
                 # the Pike VM is not elaborated into its binary.
@@ -8607,6 +8768,17 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 if rng[0] >= 0:
                     slots.unsafe_get(2 * g) = rng[0] + 1
                     slots.unsafe_get(2 * g + 1) = rng[1] - 1
+
+    @staticmethod
+    @always_inline
+    def _go_on(input: Span[Byte, _], start: Int, end: Int) -> Int:
+        """Where the search behind a match begins (`_each_match`)."""
+        comptime if Self._can_be_empty:
+            if end > start:
+                return end
+            return _scan_bump[Self._scan_step](input, start)
+        else:
+            return end
 
     @staticmethod
     @always_inline
@@ -10527,12 +10699,42 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         return (-1, -1)
 
     @always_inline
+    def _tok_next[
+        origin: Origin, //
+    ](
+        self,
+        input: Span[Byte, origin],
+        mut pos: Int,
+        mut w: TokWindow,
+        mut slots: Array[Int, Self._num_slots],
+    ) -> Tuple[Int, Int]:
+        """`tok_next` for this pattern."""
+        return tok_next[
+            Self._pat,
+            Self._TOK,
+            Self._start,
+            Self._num_slots,
+            patient=Self._tok_patient,
+            far=not Self._tok_second,
+        ](input, pos, w, slots)
+
+    @always_inline
     def _near_gate[
         origin: Origin, //
     ](self, input: Span[Byte, origin], start: Int) -> _NearGate:
         """A list verb's gate for `_near_match` when it begins at `start`."""
         var gate = _NearGate()
-        comptime if (Self._near_list or Self._near_tokens) and Self._use_plan:
+        comptime if Self._TOK.ok:
+            # In a longer text the search lane finds the first match, and in
+            # any where it has a scan for something rare. Behind that match it
+            # is the tokens' turn.
+            if (
+                Self._tok_second
+                or len(input) - start > TOK_FIRST
+                or self._required_byte_absent(input, start)
+            ):
+                gate.answer(False)
+        elif (Self._near_list or Self._near_tokens) and Self._use_plan:
             if self._plan_first(input, start) and not (
                 self._required_near(input, start)
             ):

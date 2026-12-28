@@ -378,5 +378,10 @@ def test_rests() raises:
     assert_true(found > 300, String(found))
 
 
+def test_token_windows() raises:
+    """The token lane reads its windows at the matches' ends."""
+    _whole["(?m)(?:^|,)([a-c]+)(?==)"](["ab", ",", "=", "c=", "\n", ",b="])
+
+
 def main() raises:
     TestSuite.discover_tests[__functions_in_module()]().run()

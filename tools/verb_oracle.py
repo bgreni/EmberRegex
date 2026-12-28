@@ -368,6 +368,7 @@ def generate(seed, npat, outdir, prof_name, pike, as_bytes):
     else:
         prof = dict(ro.PROFILES[prof_name])
         ro.SHORT_MODE[0] = bool(prof.get("short"))
+        ro.DENSE[0] = bool(prof.get("dense"))
         ro.HUGE_P[0] = 0
         seen, tries = set(), 0
         while len(pats) < npat and tries < npat * 40:
