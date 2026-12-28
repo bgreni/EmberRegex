@@ -1509,6 +1509,8 @@ comptime NEAR_CLOSE = 8
 # The list verbs' results grow from this many entries, not from one: up to
 # here a call allocates once.
 comptime FIRST_CAPACITY = 8
+comptime MOST_CAPACITY = 64
+comptime PIECE_BYTES = 4
 # replace() starts with room for its input and this much more, unless the
 # input is so short that the result may well fit a String without a buffer
 # of its own (23 bytes).
@@ -1517,10 +1519,13 @@ comptime REPLACE_INLINE = 32
 
 
 @always_inline
-def _first_reserve[T: Copyable](mut list: List[T]):
-    """Room for FIRST_CAPACITY entries in a list that has none yet."""
+def _first_reserve[T: Copyable](mut list: List[T], bytes: Int):
+    """Room in a list that has none yet for the matches of a text of so many
+    bytes, if they are PIECE_BYTES or more apart."""
     if list.capacity() == 0:
-        list.reserve(FIRST_CAPACITY)
+        list.reserve(
+            max(FIRST_CAPACITY, min(bytes // PIECE_BYTES, MOST_CAPACITY))
+        )
 
 
 # match() on the backtracker's code instead of the DFA's table
@@ -9521,12 +9526,13 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         Tuple[Int, Int]
     ]:
         var out = List[Tuple[Int, Int]]()
+        var bytes = len(input)
 
         @always_inline
         def add(
             start: Int, end: Int, var slots: Array[Int, Self._num_slots]
-        ) {mut out} -> Bool:
-            _first_reserve(out)
+        ) {mut out, var bytes} -> Bool:
+            _first_reserve(out, bytes)
             out.append((start, end))
             return True
 
@@ -10310,7 +10316,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             var input,
             var keep_groups,
         } -> Bool:
-            _first_reserve(parts)
+            _first_reserve(parts, len(input))
             parts.append(text_of(span_cut(input, prev_end, start)))
             comptime if Self._group_count > 0:
                 if keep_groups:
