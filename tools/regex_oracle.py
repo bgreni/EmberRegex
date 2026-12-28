@@ -40,7 +40,7 @@ quantified in every spelling; the other grammar profiles have a few; best
 with `--allbytes`), `nl` / `nlc` / `nlmix` (nullable loop bodies), `cata` / `cata2`
 / `lookcata` (budget and stack exhaustion, Pike fallback), `real` /
 `idiom` / `idiomcap` (real-world shapes), `lanes2` / `sandwich` /
-`run` / `lead` / `shortlit` / `longlit` / `scan` / `window` / `heads` / `words` / `lists` / `fields` / `ends` / `wbm` / `capbt` / `bigalt` / `look` (one lane or
+`run` / `lead` / `shortlit` / `longlit` / `scan` / `window` / `heads` / `words` / `lists` / `fields` / `ahead` / `ends` / `wbm` / `capbt` / `bigalt` / `look` (one lane or
 one hazard each), `parts` ((?u) patterns with parts in byte mode, over
 whole, truncated and stray sequences; Python gets the pattern spelled out
 in bytes, and its matches go through the rule of tools/byte_parts.py), and the hand-written tables `misc` / `edge` / `bytes`
@@ -1928,6 +1928,36 @@ def t_fields(ctx):
     return Node("cat", parts)
 
 
+def t_ahead(ctx):
+    """A first choice that may stay open for any number of bytes, and something
+    short that matches where it does not close: `.*;|\\w+`. What ahead.mojo is
+    for."""
+    rng = ctx.rng
+
+    def loop():
+        c = rng.choice([".", "[^\\n]", "[a-z ]", "\\w", "[^=]", "[^a]", "[a-c]"])
+        return Node("rep", Node("set", c), rng.randint(0, 1), None, rng.random() < 0.2)
+
+    def small():
+        x = Node("set", rng.choice(["\\w", "[a-c]", "\\S", ".", "[A-Z]", "\\d"]))
+        return Node("rep", x, 1, None, False) if rng.random() < 0.3 else x
+
+    def close():
+        return Node("set", rng.choice(["=", "[^A-Z]", '"', "\\d", "[-=]", "z"]))
+
+    arms = []
+    for _ in range(rng.randint(1, 2)):
+        arm = [Node("set", rng.choice(["a", '"', "[a-c]", "/"]))] if rng.random() < 0.7 else []
+        arm += [loop(), close()]
+        if rng.random() < 0.3:
+            arm += [loop(), close()]
+        arms.append(Node("cat", arm))
+    arms.append(small())
+    if rng.random() < 0.2:
+        arms.append(small())
+    return Node("alt", arms)
+
+
 def t_ends(ctx):
     """Patterns tied to the end of the input or of a line: what a search
     from there must refuse or answer as the forward engines do."""
@@ -1976,6 +2006,7 @@ TEMPLATES = {
     "words": t_words,
     "lists": t_lists,
     "fields": t_fields,
+    "ahead": t_ahead,
     "misc": t_raw_from(MISC),
     "edge": t_raw_from(EDGE),
     "bytes": t_raw_from(BYTES),
@@ -2018,6 +2049,7 @@ PROFILES = {
     "words": dict(tw=dict(words=1), p_i=0.3, p_s=0.0, p_m=0.0, maxlen=400),
     "lists": dict(tw=dict(lists=1), p_i=0.3, p_s=0.0, p_m=0.0, maxlen=400),
     "fields": dict(tw=dict(fields=1), p_i=0.1, p_s=0.0, p_m=0.05, maxlen=400),
+    "ahead": dict(tw=dict(ahead=1), p_i=0.1, p_s=0.1, p_m=0.0, maxlen=400),
     "scan": dict(tw=dict(scan=1), p_i=0.12, p_s=0.1, p_m=0.12, maxlen=300),
     "parts": dict(tw=dict(parts=1)),
     "misc": dict(tw=dict(misc=1), p_i=0.0, p_s=0.0, p_m=0.0, raw=True),

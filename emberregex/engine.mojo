@@ -233,6 +233,7 @@ from .static_rdfa import (
     rdfa_find_start,
     rdfa_find_start_lim,
 )
+from .ahead import AHEAD_ALLOW, ahead_count, looks_ahead
 from .static_bytes import int_arr, list_arr, static_bytes, table_bytes
 from .sheng import (
     sheng_cap_for,
@@ -3044,6 +3045,13 @@ def _lane_bits_on[pattern: String, flags: RegexFlags]() -> Bool:
     return False
 
 
+def _lane_ahead[pattern: String, flags: RegexFlags]() -> Bool:
+    comptime R = Regex[pattern, flags]
+    comptime if _lane_counts[pattern, flags]() and not R._can_be_empty:
+        return comptime (looks_ahead(R._lfdfa))
+    return False
+
+
 def _one_first_byte(bitmap: SIMD[DType.uint8, BITMAP_WIDTH]) -> Bool:
     """Comptime: every match starts with one byte, or with either case of a
     letter."""
@@ -4229,6 +4237,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     comptime _loop_rows = _lane_loop_rows[Self.pattern, Self.flags]()
     comptime _Loops = SbtLoopMemo[Self._loop_rows]
     comptime _match_rows = _lane_match_rows[Self.pattern, Self.flags]()
+    # A walk may read any number of bytes behind the end of its match: what
+    # `count()` does about that is in ahead.mojo. Nothing else reads it.
+    comptime _ahead = _lane_ahead[Self.pattern, Self.flags]()
     comptime _Pike = _SpanPike[
         Self._num_slots, Self._span_lane, Self._loop_rows
     ]
@@ -9078,25 +9089,33 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         # The slots are asked for although nobody reads them: they are
         # what lets the capture lane try its anchored attempt, without
         # which short dense matches take twice the time of finditer().
-        comptime if Self._count_plan.valid:
+        comptime if Self._count_plan.valid or Self._ahead:
             var w = _window(len(input), pos, endpos)
             var text = input[: w[1]]
-            # Where the matches began that are looked at together, and where
-            # they ended if that was near.
+            # Where the matches began that are looked at together, how many had
+            # been counted there, at which one to look, and where they ended if
+            # that was near.
             var mark = w[0]
-            var seen = 0
+            var since = 0
+            var look = COUNT_ASK
             var dense = -1
+            # (Only for `ahead_count`.)
+            var ask = COUNT_ASK
+            var allow = AHEAD_ALLOW
 
             @always_inline
             def tell(
                 start: Int, end: Int, var slots: Array[Int, Self._num_slots]
-            ) {mut n, mut seen, mut mark, mut dense} -> Bool:
-                seen += 1
-                if seen != COUNT_ASK:
+            ) {
+                mut n, mut since, mut look, mut mark, mut dense, imm ask
+            } -> Bool:
+                n += 1
+                if n != look:
                     return True
-                n += seen
-                seen = 0
-                if end - mark <= COUNT_ASK * Self._count_near:
+                var near = (n - since) * Self._count_near
+                since = n
+                look = n + ask
+                if end - mark <= near:
                     dense = end
                     return False
                 mark = end
@@ -9105,7 +9124,32 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             while True:
                 self._each_match[ends_only=True](text, mark, True, tell)
                 if dense < 0:
-                    return n + seen
+                    return n
+                comptime if Self._ahead:
+                    comptime TABLE = Self._LFDFA_TABLE
+                    var r = ahead_count(
+                        text,
+                        dense,
+                        TABLE.ptr(),
+                        Self._lfdfa.start_other,
+                        Self._lfdfa.num_match_states,
+                        allow,
+                    )
+                    n += r[0]
+                    mark = r[1]
+                    dense = -1
+                    if mark >= len(text):
+                        return n
+                    # What was too far for this one may be worth a longer one,
+                    # until that is several times the text.
+                    ask *= 2
+                    if r[0] < ask:
+                        allow *= 4
+                        if allow > 4 * len(text):
+                            ask = Int.max >> 1
+                    since = n
+                    look = n + ask
+                    continue
                 var r = count_walk(
                     text,
                     dense,
@@ -9120,6 +9164,8 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 dense = -1
                 if mark >= len(text):
                     return n
+                since = n
+                look = n + COUNT_ASK
         else:
 
             @always_inline

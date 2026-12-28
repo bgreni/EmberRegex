@@ -805,6 +805,16 @@ leftmost-first DFA has no anchor flags, no match that may still grow behind
 bytes that do not belong to it (`\d+(?:\.\d+)?`), and at most 16 states with the
 marked ones. The tables are data; the walker is one for all patterns.
 
+A pattern left out for the second reason (`"[^"]*"|\S+`, `.*;|\w+`) may
+read to the end of the text behind every match: whether the quote closes is only
+known there. `ahead_count` (`ahead.mojo`) writes down the state behind each byte
+of such a walk, and the walk from the next match stops at the first place where
+it is in the state that is written there, because from there on the two are one.
+`count()` goes over to it where matches lie close together, as above, and it
+hands back where the lane is faster or where the walks do not agree. The verbs
+that hand matches out do not have this: written into their loop it cost ordinary
+tokenizers 10 to 25 %.
+
 ### Streaming (`RegexStream`)
 
 `stream.mojo`. The search verbs' leftmost-first table, walked in a loop that
