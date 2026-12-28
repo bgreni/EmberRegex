@@ -21,7 +21,7 @@ from emberregex.simd_scan import (
 )
 from emberregex.static_bytes import list_arr
 from emberregex.static_dfa import _find_behind_run
-from emberregex.template import append_piece
+from emberregex.template import Sheet
 from std.ffi import external_call
 from std.sys.info import CompilationTarget, simd_width_of
 from std.testing import assert_equal, assert_true, TestSuite
@@ -237,25 +237,28 @@ def _start_scans[
         assert_true(hits > 50, pattern)
 
 
-def test_append_piece() raises:
-    """What replace() copies a piece of its input with: at every length, into
-    an output with room or without, and one that shares its buffer."""
+def test_sheet() raises:
+    """What a replace() writes its pieces to: they are read in whole loads, up
+    to the last byte of the text and none behind it, and come out one behind
+    the other whether the hint was long enough or not."""
     var pages = GuardPages()
     var texts = Texts(13)
     for n in scan_lengths():
-        for room in [0, 20, 90, 400]:
+        for hint in [0, 20, 90, 400]:
             for front in [False, True]:
                 var s = pages.hold(texts.make(["ab", "c, ", "d"], n), front)
-                var out = String(capacity_bytes=room)
+                var out = Sheet(hint)
                 var want = List[Byte]()
-                for _ in range(3):
+                for k in range(4):
                     var at = texts.draw(n + 1)
                     var end = at + texts.draw(n - at + 1)
-                    var before = out
-                    append_piece(out, s, at, end)
-                    assert_true(before.as_bytes() == Span(want))
+                    out.put(s, at, end)
                     want.extend(s[at:end])
-                    assert_true(out.as_bytes() == Span(want))
+                    if k % 2 == 0:
+                        end = at + min(end - at, 9)
+                        out.put(StringSpan(unsafe_from_utf8=s[at:end]))
+                        want.extend(s[at:end])
+                assert_true(out.take().as_bytes() == Span(want))
 
 
 def test_start_scans() raises:

@@ -24,7 +24,8 @@ from .nfa import group_table_find
 from .result import string_of
 from std.collections import Array
 from std.os import abort
-from std.sys.intrinsics import likely
+from std.memory import unsafe_memcpy
+from std.sys.intrinsics import likely, unlikely
 
 
 enum TemplateError(Copyable, Equatable, Movable):
@@ -106,7 +107,7 @@ def expand_template[
     num_slots: Int,
     //,
 ](
-    mut output: String,
+    mut output: Sheet,
     t: Span[Byte, text_origin],
     names: Span[Byte, names_origin],
     input: Span[Byte, origin],
@@ -126,7 +127,7 @@ def expand_template[
         from_: Int, to: Int, group: Int
     ) {mut output, var t, var input, var start, var end, imm slots}:
         if to > from_:
-            output += StringSpan(unsafe_from_utf8=span_cut(t, from_, to))
+            output.put(StringSpan(unsafe_from_utf8=span_cut(t, from_, to)))
         if group >= 0:
             append_group(output, input, start, end, slots, group)
 
@@ -137,31 +138,85 @@ def expand_template[
     parse_template(t, num_slots // 2, names, piece, fail)
 
 
-# `append_piece` copies this many bytes at a time, and longer pieces than the
-# other of them as String does.
-comptime PIECE = 64
-comptime PIECE_MIN = 16
+# `Sheet` copies this many bytes at a time, and longer pieces than the other of
+# them with one call.
+comptime PIECE = 32
 comptime PIECE_MAX = 512
+comptime SHEET_NEAR = 2 * PIECE
+"""Room in the frame of the call for an output of up to PIECE bytes, most of
+which fit a String without a buffer of its own. Not for longer ones: the copy
+out of here waits for the stores that it overlaps, which costs more than the
+allocation it saves (99 -> 137 ns for one of 60 bytes)."""
 
 
-@always_inline
-def append_piece[
-    origin: Origin, //
-](mut output: String, input: Span[Byte, origin], start: Int, end: Int):
-    """`output += input[start:end]`. With `PIECE` bytes to read behind the piece
-    and to write behind it in the output, it is copied in whole loads and
-    stores, and what the last one carries too much is written over by the next
-    piece: a copy by length costs a call, and a branch that pieces of different
-    lengths mispredict."""
-    var n = end - start
-    if end + PIECE <= len(input) and n <= PIECE_MAX and n > PIECE_MIN:
-        # (The pointer first: it makes a shared buffer the output's own, and
-        # that one's capacity counts.)
-        var to = output.unsafe_ptr_mut()
-        var at = output.byte_length()
-        if at + n + PIECE <= output.capacity_bytes():
-            var src = Pointer(input.unsafe_ptr()).unsafe_offset(start)
-            var dst = to.unsafe_offset(at).unsafe_bitcast[UInt8]()
+struct Sheet(Movable):
+    """The output of a replace() while it is written.
+
+    `String +=` is a call per piece that looks at how the String holds its
+    bytes, at who else holds them and at how many it can take: 4 ns up to 16
+    bytes, 13 at 30 to 60, and a replacement of a few bytes is two of them per
+    match. Here the pointer is at hand, and with PIECE bytes to read behind a
+    piece, and to write behind it here, it is copied in whole loads and
+    stores: what the last one carries too much is written over by the next
+    piece. A Sheet stays where it is (`to` may point into it) until `take`."""
+
+    var to: Pointer[UInt8, MutUntrackedOrigin]
+    var at: Int
+    var limit: Int
+    """A piece may end here; PIECE bytes more can be written."""
+    var hint: Int
+    var text: String
+    """Holds the bytes at `to`, unless `near` does."""
+    var near: Array[UInt8, SHEET_NEAR]
+
+    @always_inline
+    def __init__(out self, hint: Int):
+        """An empty one, for `hint` bytes or so. It has no room before the
+        first piece."""
+        self.to = Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=8)
+        self.at = 0
+        self.limit = -1
+        self.hint = hint
+        self.text = String()
+        self.near = Array[UInt8, SHEET_NEAR](uninitialized=True)
+
+    @no_inline
+    def _more(mut self, n: Int):
+        """Room for `n` bytes more."""
+        var size = max(self.at + n, 2 * self.at, self.hint)
+        if self.limit < 0 and size <= PIECE:
+            self.to = self.near.unsafe_ptr().unsafe_origin_cast[
+                MutUntrackedOrigin
+            ]()
+            self.limit = SHEET_NEAR - PIECE
+            return
+        # (Never the inline form of a String, whose bytes move with it. With
+        # some room to spare: a text of 4 KB with one replacement at its end
+        # was copied once more for its last two bytes.)
+        var text = String(capacity_bytes=size + 2 * PIECE)
+        var to = (
+            text.unsafe_ptr_mut()
+            .unsafe_bitcast[UInt8]()
+            .unsafe_origin_cast[MutUntrackedOrigin]()
+        )
+        if self.at > 0:
+            unsafe_memcpy(dest=to, src=self.to, count=self.at)
+        self.limit = text.capacity_bytes() - PIECE
+        self.text = text^
+        self.to = to
+
+    @always_inline
+    def put[
+        origin: Origin, //
+    ](mut self, input: Span[Byte, origin], start: Int, end: Int):
+        """Appends `input[start:end]`."""
+        assert 0 <= start <= end <= len(input), "a piece outside of its input"
+        var n = end - start
+        if unlikely(self.at + n > self.limit):
+            self._more(n)
+        var src = Pointer(input.unsafe_ptr()).unsafe_offset(start)
+        var dst = self.to.unsafe_offset(self.at)
+        if likely(end + PIECE <= len(input) and n <= PIECE_MAX):
             var k = 0
             while True:
                 dst.unsafe_offset(k).unsafe_store(
@@ -170,16 +225,56 @@ def append_piece[
                 k += PIECE
                 if likely(k >= n):
                     break
-            output.resize(unsafe_uninit_length=at + n)
-            return
-    output += StringSpan(unsafe_from_utf8=span_cut(input, start, end))
+        else:
+            unsafe_memcpy(dest=dst, src=src, count=n)
+        self.at += n
+
+    @always_inline
+    def put(mut self, text: StringSpan[_]):
+        """Appends text that nothing is known about."""
+        var bytes = text.as_bytes()
+        var n = len(bytes)
+        if unlikely(self.at + n > self.limit):
+            self._more(n)
+        var src = Pointer(bytes.unsafe_ptr())
+        var dst = self.to.unsafe_offset(self.at)
+        if n > 8:
+            unsafe_memcpy(dest=dst, src=src, count=n)
+        else:
+            for i in range(n):
+                dst[unsafe_offset=i] = src[unsafe_offset=i]
+        self.at += n
+
+    def take(mut self) -> String:
+        """The text; nothing may be put on the sheet any more."""
+        if self.text.capacity_bytes() >= PIECE:
+            self.text.resize(unsafe_uninit_length=self.at)
+            var out = String()
+            swap(out, self.text)
+            return out^
+        # Eight bytes at a time: a wider load would wait for the pieces.
+        var n = self.at
+        var out = String(unsafe_uninit_length=n)
+        var to = out.unsafe_ptr_mut().unsafe_bitcast[UInt8]()
+        if n >= 8:
+            var k = 0
+            while k < n:
+                var at = min(k, n - 8)
+                to.unsafe_offset(at).unsafe_store(
+                    self.to.unsafe_offset(at).unsafe_load[width=8]()
+                )
+                k += 8
+        else:
+            for i in range(n):
+                to[unsafe_offset=i] = self.to[unsafe_offset=i]
+        return out^
 
 
 @always_inline
 def append_group[
     origin: Origin, num_slots: Int, //
 ](
-    mut output: String,
+    mut output: Sheet,
     input: Span[Byte, origin],
     start: Int,
     end: Int,
@@ -195,7 +290,7 @@ def append_group[
         e = slots[2 * group - 1]
         if s < 0 or e < 0:
             return
-    append_piece(output, input, s, e)
+    output.put(input, s, e)
 
 
 @always_inline

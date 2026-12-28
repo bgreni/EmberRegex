@@ -47,7 +47,7 @@ from .utf8 import char_end, inside_char, next_boundary
 from .template import (
     Template,
     append_group,
-    append_piece,
+    Sheet,
     expand_template,
     static_template,
     template_error,
@@ -1511,11 +1511,6 @@ comptime NEAR_CLOSE = 8
 comptime FIRST_CAPACITY = 8
 comptime MOST_CAPACITY = 64
 comptime PIECE_BYTES = 4
-# replace() starts with room for its input and this much more, unless the
-# input is so short that the result may well fit a String without a buffer
-# of its own (23 bytes).
-comptime REPLACE_ROOM = 32
-comptime REPLACE_INLINE = 32
 
 
 @always_inline
@@ -10005,22 +10000,22 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             return 0
         var prev_end = 0
         var left = limit
+        var sheet = Sheet(len(input))
         var matches = self._iter_in(input, pos, endpos)
         while True:
             var m = matches._advance()
             if not m.matched:
                 break
             if m.start > prev_end:
-                append_piece(output, input, prev_end, m.start)
+                sheet.put(input, prev_end, m.start)
             prev_end = m.end
-            output += f(m)
+            sheet.put(StringSpan(f(m)))
             left -= 1
             if left == 0:
                 break
-        if left != limit and prev_end < len(input):
-            output += StringSpan(
-                unsafe_from_utf8=span_cut(input, prev_end, len(input))
-            )
+        if left != limit:
+            sheet.put(input, prev_end, len(input))
+            output = sheet.take()
         return limit - left
 
     @always_inline
@@ -10045,7 +10040,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
 
         @always_inline
         def emit(
-            mut out: String,
+            mut out: Sheet,
             start: Int,
             end: Int,
             slots: Array[Int, Self._num_slots],
@@ -10055,7 +10050,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 comptime to = T.pieces[k + 1]
                 comptime group = T.pieces[k + 2]
                 comptime if to > at:
-                    out += StringSpan(unsafe_from_utf8=TEXT.as_bytes()[at:to])
+                    out.put(StringSpan(unsafe_from_utf8=TEXT.as_bytes()[at:to]))
                 comptime if group >= 0:
                     append_group(out, input, start, end, slots, group)
 
@@ -10103,14 +10098,13 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
 
         @always_inline
         def emit(
-            mut out: String,
+            mut out: Sheet,
             start: Int,
             end: Int,
             slots: Array[Int, Self._num_slots],
         ) {var input, imm replacement, var literal}:
             if literal:
-                if replacement.byte_length() > 0:
-                    out += replacement
+                out.put(replacement)
             else:
                 expand_template(
                     out,
@@ -10137,7 +10131,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         origin: ImmOrigin,
         //,
         windowed: Bool,
-        E: def(mut String, Int, Int, Array[Int, Self._num_slots]),
+        E: def(mut Sheet, Int, Int, Array[Int, Self._num_slots]),
     ](
         mut self,
         mut output: String,
@@ -10148,31 +10142,23 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         fill: Bool,
         emit: E,
     ) -> Int:
-        """Appends `input` to `output` with its first `limit` matches (0:
-        all of them) replaced by what `emit` appends for each, and returns
-        how many were; 0 leaves `output` untouched. `fill`: `emit` reads
+        """Makes `output` `input` with its first `limit` matches (0: all of
+        them) replaced by what `emit` appends for each, and returns how
+        many were; 0 leaves `output` untouched. `fill`: `emit` reads
         the capture slots."""
         if limit < 0:
             return 0
         var prev_end = 0
         # Counts down to the last match allowed; from 0 it never gets there.
         var left = limit
+        var sheet = Sheet(len(input))
 
         @always_inline
         def add(
             start: Int, end: Int, var slots: Array[Int, Self._num_slots]
-        ) {mut output, mut prev_end, mut left, var input, imm emit} -> Bool:
-            # (At the first match only: replaced by nothing, one leaves the
-            # output empty.)
-            if (
-                prev_end == 0
-                and output.byte_length() == 0
-                and len(input) > REPLACE_INLINE
-            ):
-                output = String(capacity_bytes=len(input) + REPLACE_ROOM)
-            if start > prev_end:
-                append_piece(output, input, prev_end, start)
-            emit(output, start, end, slots)
+        ) {mut sheet, mut prev_end, mut left, var input, imm emit} -> Bool:
+            sheet.put(input, prev_end, start)
+            emit(sheet, start, end, slots)
             # An empty match consumed nothing: the byte at `start` still
             # belongs to the text up to the next match (Python re.sub:
             # sub('a?', '-', 'xyz') == '-x-y-z-').
@@ -10181,10 +10167,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             return left != 0
 
         self._each_in[windowed](input, pos, endpos, fill, add)
-        if left != limit and prev_end < len(input):
-            output += StringSpan(
-                unsafe_from_utf8=span_cut(input, prev_end, len(input))
-            )
+        if left != limit:
+            sheet.put(input, prev_end, len(input))
+            output = sheet.take()
         return limit - left
 
     def split[
@@ -11653,13 +11638,11 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         comptime NAMES = static_bytes[
             group_name_table(Self.pattern, Self.flags.value)
         ]()
-        var output = String()
+        var output = Sheet(input.byte_length())
         var bytes = input.as_bytes()
         var prev_end = 0
         for m in self._pike_finditer(input):
-            output += StringSpan(
-                unsafe_from_utf8=span_cut(bytes, prev_end, m.start)
-            )
+            output.put(bytes, prev_end, m.start)
             expand_template(
                 output,
                 replacement.as_bytes(),
@@ -11670,10 +11653,8 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 m.slots,
             )
             prev_end = m.end
-        output += StringSpan(
-            unsafe_from_utf8=span_cut(bytes, prev_end, len(bytes))
-        )
-        return output^
+        output.put(bytes, prev_end, len(bytes))
+        return output.take()
 
     def _pike_split[
         origin: ImmOrigin, //
