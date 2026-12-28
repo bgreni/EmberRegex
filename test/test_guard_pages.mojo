@@ -11,6 +11,7 @@ from emberregex.bit_starts import bits_find, build_bit_plan
 from emberregex.class_runs import ByteSet, _skip_short
 from emberregex.fingerprint import build_fingerprint, fingerprint_find
 from emberregex.gap import GapAt, build_gap_plan, gap_seek
+from emberregex.lazy_lf import LazyLF, LLF_ID_MASK, LLF_ROW_BYTES
 from emberregex.nfa import _build_static_nfa, split_cycle_flags
 from emberregex.simd_kernels import bits_between, class_masks
 from emberregex.simd_scan import (
@@ -22,7 +23,7 @@ from emberregex.static_bytes import list_arr
 from emberregex.static_dfa import _find_behind_run
 from emberregex.template import append_piece
 from std.ffi import external_call
-from std.sys.info import CompilationTarget
+from std.sys.info import CompilationTarget, simd_width_of
 from std.testing import assert_equal, assert_true, TestSuite
 
 # A multiple of every page size in use (4 KB, 16 KB on Apple silicon).
@@ -330,6 +331,48 @@ def test_from_the_end() raises:
     over the scan for line ends and the walks back from them."""
     _whole["(?m)[a-d][ \t]+$"]([" ", "ab", "\n", " \n", "c d"])
     _whole["([a-z]+) *$"](["ab", " ", "7", "c "])
+
+
+def test_rests() raises:
+    """`Rests.skip` stops at the first byte that leaves the state of the lazy
+    table: not behind it, and in front of it only where less than a vector is
+    left, or where a transition was not computed when the state was learned."""
+    var nfa = _build_static_nfa(String("foo(?:\\s*.+){0,9}bar"))
+    var lf = LazyLF()
+    lf.ensure_init(nfa)
+    var row = lf.ncls * LLF_ROW_BYTES
+    var at = lf.f_start(nfa, 0)
+    for b in "foo is".as_bytes():
+        at = (lf.f_step(nfa, at, Int(b), 0) & LLF_ID_MASK) // row
+    var pages = GuardPages()
+    var texts = Texts(13)
+    comptime W = simd_width_of[DType.uint8]()
+    var early = 0
+    var found = 0
+    for n in scan_lengths():
+        for _ in range(4):
+            var text = texts.make(["words and ", "é, 7% ", "xyz\t", "o"], n)
+            if n > 0 and texts.draw(4) > 0:
+                text[texts.draw(n)] = Byte(ord("b" if n % 2 else "\n"))
+            for front in [False, True]:
+                var s = pages.hold(text, front)
+                var start = texts.draw(min(n, 70) + 1)
+                var got = lf.rests.skip(
+                    lf.fwd, lf.cls, lf.ncls, s, start, at * row
+                )
+                var want = start
+                while (
+                    want < n
+                    and lf.f_step(nfa, at, Int(s[want]), want) == at * row
+                ):
+                    want += 1
+                assert_true(start <= got <= want)
+                if got < want and got + W <= n:
+                    early += 1
+                found += Int(want < n)
+    # (Each byte class is missing at most once.)
+    assert_true(early <= lf.ncls, String(early))
+    assert_true(found > 300, String(found))
 
 
 def main() raises:

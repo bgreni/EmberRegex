@@ -7004,6 +7004,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         # after each one (all of them are off the per-byte path).
         var tb = llf.fwd.trans.unsafe_ptr().unsafe_bitcast[UInt8]()
         var cls = llf.cls.unsafe_ptr()
+        var rest = q + llf.rests.wait
         while True:
             # Plain transitions (no tag, not unknown/dead) four at a time:
             # one unsigned compare per byte, the walk's only branch.
@@ -7026,8 +7027,19 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                     cur = a3
                     q += 3
                     break
-                cur = a4
                 q += 4
+                comptime if HAS_FAST_BYTE_SHUFFLE and not Self._use_look:
+                    # (In this order: it is a toss-up in many texts whether
+                    # the state is the same. With anchors nothing was found
+                    # that gains by it, and 96 keys behind `\b` lost 17 %.)
+                    if q >= rest and a4 == cur:
+                        q = llf.rests.skip(
+                            llf.fwd, llf.cls, llf.ncls, input, q, cur
+                        )
+                        rest = llf.rests.next
+                        tb = llf.fwd.trans.unsafe_ptr().unsafe_bitcast[UInt8]()
+                        cls = llf.cls.unsafe_ptr()
+                cur = a4
             var t: Int
             if q < input_len:
                 t = _llf_step(tb, cls, input, cur, q)

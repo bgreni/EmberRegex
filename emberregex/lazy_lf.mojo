@@ -51,6 +51,13 @@ from .charset import BITMAP_WIDTH, CharSet
 from .constants import is_word_byte
 from .nfa import NFA, NFAStateKind
 from .fallback import EngineGaveUp
+from .simd_kernels import (
+    HAS_FAST_BYTE_SHUFFLE,
+    _POW2_HI,
+    nibble_lookup,
+)
+from .simd_scan import first_lane_index, lane_bits
+from std.sys.info import simd_width_of
 
 # The start state's prefilter jumps are judged over this many, and kept
 # while they average this many skipped bytes (`StartJumps`).
@@ -90,6 +97,16 @@ comptime LLK_BEFORE = 1 << 30
 byte it is about."""
 comptime LLK_DEAD_BEFORE: Int32 = -3
 """The same when nothing lives on."""
+
+# A state that a walk stays in (`Rests`): how many are remembered at a time (the
+# bits of `_rest_slot`), what a scan costs in bytes walked, what is given in
+# advance, and how long the walk goes on without scans when that is spent, at
+# first and at most.
+comptime REST_SLOTS = 64
+comptime REST_COST = 24
+comptime REST_CREDIT = 128
+comptime REST_WAIT = 64
+comptime REST_WAIT_MAX = 4096
 
 comptime _TABLE_FIRST = 256
 """Slots of a cache's hash table at first: a power of two. It grows with the
@@ -408,6 +425,106 @@ def _held(kind: AnchorKind, known: Int, left: Bool) -> Int:
     return n
 
 
+struct Rests(Copyable, Movable):
+    """States that most bytes lead back to: `foo(?:\\s*.+){0,9}bar` reads a line
+    without going anywhere. When four bytes have not moved it the walker asks
+    here, for the next byte that does leave the state, and that is a vector scan
+    where the table takes a load per byte that waits for the last. What the
+    compile-time tables know of their states (`accel`) a table that is built on
+    the way has to find out: the bytes that leave are a 16x16 bitmap
+    (`AccelKind.truffle`), the union of those of the byte classes that do.
+
+    A transition that is not computed yet counts as one that leaves. A state is
+    named by its row offset, so all is forgotten when the cache is cleared."""
+
+    # The bitmap of each byte class, 32 bytes, then REST_SLOTS of states.
+    var maps: List[UInt8]
+    var keys: List[Int32]
+    var clears: Int
+    # Bytes skipped, less REST_COST for every scan and one for each class
+    # looked at.
+    var credit: Int
+    # Where the walker may ask again, and how far into a walk it may ask first.
+    var next: Int
+    var wait: Int
+
+    def __init__(out self):
+        self.maps = List[UInt8]()
+        self.keys = List[Int32]()
+        self.clears = 0
+        self.credit = REST_CREDIT
+        self.next = 0
+        self.wait = REST_WAIT
+
+    @no_inline
+    def skip(
+        mut self,
+        fwd: _Cache,
+        cls: List[UInt8],
+        ncls: Int,
+        input: Span[Byte, _],
+        pos: Int,
+        cur: Int,
+    ) -> Int:
+        """The first position from `pos` on with a byte that leaves the state at
+        row offset `cur`, or one near the end of the input."""
+        if self.clears != fwd.clears or len(self.keys) == 0:
+            if len(self.keys) == 0:
+                self.maps = List[UInt8](fill=0, length=32 * (ncls + REST_SLOTS))
+                for b in range(256):
+                    self.maps.unsafe_get(
+                        32 * Int(cls.unsafe_get(b)) + (b >> 3 & 16) + (b & 15)
+                    ) |= UInt8(1) << UInt8(b >> 4 & 7)
+            self.keys = List[Int32](fill=-1, length=REST_SLOTS)
+            self.clears = fwd.clears
+        var trans = fwd.trans.unsafe_ptr().unsafe_offset(cur // LLF_ROW_BYTES)
+        var key = Int32(cur)
+        # (The top bits of a product: REST_SLOTS of them.)
+        var k = Int((UInt32(key) * 0x9E3779B1) >> 26)
+        var maps = self.maps.unsafe_ptr()
+        var map = maps.unsafe_offset(32 * (ncls + k))
+        if self.keys.unsafe_get(k) != key:
+            var leaves = SIMD[DType.uint8, 32](0)
+            for c in range(ncls):
+                if trans[unsafe_offset=c] != key:
+                    leaves |= maps.unsafe_offset(32 * c).unsafe_load[width=32]()
+            self.credit -= ncls
+            self.keys.unsafe_get(k) = key
+            map.unsafe_store(leaves)
+        comptime W = simd_width_of[DType.uint8]()
+        var low = map.unsafe_load[width=16]()
+        var high = map.unsafe_offset(16).unsafe_load[width=16]()
+        var ip = Pointer(input.unsafe_ptr())
+        var p = pos
+        while p + W <= len(input):
+            var v = ip.unsafe_offset(p).unsafe_load[width=W]()
+            var lo = v & 0x0F
+            var hi = v >> 4
+            var rows = (
+                (hi & 8)
+                .eq(0)
+                .select(nibble_lookup(low, lo), nibble_lookup(high, lo))
+            )
+            var bits = lane_bits((rows & nibble_lookup(_POW2_HI, hi)).ne(0))
+            if bits != 0:
+                p += first_lane_index(bits)
+                # A transition that was missing may lead back here by now.
+                var c = Int(cls.unsafe_get(Int(input.unsafe_get(p))))
+                if trans[unsafe_offset=c] == key:
+                    self.keys.unsafe_get(k) = -1
+                break
+            p += W
+        self.credit = min(self.credit + p - pos - REST_COST, REST_CREDIT)
+        self.next = p
+        if self.credit < 0:
+            self.next += self.wait
+            self.wait = min(2 * self.wait, REST_WAIT_MAX)
+            self.credit = 0
+        elif self.credit == REST_CREDIT:
+            self.wait = REST_WAIT
+        return p
+
+
 struct StartJumps(Copyable, Movable):
     """Transitions into the start state carry LLF_START_TAG, the walk's
     prefilter hook, until the jumps stop paying; then the tag is stripped
@@ -491,6 +608,7 @@ struct LazyLF(Copyable, Movable):
     """The reverse ones by the byte behind."""
     var run_start: Int
     var jumps: StartJumps
+    var rests: Rests
     # `Regex._llf_start_from_walk` in UTF-8 mode: tag the transitions on
     # which a thread born on that very byte replaces every older one
     # (LLF_FRESH_TAG). `mid_char[s]`: consuming state `s` takes only
@@ -507,6 +625,7 @@ struct LazyLF(Copyable, Movable):
         self.asked = 0
         self.sides = False
         self.jumps = StartJumps()
+        self.rests = Rests()
         self.cls = List[UInt8]()
         self.ncls = 1
         self.mark = List[Int]()
