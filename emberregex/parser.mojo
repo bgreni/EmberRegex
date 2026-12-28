@@ -250,7 +250,7 @@ struct Parser[origin: Origin](Movable):
             # The grammar stops without consuming on exactly one byte: a
             # ')' no '(' opened (`_parse_concat` breaks on it, and at the
             # top level there is no group to close). '|' is always eaten.
-            assert self._peek() == CHAR_RPAREN, "parse stopped early"
+            assert self._is(CHAR_RPAREN), "parse stopped early"
             raise _regex_error("Unmatched ')'", self.pos)
         for i in range(len(self.cond_refs) // 2):
             if self.cond_refs[2 * i] > self.ast.group_count:
@@ -283,14 +283,17 @@ struct Parser[origin: Origin](Movable):
     def _peek(self) -> Byte:
         """Look at the current character without consuming it.
 
-        Every caller tests `_at_end()` first; the guard keeps `_peek` and
-        `_advance` total so a missed test reads a 0 byte, not past the
-        pattern."""
+        At the end it is a 0 byte: a caller that asks for another one
+        (`_is`) needs no test of `_at_end()` first."""
         if self.pos >= len(self.pattern):
             return Byte(0)
         # Through the pointer: `unsafe_get` is ~30 us in the comptime
         # interpreter, this ~1.
         return Raw(self.pattern.unsafe_ptr())[unsafe_offset=self.pos]
+
+    def _is(self, ch: Byte) -> Bool:
+        """The current character is `ch`, which is not 0: False at the end."""
+        return self._peek() == ch
 
     def _advance(mut self) -> Byte:
         """Consume and return the current character."""
@@ -302,7 +305,7 @@ struct Parser[origin: Origin](Movable):
         return self.pos >= len(self.pattern)
 
     def _expect(mut self, ch: Byte) raises:
-        if self._at_end() or self._peek() != ch:
+        if not self._is(ch):
             raise _regex_error(
                 "Expected '" + byte_char(ch) + "'",
                 self.pos,
@@ -373,12 +376,12 @@ struct Parser[origin: Origin](Movable):
 
     def _parse_branches(mut self) raises -> Int:
         var first = self._parse_concat()
-        if self._at_end() or self._peek() != CHAR_PIPE:
+        if not self._is(CHAR_PIPE):
             return first
 
         var alternatives = List[Int]()
         alternatives.append(first)
-        while not self._at_end() and self._peek() == CHAR_PIPE:
+        while self._is(CHAR_PIPE):
             self.pos += 1  # consume '|'
             # A branch separator is content for the global-flag position
             # rule: `|(?i)a` used to switch the whole pattern (the empty
@@ -404,11 +407,7 @@ struct Parser[origin: Origin](Movable):
             self._skip_verbose()
             if self._at_quote_mark():
                 continue
-            if (
-                self._at_end()
-                or self._peek() == CHAR_PIPE
-                or self._peek() == CHAR_RPAREN
-            ):
+            if self._at_end() or self._is(CHAR_PIPE) or self._is(CHAR_RPAREN):
                 break
             var add = self.scope_add
             var remove = self.scope_remove
@@ -541,10 +540,10 @@ struct Parser[origin: Origin](Movable):
         # Check for the lazy and the possessive modifier
         var greedy = True
         var possessive = False
-        if not self._at_end() and self._peek() == CHAR_QUESTION:
+        if self._is(CHAR_QUESTION):
             self.pos += 1
             greedy = False
-        elif not self._at_end() and self._peek() == CHAR_PLUS:
+        elif self._is(CHAR_PLUS):
             # `a++`, `a*+`, `a?+`, `a{1,3}+`: `(?>a+)` and so on.
             self.pos += 1
             possessive = True
@@ -563,7 +562,7 @@ struct Parser[origin: Origin](Movable):
         # before the first quantifier: `(?x)a+ {3}` is the same error,
         # not `a+` and the text "{3}".
         self._skip_ws_and_comments()
-        if not self._at_end() and self._peek() == CHAR_LBRACE:
+        if self._is(CHAR_LBRACE):
             var at = self.pos
             var again = self._try_parse_repetition()
             if again[0]:
@@ -597,12 +596,12 @@ struct Parser[origin: Origin](Movable):
             self._skip_verbose()
             if (
                 self.pos + 2 < len(self.pattern)
-                and self._peek() == CHAR_LPAREN
+                and self._is(CHAR_LPAREN)
                 and self.pattern.unsafe_get(self.pos + 1) == CHAR_QUESTION
                 and self.pattern.unsafe_get(self.pos + 2) == CHAR_HASH
             ):
                 self.pos += 3
-                while not self._at_end() and self._peek() != CHAR_RPAREN:
+                while not self._at_end() and not self._is(CHAR_RPAREN):
                     self.pos += 1
                 self._expect(CHAR_RPAREN)
             if self.pos == before:
@@ -644,7 +643,7 @@ struct Parser[origin: Origin](Movable):
             if self._at_end():
                 self.pos = save_pos
                 return (False, 0, 0)
-            if self._peek() == CHAR_RBRACE:
+            if self._is(CHAR_RBRACE):
                 # {n,} — unbounded
                 self._check_repeat(min_val, save_pos)
                 self.pos += 1
@@ -652,7 +651,7 @@ struct Parser[origin: Origin](Movable):
             elif self._is_digit(self._peek()):
                 # {n,m}
                 var max_val = self._parse_int()
-                if self._at_end() or self._peek() != CHAR_RBRACE:
+                if not self._is(CHAR_RBRACE):
                     self.pos = save_pos
                     return (False, 0, 0)
                 self._check_repeat(max(min_val, max_val), save_pos)
@@ -709,7 +708,7 @@ struct Parser[origin: Origin](Movable):
 
     def _at_quote_mark(self) -> Bool:
         """Is the next thing a `\\Q` or a `\\E`?"""
-        if self.pos + 1 >= len(self.pattern) or self._peek() != CHAR_BACKSLASH:
+        if self.pos + 1 >= len(self.pattern) or not self._is(CHAR_BACKSLASH):
             return False
         var c = self.pattern.unsafe_get(self.pos + 1)
         return c == CHAR_Q_UPPER or c == CHAR_E_UPPER
@@ -766,7 +765,7 @@ struct Parser[origin: Origin](Movable):
         digits between braces. The caller has consumed the '{'."""
         var value: UInt32 = 0
         var ndig = 0
-        while not self._at_end() and self._peek() != CHAR_RBRACE:
+        while not self._at_end() and not self._is(CHAR_RBRACE):
             var ch = self._advance()
             if ch >= CHAR_ZERO and ch <= CHAR_NINE:
                 value = value * 16 + UInt32(ch - CHAR_ZERO)
@@ -791,7 +790,7 @@ struct Parser[origin: Origin](Movable):
         them. The caller has consumed the '{'."""
         var value: UInt32 = 0
         var ndig = 0
-        while not self._at_end() and self._peek() != CHAR_RBRACE:
+        while not self._at_end() and not self._is(CHAR_RBRACE):
             var ch = self._advance()
             if ch < CHAR_ZERO or ch > CHAR_SEVEN:
                 raise _regex_error(
@@ -820,12 +819,12 @@ struct Parser[origin: Origin](Movable):
         (`_literal_char`). In byte mode only `\\xHH` and `\\ooo` are bytes."""
         self._check_scalar(cp, at)
         if cp < 0x80 or self.inline_flags.unicode():
-            return self.ast.add_node(ASTNode.literal(cp))
+            return self.ast.add_literal(cp)
         var bytes = utf8_encode(Int(cp))
-        var first = self.ast.add_node(ASTNode.literal(UInt32(bytes[0])))
+        var first = self.ast.add_literal(UInt32(bytes[0]))
         self.char_tail = len(bytes) - 1
         for i in range(1, len(bytes)):
-            _ = self.ast.add_node(ASTNode.literal(UInt32(bytes[i])))
+            _ = self.ast.add_literal(UInt32(bytes[i]))
         return first
 
     def _class_code_point(self, cp: UInt32, at: Int) raises -> UInt32:
@@ -892,12 +891,12 @@ struct Parser[origin: Origin](Movable):
         bytes, so a word with such a character in it stays a plain
         literal. A byte that begins no character is an atom by itself."""
         if lead >= 0xC0 and self.inline_flags.unicode():
-            return self.ast.add_node(ASTNode.literal(self._utf8_tail(lead)))
-        var first = self.ast.add_node(ASTNode.literal(UInt32(lead)))
+            return self.ast.add_literal(self._utf8_tail(lead))
+        var first = self.ast.add_literal(UInt32(lead))
         if lead >= 0xC0:
             self.char_tail = self._utf8_len(self.pos - 1) - 1
             for _ in range(self.char_tail):
-                _ = self.ast.add_node(ASTNode.literal(UInt32(self._advance())))
+                _ = self.ast.add_literal(UInt32(self._advance()))
         return first
 
     def _parse_control(mut self) raises -> UInt32:
@@ -919,7 +918,7 @@ struct Parser[origin: Origin](Movable):
             var ch = self._peek()
             if ch == CHAR_HASH:
                 # Skip until end of line
-                while not self._at_end() and self._peek() != CHAR_NEWLINE:
+                while not self._at_end() and not self._is(CHAR_NEWLINE):
                     self.pos += 1
             elif (
                 ch == CHAR_SPACE
@@ -962,10 +961,10 @@ struct Parser[origin: Origin](Movable):
             return self._parse_escape()
         elif ch == CHAR_CARET:
             self.pos += 1
-            return self.ast.add_node(ASTNode.anchor(AstAnchor.bol))
+            return self.ast.add_anchor(AstAnchor.bol)
         elif ch == CHAR_DOLLAR:
             self.pos += 1
-            return self.ast.add_node(ASTNode.anchor(AstAnchor.eol))
+            return self.ast.add_anchor(AstAnchor.eol)
         elif ch == CHAR_STAR or ch == CHAR_PLUS or ch == CHAR_QUESTION:
             raise _regex_error(
                 "Quantifier without preceding element",
@@ -1043,7 +1042,7 @@ struct Parser[origin: Origin](Movable):
         """
         self.pos += 1  # consume '('
 
-        if not self._at_end() and self._peek() == CHAR_STAR:
+        if self._is(CHAR_STAR):
             # `(*VERB)` past the start of the pattern: PCRE's backtracking
             # control ((*SKIP), (*FAIL), (*COMMIT), ...). Without a
             # closing parenthesis it is no verb, and the grammar reports
@@ -1082,7 +1081,7 @@ struct Parser[origin: Origin](Movable):
         var group_index = -1  # -1 = non-capturing by default
 
         # Check for group modifiers
-        if not self._at_end() and self._peek() == CHAR_QUESTION:
+        if self._is(CHAR_QUESTION):
             self.pos += 1  # consume '?'
             if self._at_end():
                 raise _regex_error(
@@ -1128,7 +1127,7 @@ struct Parser[origin: Origin](Movable):
                 # are not content for the global-flag position rule.
                 self.content_seen = was_content_seen
                 self.pos += 1  # consume '#'
-                while not self._at_end() and self._peek() != CHAR_RPAREN:
+                while not self._at_end() and not self._is(CHAR_RPAREN):
                     self.pos += 1
                 self._expect(CHAR_RPAREN)
                 self.bare_group = True
@@ -1169,11 +1168,11 @@ struct Parser[origin: Origin](Movable):
                 group_index = self._open_named_group(CHAR_SQUOTE)
             elif modifier == CHAR_P_UPPER:
                 self.pos += 1  # consume 'P'
-                if not self._at_end() and self._peek() == CHAR_EQUALS:
+                if self._is(CHAR_EQUALS):
                     # (?P=name): Python's named backreference.
                     self.pos += 1  # consume '='
                     return self._parse_named_backref(CHAR_RPAREN, "(?P=...)")
-                if not self._at_end() and self._peek() == CHAR_GREATER_THAN:
+                if self._is(CHAR_GREATER_THAN):
                     # (?P>name): Python-style spelling of a PCRE call.
                     self.pos -= 1
                     raise self._call_error()
@@ -1187,9 +1186,7 @@ struct Parser[origin: Origin](Movable):
                 if modifier == CHAR_MINUS and self.pos == at + 1:
                     raise _regex_error("Expected a flag after '(?-'", self.pos)
                 if remove_flags.version1() or (
-                    add_flags.version1()
-                    and not self._at_end()
-                    and self._peek() == CHAR_COLON
+                    add_flags.version1() and self._is(CHAR_COLON)
                 ):
                     # The class syntax is one decision for the whole
                     # pattern (the `regex` module's rule for its version
@@ -1201,7 +1198,7 @@ struct Parser[origin: Origin](Movable):
                         ),
                         self.pos,
                     )
-                if not self._at_end() and self._peek() == CHAR_RPAREN:
+                if self._is(CHAR_RPAREN):
                     # (?flags) or (?-flags): before any content a flag of
                     # the pattern, behind it one of the rest of the group.
                     self.bare_group = True
@@ -1219,7 +1216,7 @@ struct Parser[origin: Origin](Movable):
                     self.head_flags = self.inline_flags
                     var node = ASTNode.concat(List[Int]())
                     return self.ast.add_node(node^)
-                elif not self._at_end() and self._peek() == CHAR_COLON:
+                elif self._is(CHAR_COLON):
                     self.pos += 1  # consume ':'
                     # Temporarily apply verbose change during inner parse
                     var saved_flags = self.inline_flags
@@ -1294,15 +1291,15 @@ struct Parser[origin: Origin](Movable):
         var at = self.pos - 2
         self.pos += 1  # consume '('
         if not self._at_end() and (
-            self._peek() == CHAR_QUESTION or self._peek() == CHAR_STAR
+            self._is(CHAR_QUESTION) or self._is(CHAR_STAR)
         ):
             raise _unsupported(
                 "(?(?=...)yes|no)", "conditional on an assertion", at
             )
         var term = CHAR_RPAREN
-        if not self._at_end() and self._peek() == CHAR_LESS_THAN:
+        if self._is(CHAR_LESS_THAN):
             term = CHAR_GREATER_THAN
-        elif not self._at_end() and self._peek() == CHAR_SQUOTE:
+        elif self._is(CHAR_SQUOTE):
             term = CHAR_SQUOTE
         if term != CHAR_RPAREN:
             self.pos += 1
@@ -1352,10 +1349,10 @@ struct Parser[origin: Origin](Movable):
         var outer = self._enter_scope()
         var yes = self._parse_concat()
         var no: Int
-        if not self._at_end() and self._peek() == CHAR_PIPE:
+        if self._is(CHAR_PIPE):
             self.pos += 1
             no = self._parse_concat()
-            if not self._at_end() and self._peek() == CHAR_PIPE:
+            if self._is(CHAR_PIPE):
                 raise _regex_error(
                     (
                         "a conditional has more than two branches; group"
@@ -1369,9 +1366,7 @@ struct Parser[origin: Origin](Movable):
         self._expect(CHAR_RPAREN)
         if self._is_empty_concat(yes) and self._is_empty_concat(no):
             # The class without a member: nothing matches it.
-            no = self.ast.add_node(
-                ASTNode.char_class(self.ast.add_charset(CharSet()))
-            )
+            no = self.ast.add_class(CharSet())
         return self.ast.add_node(ASTNode.conditional(group, yes, no))
 
     def _is_empty_concat(self, node_idx: Int) -> Bool:
@@ -1449,12 +1444,12 @@ struct Parser[origin: Origin](Movable):
 
         # Collect flags to add
         while not self._at_end():
-            if self._peek() == CHAR_A_LOWER:
+            if self._is(CHAR_A_LOWER):
                 self.pos += 1
                 if self.inline_flags.ucp():
                     remove_val |= RegexFlags.UCP
                 continue
-            if self._peek() == CHAR_U_UPPER:
+            if self._is(CHAR_U_UPPER):
                 self.pos += 1
                 self.ungreedy = True
                 continue
@@ -1465,10 +1460,10 @@ struct Parser[origin: Origin](Movable):
                 add_val |= bit
 
         # Collect flags to remove after '-'
-        if not self._at_end() and self._peek() == CHAR_MINUS:
+        if self._is(CHAR_MINUS):
             self.pos += 1  # consume '-'
             while not self._at_end():
-                if self._peek() == CHAR_A_LOWER:
+                if self._is(CHAR_A_LOWER):
                     # Python refuses this too ("cannot turn off flags
                     # 'a', 'u' and 'L'").
                     raise _regex_error(
@@ -1480,7 +1475,7 @@ struct Parser[origin: Origin](Movable):
                         ),
                         self.pos,
                     )
-                if self._peek() == CHAR_U_UPPER:
+                if self._is(CHAR_U_UPPER):
                     self.pos += 1
                     self.ungreedy = False
                     continue
@@ -1558,20 +1553,20 @@ struct Parser[origin: Origin](Movable):
         (PCRE: "the most recently started group")."""
         var at = self.pos - 2  # the backslash
         var term = Byte(0)
-        if not self._at_end() and self._peek() == CHAR_LESS_THAN:
+        if self._is(CHAR_LESS_THAN):
             term = CHAR_GREATER_THAN
             self.pos += 1
-        elif not self._at_end() and self._peek() == CHAR_LBRACE:
+        elif self._is(CHAR_LBRACE):
             term = CHAR_RBRACE
             self.pos += 1
         elif self._at_end() or not (
-            Self._is_digit(self._peek()) or self._peek() == CHAR_MINUS
+            Self._is_digit(self._peek()) or self._is(CHAR_MINUS)
         ):
             raise _regex_error(
                 "Expected '<', '{' or a group number after \\g", self.pos
             )
         var relative = False
-        if not self._at_end() and self._peek() == CHAR_MINUS:
+        if self._is(CHAR_MINUS):
             relative = True
             self.pos += 1
             if self._at_end() or not Self._is_digit(self._peek()):
@@ -1612,7 +1607,7 @@ struct Parser[origin: Origin](Movable):
         """Parse a group name (letters, digits, underscores) up to, and
         not including, its closing delimiter `term`."""
         var start = self.pos
-        while not self._at_end() and self._peek() != term:
+        while not self._at_end() and not self._is(term):
             var ch = self._peek()
             if not (
                 (ch >= CHAR_A_LOWER and ch <= CHAR_Z_LOWER)
@@ -1644,9 +1639,9 @@ struct Parser[origin: Origin](Movable):
         # STRING, so (?m) does not promote them (see AstAnchor.bos/eos).
         # \Z is Python's (end of string), not PCRE's before-trailing-\n.
         if ch == CHAR_A_UPPER:
-            return self.ast.add_node(ASTNode.anchor(AstAnchor.bos))
+            return self.ast.add_anchor(AstAnchor.bos)
         elif ch == CHAR_Z_LOWER or ch == CHAR_Z_UPPER:
-            return self.ast.add_node(ASTNode.anchor(AstAnchor.eos))
+            return self.ast.add_anchor(AstAnchor.eos)
 
         # Shorthand classes \h \d \w \s; the uppercase forms (\H \D \W
         # \S) are the complemented ones. \h is horizontal whitespace, as
@@ -1686,18 +1681,17 @@ struct Parser[origin: Origin](Movable):
             cs.mark_plain(0)
             if ch <= CHAR_Z_UPPER:  # the uppercase forms
                 cs.negate()
-            var cs_idx = self.ast.add_charset(cs^)
-            return self.ast.add_node(ASTNode.char_class(cs_idx))
+            return self.ast.add_class(cs^)
 
         # Word boundary anchors
         if ch == CHAR_B_LOWER:
-            return self.ast.add_node(ASTNode.anchor(self._word_edge(True)))
+            return self.ast.add_anchor(self._word_edge(True))
         elif ch == CHAR_B_UPPER:
-            return self.ast.add_node(ASTNode.anchor(self._word_edge(False)))
+            return self.ast.add_anchor(self._word_edge(False))
         elif ch == CHAR_LESS_THAN:
-            return self.ast.add_node(ASTNode.anchor(AstAnchor.word_start))
+            return self.ast.add_anchor(AstAnchor.word_start)
         elif ch == CHAR_GREATER_THAN:
-            return self.ast.add_node(ASTNode.anchor(AstAnchor.word_end))
+            return self.ast.add_anchor(AstAnchor.word_end)
 
         # \N: any character but a newline, whatever (?s) says (PCRE,
         # Perl) — the class [^\n], or [^\r\n] in CRLF mode. `\N{3}` is
@@ -1705,7 +1699,7 @@ struct Parser[origin: Origin](Movable):
         # name (Python, Perl) or by U+ number (PCRE), which this parser
         # does not have.
         if ch == CHAR_N_UPPER:
-            if not self._at_end() and self._peek() == CHAR_LBRACE:
+            if self._is(CHAR_LBRACE):
                 var brace = self.pos
                 var counted = self._try_parse_repetition()
                 self.pos = brace  # the quantifier is _parse_quantified's
@@ -1723,8 +1717,7 @@ struct Parser[origin: Origin](Movable):
             if self.inline_flags.crlf():
                 ncs.add_range(UInt32(CHAR_CR), UInt32(CHAR_CR))
             ncs.negate()
-            var nidx = self.ast.add_charset(ncs^)
-            return self.ast.add_node(ASTNode.char_class(nidx))
+            return self.ast.add_class(ncs^)
 
         # \R: one line break (PCRE, Perl) — \r\n, or one of \n \x0b \f \r,
         # plus U+0085, U+2028 and U+2029 in UTF-8 mode. Lowered as the
@@ -1736,8 +1729,8 @@ struct Parser[origin: Origin](Movable):
         # to quadratic). Byte mode leaves 0x85 out (PCRE's 8-bit mode has it):
         # the input is usually UTF-8, where 0x85 is a continuation byte.
         if ch == CHAR_R_UPPER:
-            var cr = self.ast.add_node(ASTNode.literal(UInt32(CHAR_CR)))
-            var lf = self.ast.add_node(ASTNode.literal(UInt32(CHAR_NEWLINE)))
+            var cr = self.ast.add_literal(UInt32(CHAR_CR))
+            var lf = self.ast.add_literal(UInt32(CHAR_NEWLINE))
             var pair = List[Int]()
             pair.append(cr)
             pair.append(lf)
@@ -1747,10 +1740,9 @@ struct Parser[origin: Origin](Movable):
             if self.inline_flags.unicode():
                 rcs.add_range(0x85, 0x85)
                 rcs.add_range(0x2028, 0x2029)
-            var ridx = self.ast.add_charset(rcs^)
             var arms = List[Int]()
             arms.append(crlf)
-            arms.append(self.ast.add_node(ASTNode.char_class(ridx)))
+            arms.append(self.ast.add_class(rcs^))
             return self.ast.add_node(ASTNode.alternation(arms^))
 
         # PCRE / Perl escapes this engine has no counterpart for. \K
@@ -1771,7 +1763,7 @@ struct Parser[origin: Origin](Movable):
 
         # \e: the escape character, 0x1B (PCRE, Perl).
         if ch == CHAR_E_LOWER:
-            return self.ast.add_node(ASTNode.literal(UInt32(CHAR_ESC)))
+            return self.ast.add_literal(UInt32(CHAR_ESC))
 
         # \o{...}: a code point in octal (PCRE, Perl).
         if ch == CHAR_O_LOWER:
@@ -1794,7 +1786,7 @@ struct Parser[origin: Origin](Movable):
             ):
                 cp = (cp << 3) | UInt32(self._advance() - CHAR_ZERO)
                 ndig += 1
-            return self.ast.add_node(ASTNode.literal(cp))
+            return self.ast.add_literal(cp)
 
         # Digit escapes, Python's rule: exactly three octal digits form
         # an octal character escape (\101 is 'A'); otherwise one or two
@@ -1823,7 +1815,7 @@ struct Parser[origin: Origin](Movable):
                             self.pos - 2,
                         )
                     self.pos += 2
-                    return self.ast.add_node(ASTNode.literal(UInt32(val)))
+                    return self.ast.add_literal(UInt32(val))
             var group_index = d1
             if n_following >= 1:
                 # Python consumes both digits: \12 is group 12 (or an
@@ -1848,13 +1840,13 @@ struct Parser[origin: Origin](Movable):
         # Named backreferences, the PCRE / .NET / JS / Java / Ruby
         # spellings: \k<name>, \k'name', \k{name}.
         if ch == CHAR_K_LOWER:
-            if not self._at_end() and self._peek() == CHAR_LESS_THAN:
+            if self._is(CHAR_LESS_THAN):
                 self.pos += 1
                 return self._parse_named_backref(CHAR_GREATER_THAN, "\\k<>")
-            elif not self._at_end() and self._peek() == CHAR_SQUOTE:
+            elif self._is(CHAR_SQUOTE):
                 self.pos += 1
                 return self._parse_named_backref(CHAR_SQUOTE, "\\k''")
-            elif not self._at_end() and self._peek() == CHAR_LBRACE:
+            elif self._is(CHAR_LBRACE):
                 self.pos += 1
                 return self._parse_named_backref(CHAR_RBRACE, "\\k{}")
             raise _regex_error(
@@ -1865,17 +1857,17 @@ struct Parser[origin: Origin](Movable):
         # code point in both modes.
         if ch == CHAR_X_LOWER:
             var at = self.pos - 2
-            if not self._at_end() and self._peek() == CHAR_LBRACE:
+            if self._is(CHAR_LBRACE):
                 self.pos += 1  # consume '{'
                 return self._code_point(self._parse_brace_hex(), at)
             var cp = self._parse_hex_digits(2)
-            return self.ast.add_node(ASTNode.literal(cp))
+            return self.ast.add_literal(cp)
 
         # Unicode escapes: \uHHHH, \u{...} (JavaScript, Rust — the same
         # value as \x{...}) and \UHHHHHHHH
         if ch == CHAR_U_LOWER:
             var at = self.pos - 2
-            if not self._at_end() and self._peek() == CHAR_LBRACE:
+            if self._is(CHAR_LBRACE):
                 self.pos += 1  # consume '{'
                 return self._code_point(self._parse_brace_hex("\\u{...}"), at)
             return self._code_point(self._parse_hex_digits(4), at)
@@ -1885,7 +1877,7 @@ struct Parser[origin: Origin](Movable):
 
         # Control character: \cX
         if ch == CHAR_C_LOWER:
-            return self.ast.add_node(ASTNode.literal(self._parse_control()))
+            return self.ast.add_literal(self._parse_control())
 
         # Unicode properties: \p{L}, \P{Nd}, \p{Greek}. The ranges are
         # CODEPOINT ranges, which only UTF-8 mode can compile (to byte
@@ -1936,22 +1928,21 @@ struct Parser[origin: Origin](Movable):
                         UInt32(pranges[2 * i]), UInt32(pranges[2 * i + 1])
                     )
                 )
-            var pidx = self.ast.add_charset(pcs^)
-            return self.ast.add_node(ASTNode.char_class(pidx))
+            return self.ast.add_class(pcs^)
 
         # Literal character escapes
         if ch == CHAR_t:
-            return self.ast.add_node(ASTNode.literal(UInt32(CHAR_TAB)))
+            return self.ast.add_literal(UInt32(CHAR_TAB))
         elif ch == CHAR_n:
-            return self.ast.add_node(ASTNode.literal(UInt32(CHAR_NEWLINE)))
+            return self.ast.add_literal(UInt32(CHAR_NEWLINE))
         elif ch == CHAR_r:
-            return self.ast.add_node(ASTNode.literal(UInt32(CHAR_CR)))
+            return self.ast.add_literal(UInt32(CHAR_CR))
         elif ch == CHAR_F_LOWER:
-            return self.ast.add_node(ASTNode.literal(UInt32(CHAR_FF)))
+            return self.ast.add_literal(UInt32(CHAR_FF))
         elif ch == CHAR_V_LOWER:
-            return self.ast.add_node(ASTNode.literal(UInt32(CHAR_VTAB)))
+            return self.ast.add_literal(UInt32(CHAR_VTAB))
         elif ch == CHAR_A_LOWER:
-            return self.ast.add_node(ASTNode.literal(UInt32(CHAR_BELL)))
+            return self.ast.add_literal(UInt32(CHAR_BELL))
 
         # Metacharacter escapes
         if (
@@ -1970,7 +1961,7 @@ struct Parser[origin: Origin](Movable):
             or ch == CHAR_CARET
             or ch == CHAR_DOLLAR
         ):
-            return self.ast.add_node(ASTNode.literal(UInt32(ch)))
+            return self.ast.add_literal(UInt32(ch))
 
         # Python's rule: an escaped ASCII letter or digit that is not a
         # recognized escape is an ERROR; anything else — `\-`, `\#`, `\@`,
@@ -1993,7 +1984,7 @@ struct Parser[origin: Origin](Movable):
         var plain = (
             AstAnchor.word_boundary if lower else AstAnchor.not_word_boundary
         )
-        if self._at_end() or self._peek() != CHAR_LBRACE:
+        if not self._is(CHAR_LBRACE):
             return plain
         var brace = self.pos
         self.pos += 1
@@ -2018,7 +2009,7 @@ struct Parser[origin: Origin](Movable):
             ):
                 self.pos = brace
                 return plain
-        if lower and not self._at_end() and self._peek() == CHAR_RBRACE:
+        if lower and self._is(CHAR_RBRACE):
             self.pos += 1
             if name == "start":
                 return AstAnchor.word_start
@@ -2128,7 +2119,7 @@ struct Parser[origin: Origin](Movable):
         reads it), or one bare letter naming a major general category
         (`\\pL` is `\\p{L}`; Perl, PCRE2 and the `regex` module agree
         on exactly these seven)."""
-        if not self._at_end() and self._peek() != CHAR_LBRACE:
+        if not self._at_end() and not self._is(CHAR_LBRACE):
             var c = Int(self._peek())
             if (
                 c == 0x43  # C
@@ -2148,7 +2139,7 @@ struct Parser[origin: Origin](Movable):
             )
         self._expect(CHAR_LBRACE)
         var pname = String("")
-        while not self._at_end() and self._peek() != CHAR_RBRACE:
+        while not self._at_end() and not self._is(CHAR_RBRACE):
             pname += byte_char(self._advance())
         self._expect(CHAR_RBRACE)
         return pname^
@@ -2216,9 +2207,7 @@ struct Parser[origin: Origin](Movable):
             var quoted = self._quoted_char()
             _ = self._quote_marks()
             return quoted
-        if self.pos != mark and (
-            self._at_end() or self._peek() == CHAR_RBRACKET
-        ):
+        if self.pos != mark and (self._at_end() or self._is(CHAR_RBRACKET)):
             return CC_NONE
         var ch = self._advance()
         if ch != CHAR_BACKSLASH:
@@ -2282,13 +2271,13 @@ struct Parser[origin: Origin](Movable):
             return ocp
         elif esc == CHAR_X_LOWER:
             var at = self.pos - 2
-            if not self._at_end() and self._peek() == CHAR_LBRACE:
+            if self._is(CHAR_LBRACE):
                 self.pos += 1  # consume '{'
                 return self._class_code_point(self._parse_brace_hex(), at)
             return self._parse_hex_digits(2)
         elif esc == CHAR_U_LOWER:
             var at = self.pos - 2
-            if not self._at_end() and self._peek() == CHAR_LBRACE:
+            if self._is(CHAR_LBRACE):
                 self.pos += 1  # consume '{'
                 return self._class_code_point(
                     self._parse_brace_hex("\\u{...}"), at
@@ -2381,7 +2370,7 @@ struct Parser[origin: Origin](Movable):
         plain `[` inside the class (which is a literal bracket), so the
         caller can fall through to normal parsing.
         """
-        if self.in_quote or self._peek() != CHAR_LBRACKET:
+        if self.in_quote or not self._is(CHAR_LBRACKET):
             return False
         if self.pos + 1 >= len(self.pattern):
             return False
@@ -2390,11 +2379,11 @@ struct Parser[origin: Origin](Movable):
         var start = self.pos
         self.pos += 2  # consume '[:'
         var negated = False
-        if not self._at_end() and self._peek() == CHAR_CARET:
+        if self._is(CHAR_CARET):
             negated = True
             self.pos += 1
         var name = String("")
-        while not self._at_end() and self._peek() != CHAR_COLON:
+        while not self._at_end() and not self._is(CHAR_COLON):
             name += byte_char(self._advance())
         # Expect ':]'
         if (
@@ -2518,7 +2507,7 @@ struct Parser[origin: Origin](Movable):
                 if self._at_end():
                     raise _regex_error("Unterminated character class", self.pos)
                 if not self.in_quote and (
-                    self._peek() == CHAR_RBRACKET or self._v1_at_op() != 0
+                    self._is(CHAR_RBRACKET) or self._v1_at_op() != 0
                 ):
                     break
                 acc = ranges_combine(acc, self._v1_member(), RANGES_UNION)
@@ -2555,7 +2544,7 @@ struct Parser[origin: Origin](Movable):
             return item^
         # A `\E` that ends no run is nothing: `[a\E-z]` is [a-z].
         _ = self._quote_marks()
-        if self.in_quote or self._at_end() or self._peek() != CHAR_MINUS:
+        if self.in_quote or not self._is(CHAR_MINUS):
             return self._v1_fold(item)
         if self.pos + 1 < len(self.pattern):
             var after = self.pattern.unsafe_get(self.pos + 1)
@@ -2564,11 +2553,7 @@ struct Parser[origin: Origin](Movable):
                 return self._v1_fold(item)
         self.pos += 1  # consume '-'
         _ = self._quote_marks()
-        if (
-            not self.in_quote
-            and not self._at_end()
-            and self._peek() == CHAR_RBRACKET
-        ):
+        if not self.in_quote and self._is(CHAR_RBRACKET):
             # A '-' before the closing bracket is literal.
             return ranges_combine(
                 self._v1_fold(item), [0x2D, 0x2D], RANGES_UNION
@@ -2612,11 +2597,7 @@ struct Parser[origin: Origin](Movable):
                 return self._v1_fold(normalize_ranges(flat))
             self.pos += 1  # consume '['
             var negated = False
-            if (
-                not self._quote_marks()
-                and not self._at_end()
-                and self._peek() == CHAR_CARET
-            ):
+            if not self._quote_marks() and self._is(CHAR_CARET):
                 negated = True
                 self.pos += 1
             var inner = self._v1_expr(0)
@@ -2655,11 +2636,7 @@ struct Parser[origin: Origin](Movable):
         """A bracket class under (?V1), at its '['."""
         self.pos += 1  # consume '['
         var negated = False
-        if (
-            not self._quote_marks()
-            and not self._at_end()
-            and self._peek() == CHAR_CARET
-        ):
+        if not self._quote_marks() and self._is(CHAR_CARET):
             negated = True
             self.pos += 1
         var ranges = self._v1_expr(0)
@@ -2674,8 +2651,7 @@ struct Parser[origin: Origin](Movable):
         cs.mark_plain(0)
         if negated:
             cs.negate()
-        var cs_idx = self.ast.add_charset(cs^)
-        return self.ast.add_node(ASTNode.char_class(cs_idx))
+        return self.ast.add_class(cs^)
 
     def _parse_char_class(mut self) raises -> Int:
         """Parse a character class: [abc], [a-z], [^abc], etc."""
@@ -2686,11 +2662,7 @@ struct Parser[origin: Origin](Movable):
         # (PCRE): `[\Q\E^a]` is `[^a]`, `[\Q\E]` is `[]`, whose `]` is a
         # literal.
         var negated = False
-        if (
-            not self._quote_marks()
-            and not self._at_end()
-            and self._peek() == CHAR_CARET
-        ):
+        if not self._quote_marks() and self._is(CHAR_CARET):
             negated = True
             self.pos += 1
 
@@ -2709,7 +2681,7 @@ struct Parser[origin: Origin](Movable):
         # `in_quote`: between \Q and \E a `]`, a `-` and a backslash are
         # members.
         while not self._at_end() and (
-            self.in_quote or leading or self._peek() != CHAR_RBRACKET
+            self.in_quote or leading or not self._is(CHAR_RBRACKET)
         ):
             leading = False
             var at = self.pos
@@ -2722,7 +2694,7 @@ struct Parser[origin: Origin](Movable):
             # Check for shorthand classes first (they add multiple ranges)
             if (
                 not self.in_quote
-                and self._peek() == CHAR_BACKSLASH
+                and self._is(CHAR_BACKSLASH)
                 and self.pos + 1 < len(self.pattern)
             ):
                 var esc = self.pattern.unsafe_get(self.pos + 1)
@@ -2823,7 +2795,7 @@ struct Parser[origin: Origin](Movable):
             if (
                 not self._at_end()
                 and not self.in_quote
-                and self._peek() == CHAR_MINUS
+                and self._is(CHAR_MINUS)
                 and self.pos + 1 < len(self.pattern)
                 and self.pattern.unsafe_get(self.pos + 1) != CHAR_RBRACKET
             ):
@@ -2831,7 +2803,7 @@ struct Parser[origin: Origin](Movable):
                 # A shorthand class (\d, \w, \s, ...) is not a valid range
                 # endpoint; _parse_cc_codepoint would silently read it as a
                 # literal letter (e.g. [a-\d] becoming [a-d]).
-                if self._peek() == CHAR_BACKSLASH and self.pos + 1 < len(
+                if self._is(CHAR_BACKSLASH) and self.pos + 1 < len(
                     self.pattern
                 ):
                     var esc = self.pattern.unsafe_get(self.pos + 1)
@@ -2928,8 +2900,7 @@ struct Parser[origin: Origin](Movable):
         if negated:
             cs.negate()
 
-        var cs_idx = self.ast.add_charset(cs^)
-        return self.ast.add_node(ASTNode.char_class(cs_idx))
+        return self.ast.add_class(cs^)
 
 
 def parse(pattern: String) raises -> AST:

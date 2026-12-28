@@ -244,20 +244,8 @@ struct ASTNode(Copyable, Movable):
         self.flags_val = 0
 
     @staticmethod
-    def literal(ch: UInt32, out node: ASTNode):
-        node = ASTNode(ASTNodeKind.literal)
-        node.char_value = ch
-
-    @staticmethod
     def dot() -> ASTNode:
         return ASTNode(ASTNodeKind.dot)
-
-    @staticmethod
-    def char_class(charset_idx: Int, out node: ASTNode):
-        """Negation lives on the pooled CharSet (`cs.negate()`), which is
-        all the NFA builder reads; `negated` stays False here."""
-        node = ASTNode(ASTNodeKind.char_class)
-        node.charset_index = charset_idx
 
     @staticmethod
     def alternation(var children: List[Int], out node: ASTNode):
@@ -285,11 +273,6 @@ struct ASTNode(Copyable, Movable):
         node = ASTNode(ASTNodeKind.group)
         node.children = [child]
         node.group_index = group_index
-
-    @staticmethod
-    def anchor(anchor_type: AstAnchor, out node: ASTNode):
-        node = ASTNode(ASTNodeKind.anchor)
-        node.anchor_type = anchor_type
 
     @staticmethod
     def lookahead(child: Int, negated: Bool, out node: ASTNode):
@@ -400,8 +383,20 @@ struct AST(Movable):
         self.nodes.append(node^)
         return idx
 
-    def add_leaf(mut self, node: ASTNode) -> Int:
-        """`add_node` of a copy of `node`, which has no children."""
+    def add_literal(mut self, ch: UInt32) -> Int:
+        var node = ASTNode(ASTNodeKind.literal)
+        node.char_value = ch
+        return self._add_copies(node, 1)
+
+    def add_anchor(mut self, anchor_type: AstAnchor) -> Int:
+        var node = ASTNode(ASTNodeKind.anchor)
+        node.anchor_type = anchor_type
+        return self._add_copies(node, 1)
+
+    def add_class(mut self, var cs: CharSet) -> Int:
+        """A node for one character of `cs`."""
+        var node = ASTNode(ASTNodeKind.char_class)
+        node.charset_index = self.add_charset(cs^)
         return self._add_copies(node, 1)
 
     def add_literals(mut self, bytes: Raw[Byte, _], count: Int) -> Int:

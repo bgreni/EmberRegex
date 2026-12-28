@@ -147,7 +147,7 @@ def test_noncapturing_group_node_is_transparent() raises:
     # node), so a GROUP with group_index -1 exists only in a hand-built
     # AST; the builder returns the body fragment untouched, no SAVEs.
     var ast = AST()
-    var lit = ast.add_node(ASTNode.literal(97))
+    var lit = ast.add_literal(97)
     ast.root = ast.add_node(ASTNode.group(lit, -1))
     var nfa = build_nfa(ast^)
     assert_equal(len(nfa.states), 2)
@@ -867,8 +867,8 @@ def test_conditionals_are_compiled_away() raises:
     # A hand-built AST can ask about a group the NFA does not have. Left
     # alone, the condition would be a choice between the arms.
     var ast = AST()
-    var a = ast.add_node(ASTNode.literal(97))
-    var b = ast.add_node(ASTNode.literal(98))
+    var a = ast.add_literal(97)
+    var b = ast.add_literal(98)
     ast.root = ast.add_node(ASTNode.conditional(1, a, b))
     with assert_raises(contains="a group this NFA does not have"):
         _ = build_nfa(ast^)
