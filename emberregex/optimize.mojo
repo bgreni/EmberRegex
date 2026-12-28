@@ -1758,9 +1758,25 @@ def _probe_ranks() -> SIMD[DType.int32, 256]:
 
 comptime PROBE_RANKS = _probe_ranks()
 # The rank that a byte in every place of the text would have. A rank is a
-# logarithm (`_byte_probs`, fingerprint.mojo), so two bytes in a row have the
+# logarithm (`RANK_SHARES`), so two bytes in a row have the
 # sum of theirs less this one.
 comptime PROBE_RANK_ALL = 305
+
+
+def _rank_shares() -> SIMD[DType.float64, 256]:
+    """exp((rank - 255) / 25) of every byte's rank: how often it is in text,
+    against the most common one."""
+    comptime V = SIMD[DType.float64, 256]
+    var d = SIMD[DType.int32, 256](255) - PROBE_RANKS
+    var f = V(1.0)
+    var step = 0.9607894391523232  # exp(-1 / 25)
+    for bit in range(8):
+        f = ((d >> Int32(bit)) & 1).ne(0).select(f * V(step), f)
+        step *= step
+    return f
+
+
+comptime RANK_SHARES = _rank_shares()
 
 
 def _probe_rank_table() -> List[Int]:

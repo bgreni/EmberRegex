@@ -1,4 +1,6 @@
-"""The pointer that the comptime analyses index with."""
+"""What the comptime analyses index and compare with."""
+
+from std.sys import size_of
 
 
 struct Raw[T: AnyType, o: Origin](TrivialRegisterPassable):
@@ -34,3 +36,20 @@ def filled(n: Int, v: Int) -> List[Int]:
     for i in range(0, n, 256):
         p.unsafe_offset(i).unsafe_store(vs)
     return out^
+
+
+def ordinal[T: AnyType, //](e: T) -> Int:
+    """The place of an enum's case among its cases, for enums without a
+    payload, which are one byte. Their `__eq__` compares it: the one that Mojo
+    derives goes through reflection, and a `match` with an arm for each case is
+    35 lines of IR an arm in every program."""
+    comptime assert size_of[T]() == 1, "an enum of plain cases is one byte"
+    return Int(Pointer(to=e).unsafe_bitcast[UInt8]()[])
+
+
+def of_ordinal[T: ImplicitlyCopyable](n: Int) -> T:
+    """The case at place `n`: the inverse of `ordinal`. The caller knows that
+    there is one."""
+    comptime assert size_of[T]() == 1, "an enum of plain cases is one byte"
+    var b = UInt8(n)
+    return Pointer(to=b).unsafe_bitcast[T]()[]

@@ -25,9 +25,8 @@ requires HAS_FAST_BYTE_SHUFFLE (see simd_kernels.mojo).
 
 from std.sys import simd_width_of
 
-from std.math import exp
 
-from .optimize import LiteralAlt, PROBE_RANKS
+from .optimize import LiteralAlt, RANK_SHARES
 from .simd_kernels import _NibbleTable, nibble_lookup
 from .simd_scan import (
     clear_first_lane,
@@ -51,12 +50,12 @@ struct _RarePlan(Copyable, Movable, TrivialRegisterPassable):
 def _alt_rare_plan(alt: LiteralAlt) -> _RarePlan:
     """Comptime: the offset whose distinct literal bytes (both cases at a
     folded position) number at most three and are the rarest by
-    PROBE_RANKS, when rare enough to beat the nibble filter. Rust regex
+    RANK_SHARES, when rare enough to beat the nibble filter. Rust regex
     picks the same kind of prefilter for `Sherlock|Street` — a memchr on
     the shared `S` runs several times faster than any multi-literal
-    kernel. Estimated frequency per byte is exp((rank - 255) / 25): a
-    space or an `e` is ~1, an `x` 0.03, an uppercase letter ~0.02, and
-    the plan must stay at or under RARE_PLAN_MAX (an `x`'s worth)."""
+    kernel. A space or an `e` has a share of ~1, an `x` 0.03, an uppercase
+    letter ~0.02, and the plan must stay at or under RARE_PLAN_MAX (an `x`'s worth).
+    """
     comptime RARE_PLAN_MAX = 0.04
     var best = _RarePlan(False, 0, 0, SIMD[DType.uint8, 4](0))
     var best_w = RARE_PLAN_MAX
@@ -78,7 +77,7 @@ def _alt_rare_plan(alt: LiteralAlt) -> _RarePlan:
             continue
         var w = 0.0
         for c in bs:
-            w += exp((Float64(PROBE_RANKS[c]) - 255.0) / 25.0)
+            w += RANK_SHARES[c]
         if w <= best_w:
             var v = SIMD[DType.uint8, 4](0)
             for k in range(len(bs)):
@@ -110,7 +109,7 @@ def _teddy_offsets(alt: LiteralAlt, W: Int) -> SIMD[DType.int32, 4]:
                     bs.append(c)
         var t = 0.0
         for c in bs:
-            t += exp((Float64(PROBE_RANKS[c]) - 255.0) / 25.0)
+            t += RANK_SHARES[c]
         w.append(t)
     var picked = List[Bool](length=n, fill=False)
     for _ in range(k):

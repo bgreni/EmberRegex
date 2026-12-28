@@ -43,12 +43,12 @@ segment after the other; the caller sorts.
 """
 
 from std.bit import count_trailing_zeros
-from std.math import exp, iota, max, min
+from std.math import iota, max, min
 from std.sys import simd_width_of
 from std.sys.intrinsics import masked_load, unlikely
 
 from .nfa import NFA
-from .optimize import PROBE_RANKS
+from .optimize import RANK_SHARES
 from .set_ac import AC_ENTRY_MAX, AC_MAX
 from .set_literal import extract_literal_chains
 from .set_pike import (
@@ -105,11 +105,11 @@ comptime _CASELESS = 0x100
 
 def _byte_freq_vec() -> SIMD[DType.float64, 256]:
     """Comptime: the estimated share of each byte in typical text, from
-    PROBE_RANKS (the scale is `_alt_rare_plan`'s, teddy.mojo)."""
+    RANK_SHARES (the scale is `_alt_rare_plan`'s, teddy.mojo)."""
     var f = SIMD[DType.float64, 256](0)
     var total = 0.0
     for b in range(256):
-        var v = exp((Float64(PROBE_RANKS[b]) - 255.0) / 25.0)
+        var v = RANK_SHARES[b]
         # The upper half is ranked on its own scale: text that has such
         # bytes has mostly those.
         if b < 128:

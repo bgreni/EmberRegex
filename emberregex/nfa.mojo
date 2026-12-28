@@ -7,7 +7,7 @@ a list of dangling output arrows (patch list).
 
 from std.math import max, min
 
-from .raw import Raw
+from .raw import Raw, of_ordinal, ordinal
 from .constants import (
     CHAR_A_LOWER,
     CHAR_A_UPPER,
@@ -82,34 +82,13 @@ enum NFAStateKind(Writable):
     """End of an atomic body; `out1` is the continuation, or a join
     (`NFAState.join_state`) when `negated`."""
 
+    def __eq__(self, other: Self) -> Bool:
+        return ordinal(self) == ordinal(other)
+
     def code(self) -> Int:
         """A dense integer for the kind (its declaration order), for the
         analysis passes that keep the state kinds as SIMD lanes."""
-        match self:
-            case .char:
-                return 0
-            case .charset:
-                return 1
-            case .any:
-                return 2
-            case .split:
-                return 3
-            case .match:
-                return 4
-            case .save:
-                return 5
-            case .anchor:
-                return 6
-            case .lookahead:
-                return 7
-            case .lookbehind:
-                return 8
-            case .backref:
-                return 9
-            case .atomic:
-                return 10
-            case .cut:
-                return 11
+        return ordinal(self)
 
     def is_consuming(self) -> Bool:
         """Does a state of this kind consume an input byte?"""
@@ -124,33 +103,9 @@ def _kind_of_code(code: Int) -> NFAStateKind:
     """Inverse of `NFAStateKind.code()`. A code no kind has aborts: read
     as some default kind, a new kind missing here would be a silently
     wrong automaton."""
-    match code:
-        case 0:
-            return .char
-        case 1:
-            return .charset
-        case 2:
-            return .any
-        case 3:
-            return .split
-        case 4:
-            return .match
-        case 5:
-            return .save
-        case 6:
-            return .anchor
-        case 7:
-            return .lookahead
-        case 8:
-            return .lookbehind
-        case 9:
-            return .backref
-        case 10:
-            return .atomic
-        case 11:
-            return .cut
-        case _:
-            abort(String("no NFAStateKind has code ", code))
+    if not 0 <= code <= NFAStateKind.cut.code():
+        abort(String("no NFAStateKind has code ", code))
+    return of_ordinal[NFAStateKind](code)
 
 
 struct NFAState(Copyable, Movable, TrivialRegisterPassable):
@@ -348,6 +303,9 @@ enum RunEdge(Writable):
     """No word character of UCP."""
     case line
     """A newline, or the end of the input: `(?m)^`, `(?m)$`."""
+
+    def __eq__(self, other: Self) -> Bool:
+        return ordinal(self) == ordinal(other)
 
 
 # The longest literal behind the class: longer ones are rare enough to look for

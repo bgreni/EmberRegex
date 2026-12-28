@@ -29,14 +29,14 @@ asked decides.
 """
 
 from std.bit import pop_count
-from std.math import exp, iota
+from std.math import iota
 from std.memory import bitcast
 from std.sys import simd_width_of
 
-from .raw import Raw
+from .raw import Raw, ordinal
 from .constants import is_word_byte
 from .nfa import NFA, NFAStateKind
-from .optimize import LiteralAlt, PROBE_RANKS
+from .optimize import LiteralAlt, RANK_SHARES
 from .simd_kernels import (
     AccelKind,
     HAS_FAST_BYTE_SHUFFLE,
@@ -125,17 +125,9 @@ comptime FP_CONCEDE = 4
 # A set of bytes.
 
 
-def _byte_probs() -> SIMD[DType.float64, 256]:
-    """Comptime: the share of each byte in text, from PROBE_RANKS by the
-    estimate Teddy's rare-byte plan uses, exp((rank - 255) / 25), over its
-    sum for the bytes of ASCII text."""
-    comptime V = SIMD[DType.float64, 256]
-    return exp((PROBE_RANKS.cast[DType.float64]() - V(255.0)) / V(25.0)) / V(
-        7.5
-    )
-
-
-comptime BYTE_PROBS = _byte_probs()
+# The share of each byte in text: `RANK_SHARES` over its sum for the bytes of
+# ASCII text.
+comptime BYTE_PROBS = RANK_SHARES / SIMD[DType.float64, 256](7.5)
 # What all bytes from 0x80 up come to in text that is mostly ASCII.
 comptime FP_HIGH_SHARE = 0.01
 
@@ -883,6 +875,9 @@ enum _SetTest:
     """A run of letters in both cases."""
     case shuffle
     """Nibble tables."""
+
+    def __eq__(self, other: Self) -> Bool:
+        return ordinal(self) == ordinal(other)
 
 
 @fieldwise_init

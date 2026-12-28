@@ -18,7 +18,7 @@ from std.collections import Array
 from std.math import iota
 from std.sys import simd_width_of
 
-from .raw import Raw
+from .raw import Raw, ordinal
 from .ast import AnchorKind
 from .constants import CHAR_NEWLINE, is_word_byte
 from .nfa import NFA, NFAStateKind
@@ -159,6 +159,9 @@ enum WbMode:
     """Kept as a pending member (single-pattern lanes)."""
     case resolve
     """Resolved against (prev_word, next_word)."""
+
+    def __eq__(self, other: Self) -> Bool:
+        return ordinal(self) == ordinal(other)
 
 
 def _is_word_byte(b: Int) -> Bool:

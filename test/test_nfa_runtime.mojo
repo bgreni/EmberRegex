@@ -1734,6 +1734,14 @@ def test_plan_codes_read_back() raises:
             assert_equal(
                 _anchor_of_code(st.anchor_type.code()), st.anchor_type, p
             )
+    # The codes are the cases' places (`ordinal`, raw.mojo): `none` is -1,
+    # and an anchor's code is the number of its bit in the closures' masks.
+    assert_equal(AnchorKind.none.code(), -1)
+    assert_equal(AnchorKind.bol.code(), 0)
+    assert_equal(AnchorKind.eol_multiline.code(), 5)
+    assert_equal(AnchorKind.word_end_half_u.code(), 17)
+    assert_equal(NFAStateKind.char.code(), 0)
+    assert_equal(NFAStateKind.cut.code(), 11)
 
 
 def _assert_same_lists(

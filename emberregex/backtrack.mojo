@@ -50,7 +50,7 @@ from std.sys import simd_width_of, size_of
 from std.sys.info import CompilationTarget
 from std.sys.intrinsics import likely, llvm_intrinsic, unlikely
 
-from .raw import Raw
+from .raw import Raw, ordinal
 from .constants import (
     CHAR_NEWLINE,
     ascii_to_lower,
@@ -233,6 +233,9 @@ enum SbtGiveback(Writable):
     """The exit's first bytes are disjoint from the body's, so no position
     the body consumed can ever start it: the loop never gives anything
     back."""
+
+    def __eq__(self, other: Self) -> Bool:
+        return ordinal(self) == ordinal(other)
 
 
 @fieldwise_init

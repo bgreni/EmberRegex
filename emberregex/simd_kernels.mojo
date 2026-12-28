@@ -31,7 +31,7 @@ from std.sys import simd_width_of
 from std.sys.info import CompilationTarget
 from std.sys.intrinsics import llvm_intrinsic
 
-from .raw import Raw
+from .raw import Raw, ordinal
 from .charset import BITMAP_WIDTH
 from .simd_scan import (
     SHORT_MIN,
@@ -60,6 +60,9 @@ enum AccelKind(Writable):
     them."""
     case truffle
     """A 16x16 membership bitmap; encodes any byte set."""
+
+    def __eq__(self, other: Self) -> Bool:
+        return ordinal(self) == ordinal(other)
 
 
 # has_sse4 is the x86 proxy for SSSE3 pshufb (SSE4 implies SSSE3).

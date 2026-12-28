@@ -8,7 +8,7 @@ Children are referenced by index into the AST's node pool.
 
 from .charset import CharSet, pool_charset
 from .flags import RegexFlags
-from .raw import Raw
+from .raw import Raw, of_ordinal, ordinal
 from std.os import abort
 from std.sys import size_of
 
@@ -30,6 +30,9 @@ enum ASTNodeKind(Writable):
     case scoped_flags
     case conditional
     case atomic
+
+    def __eq__(self, other: Self) -> Bool:
+        return ordinal(self) == ordinal(other)
 
 
 enum AstAnchor(Writable):
@@ -62,6 +65,9 @@ enum AstAnchor(Writable):
     """Beginning of the string, whatever the flags (`\\A`)."""
     case eos
     """End of the string, whatever the flags (`\\z`, `\\Z`)."""
+
+    def __eq__(self, other: Self) -> Bool:
+        return ordinal(self) == ordinal(other)
 
 
 enum AnchorKind(Writable):
@@ -117,48 +123,14 @@ enum AnchorKind(Writable):
     case word_end_half_u
     """`\\b{end-half}` under UCP."""
 
+    def __eq__(self, other: Self) -> Bool:
+        return ordinal(self) == ordinal(other)
+
     def code(self) -> Int:
-        """A dense integer for the kind (`none` is -1), for the passes that
-        keep sets of anchor kinds as bit masks (`1 << kind.code()`)."""
-        match self:
-            case .none:
-                return -1
-            case .bol:
-                return 0
-            case .eol:
-                return 1
-            case .word_boundary:
-                return 2
-            case .not_word_boundary:
-                return 3
-            case .bol_multiline:
-                return 4
-            case .eol_multiline:
-                return 5
-            case .word_boundary_u:
-                return 6
-            case .not_word_boundary_u:
-                return 7
-            case .bol_crlf:
-                return 8
-            case .eol_crlf:
-                return 9
-            case .word_start:
-                return 10
-            case .word_end:
-                return 11
-            case .word_start_half:
-                return 12
-            case .word_end_half:
-                return 13
-            case .word_start_u:
-                return 14
-            case .word_end_u:
-                return 15
-            case .word_start_half_u:
-                return 16
-            case .word_end_half_u:
-                return 17
+        """Its place in the declaration, less one (`none` is -1), for the
+        passes that keep sets of anchor kinds as bit masks
+        (`1 << kind.code()`)."""
+        return ordinal(self) - 1
 
     def is_bol_kind(self) -> Bool:
         """`bol` or `bol_multiline`: holds at 0, else only after a `\\n`.
@@ -238,47 +210,9 @@ enum AnchorKind(Writable):
 
 def _anchor_of_code(code: Int) -> AnchorKind:
     """Inverse of `AnchorKind.code()`; aborts like `_kind_of_code`."""
-    match code:
-        case -1:
-            return .none
-        case 0:
-            return .bol
-        case 1:
-            return .eol
-        case 2:
-            return .word_boundary
-        case 3:
-            return .not_word_boundary
-        case 4:
-            return .bol_multiline
-        case 5:
-            return .eol_multiline
-        case 8:
-            return .bol_crlf
-        case 9:
-            return .eol_crlf
-        case 6:
-            return .word_boundary_u
-        case 7:
-            return .not_word_boundary_u
-        case 10:
-            return .word_start
-        case 11:
-            return .word_end
-        case 12:
-            return .word_start_half
-        case 13:
-            return .word_end_half
-        case 14:
-            return .word_start_u
-        case 15:
-            return .word_end_u
-        case 16:
-            return .word_start_half_u
-        case 17:
-            return .word_end_half_u
-        case _:
-            abort(String("no AnchorKind has code ", code))
+    if not -1 <= code <= AnchorKind.word_end_half_u.code():
+        abort(String("no AnchorKind has code ", code))
+    return of_ordinal[AnchorKind](code + 1)
 
 
 struct ASTNode(Copyable, Movable):

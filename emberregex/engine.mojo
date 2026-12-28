@@ -13,7 +13,7 @@ backtrack.mojo for what that does and does not flatten.
 """
 
 
-from .raw import Raw
+from .raw import Raw, ordinal
 from .constants import (
     CHAR_BACKSLASH,
     CHAR_CR,
@@ -80,6 +80,7 @@ from .optimize import (
     rev_inner_safe,
     select_probe_offsets,
     PROBE_RANKS,
+    RANK_SHARES,
 )
 from .teddy import (
     teddy_full_match,
@@ -95,7 +96,6 @@ from .simd_scan import (
     simd_find_literal_rare,
     simd_find_then,
 )
-from std.math import exp
 from std.memory import bitcast
 from .end_anchor import END_WINDOW, build_end_plan
 from .gap import (
@@ -885,12 +885,12 @@ def _plan_rival(
 
 def _byte_set_weight(bitmap: SIMD[DType.uint8, BITMAP_WIDTH]) -> Float64:
     """Comptime: estimated frequency of the bitmap's bytes in text, the
-    sum of exp((rank - 255) / 25) over PROBE_RANKS (as Teddy's rare-byte
-    plan scores a byte set)."""
+    sum of their RANK_SHARES (as Teddy's rare-byte plan scores a byte
+    set)."""
     var t = 0.0
     for b in range(256):
         if (bitmap[b >> 3] >> UInt8(b & 7)) & 1 != 0:
-            t += exp((Float64(PROBE_RANKS[b]) - 255.0) / 25.0)
+            t += RANK_SHARES[b]
     return t
 
 
@@ -914,6 +914,9 @@ enum ScanStep:
     """The next character boundary (`next_boundary`, utf8.mojo): a UTF-8 pattern
     that can match empty, also beside a byte that belongs to no
     character."""
+
+    def __eq__(self, other: Self) -> Bool:
+        return ordinal(self) == ordinal(other)
 
 
 @always_inline

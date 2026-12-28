@@ -39,7 +39,7 @@ from std.sys import simd_width_of
 from std.sys.info import CompilationTarget
 from std.sys.intrinsics import likely, llvm_intrinsic
 
-from .raw import Raw
+from .raw import Raw, ordinal
 from .charset import BITMAP_WIDTH
 from .constants import CHAR_NEWLINE, is_word_byte
 from .flags import RegexFlags
@@ -80,6 +80,9 @@ enum SetForm:
     """One range, or all but one range: a subtraction and a compare."""
     case nibbles
     """Two table lookups or more (`_class_hit`)."""
+
+    def __eq__(self, other: Self) -> Bool:
+        return ordinal(self) == ordinal(other)
 
 
 struct ByteSet(Copyable, Movable, TrivialRegisterPassable):

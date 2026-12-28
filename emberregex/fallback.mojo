@@ -1,6 +1,8 @@
 """The signal an engine raises to hand its input to a fallback engine,
 and which engine that is."""
 
+from .raw import ordinal
+
 
 enum EngineGaveUp(Writable):
     """Why an engine stopped without an answer.
@@ -49,3 +51,6 @@ enum SbtFallback(Writable):
     entered at. Nothing in such a pattern reads a capture, so the walk is
     given SBT_BUDGET steps, and behind it the heap walk keeps one bit per
     (SPLIT, position) that failed. It never raises either."""
+
+    def __eq__(self, other: Self) -> Bool:
+        return ordinal(self) == ordinal(other)
