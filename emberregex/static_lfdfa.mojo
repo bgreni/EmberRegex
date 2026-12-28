@@ -4,7 +4,7 @@ time, with the unanchored restart folded in for the search-family verbs.
 The classic subset construction (static_dfa.mojo) tracks which NFA states
 are live and nothing else, so its walk reports the leftmost-LONGEST end;
 Python's leftmost-first end then used to be recovered by re-running the
-backtracker from the start the DFA found (`_lf_end_at`), which is also why
+backtracker from the start the DFA found, which is also why
 lazy quantifiers were kept off the DFA lane: `<.*?>` walked to the end of
 the line and paid a second engine for the short answer.
 

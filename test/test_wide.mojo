@@ -12,18 +12,14 @@ from emberregex.lazy_lf import (
     _Cache,
     LLF_MATCH_TAG,
     LLF_ROW_BYTES,
-    LazyLF,
-    lazy_lf_eligible,
-)
-from emberregex.lazy_look import (
-    LSL_CELLS,
     LLK_BEFORE,
     LLK_DEAD_BEFORE,
-    LazySlots,
-    LookLF,
-    _ctx_of,
-    lazy_look_eligible,
+    LazyLF,
+    has_anchor,
+    lazy_eligible,
+    left_ctx,
 )
+from emberregex.lazy_look import LSL_CELLS, LazySlots
 from emberregex.nfa import NFA, _build_static_nfa, walk_size
 from std.collections import Array
 from std.testing import (
@@ -36,13 +32,13 @@ from std.testing import (
 
 
 def _walk(
-    mut lf: LookLF, nfa: NFA, input: Span[Byte, _], pos: Int
+    mut lf: LazyLF, nfa: NFA, input: Span[Byte, _], pos: Int
 ) raises -> Tuple[Int, Int]:
-    """The first match from `pos` on: `Regex._look_find_end` without its
+    """The first match from `pos` on: `Regex._llf_find_end` without its
     jumps, then the walk back."""
     lf.ensure_init(nfa)
     lf.run_start = pos
-    var cur = lf.f_start(nfa, _ctx_of(-1 if pos == 0 else Int(input[pos - 1])))
+    var cur = lf.f_start(nfa, left_ctx(input, pos))
     var last = pos if lf.fwd.flag[cur] else -1
     var q = pos
     while True:
@@ -91,15 +87,20 @@ def test_anchors_and_slots_agree_with_the_pike_vm() raises:
         "(?m)(a|\\b|$)+",
         "\\b{start}(a*)(b*)\\b{end}|( )",
         "(\\b{start-half}ab|b)(\\b{end-half}|b)",
-        # No anchor: the slots come from `LazyLF`'s walk back.
+        # What stands behind a `$`: more of them, a group's end, both arms of
+        # an alternation, and a byte that is never taken.
+        "(a$)$|b$c",
+        "(?m)(a)$$|b$(?:|\\n|)(c|$)",
+        "(a)b$(?:x|)(c)?",
+        # No anchor.
         "(a|ab)(c|bcd)?(.*)",
         "((a)|(b)|(ab))+?( |$)",
         "(aab|a)(b)?((?: |b)*)(b|a)",
     ]:
         var nfa = _build_static_nfa(p)
-        assert_true(lazy_look_eligible(nfa), p)
-        var lf = LookLF()
-        var plain = LazyLF()
+        assert_true(lazy_eligible(nfa), p)
+        var lf = LazyLF()
+        var whole = LazyLF(whole=True)
         var slots = LazySlots()
         slots.ensure_init(nfa)
         var vm = PikeVM[8](nfa.copy())
@@ -108,6 +109,11 @@ def test_anchors_and_slots_agree_with_the_pike_vm() raises:
             var input = text.as_bytes()
             # match(): the first way at every byte, if that tells.
             var full = vm.full_match_with_bufs(text, bufs)
+            assert_equal(
+                whole.whole_match(nfa, input, 0),
+                full.matched,
+                String(p, repr(text)),
+            )
             var spans = Array[Int, 8](fill=-1)
             var known = slots.whole(
                 nfa, input, 0, Int(spans.unsafe_ptr()), 8, lf.rev
@@ -132,26 +138,17 @@ def test_anchors_and_slots_agree_with_the_pike_vm() raises:
                     var got = Array[Int, 8](fill=-1)
                     var addr = Int(got.unsafe_ptr())
                     slots.asks = way == 1
-                    if lazy_lf_eligible(nfa):
-                        plain.ensure_init(nfa)
-                        assert_true(
-                            slots.write(
-                                nfa, input, want.start, want.end, addr, 8, plain
-                            ),
-                            what,
-                        )
-                    else:
-                        assert_true(
-                            slots.write(
-                                nfa, input, want.start, want.end, addr, 8, lf
-                            ),
-                            what,
-                        )
+                    assert_true(
+                        slots.write(
+                            nfa, input, want.start, want.end, addr, 8, lf
+                        ),
+                        what,
+                    )
                     for i in range(8):
                         assert_equal(got[i], want.slots[i], what)
     assert_true(told > 40)
     for p in ["a(?=b)", "(a)\\1", "(?>a|ab)+c", "(?mR)^a", "(*UTF8)(*UCP)\\ba"]:
-        assert_false(lazy_look_eligible(_build_static_nfa(p)), p)
+        assert_false(lazy_eligible(_build_static_nfa(p)), p)
 
 
 def test_caches_that_are_full() raises:
@@ -159,17 +156,17 @@ def test_caches_that_are_full() raises:
     given up when that brought it no further; the tables of the slots begin
     again when they have grown too big."""
     var cache = _Cache()
-    assert_true(LookLF._room(cache, 0))
+    assert_true(LazyLF._room(cache, 0, 4))
     for clears in range(LLF_MIN_CLEARS + 1):
         for i in range(LLF_STATE_CAP):
             assert_equal(cache.intern([i], False, False, 2), i)
         if clears < LLF_MIN_CLEARS:
-            assert_false(LookLF._room(cache, 0))
+            assert_false(LazyLF._room(cache, 0, 4))
             assert_equal(cache.count(), 0)
     # Five bytes for each state are too few, and as many as it takes are not.
     with assert_raises():
-        _ = LookLF._room(cache, 5 * LLF_STATE_CAP)
-    assert_false(LookLF._room(cache, cache.built * LLF_MIN_BYTES_PER_STATE))
+        _ = LazyLF._room(cache, 5 * LLF_STATE_CAP, 4)
+    assert_false(LazyLF._room(cache, cache.built * LLF_MIN_BYTES_PER_STATE, 4))
 
     var nfa = _build_static_nfa("(a)|(b)(c)")
     var slots = LazySlots()
@@ -236,7 +233,7 @@ def test_a_wide_pattern_runs_on_data() raises:
     for n in range(5):
         var near = re.search(String(" ") * n + "17")
         assert_equal(near.span(), (n, n + 2))
-    ref look = rebind[LookLF](re._look)
+    ref look = rebind[LazyLF](re._llf)
     assert_true(look.jumps.pay)
     assert_equal(re.count(String("1 ") * 100), 100)
     assert_equal(re.count(String("ABCDEFG ") * 100 + "1"), 1)

@@ -16,7 +16,8 @@ from emberregex.lazy_lf import (
     LLF_JUMP_PROBATION,
     LLF_MATCH_TAG,
     LLF_ROW_BYTES,
-    lazy_lf_eligible,
+    has_anchor,
+    lazy_eligible,
 )
 from emberregex.nfa import NFA, _build_static_nfa
 from std.testing import assert_equal, assert_false, assert_true, TestSuite
@@ -54,6 +55,15 @@ def test_leftmost_first_priority_and_start() raises:
     # Python's match(): the same end, not the classic walk's longest one.
     assert_equal(re.match_prefix("xy").span(), (0, 1))
     assert_false(re.match_prefix("cxy").matched)
+    # On the lazy automaton, from a state that starts nothing later: the
+    # backtracker took 0.3 ms to give up `(?:\w\w?\s?){3,60}!`.
+    var cold = Regex[PRIO]()
+    assert_equal(cold.match_prefix("xy").span(), (0, 1))
+    assert_false(cold.match_prefix("c" + "xy" * 50).matched)
+    ref once = rebind[LazyLF](cold._llf)
+    assert_true(once.fwd.count() > 0)
+    assert_equal(once.starts[0], -1)
+    assert_equal(cold.search("cxy").span(), (1, 2))
     var long_in = "ab" * 6 + "a" + "b" * 12 + "z"
     var c = re.search(long_in)
     assert_equal(c.start, 0)
@@ -290,12 +300,12 @@ def test_start_from_the_walk_skips_a_truncated_sequence() raises:
     for track in [False, True]:
         var lf = LazyLF(track_fresh=track)
         lf.ensure_init(nfa)
-        var cur = lf.f_start
+        var cur = lf.f_start(nfa, 0)
         var fresh = List[Int]()
         for i in range(len(raw)):
-            var t = lf.f_step(nfa, cur, raw[i], i)
+            var t = lf.f_step(nfa, cur, Int(raw[i]), i)
             if t < 0:
-                cur = lf.f_start
+                cur = lf.f_start(nfa, 0)
                 continue
             if t & LLF_FRESH_TAG != 0:
                 fresh.append(i)
@@ -309,21 +319,20 @@ def _walk(
     """The first match from `pos` on: `Regex._llf_find_end` without its
     prefilter jumps, then the reverse walk."""
     lf.ensure_init(nfa)
-    var cur = lf.f_start
-    var last = pos if lf.f_is_match(cur) else -1
-    lf.f_begin(pos)
+    lf.run_start = pos
+    var cur = lf.f_start(nfa, 0)
+    var last = pos if lf.fwd.flag[cur] else -1
     var q = pos
     while q < len(input):
         var t = Int(lf.fwd.trans[cur * lf.ncls + Int(lf.cls[Int(input[q])])])
         if t < 0:
-            t = lf.f_step(nfa, cur, input[q], q)
+            t = lf.f_step(nfa, cur, Int(input[q]), q)
             if t < 0:
                 break
         q += 1
         cur = (t & LLF_ID_MASK) // (lf.ncls * LLF_ROW_BYTES)
         if t & LLF_MATCH_TAG:
             last = q
-    lf.f_end(q)
     if last < 0:
         return (-1, -1)
     return (lf.rev_find_start(nfa, input, last, pos), last)
@@ -353,7 +362,7 @@ def test_every_state_kind_agrees_with_the_pike_vm() raises:
         "(?s:.)b",
     ]:
         var nfa = _build_static_nfa(p)
-        assert_true(lazy_lf_eligible(nfa))
+        assert_true(lazy_eligible(nfa) and not has_anchor(nfa))
         var lf = LazyLF()
         var vm = PikeVM[0](nfa.copy())
         var bufs = _VMBuffers(len(nfa.states), 0)
@@ -368,10 +377,6 @@ def test_every_state_kind_agrees_with_the_pike_vm() raises:
                     (want.start, want.end),
                     String(p, " ", repr(text), " ", pos),
                 )
-    # What they cannot take: a state whose outcome is not a matter of the
-    # next byte.
-    for p in ["^a", "a$", "\\ba", "a(?=b)", "(?<!b)a", "(a)\\1", "(?>a|ab)+c"]:
-        assert_false(lazy_lf_eligible(_build_static_nfa(p)), p)
 
 
 def main() raises:

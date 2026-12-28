@@ -14,11 +14,9 @@ enum EngineGaveUp(Writable):
     case sbt_budget
     """The specialized backtracker exhausted SBT_BUDGET or its stack
     bound, so its "no match" may be a false negative."""
-    case dfa_state_cap
-    """The lazy DFA's state cache kept filling without paying for itself
-    (see `LazyDFA._cache_full_gives_up`)."""
     case llf_state_cap
-    """The lazy leftmost-first DFA's cache did the same (lazy_lf.mojo)."""
+    """The lazy DFA's state cache kept filling without paying for itself
+    (`LazyLF._room`)."""
     case step_limit
     """The caller's `max_steps` ran out (`Regex._bt_limited`). Never
     leaves the library: the `try_` verbs raise `MatchLimitExceeded`."""

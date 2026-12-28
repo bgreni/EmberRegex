@@ -7,7 +7,7 @@ table walk: no lazy state construction, no hashing, no fallible paths, and
 no mutable engine state.
 
 Patterns whose subset construction exceeds EDFA_STATE_CAP states are
-detected at compile time and fall back to the runtime LazyDFA (dfa.mojo),
+detected at compile time and fall back to the runtime lazy DFA (lazy_lf.mojo),
 which keeps its own 4096-state cap and Pike VM fallback.
 """
 
@@ -24,7 +24,6 @@ from .constants import CHAR_NEWLINE, is_word_byte
 from .nfa import NFA, NFAStateKind
 from .optimize import PROBE_RANKS
 from .static_bytes import filled_string, int_arr, static_bytes
-from .dfa import _reaches_match
 from .charset import BITMAP_WIDTH
 from .simd_scan import first_lane_index, lane_bits, simd_find_byte
 from .simd_kernels import (
@@ -63,7 +62,7 @@ comptime EDFA_NO_ACCEL: UInt8 = 8
 comptime EDFA_MATCH_IF_WORD: UInt8 = 16
 comptime EDFA_MATCH_IF_NONWORD: UInt8 = 32
 
-# Determinization cap. Chosen well below the LazyDFA's runtime cap: the
+# Determinization cap. Chosen well below the lazy DFA's runtime cap: the
 # comptime interpreter pays for every state x 256 byte columns, and any
 # pattern needing more states than this is better served by the lazy DFA
 # discovering only the states the input actually reaches.
@@ -87,7 +86,7 @@ comptime _REGION_MAX_EXITS = 4
 
 # NFA-size capacity of the bitset determinizer: 64 lanes x 64 bits. An NFA
 # past this cannot fit a subset bitset; in practice such NFAs overflow
-# EDFA_STATE_CAP anyway, so the pattern falls to the LazyDFA unchanged.
+# EDFA_STATE_CAP anyway, so the pattern falls to the lazy DFA unchanged.
 comptime EDFA_NFA_CAP = 4096
 
 
@@ -1175,6 +1174,52 @@ def _word_classes(
     return word_cls
 
 
+def _reaches_match(nfa: NFA, start: Int, at_end: Bool) -> Bool:
+    """Check if MATCH is reachable via epsilon transitions from start,
+    in the context where an EOL anchor has just been resolved.
+
+    Nested EOL anchors of a kind that ALSO holds in this context are
+    followed: `ab$$` puts a second EOL state in the continuation, and
+    stopping there would leave the state with no EOL flag at all, so the
+    walk would never accept (found by review, 2026-07-26 — it silently
+    dropped matches on every DFA lane).
+
+    Any other anchor kind stops the walk: whether it holds depends on
+    runtime context the per-state flag bytes cannot carry.
+    `_eol_continuation_crosses_anchor` keeps such patterns off these
+    lanes entirely, so stopping here never under-reports for a pattern
+    that actually rides them.
+    """
+    var visited = List[Bool](fill=False, length=len(nfa.states))
+    var stack: List[Int] = [start]
+    while len(stack) > 0:
+        var s = stack.pop()
+        if s < 0 or s >= len(nfa.states) or visited.unsafe_get(s):
+            continue
+        visited.unsafe_set(s, True)
+        var kind = nfa.states.unsafe_get(s).kind
+        match kind:
+            case .match:
+                return True
+            case .split:
+                stack.append(nfa.states.unsafe_get(s).out1)
+                stack.append(nfa.states.unsafe_get(s).out2)
+            case .save:
+                stack.append(nfa.states.unsafe_get(s).out1)
+            case .anchor:
+                match nfa.states.unsafe_get(s).anchor_type:
+                    case .eol:
+                        if at_end:
+                            stack.append(nfa.states.unsafe_get(s).out1)
+                    case .eol_multiline:
+                        stack.append(nfa.states.unsafe_get(s).out1)
+                    case _:
+                        pass
+            case _:
+                pass
+    return False
+
+
 def _eol_ok_bits(
     nfa: NFA,
     f: _FlatNFA,
@@ -1527,7 +1572,7 @@ def build_eager_dfa(
 
     Returns an invalid placeholder when `enabled` is False (pattern doesn't
     take a DFA engine, so no comptime work is spent) or when the state count
-    exceeds EDFA_STATE_CAP (caller falls back to the LazyDFA).
+    exceeds EDFA_STATE_CAP (caller falls back to the lazy DFA).
 
     Shaped for the comptime interpreter (see _StateBits): state sets are
     SIMD bitsets, per-state metadata is read out of the NFA exactly once,
@@ -1630,7 +1675,7 @@ def build_eager_dfa(
     var nsets = 0
     var sets_p = Raw(sets_bits.unsafe_ptr())
 
-    # Same three position contexts as LazyDFA._ensure_init, plus the
+    # Three position contexts, plus the
     # mid-line-after-a-word-byte context when a word anchor exists.
     var starts = List[Int]()  # other, after-nl, at-0, other-after-word
     var nstart_ctx = 4 if has_wb else 3
@@ -1815,7 +1860,7 @@ def build_eager_dfa(
                             accu_p[unsafe_offset=ci] = gv
 
         if work > EDFA_WORK_BUDGET:
-            return  # attempt too expensive: stay invalid, use LazyDFA
+            return  # attempt too expensive: stay invalid, use lazy DFA
         rows.append(SIMD[DType.int32, 256](-1))
         var row = _row_cells(rows.unsafe_ptr()).unsafe_offset(cur * 256)
         for ci in range(nclasses):
@@ -1877,7 +1922,7 @@ def build_eager_dfa(
                     _classic_flags(n_w, n_n, match_bits, eol_end_ok, eol_nl_ok)
                 )
                 if nsets >= EDFA_STATE_CAP + 1:
-                    return  # state blowup: stay invalid, use LazyDFA
+                    return  # state blowup: stay invalid, use lazy DFA
                 found = nsets
                 hashv[found] = h
                 prevv[found] = Int8(1) if prev else Int8(0)
@@ -1893,7 +1938,7 @@ def build_eager_dfa(
             )
         cur += 1
         if nsets > EDFA_STATE_CAP:
-            return  # state blowup: stay invalid, use LazyDFA
+            return  # state blowup: stay invalid, use lazy DFA
 
     var pstarts = _edfa_finish(
         result,
@@ -2135,9 +2180,7 @@ def _edfa_finish(
 #
 # The DFA metadata `d` and the table/flags arrive as comptime parameters, so
 # the arrays lower to constant data and start states / feature booleans /
-# acceleration data fold into the instruction stream. Each walker mirrors
-# the corresponding LazyDFA method exactly, minus the lazy construction and
-# its fallible paths.
+# acceleration data fold into the instruction stream.
 
 
 @always_inline
@@ -2889,7 +2932,7 @@ def edfa_full_match[
     table: StringLiteral,
     flags: Array[UInt8, ns],
 ](input: Span[Byte, origin]) -> Bool:
-    """Anchored full match (mirrors LazyDFA.full_match).
+    """Anchored full match.
 
     Dispatches once per walk between an accelerated and a plain loop:
     inputs too short for a vector chunk take the plain loop and pay no
@@ -3242,8 +3285,7 @@ def _edfa_walk_from[
                             last_match = pos
                             comptime if earliest:
                                 return pos
-                # Died mid-input: EOL-at-end flags don't apply (mirrors the
-                # `current >= 0` guard in LazyDFA.match_at).
+                # Died mid-input: EOL-at-end flags don't apply.
                 comptime if cap > 0:
                     cur_vec = _sheng_step[cap](table, b, cur_vec)
                     cur = Int(cur_vec[0])
@@ -3425,7 +3467,7 @@ def edfa_match_at[
 
     What that position MEANS depends on the table: over the classic
     subset construction it is the leftmost-longest end of a match
-    anchored at `start` (mirrors LazyDFA.match_at); over a leftmost-first
+    anchored at `start`; over a leftmost-first
     table (static_lfdfa.mojo), whose start states are the unanchored
     ones, it is Python's leftmost-first end of the first match at or
     after `start`.

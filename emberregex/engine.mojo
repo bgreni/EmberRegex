@@ -172,25 +172,22 @@ from .backtrack import (
     sbt_memo_ok,
     sbt_memo_rows,
 )
-from .dfa import LazyDFA
 from .lazy_lf import (
     LLF_FRESH_TAG,
     LLF_ID_MASK,
     LLF_MATCH_TAG,
     LLF_ROW_BYTES,
     LLF_START_TAG,
-    LazyLF,
-    _Cache,
-    lazy_lf_eligible,
-)
-from .lazy_look import (
+    LLF_UNKNOWN,
     LLK_BEFORE,
     LLK_DEAD_BEFORE,
-    LazySlots,
-    LookLF,
-    _ctx_of,
-    lazy_look_eligible,
+    LazyLF,
+    _Cache,
+    has_anchor,
+    lazy_eligible,
+    left_ctx,
 )
+from .lazy_look import LazySlots
 from .static_dfa import (
     EagerDFA,
     _edfa_accel_beyond,
@@ -1234,11 +1231,9 @@ def _reaches_consuming_before_match(
 
 def _dfa_end_is_leftmost_first(nfa: NFA, cyclic: List[Bool]) -> Bool:
     """Comptime: True when the DFA's leftmost-longest end always equals the
-    backtracker's leftmost-first end, letting _lf_end_at skip its re-run
-    (which also stops the per-NFA-state backtracker tree from being
-    elaborated for these patterns) and the leftmost-first lane try its
-    first candidate anchored on the classic table
-    (`Regex._lf_anchored_classic`).
+    backtracker's leftmost-first end, letting `_dfa_prefix_end` report it
+    and the leftmost-first lane try its first candidate anchored on the
+    classic table (`Regex._lf_anchored_classic`).
 
     Two independent sufficient conditions, either of which proves
     equality (see the helpers):
@@ -1905,8 +1900,8 @@ def _dfa_candidate(nfa: NFA, cyclic: List[Bool]) -> Bool:
     several times faster than a forward + reverse table walk. The one
     shape kept off outright is a word anchor whose continuation reaches
     a BOL kind (`\\b^`), which the lanes cannot expand in context; and
-    since the LazyDFA (dfa.mojo) does not model word anchors,
-    `_compute_strategy` requires the eager table to have built.
+    `_compute_strategy` requires the eager table to have built: behind
+    it these shapes are the backtracker's.
 
     A one-pass capture pattern the one-pass DFA takes (`_use_onepass`)
     is always an alternation-loop shape, which this heuristic already
@@ -1948,7 +1943,7 @@ struct MatchStrategy:
     skipping) apply.
 
     `use_dfa` means "a DFA engine runs this pattern"; `use_eager_dfa`
-    selects the comptime-determinized table over the runtime LazyDFA for
+    selects the comptime-determinized table over the runtime lazy DFA for
     `match()` (fullmatch — language membership, the classic table);
     `use_sheng` further selects the shuffle walker over the table walk
     for small eager DFAs on targets with a native byte shuffle.
@@ -1961,19 +1956,14 @@ struct MatchStrategy:
     struct reads the leftmost-first table's validity only for a LAZY
     pattern, whose `use_dfa` genuinely depends on it (a lazy pattern
     rides the DFA lanes only when both tables built; otherwise it takes
-    the backtracker, never the LazyDFA whose longest-end walk is the
-    wrong engine for `.*?`).
+    the backtracker).
 
     Where the search verbs of a `use_dfa` pattern go when the
-    leftmost-first lane is off: Teddy if `use_teddy`; the LazyDFA with
-    the backtracker end re-run if the CLASSIC table overflowed
-    (`_use_lazy_dfa`); and otherwise — the classic table fits but the
-    leftmost-first one overflowed, a greedy near-cap shape such as
-    `(?:a|b|\n)*a(?:a|b|\n){6}` — the backtracker. Constructing a
-    runtime LazyDFA for that last case would put an NFA copy into
-    `__init__` (and a raising search path) on a pattern whose match()
-    is a pure table walk, and the old per-position anchored walk over
-    the classic table is gone, so the general engine serves it.
+    leftmost-first lane is off: Teddy if `use_teddy`; otherwise — the
+    classic table fits but the leftmost-first one overflowed, a greedy
+    near-cap shape such as `(?:a|b|\n)*a(?:a|b|\n){6}` — the backtracker.
+    (Where the CLASSIC table overflowed, `_use_lazy_dfa`, they run on the
+    lazy DFA of lazy_lf.mojo.)
     """
 
     var use_simd_literal: Bool
@@ -2011,12 +2001,11 @@ def _compute_strategy(
 ) -> MatchStrategy:
     # A lazy pattern rides the DFA lanes only when BOTH tables built:
     # the classic one for match() and the leftmost-first one for the
-    # search verbs. Otherwise it stays on the backtracker — never the
-    # LazyDFA, whose longest-end walk is the wrong engine for `.*?`.
+    # search verbs. Otherwise it stays on the backtracker.
     # `lazy_lf_valid` is only meaningful (and only evaluated by the
     # caller) when `nfa.has_lazy`.
     # A word-anchor pattern rides the DFA lanes only when the eager
-    # table built: the runtime LazyDFA does not model word anchors.
+    # table built.
     var use_dfa = (
         dfa_candidate
         and (not nfa.has_lazy or (eager_dfa_valid and lazy_lf_valid))
@@ -2320,7 +2309,7 @@ def _lane_use_lazy_lf[pattern: String, flags: RegexFlags]() -> Bool:
             and not R._use_dfa_span
         )
         and not R._use_runs
-        and (lazy_lf_eligible(R.nfa) or R._wide and lazy_look_eligible(R.nfa))
+        and lazy_eligible(R.nfa)
     ):
         return True
     return False
@@ -2328,7 +2317,7 @@ def _lane_use_lazy_lf[pattern: String, flags: RegexFlags]() -> Bool:
 
 def _lane_use_look[pattern: String, flags: RegexFlags]() -> Bool:
     comptime R = Regex[pattern, flags]
-    comptime if R._use_lazy_lf and R._wide and not lazy_lf_eligible(R.nfa):
+    comptime if R._use_lazy_lf and has_anchor(R.nfa):
         return True
     return False
 
@@ -2434,7 +2423,8 @@ def _lane_may_go_far[pattern: String, flags: RegexFlags]() -> Bool:
         and not R._use_bt_window
         and not R._can_be_empty
         and not R._use_lazy_lf
-        and lazy_lf_eligible(R.nfa)
+        and lazy_eligible(R.nfa)
+        and not has_anchor(R.nfa)
     ):
         return True
     return False
@@ -2449,7 +2439,7 @@ def _lane_use_bt_far[pattern: String, flags: RegexFlags]() -> Bool:
 
 def _lane_has_llf[pattern: String, flags: RegexFlags]() -> Bool:
     comptime R = Regex[pattern, flags]
-    comptime if (R._use_lazy_lf and not R._use_look) or R._may_go_far:
+    comptime if R._use_lazy_lf or R._may_go_far:
         return True
     return False
 
@@ -2630,9 +2620,7 @@ def _lane_end_min_rest[pattern: String, flags: RegexFlags]() -> Int:
 def _lane_bt_by_literal[pattern: String, flags: RegexFlags]() -> Bool:
     comptime R = Regex[pattern, flags]
     comptime if (
-        not (R._use_lf_lane or R._use_lazy_dfa)
-        and R._use_bt_window
-        and len(R._bt_lit.bytes) >= 2
+        not R._use_lf_lane and R._use_bt_window and len(R._bt_lit.bytes) >= 2
     ):
         return True
     return False
@@ -2791,10 +2779,7 @@ def _lane_match_rows[pattern: String, flags: RegexFlags]() -> Int:
 def _lane_bt_loops[pattern: String, flags: RegexFlags]() -> Bool:
     comptime R = Regex[pattern, flags]
     comptime if not (
-        R._strategy.use_simd_literal
-        or R._use_lf_lane
-        or R._strategy.use_teddy
-        or R._use_lazy_dfa
+        R._strategy.use_simd_literal or R._use_lf_lane or R._strategy.use_teddy
     ) and (R._sbt_general_loop or _SbtSt[R._pat, R._start].info.loop_rows > 0):
         return True
     return False
@@ -2972,7 +2957,6 @@ def _lane_end_on[pattern: String, flags: RegexFlags]() -> Bool:
         and R._strategy.start_anchor != AnchorKind.bol_crlf
         and not R._strategy.use_teddy
         and not R._use_scan_filter
-        and (R._use_lf_lane or not R._use_lazy_dfa)
         and not R._refuses
         and not R._bt_by_literal
     ):
@@ -2995,7 +2979,6 @@ def _lane_plan_ok[pattern: String, flags: RegexFlags]() -> Bool:
         and not R._strategy.use_teddy
         and R._strategy.start_anchor != AnchorKind.bol
         and R._strategy.start_anchor != AnchorKind.bol_crlf
-        and (R._use_lf_lane or not R._use_lazy_dfa)
     ):
         return True
     return False
@@ -3480,19 +3463,11 @@ struct MatchIter[
             return Self.Element(
                 matched=rng[0] >= 0, start=rng[0], end=rng[1], slots=slots^
             )
-        elif Self._R._strategy.use_teddy or Self._R._use_lazy_dfa:
-            try:
-                var rng = re._dfa_next(input, self._pos)
-                if rng[0] < 0:
-                    return Self.Element.no_match()
-                return Self._R._span_result(rng[0], rng[1])
-            except EngineGaveUp:
-                # See match(): only the lazy DFA can raise here.
-                comptime if Self._R._use_lazy_dfa:
-                    return self._hand_over()
-                else:
-                    assert False, "eager DFA walker raised"
-                    return Self.Element.no_match()
+        elif Self._R._strategy.use_teddy:
+            var rng = re._teddy_next(input, self._pos)
+            if rng[0] < 0:
+                return Self.Element.no_match()
+            return Self._R._span_result(rng[0], rng[1])
         else:
             try:
                 var slots = materialize[ALL_NEG_ONES[Self._R._num_slots]]()
@@ -3751,12 +3726,10 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     # Mutually exclusive with `_use_lf_dfa` (captures vs. none); the
     # verbs read the two as one lane with a comptime slot-fill switch.
     comptime _use_dfa_span = _lane_use_dfa_span[Self.pattern, Self.flags]()
-    # The LazyDFA's search verbs run leftmost-first when the pattern has no
-    # anchors or lookaround (lazy_lf.mojo): one unanchored forward walk
-    # for the leftmost-first end and a reverse walk for the start, both
-    # built at runtime — no anchored walk per start position and no
-    # backtracker re-run per match (`_lf_end_at`). They ride the
-    # leftmost-first lane's verb loops; `_lf_next_match` dispatches.
+    # Where the tables overflow, the search verbs run on lazy_lf.mojo: one
+    # unanchored forward walk for the leftmost-first end and a reverse walk
+    # for the start, both built at runtime. They ride the leftmost-first
+    # lane's verb loops; `_lf_next_match` dispatches.
     # Not where the class-run lane serves them, so that a `Regex` carries no
     # engine that nothing asks.
     comptime _use_lazy_lf = _lane_use_lazy_lf[Self.pattern, Self.flags]()
@@ -3767,8 +3740,8 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     comptime _may_go_far = _lane_may_go_far[Self.pattern, Self.flags]()
     comptime _use_bt_far = _lane_use_bt_far[Self.pattern, Self.flags]()
     comptime _has_llf = _lane_has_llf[Self.pattern, Self.flags]()
-    # A `_wide` pattern has no backtracker to leave its anchors to, nor one
-    # for its captures (lazy_look.mojo).
+    # An anchor asks for a step at the end of the input. A `_wide` pattern
+    # has no backtracker for its captures (lazy_look.mojo).
     comptime _use_look = _lane_use_look[Self.pattern, Self.flags]()
     comptime _use_lazy_slots = _lane_use_lazy_slots[Self.pattern, Self.flags]()
     # ...and for a single-class repeat (`NFA.class_repeat`) the forward
@@ -3829,7 +3802,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         not Self._words_fp0.valid or Self._words_fp0.density <= WORDS_FP_DENSITY
     ) else build_fingerprint(Self.nfa, True)
     comptime _words_scan = _lane_words_scan[Self.pattern, Self.flags]()
-    # LazyDFA only backs DFA patterns whose CLASSIC comptime
+    # The lazy DFA only backs DFA patterns whose CLASSIC comptime
     # determinization overflowed EDFA_STATE_CAP — and that Teddy didn't
     # claim. Lazy patterns never reach it (see _compute_strategy), and a
     # greedy pattern whose classic table fits but whose leftmost-first
@@ -4091,8 +4064,8 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     )
     # Field, not a per-method call: the check runs a cycle-flags pass over
     # the NFA, and comptime memoization covers field declarations only.
-    # Consulted by the Teddy and LazyDFA search lanes (_lf_end_at) and
-    # by the leftmost-first lane's anchored-first attempt (below).
+    # Consulted by `match_prefix` (`_dfa_prefix_end`) and by the
+    # leftmost-first lane's anchored-first attempt (below).
     comptime _lf_end_is_dfa_end = _dfa_end_is_leftmost_first(
         Self.nfa, Self._cyclic
     )
@@ -4267,9 +4240,8 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     var _dfa_nfa: NFA if (
         Self._use_lazy_dfa or Self._may_go_far or Self._wide
     ) else NoneType
-    var _dfa: LazyDFA if Self._use_lazy_dfa else NoneType
+    var _dfa: LazyLF if Self._use_lazy_dfa else NoneType
     var _llf: LazyLF if Self._has_llf else NoneType
-    var _look: LookLF if Self._use_look else NoneType
     var _lazy_slots: LazySlots if Self._use_lazy_slots else NoneType
     var _simd_lit: TypeForPrefixLength[
         Self._strategy.prefix_len
@@ -4302,7 +4274,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         comptime if Self._use_lazy_dfa:
             var nfa = runtime_nfa[Self._pat]()
             self._dfa_nfa = rebind_var[type_of(self._dfa_nfa)](nfa^)
-            var dfa = LazyDFA()
+            var dfa = LazyLF(whole=True)
             self._dfa = rebind_var[type_of(self._dfa)](dfa^)
         else:
             comptime if Self._wide:
@@ -4322,10 +4294,6 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             self._llf = rebind_var[type_of(self._llf)](llf^)
         else:
             self._llf = rebind_var[type_of(self._llf)](None)
-        comptime if Self._use_look:
-            self._look = LookLF()
-        else:
-            self._look = None
         comptime if Self._use_lazy_slots:
             self._lazy_slots = LazySlots()
         else:
@@ -4338,19 +4306,16 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         else:
             self._simd_lit = None
 
-    # --- DFA engine dispatch: comptime table walk or runtime LazyDFA ------
-    # Only the lazy branches can raise (EngineGaveUp -> Pike VM fallback);
-    # the eager tables are complete by construction. match() dispatches
-    # over the classic table; the search verbs over the leftmost-first
-    # lane (_lf_next_match) when it built, else Teddy or the LazyDFA
-    # through _dfa_match_at / _dfa_search_forward, else (classic table
-    # fits, leftmost-first overflowed) the backtracker — see
-    # MatchStrategy's docstring.
+    # --- match() on a table, or on the lazy automaton ---------------------
+    # Only the lazy one can raise (EngineGaveUp -> Pike VM fallback); the
+    # eager tables are complete by construction.
 
     @always_inline
     def _dfa_full_match[
         origin: Origin, //
-    ](mut self, input: Span[Byte, origin]) raises EngineGaveUp -> Bool:
+    ](
+        mut self, input: Span[Byte, origin], start: Int
+    ) raises EngineGaveUp -> Bool:
         comptime if Self._strategy.use_teddy:
             return teddy_full_match[alt=Self._lit_alt_rt](input)
         elif Self._strategy.use_sheng:
@@ -4368,40 +4333,8 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             ](input)
         else:
             ref dfa_nfa = rebind[NFA](self._dfa_nfa)
-            ref dfa = rebind[LazyDFA](self._dfa)
-            return dfa.full_match(dfa_nfa, input)
-
-    @always_inline
-    def _dfa_match_at[
-        origin: Origin, //, earliest: Bool = False
-    ](
-        mut self, input: Span[Byte, origin], start: Int
-    ) raises EngineGaveUp -> Int:
-        comptime if Self._strategy.use_teddy:
-            return teddy_match_at[alt=Self._lit_alt_rt](input, start)
-        else:
-            ref dfa_nfa = rebind[NFA](self._dfa_nfa)
-            ref dfa = rebind[LazyDFA](self._dfa)
-            return dfa.match_at[earliest=earliest](dfa_nfa, input, start)
-
-    @always_inline
-    def _dfa_search_forward[
-        origin: Origin, //, earliest: Bool = False
-    ](
-        mut self, input: Span[Byte, origin], start: Int
-    ) raises EngineGaveUp -> Tuple[Int, Int]:
-        comptime if Self._strategy.use_teddy:
-            return teddy_search_forward[alt=Self._lit_alt_rt](input, start)
-        else:
-            ref dfa_nfa = rebind[NFA](self._dfa_nfa)
-            ref dfa = rebind[LazyDFA](self._dfa)
-            return dfa.search_forward[earliest=earliest](
-                dfa_nfa,
-                input,
-                start,
-                Self._first_byte_bitmap,
-                Self._strategy.first_byte_useful,
-            )
+            ref dfa = rebind[LazyLF](self._dfa)
+            return dfa.whole_match(dfa_nfa, input, start)
 
     # --- Leftmost-first lane: unanchored forward scan + reverse start ----
 
@@ -6685,37 +6618,25 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 p = self._llf_next(input, input_len, p, gap)
                 if p < 0:
                     return (-1, -1)
-                comptime if Self._use_look:
-                    var end = self._look_find_end[earliest=earliest](
-                        input, p, gap
-                    )
-                    if end < 0 or earliest or not starts:
-                        return (min(p, end), end)
-                    var start = self._look.rev_find_start(
-                        rebind[NFA](self._dfa_nfa), input, end, p
-                    )
-                    assert start >= 0, "lazy reverse DFA lost the match start"
-                    return (start, end)
-                else:
-                    var fe = self._llf_find_end[
-                        earliest=earliest, tries=Self._llf_tries
-                    ](input, p, Pointer(to=gap))
-                    var end = fe[0]
-                    if end < 0:
-                        comptime if Self._llf_tries:
-                            if end == -2:
-                                p = fe[1]
-                                continue
-                        return (-1, -1)
-                    comptime if Self._llf_start_from_walk:
-                        return (fe[1], end)
-                    if earliest or not starts:
-                        return (p, end)
-                    ref nfa = rebind[NFA](self._dfa_nfa)
-                    ref llf = rebind[LazyLF](self._llf)
-                    var start = llf.rev_find_start(nfa, input, end, p)
-                    assert start >= 0, "lazy reverse DFA lost the match start"
-                    return (start, end)
+                var fe = self._llf_find_end[
+                    earliest=earliest, tries=Self._llf_tries
+                ](input, p, Pointer(to=gap))
+                var end = fe[0]
+                if end < 0:
+                    comptime if Self._llf_tries:
+                        if end == -2:
+                            p = fe[1]
+                            continue
+                    return (-1, -1)
+                comptime if Self._llf_start_from_walk:
+                    return (fe[1], end)
+                if earliest or not starts:
+                    return (min(p, end), end)
+                ref nfa = rebind[NFA](self._dfa_nfa)
+                ref llf = rebind[LazyLF](self._llf)
+                var start = llf.rev_find_start(nfa, input, end, p)
+                assert start >= 0, "lazy reverse DFA lost the match start"
+                return (start, end)
         except EngineGaveUp:
             var r = pike_run[Self._num_slots, Self._may_look](
                 nfa_bytes[Self._pat](), input, pos, unanchored=True
@@ -6863,10 +6784,18 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         origin: Origin, //
     ](self, input: Span[Byte, origin], input_len: Int, pos: Int) -> Int:
         """First position >= `pos` where a match can begin (filter prefix
-        / Teddy alternation prefix, else the first-byte class), `pos`
-        itself when there is no prefilter; -1 when none remains."""
+        / Teddy alternation prefix, else the first-byte class, or a line's
+        start), `pos` itself when there is no prefilter; -1 when none
+        remains."""
         comptime if Self._use_scan_filter:
             return self._scan_candidate(input, input_len, pos)
+        elif Self._strategy.start_anchor == AnchorKind.bol:
+            return pos if pos == 0 else -1
+        elif Self._strategy.start_anchor == AnchorKind.bol_multiline:
+            if pos == 0 or input.unsafe_get(pos - 1) == CHAR_NEWLINE:
+                return pos
+            var nl = simd_find_byte(input, CHAR_NEWLINE, pos)
+            return nl + 1 if nl >= 0 else -1
         elif Self._strategy.first_byte_useful:
             return self._next_candidate_pos(input, input_len, pos)
         else:
@@ -6891,92 +6820,13 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 return self._llf_candidate(input, input_len, c)
         return self._llf_candidate(input, input_len, pos)
 
-    def _look_find_end[
-        origin: Origin, //, earliest: Bool = False
-    ](
-        mut self, input: Span[Byte, origin], p: Int, mut gap: GapAt
-    ) raises EngineGaveUp -> Int:
-        """`_llf_find_end` on `LookLF`."""
-        ref nfa = rebind[NFA](self._dfa_nfa)
-        ref lf = rebind[LookLF](self._look)
-        lf.ensure_init(nfa)
-        var n = len(input)
-        var row = lf.ncls * LLF_ROW_BYTES
-        var q = p
-        lf.run_start = p
-        var id = lf.f_start(nfa, _ctx_of(-1 if q == 0 else Int(input[q - 1])))
-        var last = q if lf.fwd.flag.unsafe_get(id) else -1
-        var cur = id * row
-        while True:
-            comptime if earliest:
-                if last >= 0:
-                    break
-            var trans = lf.fwd.trans.unsafe_ptr().unsafe_bitcast[UInt8]()
-            var cls = lf.cls.unsafe_ptr()
-            var t = 0
-            # Two at a time: `cur` need not move at each byte.
-            while q + 2 <= n:
-                t = _llf_step(trans, cls, input, cur, q)
-                if UInt(t) > UInt(LLF_ID_MASK):
-                    break
-                var t2 = _llf_step(trans, cls, input, t, q + 1)
-                if UInt(t2) > UInt(LLF_ID_MASK):
-                    cur = t
-                    t = t2
-                    q += 1
-                    break
-                cur = t2
-                q += 2
-            if q == n - 1:
-                t = _llf_step(trans, cls, input, cur, q)
-                if UInt(t) <= UInt(LLF_ID_MASK):
-                    cur = t
-                    q = n
-            var b = -1
-            if q < n:
-                b = Int(input.unsafe_get(q))
-            else:
-                t = Int(
-                    lf.fwd.trans.unsafe_get(cur // LLF_ROW_BYTES + lf.ncls - 1)
-                )
-            if t == -1:
-                t = lf.f_step(nfa, cur // row, b, q)
-            if t < 0:
-                if t == Int(LLK_DEAD_BEFORE):
-                    last = q
-                break
-            if (t & LLK_BEFORE) != 0:
-                last = q
-            q += 1
-            cur = t & LLF_ID_MASK
-            if (t & LLF_MATCH_TAG) != 0:
-                last = q
-            comptime if (
-                Self._use_scan_filter
-                or Self._use_plan
-                or Self._strategy.first_byte_useful
-            ):
-                if (t & LLF_START_TAG) != 0:
-                    var c = self._llf_next(input, n, q, gap)
-                    if c < 0:
-                        break
-                    lf.jumps.record(lf.fwd, c - q)
-                    if c > q:
-                        lf.fwd.bytes += q - lf.run_start
-                        lf.run_start = c
-                        q = c
-                        cur = row * lf.f_start(
-                            nfa, _ctx_of(Int(input.unsafe_get(q - 1)))
-                        )
-        lf.fwd.bytes += max(q - lf.run_start, 0)
-        return last
-
     def _llf_find_end[
         origin: Origin,
         go: MutOrigin,
         //,
         earliest: Bool = False,
         tries: Bool = False,
+        anchored: Bool = False,
     ](
         mut self, input: Span[Byte, origin], p: Int, gap_at: Pointer[GapAt, go]
     ) raises EngineGaveUp -> Tuple[Int, Int]:
@@ -6988,27 +6838,31 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         match start under `_llf_start_from_walk`, whose walks keep the
         start tag for it. `earliest` ends the walk at the first match it
         meets: is_match()'s question. `tries`: (-2, q) when nothing is alive
-        at `q` and the start plan is on, for `_llf_try` to go on there."""
+        at `q` and the start plan is on, for `_llf_try` to go on there.
+        `anchored`: of the match that starts at `p`."""
         ref gap = gap_at[]
         ref nfa = rebind[NFA](self._dfa_nfa)
         ref llf = rebind[LazyLF](self._llf)
         llf.ensure_init(nfa)
         var input_len = len(input)
         var row = llf.ncls * LLF_ROW_BYTES
-        var cur = llf.f_start * row
-        var last = p if llf.f_is_match(llf.f_start) else -1
         var q = p
+        llf.run_start = p
+        var id = llf.f_start(
+            nfa, left_ctx(input, p) if Self._use_look else 0, anchored
+        )
+        var cur = id * row
+        var last = p if llf.fwd.flag.unsafe_get(id) else -1
         var tstart = p
         comptime if earliest:
             if last >= 0:
                 return (last, tstart)
-        llf.f_begin(q)
         # Raw table pointers carry the lists' interior origins, so every
         # `mut` call on `llf` below invalidates them: both are re-read
         # after each one (all of them are off the per-byte path).
         var tb = llf.fwd.trans.unsafe_ptr().unsafe_bitcast[UInt8]()
         var cls = llf.cls.unsafe_ptr()
-        while q < input_len:
+        while True:
             # Plain transitions (no tag, not unknown/dead) four at a time:
             # one unsigned compare per byte, the walk's only branch.
             while q + 4 <= input_len:
@@ -7032,15 +6886,34 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                     break
                 cur = a4
                 q += 4
-            if q >= input_len:
-                break
-            var t = _llf_step(tb, cls, input, cur, q)
-            if t < 0:
-                t = llf.f_step(nfa, cur // row, input.unsafe_get(q), q)
-                if t < 0:
+            var t: Int
+            if q < input_len:
+                t = _llf_step(tb, cls, input, cur, q)
+            else:
+                comptime if Self._use_look:
+                    # `$`, `\b`: the end of the input is a column too.
+                    t = Int(
+                        llf.fwd.trans.unsafe_get(
+                            cur // LLF_ROW_BYTES + llf.ncls - 1
+                        )
+                    )
+                else:
                     break
-                tb = llf.fwd.trans.unsafe_ptr().unsafe_bitcast[UInt8]()
-                cls = llf.cls.unsafe_ptr()
+            if t < 0:
+                if t == Int(LLF_UNKNOWN):
+                    var b = Int(input.unsafe_get(q)) if q < input_len else -1
+                    t = llf.f_step(nfa, cur // row, b, q)
+                    tb = llf.fwd.trans.unsafe_ptr().unsafe_bitcast[UInt8]()
+                    cls = llf.cls.unsafe_ptr()
+                if t < 0:
+                    if t == Int(LLK_DEAD_BEFORE):
+                        last = q
+                    break
+            comptime if Self._use_look:
+                if (t & LLK_BEFORE) != 0:
+                    last = q
+                    comptime if earliest:
+                        break
             q += 1
             cur = t & LLF_ID_MASK
             if t > LLF_ID_MASK:
@@ -7057,33 +6930,39 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                         # that is now live. The match starts on it, not
                         # at the truncated bytes before it.
                         tstart = q - 1
-                comptime if (
+                comptime if not anchored and (
                     Self._use_scan_filter
                     or Self._use_plan
                     or Self._strategy.first_byte_useful
+                    or Self._strategy.start_anchor == AnchorKind.bol_multiline
                 ):
                     if (t & LLF_START_TAG) != 0:
                         # Bare restart state: nothing live, so no match
                         # can begin before the next candidate.
-                        llf.f_end(q)
                         comptime if tries:
                             if (
                                 last < 0
                                 and self._plan_worth(input, q)
                                 and gap.on(q)
                             ):
+                                llf.fwd.bytes += q - llf.run_start
                                 return (-2, q)
                         var c = self._llf_next(input, input_len, q, gap)
-                        if c < 0 or c >= input_len:
-                            return (last, tstart)
+                        if c < 0 or (c >= input_len and not Self._use_look):
+                            break
                         comptime if not Self._llf_start_from_walk:
-                            llf.jumps.record(llf.fwd, c - q)
-                        q = c
-                        tstart = c
-                        llf.f_begin(q)
+                            if c < input_len:
+                                llf.jumps.record(llf.fwd, c - q)
+                        if c > q:
+                            llf.fwd.bytes += q - llf.run_start
+                            llf.run_start = c
+                            q = c
+                            tstart = c
+                            comptime if Self._use_look:
+                                cur = row * llf.f_start(nfa, left_ctx(input, q))
                         tb = llf.fwd.trans.unsafe_ptr().unsafe_bitcast[UInt8]()
                         cls = llf.cls.unsafe_ptr()
-        llf.f_end(q)
+        llf.fwd.bytes += max(q - llf.run_start, 0)
         return (last, tstart)
 
     @no_inline
@@ -7216,16 +7095,10 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         ref ls = rebind[LazySlots](self._lazy_slots)
         ls.ensure_init(nfa)
         var addr = Int(slots.unsafe_ptr())
-        comptime if Self._use_look:
-            ref lf = rebind[LookLF](self._look)
-            lf.ensure_init(nfa)
-            if ls.write(nfa, input, start, end, addr, Self._num_slots, lf):
-                return
-        else:
-            ref lf = rebind[LazyLF](self._llf)
-            lf.ensure_init(nfa)
-            if ls.write(nfa, input, start, end, addr, Self._num_slots, lf):
-                return
+        ref lf = rebind[LazyLF](self._llf)
+        lf.ensure_init(nfa)
+        if ls.write(nfa, input, start, end, addr, Self._num_slots, lf):
+            return
         self._pike_span(input, start, end, slots, pike)
 
     @no_inline
@@ -7516,7 +7389,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             try:
                 var full: Bool
                 comptime if not ranged:
-                    full = self._dfa_full_match(input)
+                    full = self._dfa_full_match(input, 0)
                 elif Self._strategy.use_teddy:
                     # Not `teddy_match_at`, which stops at the first
                     # literal (`foo|foobar`). Literals have no context,
@@ -7527,12 +7400,12 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                     # the end of the input exactly when that is an end.
                     full = self._edfa_match_at(input, start) == len(input)
                 else:
-                    full = self._dfa_match_at(input, start) == len(input)
+                    full = self._dfa_full_match(input, start)
                 if full:
                     return Self._span_result(start, len(input))
                 return MatchResult[Self._num_slots].no_match()
             except EngineGaveUp:
-                # Only the lazy DFA can raise here (`dfa_state_cap`): for
+                # Only the lazy DFA can raise here (`llf_state_cap`): for
                 # eager/Sheng/Teddy tables the handler is dead, yet an
                 # unreachable `except` body still ELABORATES, and naming
                 # `_pike_*` drags the runtime parser + NFA builder + Pike
@@ -7759,19 +7632,23 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 if chunk == lit:
                     return Self._span_result(start, end)
             return MatchResult[Self._num_slots].no_match()
-        elif Self._strategy.use_dfa:
+        elif Self._strategy.use_dfa and not Self._use_lazy_dfa:
+            var end = self._dfa_prefix_end(input, start)
+            if end < 0:
+                return MatchResult[Self._num_slots].no_match()
+            return Self._span_result(start, end)
+        elif Self._use_lazy_dfa and Self._use_lazy_lf:
+            # Not the backtracker: too wide for a table is dear to compile.
+            var gap = GapAt(False)
             try:
-                var end = self._dfa_prefix_end(input, start)
+                var end = self._llf_find_end[anchored=True](
+                    input, start, Pointer(to=gap)
+                )[0]
                 if end < 0:
                     return MatchResult[Self._num_slots].no_match()
                 return Self._span_result(start, end)
             except EngineGaveUp:
-                # See match(): only the lazy DFA can raise here.
-                comptime if Self._use_lazy_dfa:
-                    return self._pike_prefix(input, start)
-                else:
-                    assert False, "eager DFA walker raised"
-                    return MatchResult[Self._num_slots].no_match()
+                return self._pike_prefix(input, start)
         else:
             # Capture patterns stay here even where search() has the DFA
             # span lane, as in match(): one anchored attempt fills the
@@ -7798,11 +7675,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     @always_inline
     def _dfa_prefix_end[
         origin: Origin, //
-    ](
-        mut self, input: Span[Byte, origin], start: Int
-    ) raises EngineGaveUp -> Int:
+    ](self, input: Span[Byte, origin], start: Int) -> Int:
         """Leftmost-first end of the match that starts at `start`, or -1,
-        on whichever DFA (or Teddy) the pattern has.
+        on the tables (or Teddy).
 
         The classic table is asked first: it is anchored, so it dies as
         soon as nothing can start at `start`. Its end is the LONGEST one,
@@ -7824,28 +7699,24 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             if end != -2:
                 return end
         comptime if Self._strategy.use_teddy:
-            return self._dfa_match_at(input, start)
-        elif Self._strategy.use_eager_dfa:
+            return teddy_match_at[alt=Self._lit_alt_rt](input, start)
+        else:
             var end = self._edfa_match_at(input, start)
-            comptime if Self._use_lf_dfa and not Self._lf_end_is_dfa_end:
+            comptime if Self._lf_end_is_dfa_end:
+                return end
+            elif Self._use_lf_dfa:
                 if end < 0:
                     return -1
                 var accel = True
                 return self._lf_find_end(input, start, accel)
             else:
-                return self._lf_end_at(input, start, end) if end >= 0 else -1
-        else:
-            var end = self._dfa_match_at(input, start)
-            if end < 0:
-                return -1
-            comptime if Self._use_runs:
-                # A greedy loop over one class.
-                return end
-            elif Self._use_lazy_lf and not Self._lf_end_is_dfa_end:
-                var gap = GapAt(Self._use_plan or Self._use_end)
-                return self._llf_find_end(input, start, Pointer(to=gap))[0]
-            else:
-                return self._lf_end_at(input, start, end)
+                if end < 0:
+                    return -1
+                var r = pike_run[Self._num_slots, Self._may_look](
+                    nfa_bytes[Self._pat](), input, start
+                )
+                assert r.matched, "the Pike VM lost the DFA's match"
+                return r.end
 
     def search(
         mut self, input: String, pos: Int = 0
@@ -8047,19 +7918,11 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             return MatchResult[Self._num_slots](
                 matched=True, start=rng[0], end=rng[1], slots=slots^
             )
-        elif Self._strategy.use_teddy or Self._use_lazy_dfa:
-            try:
-                var rng = self._dfa_next(input, start_pos)
-                if rng[0] < 0:
-                    return MatchResult[Self._num_slots].no_match()
-                return Self._span_result(rng[0], rng[1])
-            except EngineGaveUp:
-                # See match(): only the lazy DFA can raise here.
-                comptime if Self._use_lazy_dfa:
-                    return self._pike_search(input, start_pos)
-                else:
-                    assert False, "eager DFA walker raised"
-                    return MatchResult[Self._num_slots].no_match()
+        elif Self._strategy.use_teddy:
+            var rng = self._teddy_next(input, start_pos)
+            if rng[0] < 0:
+                return MatchResult[Self._num_slots].no_match()
+            return Self._span_result(rng[0], rng[1])
         else:
             # `else`, not a trailing fallthrough: a bare block after the
             # comptime if/elif chain elaborates even for patterns whose
@@ -8274,75 +8137,25 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     # --- The iteration every verb but match() and search() runs ----------
 
     @always_inline
-    def _dfa_next[
-        origin: Origin, //, want_end: Bool = True
-    ](
-        mut self, input: Span[Byte, origin], start_pos: Int
-    ) raises EngineGaveUp -> Tuple[Int, Int]:
-        """The leftmost-first match starting at or after `start_pos` on the
-        Teddy / LazyDFA lane, as (start, end), or (-1, -1). Without
-        `want_end` (is_match()) the end is the first one the LazyDFA's walk
-        meets, not Python's."""
-        var input_len = len(input)
-        # BOL anchor: matches can only start at position 0, so one
-        # anchored attempt replaces the whole scan.
-        comptime if Self._strategy.start_anchor == AnchorKind.bol:
-            if start_pos > 0:
-                return (-1, -1)
-            var match_end = self._dfa_match_at[earliest=not want_end](input, 0)
-            if match_end >= 0:
-                return (0, self._lf_end_at[want_end](input, 0, match_end))
-            return (-1, -1)
-
-        # BOL_MULTILINE: matches start only at position 0 or right after a
-        # newline — attempt those and SIMD-skip between them.
-        elif Self._strategy.start_anchor == AnchorKind.bol_multiline:
+    def _teddy_next[
+        origin: Origin, //
+    ](self, input: Span[Byte, origin], start_pos: Int) -> Tuple[Int, Int]:
+        """The leftmost-first match starting at or after `start_pos` of an
+        alternation of literals, or (-1, -1)."""
+        comptime if Self._use_scan_filter:
+            var input_len = len(input)
             var pos = start_pos
             while pos <= input_len:
-                var match_end = self._dfa_match_at[earliest=not want_end](
-                    input, pos
-                )
-                if match_end >= 0:
-                    return (
-                        pos,
-                        self._lf_end_at[want_end](input, pos, match_end),
-                    )
-                var nl = simd_find_byte(input, CHAR_NEWLINE, pos)
-                if nl < 0:
+                pos = self._scan_candidate(input, input_len, pos)
+                if pos < 0:
                     break
-                pos = nl + 1
+                var end = teddy_match_at[alt=Self._lit_alt_rt](input, pos)
+                if end >= 0:
+                    return (pos, end)
+                pos = _scan_bump[Self._scan_step](input, pos)
             return (-1, -1)
-
-        # `else`, not the literal complement: the compiler does not treat
-        # `elif x != A and x != B` as exhaustive, and a chain that can fall
-        # through elaborates the code after it.
         else:
-            comptime if Self._use_scan_filter:
-                var pos = start_pos
-                while pos <= input_len:
-                    pos = self._scan_candidate(input, input_len, pos)
-                    if pos < 0:
-                        break
-                    var match_end = self._dfa_match_at[earliest=not want_end](
-                        input, pos
-                    )
-                    if match_end >= 0:
-                        return (
-                            pos,
-                            self._lf_end_at[want_end](input, pos, match_end),
-                        )
-                    pos = _scan_bump[Self._scan_step](input, pos)
-                return (-1, -1)
-            else:
-                var rng = self._dfa_search_forward[earliest=not want_end](
-                    input, start_pos
-                )
-                if rng[0] < 0:
-                    return (-1, -1)
-                return (
-                    rng[0],
-                    self._lf_end_at[want_end](input, rng[0], rng[1]),
-                )
+            return teddy_search_forward[alt=Self._lit_alt_rt](input, start_pos)
 
     @always_inline
     def _each_match[
@@ -8513,30 +8326,21 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                     pos = rng[1]
                 else:
                     pos = _scan_bump[Self._scan_step](input, rng[0])
-        elif Self._strategy.use_teddy or Self._use_lazy_dfa:
-            try:
-                while pos <= input_len:
-                    var rng = self._dfa_next(input, pos)
-                    if rng[0] < 0:
-                        return
-                    if Self._skip_empty(
-                        input, rng[0] == rng[1], rng[1], pos, behind, start
-                    ):
-                        continue
-                    if not f(
-                        rng[0], rng[1], Array[Int, Self._num_slots](fill=-1)
-                    ):
-                        return
-                    if rng[1] > rng[0]:
-                        pos = rng[1]
-                    else:
-                        pos = _scan_bump[Self._scan_step](input, rng[0])
-            except EngineGaveUp:
-                # See match(): only the lazy DFA can raise here.
-                comptime if Self._use_lazy_dfa:
-                    self._pike_each(input, pos, f, start, behind == pos)
+        elif Self._strategy.use_teddy:
+            while pos <= input_len:
+                var rng = self._teddy_next(input, pos)
+                if rng[0] < 0:
+                    return
+                if Self._skip_empty(
+                    input, rng[0] == rng[1], rng[1], pos, behind, start
+                ):
+                    continue
+                if not f(rng[0], rng[1], Array[Int, Self._num_slots](fill=-1)):
+                    return
+                if rng[1] > rng[0]:
+                    pos = rng[1]
                 else:
-                    assert False, "eager DFA walker raised"
+                    pos = _scan_bump[Self._scan_step](input, rng[0])
         else:
             # `else`, not a trailing fallthrough (see match()).
             #
@@ -8807,21 +8611,13 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             if self._verb_misses(input, start):
                 return False
             return self._lf_is_match(input, start)
-        elif Self._strategy.use_teddy or Self._use_lazy_dfa:
-            comptime if Self._strategy.use_teddy:
-                return (
-                    teddy_search_forward[alt=Self._lit_alt_rt, want_end=False](
-                        input, start
-                    )[0]
-                    >= 0
-                )
-            else:
-                if self._verb_absent(input, start):
-                    return False
-                try:
-                    return self._dfa_next[want_end=False](input, start)[0] >= 0
-                except EngineGaveUp:
-                    return self._pike_search(input, start, True).matched
+        elif Self._strategy.use_teddy:
+            return (
+                teddy_search_forward[alt=Self._lit_alt_rt, want_end=False](
+                    input, start
+                )[0]
+                >= 0
+            )
         else:
             if self._verb_misses(input, start):
                 return False
@@ -11288,9 +11084,6 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 )
         elif Self._strategy.use_teddy:
             search_engine = "Teddy"
-        elif Self._use_lazy_dfa:
-            search_engine = "lazy DFA"
-            search_fallback = "Pike VM"
         elif Self._has_backref:
             search_fallback = "heap-stack backtracker"
         elif Self._use_bt_far:
@@ -11347,6 +11140,8 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         elif Self._use_lazy_lf:
             comptime if Self._use_scan_filter:
                 prefilter.append(prefix_scan)
+            elif Self._strategy.start_anchor == AnchorKind.bol_multiline:
+                prefilter.append("line starts")
             elif Self._strategy.first_byte_useful:
                 prefilter.append("first-byte set")
         elif Self._use_lf_lane:
@@ -11381,15 +11176,6 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                     prefilter.append("first-byte set")
         elif Self._strategy.use_teddy:
             pass
-        elif Self._use_lazy_dfa:
-            comptime if (
-                Self._strategy.start_anchor == AnchorKind.bol_multiline
-            ):
-                prefilter.append("line starts")
-            elif Self._use_scan_filter:
-                prefilter.append(prefix_scan)
-            elif Self._strategy.first_byte_useful:
-                prefilter.append("first-byte set")
         else:
             comptime if Self._bt_by_line:
                 prefilter.append("line starts")
@@ -11497,7 +11283,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         leftmost-first DFA, leftmost-first DFA + one-pass captures,
         leftmost-first DFA + backtracker captures, lazy leftmost-first
         DFA — each optionally followed by "(Sheng, N lanes)" — Teddy,
-        lazy DFA, backtracker. A fallback is the engine a verb continues
+        backtracker. A fallback is the engine a verb continues
         on when its first one gives up (budget, state cap, stack guard).
         `prefilter` lists how the search verbs find candidate starts:
         literal prefix "..", Teddy prefix, inner literal "..",
@@ -11514,54 +11300,6 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         """
         comptime TEXT = static_bytes[Self._explain_text()]()
         return String(TEXT)
-
-    def _lf_end_at[
-        origin: Origin, //, wanted: Bool = True
-    ](self, input: Span[Byte, origin], start: Int, dfa_end: Int) -> Int:
-        """Resolve the leftmost-first (Python re) end of the match at `start`.
-
-        The LazyDFA lane reports leftmost-longest ends — its state sets
-        carry no thread priority, so `a|ab` on "ab" yields end 2 where
-        Python yields 1 (Teddy's ends are already leftmost-first and pass
-        through). That lane is still authoritative for *finding* the
-        leftmost start; this runs the backtracker once,
-        anchored there, to disambiguate the end with the same semantics
-        as every other engine. Costs one anchored run per reported match.
-        The eager search lane no longer needs it: its leftmost-first table
-        (static_lfdfa.mojo) yields Python's end directly.
-
-        Falls back to the Pike VM if the backtracker budget is exhausted,
-        which has the same matches.
-
-        When the pattern's shape guarantees leftmost-longest ==
-        leftmost-first (single greedy loop, branch-free suffix — see
-        _dfa_end_is_leftmost_first), the re-run is skipped at compile time
-        and the DFA's end is returned directly; so it is when the caller
-        has no use for the end (`wanted` False, is_match()).
-        """
-        comptime if (
-            not wanted or Self._lf_end_is_dfa_end or Self._strategy.use_teddy
-        ):
-            # Teddy's end is the first literal in pattern order that
-            # matches: leftmost-first already (teddy_match_at).
-            return dfa_end
-        else:
-            try:
-                # Below the early return: this runs per reported match on
-                # the DFA lanes, and an empty List still costs a few stores
-                # and a destructor edge on a path that never uses it.
-                var sbt_memo = List[UInt64]()
-                var sbt_loops = Self._Loops()
-                var slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
-                var end = self._bt(input, start, slots, sbt_memo, sbt_loops)
-                assert end >= 0, "the backtracker lost the DFA's match"
-                return end
-            except EngineGaveUp:
-                var result = pike_run[Self._num_slots, Self._may_look](
-                    nfa_bytes[Self._pat](), input, start
-                )
-                assert result.matched, "the Pike VM lost the DFA's match"
-                return result.end
 
     def _pike_match(
         self, input: String, start: Int = 0

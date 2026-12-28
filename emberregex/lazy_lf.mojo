@@ -1,13 +1,7 @@
-"""Leftmost-first lazy DFA: the search verbs of DFA patterns whose comptime
-tables overflowed (regex-automata's hybrid DFA, forward and reverse).
+"""Lazy DFAs: the patterns whose comptime tables overflowed, or that are too
+wide for any (regex-automata's hybrid DFA, forward and reverse).
 
-The classic LazyDFA (dfa.mojo) tracks which NFA states are live and runs
-ANCHORED from every start position it tries, reporting the leftmost-
-LONGEST end — so the search verbs re-ran the backtracker per match for
-Python's leftmost-first end (`Regex._lf_end_at`), and a pattern whose
-anchored walk runs far (`Holmes(?:\\s*.+\\s*){0,10}Watson`) paid that walk
-from every candidate. This module is the runtime twin of static_lfdfa +
-static_rdfa, built on demand:
+The runtime twin of static_lfdfa + static_rdfa, built on demand:
 
 - Forward: a state is an ORDERED list of NFA states (thread priority =
   DFS order of the epsilon closure, `out1` before `out2`) plus a
@@ -25,10 +19,16 @@ static_rdfa, built on demand:
   accepts wherever the NFA start is in the set. The smallest accepting
   position at or above the scan's start is the match start (a match
   further left would have been the leftmost-first match).
+- `match()` asks a forward automaton of its own (`whole`), which starts once
+  and drops nothing: its states are sets, as those of the classic table.
 
-Only anchor-free patterns ride it (`lazy_lf_eligible`): no line or word
-anchors, no lookaround, no backreferences — the forward closure never
-needs a position context, so there is one start state.
+`^`, `$`, their multiline forms, `\\b` and the other ASCII word anchors: whether
+one holds is a matter of the bytes on both sides, so a state keeps those that
+the byte behind it leaves open, at their place in the order, with the kind
+of that byte (`_CTX_*`); the transition knows the byte in front too, and
+follows them or drops them. A match that such an anchor ends is therefore
+found on the byte after it (LLK_BEFORE): the end of the input has a column
+of its own. No lookaround and no backreferences (`lazy_eligible`).
 
 Construction cost is what this engine lives or dies by — a bounded
 repeat like `[\\s\\S]{0,100}` mints a new state every few dozen bytes — so
@@ -37,20 +37,23 @@ states are cheap to build and to find: transitions are per BYTE CLASS
 each behaviour once instead of once per distinct byte it meets), member
 lists live in one flat Int32 pool, and interning is an open-addressing
 table over a member hash, verified against the pool. A full cache is
-cleared and the walk carries on from its re-interned state, as in
-dfa.mojo; clearing that stops paying (fewer than
-`LLF_MIN_BYTES_PER_STATE` bytes consumed per state built after
-`LLF_MIN_CLEARS` clears) raises, and the caller re-runs on the Pike VM.
+emptied and the walk goes on from the state it was about to build; emptying
+that stops paying (fewer than `LLF_MIN_BYTES_PER_STATE` bytes consumed per
+state built after `LLF_MIN_CLEARS` times) raises, and the caller re-runs on
+the Pike VM.
 """
 
+from std.collections import Array
 from std.memory import bitcast
 
+from .ast import AnchorKind
 from .charset import BITMAP_WIDTH, CharSet
+from .constants import is_word_byte
 from .nfa import NFA, NFAStateKind
 from .fallback import EngineGaveUp
 
 # The start state's prefilter jumps are judged over this many, and kept
-# while they average this many skipped bytes (`LazyLF.f_jump_skipped`).
+# while they average this many skipped bytes (`StartJumps`).
 comptime LLF_JUMP_PROBATION = 64
 comptime LLF_JUMP_MIN_AVG = 16
 comptime LLF_STATE_CAP = 16384
@@ -82,25 +85,23 @@ comptime LLF_ID_MASK = LLF_FRESH_TAG - 1
 # Bytes per transition entry: the forward values' row scale.
 comptime LLF_ROW_BYTES = 4
 
+comptime LLK_BEFORE = 1 << 30
+"""Tag of a transition: a match ends (backwards: may begin) in front of the
+byte it is about."""
+comptime LLK_DEAD_BEFORE: Int32 = -3
+"""The same when nothing lives on."""
+
 comptime _TABLE_FIRST = 256
 """Slots of a cache's hash table at first: a power of two. It grows with the
 states, at a load of 1/4, because most walks build a handful."""
 
 
-def lazy_lf_eligible(nfa: NFA) -> Bool:
-    """Comptime: True when the NFA has no ANCHOR, lookaround or BACKREF
-    state — nothing whose outcome depends on a position context the
-    lazy leftmost-first states do not carry."""
+def has_anchor(nfa: NFA) -> Bool:
     var states = nfa.states.unsafe_ptr()
     for i in range(len(nfa.states)):
-        match states[unsafe_offset=i].kind:
-            case .anchor | .lookahead | .lookbehind | .backref:
-                return False
-            case .atomic | .cut:
-                return False
-            case .char | .charset | .any | .split | .save | .match:
-                pass
-    return True
+        if states[unsafe_offset=i].kind == NFAStateKind.anchor:
+            return True
+    return False
 
 
 @always_inline
@@ -335,23 +336,76 @@ struct _Cache(Copyable, Movable):
             self.table.unsafe_get(slot) = Int32(id + 1)
 
 
-trait Backwards:
-    """A lazy automaton that can tell how a match got to its end."""
+comptime _CTX_EDGE = 0
+comptime _CTX_NEWLINE = 1
+comptime _CTX_WORD = 2
+comptime _CTX_OTHER = 3
 
-    def back(ref self) -> ref[self] _Cache:
-        """Its reverse states."""
-        ...
 
-    def rev_trace(
-        mut self,
-        nfa: NFA,
-        input: Span[Byte, _],
-        end: Int,
-        start: Int,
-        mut trace: List[Int32],
-    ) raises EngineGaveUp -> Bool:
-        """See `LazyLF.rev_trace`."""
-        ...
+def lazy_eligible(nfa: NFA) -> Bool:
+    """Comptime: every state is one that `LazyLF` knows: no lookaround,
+    BACKREF or atomic group, and of the anchors those that one byte on each
+    side decides."""
+    var states = nfa.states.unsafe_ptr()
+    for i in range(len(nfa.states)):
+        ref st = states[unsafe_offset=i]
+        match st.kind:
+            case .anchor:
+                match st.anchor_type:
+                    case .bol_crlf | .eol_crlf:
+                        return False
+                    case _:
+                        if st.charset_index >= 0:
+                            return False
+            case .lookahead | .lookbehind | .backref | .atomic | .cut:
+                return False
+            case .char | .charset | .any | .split | .save | .match:
+                pass
+    return True
+
+
+@always_inline
+def _ctx_of(b: Int) -> Int:
+    """The kind of a byte, or of none (-1), beside an anchor."""
+    if b < 0:
+        return _CTX_EDGE
+    if b == 10:
+        return _CTX_NEWLINE
+    return _CTX_WORD if is_word_byte(UInt8(b)) else _CTX_OTHER
+
+
+@always_inline
+def left_ctx(input: Span[Byte, _], pos: Int) -> Int:
+    """The kind of what is in front of `pos`."""
+    return _ctx_of(-1 if pos == 0 else Int(input.unsafe_get(pos - 1)))
+
+
+def _holds(kind: AnchorKind, left: Int, right: Int) -> Bool:
+    """Does the anchor hold between bytes of these kinds?"""
+    match kind:
+        case .bol:
+            return left == _CTX_EDGE
+        case .bol_multiline:
+            return left <= _CTX_NEWLINE
+        case .eol:
+            return right == _CTX_EDGE
+        case .eol_multiline:
+            return right <= _CTX_NEWLINE
+        case _:
+            var sides = 2 * Int(left == _CTX_WORD) + Int(right == _CTX_WORD)
+            return (kind.word_table() >> sides) & 1 != 0
+
+
+def _held(kind: AnchorKind, known: Int, left: Bool) -> Int:
+    """For how many of the four kinds of byte on the other side does the
+    anchor hold? `known` is on its left if `left`."""
+    var n = 0
+    for other in range(4):
+        if left:
+            n += Int(_holds(kind, known, other))
+        else:
+            n += Int(_holds(kind, other, known))
+    return n
 
 
 struct StartJumps(Copyable, Movable):
@@ -392,20 +446,33 @@ struct StartJumps(Copyable, Movable):
                 tr[unsafe_offset=i] = Int32(t & ~LLF_START_TAG)
 
 
-struct LazyLF(Backwards, Copyable, Movable):
-    """Forward leftmost-first and reverse set caches for one NFA."""
+struct LazyLF(Copyable, Movable):
+    """Forward and reverse lazy automata of one NFA.
 
+    The members of a forward state are NFA states in priority order:
+    consuming ones, MATCH as the last, and anchors that the byte in front
+    will decide. Those of a reverse state are the NFA states from which the
+    match goes on to its end, and `n + a` for an anchor `a` that would lead
+    into them if the byte behind allows it. Where there is such an anchor a
+    last member, `-1 - ctx`, names the byte the state came by."""
+
+    var whole: Bool
+    """For `match()`: a forward state is a sorted set of NFA states, nothing
+    starts later, and nothing is dropped behind a MATCH."""
     var ready: Bool
     var asked: Int
     """`Regex._bt_far`: how often it was called without being used yet."""
-    # Byte class of each byte, and the class count.
+    var sides: Bool
+    """There are anchors."""
     var cls: List[UInt8]
     var ncls: Int
-    # Visit stamps shared by both directions' closures.
+    """The byte classes, and the end of the input as the last one."""
     var mark: List[Int]
+    var now: List[Int]
+    """Visit stamps: of the position behind the byte, and in front of it."""
     var stamp: Int
     var stack: List[Int]
-    var scratch: List[Int]
+    var todo: List[Int]
     var members: List[Int]
     # Reversed edges, as lists threaded through `*_next`: the epsilon edges
     # into a state (edge 2 * s + k is the k-th way out of state s), and the
@@ -415,16 +482,15 @@ struct LazyLF(Backwards, Copyable, Movable):
     var con_head: List[Int32]
     var con_next: List[Int32]
     var matches: List[Int]
-
     var fwd: _Cache
-    var f_start: Int
-    var f_run_start: Int
-    var jumps: StartJumps
-
     var rev: _Cache
-    var r_seed: Int
-    var r_run_start: Int
-
+    var starts: Array[Int, 8]
+    """The forward start states by the byte in front, -1 where not built, and
+    behind them those of `match_prefix()` (`f_start`'s `once`)."""
+    var seeds: Array[Int, 4]
+    """The reverse ones by the byte behind."""
+    var run_start: Int
+    var jumps: StartJumps
     # `Regex._llf_start_from_walk` in UTF-8 mode: tag the transitions on
     # which a thread born on that very byte replaces every older one
     # (LLF_FRESH_TAG). `mid_char[s]`: consuming state `s` takes only
@@ -433,17 +499,21 @@ struct LazyLF(Backwards, Copyable, Movable):
     var track_fresh: Bool
     var mid_char: List[Bool]
 
-    def __init__(out self, track_fresh: Bool = False):
+    def __init__(out self, track_fresh: Bool = False, whole: Bool = False):
+        self.whole = whole
         self.track_fresh = track_fresh
         self.mid_char = List[Bool]()
         self.ready = False
         self.asked = 0
+        self.sides = False
+        self.jumps = StartJumps()
         self.cls = List[UInt8]()
         self.ncls = 1
         self.mark = List[Int]()
+        self.now = List[Int]()
         self.stamp = 0
         self.stack = List[Int]()
-        self.scratch = List[Int]()
+        self.todo = List[Int]()
         self.members = List[Int]()
         self.eps_head = List[Int32]()
         self.eps_next = List[Int32]()
@@ -451,21 +521,15 @@ struct LazyLF(Backwards, Copyable, Movable):
         self.con_next = List[Int32]()
         self.matches = List[Int]()
         self.fwd = _Cache()
-        self.f_start = 0
-        self.f_run_start = 0
-        self.jumps = StartJumps()
         self.rev = _Cache()
-        self.r_seed = 0
-        self.r_run_start = 0
+        self.starts = Array[Int, 8](fill=-1)
+        self.seeds = Array[Int, 4](fill=-1)
+        self.run_start = 0
 
-    @always_inline
     def _eps_edge(mut self, edge: Int, to: Int):
         if to >= 0 and to < len(self.eps_head):
             self.eps_next[edge] = self.eps_head[to]
             self.eps_head[to] = Int32(edge)
-
-    def back(ref self) -> ref[self] _Cache:
-        return self.rev
 
     def ensure_init(mut self, nfa: NFA):
         if self.ready:
@@ -473,6 +537,7 @@ struct LazyLF(Backwards, Copyable, Movable):
         self.ready = True
         var n = len(nfa.states)
         self.mark = List[Int](fill=0, length=n)
+        self.now = List[Int](fill=0, length=n)
         self.eps_head = List[Int32](fill=-1, length=n)
         self.eps_next = List[Int32](fill=-1, length=2 * n)
         self.con_head = List[Int32](fill=-1, length=n)
@@ -485,18 +550,19 @@ struct LazyLF(Backwards, Copyable, Movable):
                     self._eps_edge(2 * s + 1, st.out2)
                 case .save:
                     self._eps_edge(2 * s, st.out1)
+                case .anchor:
+                    self.sides = True
+                    self._eps_edge(2 * s, st.out1)
                 case .match:
                     self.matches.append(s)
                 case _:
                     if st.out1 >= 0 and st.out1 < n:
                         self.con_next[s] = self.con_head[st.out1]
                         self.con_head[st.out1] = Int32(s)
-        self.ncls = byte_classes(nfa, self.cls, False)
+        self.ncls = byte_classes(nfa, self.cls, self.sides) + 1
         if self.track_fresh:
-            # Once per distinct charset, from its bitmap: the per-state
-            # 256-byte `_consumes` loop this replaces was most of a fresh
-            # Regex's first search (a UTF-8 property class is a trie of
-            # ~1000 consuming states).
+            # Once per distinct charset, from its bitmap: a UTF-8 property
+            # class is a trie of ~1000 consuming states.
             self.mid_char = List[Bool](fill=False, length=n)
             var cs_mid = List[Int8](fill=-1, length=len(nfa.charsets))
             for s in range(n):
@@ -513,16 +579,14 @@ struct LazyLF(Backwards, Copyable, Movable):
                         # CHAR and ANY take ASCII (the bytes of a longer
                         # character are sets); the rest consume nothing.
                         pass
-        self._f_build_start(nfa)
-        self._r_build_seed(nfa)
 
     # --- forward ---------------------------------------------------------
 
-    def _closure(mut self, nfa: NFA, seed: Int) -> Bool:
-        """Ordered epsilon closure of `seed` appended to `self.members`,
-        skipping states already stamped this step. Stops at MATCH
-        (appended): whatever is still on the stack ranks below a finished
-        thread. Returns True when MATCH was reached."""
+    def _close(mut self, nfa: NFA, seed: Int, left: Int) -> Bool:
+        """The ordered closure of `seed` at the position behind a byte of
+        the kind `left`, appended to `members`. True: it reached MATCH,
+        which is then the last one: whatever is still on the stack ranks
+        below a finished thread. (`whole` keeps it.)"""
         var n = len(nfa.states)
         self.stack.clear()
         self.stack.append(seed)
@@ -538,63 +602,101 @@ struct LazyLF(Backwards, Copyable, Movable):
                     self.stack.append(st.out1)
                 case .save:
                     self.stack.append(st.out1)
+                case .anchor:
+                    var held = _held(st.anchor_type, left, True)
+                    if held == 4:
+                        self.stack.append(st.out1)
+                    elif held > 0:
+                        self.members.append(s)
                 case .match:
                     self.members.append(s)
-                    return True
+                    if not self.whole:
+                        return True
                 case _:
                     self.members.append(s)
         return False
 
-    def _f_build_start(mut self, nfa: NFA):
+    def _named(mut self, nfa: NFA, ctx: Int):
+        """The last member of a state with an open anchor."""
+        if not self.sides:
+            return
+        var n = len(nfa.states)
+        for i in range(len(self.members)):
+            var m = self.members.unsafe_get(i)
+            if m >= n or nfa.states.unsafe_get(m).kind == NFAStateKind.anchor:
+                self.members.append(-1 - ctx)
+                return
+
+    def _f_intern(
+        mut self, nfa: NFA, ctx: Int, restart: Bool, matched: Bool
+    ) -> Int:
+        if self.whole:
+            sort_ids(self.members)
+        self._named(nfa, ctx)
+        return self.fwd.intern(self.members, restart, matched, self.ncls)
+
+    def f_start(mut self, nfa: NFA, left: Int, once: Bool = False) -> Int:
+        """The state in which a search begins behind a byte of this kind, or
+        (`once`) a match that starts nowhere else."""
+        var at = left + 4 * Int(once)
+        var id = self.starts.unsafe_get(at)
+        if id >= 0:
+            return id
         self.stamp += 1
         self.members.clear()
-        var matched = self._closure(nfa, nfa.start)
+        var matched = self._close(nfa, nfa.start, left)
         # A start closure that already matches has nothing below it to
-        # restart: truncation clears the bit, as on every other step.
-        self.f_start = self.fwd.intern(
-            self.members, not matched, matched, self.ncls
+        # restart.
+        id = self._f_intern(
+            nfa,
+            left,
+            not (matched or self.whole or once)
+            and nfa.start_anchor != AnchorKind.bol,
+            matched,
         )
+        self.starts[at] = id
+        return id
 
-    @always_inline
-    def f_begin(mut self, pos: Int):
-        self.f_run_start = pos
-
-    @always_inline
-    def f_end(mut self, pos: Int):
-        self.fwd.bytes += pos - self.f_run_start
-        self.f_run_start = pos
-
-    @always_inline
-    def f_is_match(self, id: Int) -> Bool:
-        return self.fwd.flag.unsafe_get(id)
-
-    @always_inline
-    def _f_tag(self, id: Int) -> Int:
-        """The tagged premultiplied value a transition into `id` stores."""
-        var t = id * self.ncls * LLF_ROW_BYTES
-        if self.fwd.flag.unsafe_get(id):
-            t |= LLF_MATCH_TAG
-        if id == self.f_start and self.jumps.pay:
-            t |= LLF_START_TAG
-        return t
+    @staticmethod
+    def _room(
+        mut cache: _Cache, walked: Int, by_member: Int
+    ) raises EngineGaveUp -> Bool:
+        """Make room for one more state. False: by emptying the cache, and
+        no id of before is one any more. `walked`: the bytes of the current
+        walk. A state of a wide pattern lists hundreds of members, and
+        building one costs by the member: the stored members, over
+        `by_member`, set a floor of their own, or going on is dearer than
+        the Pike VM."""
+        if cache.count() < LLF_STATE_CAP:
+            return True
+        if cache.clears >= LLF_MIN_CLEARS and cache.bytes + walked < max(
+            cache.built * LLF_MIN_BYTES_PER_STATE,
+            len(cache.pool) // by_member,
+        ):
+            raise EngineGaveUp.llf_state_cap
+        cache.reset()
+        return False
 
     @no_inline
     def f_step(
-        mut self, nfa: NFA, cur: Int, b: UInt8, pos: Int
+        mut self, nfa: NFA, cur: Int, b: Int, pos: Int
     ) raises EngineGaveUp -> Int:
-        """The transition of state `cur` (a plain id) on `b`, computed and
-        cached on a miss (the walker reads a hit from the table itself), as
-        the TAGGED premultiplied value the walker reads from the table; -1
-        when the walk is dead. `pos` is `b`'s input offset (for the
-        cache-thrash accounting). A clear re-interns `cur`, so the returned
-        value is always valid in the current cache."""
-        var col = Int(self.cls.unsafe_get(Int(b)))
-        if self.fwd.trans.unsafe_get(cur * self.ncls + col) == LLF_DEAD:
-            return -1
+        """The transition of state `cur` (an id) on the byte `b` at `pos`, or
+        on the end of the input (-1): the row offset of the next state with
+        its tags, or LLF_DEAD, or LLK_DEAD_BEFORE."""
+        var col = self.ncls - 1
+        if b >= 0:
+            col = Int(self.cls.unsafe_get(b))
         self.stamp += 1
         self.members.clear()
-        var matched = False
         var o = self.fwd.off.unsafe_get(cur)
+        var cnt = self.fwd.cnt.unsafe_get(cur)
+        var left = 0
+        if cnt > 0:
+            var last = Int(self.fwd.pool.unsafe_get(o + cnt - 1))
+            if last < 0:
+                left = -1 - last
+                cnt -= 1
         # A byte that is not a continuation byte, read while some thread
         # is inside a multi-byte character: that thread dies (valid UTF-8
         # never gets here), and so does every other older thread — they
@@ -603,183 +705,250 @@ struct LazyLF(Backwards, Copyable, Movable):
         # truncated sequence directly followed by a character the class
         # takes produces it.
         var fresh = False
-        if self.track_fresh and (Int(b) & 0xC0) != 0x80:
-            for i in range(self.fwd.cnt.unsafe_get(cur)):
+        if self.track_fresh and (b & 0xC0) != 0x80:
+            for i in range(cnt):
                 if self.mid_char.unsafe_get(
                     Int(self.fwd.pool.unsafe_get(o + i))
                 ):
                     fresh = True
                     break
-        for i in range(self.fwd.cnt.unsafe_get(cur)):
+        var right = _ctx_of(b)
+        var before = False
+        var matched = False
+        for i in range(cnt):
+            # What the anchors among them lead to stands in their place.
             var m = Int(self.fwd.pool.unsafe_get(o + i))
-            if nfa.states.unsafe_get(m).kind == NFAStateKind.match:
-                break
-            if _consumes(nfa, m, b):
-                if self._closure(nfa, nfa.states.unsafe_get(m).out1):
-                    matched = True
-                    break
-        var restart = self.fwd.restart.unsafe_get(cur) and not matched
-        if restart:
-            if self._closure(nfa, nfa.start):
-                matched = True
-                restart = False
-        if len(self.members) == 0 and not restart:
-            self.fwd.trans.unsafe_get(cur * self.ncls + col) = LLF_DEAD
-            return -1
-        var src = cur
-        if self.fwd.count() >= LLF_STATE_CAP:
-            var bytes = self.fwd.bytes + (pos - self.f_run_start)
-            if (
-                self.fwd.clears >= LLF_MIN_CLEARS
-                and bytes < self.fwd.built * LLF_MIN_BYTES_PER_STATE
+            if not self.whole and (
+                nfa.states.unsafe_get(m).kind == NFAStateKind.match
             ):
-                raise EngineGaveUp.llf_state_cap
-            # Keep the walk: re-intern `cur` (and the start) after the
-            # clear; the successor list is safe in `scratch`.
-            self.scratch.clear()
-            for i in range(len(self.members)):
-                self.scratch.append(self.members.unsafe_get(i))
-            self.members.clear()
-            var o2 = self.fwd.off.unsafe_get(cur)
-            for i in range(self.fwd.cnt.unsafe_get(cur)):
-                self.members.append(Int(self.fwd.pool.unsafe_get(o2 + i)))
-            var cur_restart = self.fwd.restart.unsafe_get(cur)
-            var cur_match = self.fwd.flag.unsafe_get(cur)
-            self.fwd.reset()
-            self.f_run_start = pos
-            src = self.fwd.intern(
-                self.members, cur_restart, cur_match, self.ncls
-            )
-            self._f_build_start(nfa)
-            self.members = self.scratch.copy()
-        var id = self.fwd.intern(self.members, restart, matched, self.ncls)
-        var t = self._f_tag(id)
-        if fresh and len(self.members) > 0:
-            t |= LLF_FRESH_TAG
-        self.fwd.trans.unsafe_get(src * self.ncls + col) = Int32(t)
+                # The tag of the transition to this state has said so, and
+                # it does not restart.
+                break
+            self.todo.append(m)
+            while len(self.todo) > 0:
+                var s = self.todo.pop()
+                if s < 0 or self.now.unsafe_get(s) == self.stamp:
+                    continue
+                self.now.unsafe_get(s) = self.stamp
+                ref st = nfa.states.unsafe_get(s)
+                match st.kind:
+                    case .split:
+                        self.todo.append(st.out2)
+                        self.todo.append(st.out1)
+                    case .save:
+                        self.todo.append(st.out1)
+                    case .anchor:
+                        if _holds(st.anchor_type, left, right):
+                            self.todo.append(st.out1)
+                    case .match:
+                        before = b < 0 or not self.whole
+                    case _:
+                        if b >= 0 and _consumes(nfa, s, UInt8(b)):
+                            matched = self._close(nfa, st.out1, right)
+                if before or matched:
+                    self.todo.clear()
+            if before or matched:
+                break
+        var restart = self.fwd.restart.unsafe_get(cur) and not (
+            before or matched
+        )
+        if restart and b >= 0 and self._close(nfa, nfa.start, right):
+            matched = True
+            restart = False
+        var t = Int(LLK_DEAD_BEFORE) if before else Int(LLF_DEAD)
+        var kept = True
+        if b >= 0 and (len(self.members) > 0 or restart):
+            if not self._room(self.fwd, pos - self.run_start, 16):
+                self.run_start = pos
+                self.starts = Array[Int, 8](fill=-1)
+                kept = False
+            var id = self._f_intern(nfa, right, restart, matched)
+            t = id * self.ncls * LLF_ROW_BYTES
+            if fresh and len(self.members) > 0:
+                t |= LLF_FRESH_TAG
+            if matched:
+                t |= LLF_MATCH_TAG
+            if before:
+                t |= LLK_BEFORE
+            if restart and self.jumps.pay:
+                # A bare start state? Building it is what tells.
+                var bare = self.f_start(nfa, right)
+                if id == bare:
+                    t |= LLF_START_TAG
+        if kept:
+            self.fwd.trans.unsafe_get(cur * self.ncls + col) = Int32(t)
         return t
 
     # --- reverse ---------------------------------------------------------
 
-    def _r_close(mut self):
-        """Backward epsilon closure of `self.members` (already stamped), in
-        place; sorted for a canonical identity."""
+    def _r_close(mut self, nfa: NFA, left: Int, right: Int):
+        """The states with an epsilon path into `members`, which are stamped
+        in `mark`, at a position in front of a byte of the kind `right`.
+        `left` is the kind of the one behind it, or -1: not known yet."""
+        var n = len(nfa.states)
         var i = 0
         while i < len(self.members):
             var t = self.members.unsafe_get(i)
             i += 1
+            if t >= n:
+                continue
             var e = Int(self.eps_head.unsafe_get(t))
             while e >= 0:
                 var p = e >> 1
                 e = Int(self.eps_next.unsafe_get(e))
-                if self.mark.unsafe_get(p) != self.stamp:
-                    self.mark.unsafe_get(p) = self.stamp
-                    self.members.append(p)
+                if self.mark.unsafe_get(p) == self.stamp:
+                    continue
+                self.mark.unsafe_get(p) = self.stamp
+                ref st = nfa.states.unsafe_get(p)
+                if st.kind == NFAStateKind.anchor:
+                    if left >= 0:
+                        if not _holds(st.anchor_type, left, right):
+                            continue
+                    else:
+                        var held = _held(st.anchor_type, right, False)
+                        if held == 0:
+                            continue
+                        if held < 4:
+                            p += n
+                self.members.append(p)
+
+    def _r_intern(mut self, nfa: NFA, right: Int) -> Int:
+        var starts = self.mark.unsafe_get(nfa.start) == self.stamp
+        if (
+            starts
+            and nfa.states.unsafe_get(nfa.start).kind == NFAStateKind.anchor
+        ):
+            # Marked, but dropped or open.
+            starts = False
+            for i in range(len(self.members)):
+                starts = starts or self.members.unsafe_get(i) == nfa.start
         sort_ids(self.members)
+        self._named(nfa, right)
+        return self.rev.intern(self.members, False, starts, self.ncls)
 
-    def _r_accepts(self, nfa: NFA) -> Bool:
-        for i in range(len(self.members)):
-            if self.members.unsafe_get(i) == nfa.start:
-                return True
-        return False
-
-    def _r_build_seed(mut self, nfa: NFA):
+    def r_seed(mut self, nfa: NFA, right: Int) -> Int:
+        """The state in which the walk back from a match's end begins, in
+        front of a byte of this kind."""
+        var id = self.seeds.unsafe_get(right)
+        if id >= 0:
+            return id
         self.stamp += 1
         self.members.clear()
         for i in range(len(self.matches)):
             var m = self.matches[i]
             self.mark.unsafe_get(m) = self.stamp
             self.members.append(m)
-        self._r_close()
-        self.r_seed = self.rev.intern(
-            self.members, False, self._r_accepts(nfa), self.ncls
-        )
+        self._r_close(nfa, -1, right)
+        id = self._r_intern(nfa, right)
+        self.seeds[right] = id
+        return id
 
     @no_inline
     def _r_step(
-        mut self, nfa: NFA, cur: Int, b: UInt8, pos: Int
+        mut self, nfa: NFA, cur: Int, b: Int, pos: Int
     ) raises EngineGaveUp -> Int:
-        """`f_step` for the reverse cache, called for a transition that is
-        not there yet: `b` is the byte that ends at `pos`."""
-        var col = Int(self.cls.unsafe_get(Int(b)))
+        """`f_step` of the reverse automaton, for the byte `b` that ends at
+        `pos`, or the start of the input (-1)."""
+        var n = len(nfa.states)
+        var col = self.ncls - 1
+        if b >= 0:
+            col = Int(self.cls.unsafe_get(b))
+        var o = self.rev.off.unsafe_get(cur)
+        var cnt = self.rev.cnt.unsafe_get(cur)
+        var before = False
         self.stamp += 1
         self.members.clear()
-        var o = self.rev.off.unsafe_get(cur)
-        for i in range(self.rev.cnt.unsafe_get(cur)):
-            var t = Int(self.rev.pool.unsafe_get(o + i))
-            var c = Int(self.con_head.unsafe_get(t))
-            while c >= 0:
-                if self.mark.unsafe_get(c) != self.stamp and _consumes(
-                    nfa, c, b
-                ):
-                    self.mark.unsafe_get(c) = self.stamp
-                    self.members.append(c)
-                c = Int(self.con_next.unsafe_get(c))
-        if len(self.members) == 0:
-            self.rev.trans.unsafe_get(cur * self.ncls + col) = LLF_DEAD
-            return -1
-        self._r_close()
-        var src = cur
-        if self.rev.count() >= LLF_STATE_CAP:
-            var bytes = self.rev.bytes + (self.r_run_start - pos)
-            # A reverse state of a wide pattern lists hundreds of members,
-            # and building one costs by the member: the stored members set a
-            # floor of their own, or going on is dearer than the Pike VM.
-            if self.rev.clears >= LLF_MIN_CLEARS and bytes < max(
-                self.rev.built * LLF_MIN_BYTES_PER_STATE,
-                len(self.rev.pool) // 4,
-            ):
-                raise EngineGaveUp.llf_state_cap
-            self.scratch = self.members.copy()
+        for i in range(cnt):
+            var m = Int(self.rev.pool.unsafe_get(o + i))
+            if m >= 0 and m < n:
+                self.mark.unsafe_get(m) = self.stamp
+                self.members.append(m)
+        var left = _ctx_of(b)
+        if cnt > 0 and Int(self.rev.pool.unsafe_get(o + cnt - 1)) < 0:
+            # The open anchors, and all that comes in front of them.
+            var right = -1 - Int(self.rev.pool.unsafe_get(o + cnt - 1))
+            self._r_close(nfa, left, right)
+            for i in range(len(self.members)):
+                before = before or self.members.unsafe_get(i) == nfa.start
+        var t = Int(LLK_DEAD_BEFORE) if before else Int(LLF_DEAD)
+        var kept = True
+        if b >= 0:
+            var here = self.members.copy()
+            self.stamp += 1
             self.members.clear()
-            var o2 = self.rev.off.unsafe_get(cur)
-            for i in range(self.rev.cnt.unsafe_get(cur)):
-                self.members.append(Int(self.rev.pool.unsafe_get(o2 + i)))
-            var cur_accept = self.rev.flag.unsafe_get(cur)
-            self.rev.reset()
-            self.r_run_start = pos
-            src = self.rev.intern(self.members, False, cur_accept, self.ncls)
-            self._r_build_seed(nfa)
-            self.members = self.scratch.copy()
-        var id = self.rev.intern(
-            self.members, False, self._r_accepts(nfa), self.ncls
-        )
-        var t = id * self.ncls * LLF_ROW_BYTES
-        if self.rev.flag.unsafe_get(id):
-            t |= LLF_MATCH_TAG
-        self.rev.trans.unsafe_get(src * self.ncls + col) = Int32(t)
+            for i in range(len(here)):
+                var c = Int(self.con_head.unsafe_get(here.unsafe_get(i)))
+                while c >= 0:
+                    if self.mark.unsafe_get(c) != self.stamp and _consumes(
+                        nfa, c, UInt8(b)
+                    ):
+                        self.mark.unsafe_get(c) = self.stamp
+                        self.members.append(c)
+                    c = Int(self.con_next.unsafe_get(c))
+            if len(self.members) > 0:
+                self._r_close(nfa, -1, left)
+                if not self._room(self.rev, self.run_start - pos, 4):
+                    self.run_start = pos
+                    self.seeds = Array[Int, 4](fill=-1)
+                    kept = False
+                var id = self._r_intern(nfa, left)
+                t = id * self.ncls * LLF_ROW_BYTES
+                if self.rev.flag.unsafe_get(id):
+                    t |= LLF_MATCH_TAG
+                if before:
+                    t |= LLK_BEFORE
+        if kept:
+            self.rev.trans.unsafe_get(cur * self.ncls + col) = Int32(t)
         return t
 
     def rev_find_start(
         mut self, nfa: NFA, input: Span[Byte, _], end: Int, floor: Int
     ) raises EngineGaveUp -> Int:
         """Smallest position >= `floor` from which a match ends exactly at
-        `end` (walking left until the set dies or `floor`), or -1."""
+        `end`, or -1."""
         var row = self.ncls * LLF_ROW_BYTES
-        var cur = self.r_seed * row
+        var right = -1
+        if end < len(input):
+            right = Int(input.unsafe_get(end))
+        var id = self.r_seed(nfa, _ctx_of(right))
+        var best = end if self.rev.flag.unsafe_get(id) else -1
+        var cur = id * row
         var pos = end
-        var best = end if self.rev.flag.unsafe_get(self.r_seed) else -1
+        self.run_start = end
         var tb = self.rev.trans.unsafe_ptr().unsafe_bitcast[UInt8]()
         var cls = self.cls.unsafe_ptr()
-        self.r_run_start = end
+        var live = True
         while pos > floor:
-            var b = input.unsafe_get(pos - 1)
+            var b = Int(input.unsafe_get(pos - 1))
             # Byte-offset rows, as in the forward walk (LLF_ROW_BYTES).
-            var c = Int(cls[unsafe_offset=Int(b)]) << 2
-            var t = Int(tb.unsafe_offset(c + cur).unsafe_bitcast[Int32]()[])
+            var c = Int(cls[unsafe_offset=b]) * LLF_ROW_BYTES
+            var t = Int(tb.unsafe_offset(cur + c).unsafe_bitcast[Int32]()[])
             if t < 0:
-                if t == Int(LLF_DEAD):
-                    break
-                t = self._r_step(nfa, cur // row, b, pos)
+                if t == Int(LLF_UNKNOWN):
+                    t = self._r_step(nfa, cur // row, b, pos)
+                    tb = self.rev.trans.unsafe_ptr().unsafe_bitcast[UInt8]()
+                    cls = self.cls.unsafe_ptr()
                 if t < 0:
+                    if t == Int(LLK_DEAD_BEFORE):
+                        best = pos
+                    live = False
                     break
-                tb = self.rev.trans.unsafe_ptr().unsafe_bitcast[UInt8]()
-                cls = self.cls.unsafe_ptr()
             pos -= 1
             cur = t & LLF_ID_MASK
-            if (t & LLF_MATCH_TAG) != 0:
+            if (t & LLK_BEFORE) != 0:
+                best = pos + 1
+            # (No branch: this one is a toss-up at every capital.)
+            best = pos if (t & LLF_MATCH_TAG) != 0 else best
+        if live and self.sides:
+            # In front of the first byte asked about, an anchor may be open.
+            var b = Int(input.unsafe_get(pos - 1)) if pos > 0 else -1
+            var c = Int(cls[unsafe_offset=b]) if b >= 0 else self.ncls - 1
+            var t = Int(self.rev.trans.unsafe_get(cur // LLF_ROW_BYTES + c))
+            if t == Int(LLF_UNKNOWN):
+                t = self._r_step(nfa, cur // row, b, pos)
+            if t == Int(LLK_DEAD_BEFORE) or (t >= 0 and (t & LLK_BEFORE) != 0):
                 best = pos
-        self.rev.bytes += self.r_run_start - pos
+        self.rev.bytes += self.run_start - pos
         return best
 
     def rev_trace(
@@ -793,17 +962,21 @@ struct LazyLF(Backwards, Copyable, Movable):
         """The states of the walk back from a match's end to its start, by
         the distance from the start: `trace[i]` lists the NFA states that go
         on to that end from `start + i`. False when the cache was emptied on
-        the way, and the ids are of no use."""
+        the way, and the ids are of no use. Where a state has open anchors
+        its list is not the whole answer."""
         var clears = self.rev.clears
         trace.resize(end - start + 1, 0)
-        var id = self.r_seed
-        self.r_run_start = end
+        var right = -1
+        if end < len(input):
+            right = Int(input.unsafe_get(end))
+        var id = self.r_seed(nfa, _ctx_of(right))
+        self.run_start = end
         trace[end - start] = Int32(id)
         for pos in range(end - 1, start, -1):
-            var b = input.unsafe_get(pos)
+            var b = Int(input.unsafe_get(pos))
             var t = Int(
                 self.rev.trans.unsafe_get(
-                    id * self.ncls + Int(self.cls.unsafe_get(Int(b)))
+                    id * self.ncls + Int(self.cls.unsafe_get(b))
                 )
             )
             if t == Int(LLF_UNKNOWN):
@@ -813,3 +986,37 @@ struct LazyLF(Backwards, Copyable, Movable):
             id = (t & LLF_ID_MASK) // (self.ncls * LLF_ROW_BYTES)
             trace[pos - start] = Int32(id)
         return self.rev.clears == clears
+
+    def whole_match(
+        mut self, nfa: NFA, input: Span[Byte, _], start: Int
+    ) raises EngineGaveUp -> Bool:
+        """Does a match span exactly `[start, len(input))`? Of an automaton
+        that is `whole`."""
+        self.ensure_init(nfa)
+        var n = len(input)
+        var row = self.ncls * LLF_ROW_BYTES
+        var cur = row * self.f_start(nfa, left_ctx(input, start))
+        var q = start
+        self.run_start = start
+        var tb = self.fwd.trans.unsafe_ptr().unsafe_bitcast[UInt8]()
+        var cls = self.cls.unsafe_ptr()
+        while True:
+            var b = -1
+            var c = row - LLF_ROW_BYTES
+            if q < n:
+                b = Int(input.unsafe_get(q))
+                c = Int(cls[unsafe_offset=b]) * LLF_ROW_BYTES
+            var t = Int(tb.unsafe_offset(cur + c).unsafe_bitcast[Int32]()[])
+            if t >= 0:
+                q += 1
+                cur = t
+                continue
+            if t == Int(LLF_UNKNOWN):
+                t = self.f_step(nfa, cur // row, b, q)
+                tb = self.fwd.trans.unsafe_ptr().unsafe_bitcast[UInt8]()
+                cls = self.cls.unsafe_ptr()
+            if t < 0:
+                self.fwd.bytes += q - self.run_start
+                return t == Int(LLK_DEAD_BEFORE)
+            q += 1
+            cur = t

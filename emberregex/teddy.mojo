@@ -19,7 +19,7 @@ advances a whole vector per iteration.
 The walkers mirror the DFA-lane calling convention (full_match /
 match_at / search_forward), so the engine slots into the same
 dispatchers; their ends are already leftmost-first (the first literal
-in pattern order), so `_lf_end_at` passes them through. Selection
+in pattern order), so nothing corrects them. Selection
 requires HAS_FAST_BYTE_SHUFFLE (see simd_kernels.mojo).
 """
 

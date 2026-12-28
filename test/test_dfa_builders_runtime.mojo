@@ -19,7 +19,6 @@ answer). Nothing here selects a lane, so no lane pin applies.
 """
 
 from emberregex.ast import AnchorKind
-from emberregex.dfa import _epsilon_closure
 from emberregex.executor import PikeVM, _VMBuffers
 from emberregex.nfa import build_nfa, NFA, NFAStateKind
 from emberregex.onepass import (
@@ -385,8 +384,8 @@ def test_word_anchors_in_the_closures() raises:
     # What the closures make of each word anchor in front of an `a`.
     # The eager one keeps it (`pending`), walks past it where it holds
     # (`resolve`) or drops it; under UCP no byte class decides it, so it
-    # leads nowhere in any mode. The runtime lazy DFA and the bit NFA model
-    # none: selection keeps them off, and here nothing gets past one.
+    # leads nowhere in any mode. The bit NFA models none: selection keeps
+    # them off, and here nothing gets past one.
     var names: List[String] = ["\\b", "\\B", "\\<", "\\>"]
     names.append("\\b{start-half}")
     names.append("\\b{end-half}")
@@ -444,16 +443,12 @@ def test_word_anchors_in_the_closures() raises:
                     assert_equal(
                         closed(.resolve, l, r), (False, holds[i] and not ucp), p
                     )
-            var states = List[Int]()
-            assert_false(_epsilon_closure(nfa, [at], states, True, True), p)
-            assert_equal(len(states), 0, p)
             assert_false(_bit_walk(nfa, at, True, True, List[Int]()).ok, p)
 
 
 def test_closures_agree() raises:
-    # Three walks of the same epsilon edges: one state at a time over the flat
-    # views, every state at once (the pool of the leftmost-first builder), and
-    # the runtime lazy DFA's, which reports a MATCH beside the set.
+    # Two walks of the same epsilon edges: one state at a time over the flat
+    # views, and every state at once (the pool of the leftmost-first builder).
     for p in [
         "a{1,30}b",  # the shape the pool is there for
         "(?:ab)+c",
@@ -468,9 +463,7 @@ def test_closures_agree() raises:
         var nfa = _nfa(p)
         var flat = _FlatNFA(nfa)
         var n = len(nfa.states)
-        for ctx in range(3):
-            var nl = ctx == 1
-            var start = ctx == 2
+        for nl in [False, True]:
             var pool = _closure_pool(
                 flat.kinds, flat.out1s, flat.out2s, flat.anchors, nl
             )
@@ -481,21 +474,11 @@ def test_closures_agree() raises:
                     flat.out2s,
                     flat.anchors,
                     s,
-                    start,
+                    False,
                     nl,
                 )
-                if not start and 0 <= s < n:
+                if 0 <= s < n:
                     assert_true(_bs_eq(pool[s], bits), p)
-                var out = List[Int]()
-                var ends = _epsilon_closure(nfa, [s], out, start, nl)
-                var count = 0
-                for l in range(64):
-                    count += Int(pop_count(bits[l]))
-                assert_equal(len(out), count, p)
-                for m in out:
-                    ends = ends and nfa.states[m].kind != NFAStateKind.`match`
-                    assert_true((bits[m >> 6] >> UInt64(m & 63)) & 1 != 0, p)
-                assert_false(ends, p)
 
 
 def test_table_bytes() raises:

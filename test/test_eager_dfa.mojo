@@ -1,6 +1,6 @@
 """Tests for the eager (comptime-determinized) DFA engine.
 
-Pins which patterns select the eager table walk vs. the LazyDFA fallback,
+Pins which patterns select the eager table walk vs. the lazy DFA,
 and exercises the eager walkers across all verbs and anchor forms so a
 regression can't hide behind the identical-semantics lazy path.
 """

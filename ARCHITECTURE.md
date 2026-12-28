@@ -129,7 +129,7 @@ Selected fastest-first at compile time:
 | DFA fits a shuffle tier (16/32/64 states on NEON, 16 on x86) | Sheng | `sheng.mojo` |
 | `_dfa_candidate` (below), ≤ `EDFA_STATE_CAP` states | eager comptime DFA (`match()`) | `static_dfa.mojo` |
 | same, search-family verbs | leftmost-first DFA + reverse DFA | `static_lfdfa.mojo`, `static_rdfa.mojo` |
-| `_dfa_candidate`, CLASSIC table over `EDFA_STATE_CAP` (or the attempt past `EDFA_WORK_BUDGET` member-class visits) | lazy DFA for `match()`; its search verbs on the lazy leftmost-first DFA + lazy reverse DFA when the pattern has no anchors or lookaround | `dfa.mojo`, `lazy_lf.mojo` |
+| `_dfa_candidate`, CLASSIC table over `EDFA_STATE_CAP` (or the attempt past `EDFA_WORK_BUDGET` member-class visits) | lazy DFA for `match()`; its search verbs on the lazy leftmost-first DFA + lazy reverse DFA | `lazy_lf.mojo` |
 | captures, one-pass NFA with an alternation loop | one-pass DFA: `match()`, and the span confirm of the lane below (`_use_onepass`) | `onepass.mojo` |
 | captures, same shape, search-family verbs | DFA-bounded span + backtracker on the span (`_use_dfa_span`) | `engine.mojo` |
 | captures, CLASSIC table over the cap, no anchors, search-family verbs | specialized backtracker, and the lazy leftmost-first DFA for the next start once attempts keep failing or give up (`_use_bt_far`) | `engine.mojo`, `lazy_lf.mojo` |
@@ -448,16 +448,21 @@ of flag-free states whose rows agree on every byte outside a sparse exit
 set — the walker scans to the next exit byte and lands in whichever
 member the last skipped byte selects. Engine selection is unchanged
 otherwise; a word anchor whose continuation reaches a BOL kind (`\b^`)
-stays off the lanes, as does the runtime lazy DFA, which does not model
-the anchor. Sets keep word-boundary patterns off their DFA lanes.
+stays off the lanes. Sets keep word-boundary patterns off their DFA lanes.
 
-**Lazy leftmost-first DFA** (`lazy_lf.mojo`, `Regex._use_lazy_lf`). When
-the classic table overflows, `match()` keeps the lazy DFA of `dfa.mojo`,
-but the search verbs of an anchor- and lookaround-free pattern build the
-leftmost-first and reverse automata at runtime instead: the same ordered
-state lists, truncation and restart bit as the comptime table, interned
-in an open-addressing table that starts with 256 slots and grows with the
-states, with transitions per byte class. A
+**Lazy DFA** (`lazy_lf.mojo`, `LazyLF`). When the classic table overflows,
+the automata are built at runtime, and one struct is all of them. The search
+verbs (`Regex._use_lazy_lf`) walk a leftmost-first automaton and a reverse one:
+the same ordered state lists, truncation and restart bit as the comptime table,
+interned in an open-addressing table that starts with 256 slots and grows with
+the states, with transitions per byte class. For `match()` (`whole`) a state is
+a sorted set, nothing starts later and nothing is dropped behind a MATCH.
+`match_prefix()` walks the search's automaton from a start state without the
+restart bit. An anchor that one byte on each side decides (`^`, `$`, `\b` and the word edges) is
+a member of the states that the byte behind it leaves it open in, at its place
+in the order; the transition decides it, the end of the input being a byte class
+of its own, and a match that such an anchor ends is reported on the byte after
+it. A
 transition is stored as its target's row byte offset plus MATCH / START
 tag bits, so the walker's fast loop is one register-offset load and one
 unsigned compare per byte, four bytes at a time. On START (the bare
@@ -488,10 +493,7 @@ instantiate, so a counted loop or a long literal is one) a pattern runs on
 engines that are data. That costs a build nothing per state but the pattern's
 NFA, which travels as a string literal (`nfa_pack`) and is unpacked by the first
 `Regex`. The search verbs of a pattern without lookaround or backreferences take
-the automata above. If it has anchors that one byte on each side decides, their
-place is taken by `LookLF`: a state lists the anchors that the byte behind it
-leaves open at their place in the order, the transition decides them, and a
-match that such an anchor ends is reported on the byte after it. The slots of a
+the automata above. The slots of a
 match come from `LazySlots`, which keeps, for each (NFA state, byte class), the
 ways on in priority order, with the SAVEs on them. A wide alternation is then
 one read. Where more than one way goes on it takes the first, and if that fails
