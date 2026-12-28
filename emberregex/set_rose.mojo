@@ -44,7 +44,7 @@ from std.bit import count_leading_zeros, count_trailing_zeros, pop_count
 from std.math import max, min
 from std.sys.intrinsics import unlikely
 
-from .raw import filled
+from .raw import filled, span_cut
 from .ast import AnchorKind
 from .nfa import NFA, NFAStateKind
 from .set_index import (
@@ -2666,7 +2666,12 @@ struct RoseScan[shapes: IndexShapes, or_leave: Bool = False](Movable):
                     if head < min(n, _FEW_BYTES):
                         gate.only_until(head - HEAD_MARGIN)
                         var complete = _confirm_few(
-                            self.blob, input[:head], starts.to, count, gate, out
+                            self.blob,
+                            span_cut(input, 0, head),
+                            starts.to,
+                            count,
+                            gate,
+                            out,
                         )
                         self.over = gate.enough(out)
                         gate.only_until(Int.max)

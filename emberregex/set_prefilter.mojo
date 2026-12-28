@@ -51,6 +51,7 @@ superset match rather than to the input.
 from std.collections import Array
 from std.math import max, min
 
+from .raw import span_cut
 from .ast import AST, ASTNode, ASTNodeKind, AnchorKind, AstAnchor
 from .charset import CharSet
 from .backtrack import (
@@ -1007,7 +1008,7 @@ def confirm_span_limited[
     comptime reach = _right_reach(nfa)
     var input = full
     comptime if reach >= 0:
-        input = full[: min(end + reach, len(full))]
+        input = span_cut(full, 0, min(end + reach, len(full)))
     comptime cyclic = split_cycle_flags(nfa)
     comptime plan = sbt_depth_plan(nfa, cyclic)
     comptime NS = 2 if nfa.group_count <= 0 else 2 * nfa.group_count

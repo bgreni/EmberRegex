@@ -13,7 +13,7 @@ backtrack.mojo for what that does and does not flatten.
 """
 
 
-from .raw import Raw, ordinal
+from .raw import Raw, ordinal, span_cut
 from .constants import (
     CHAR_BACKSLASH,
     CHAR_CR,
@@ -4960,7 +4960,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                         # Nothing in the first few of NEAR_BYTES: the others in one
                         # look.
                         if not (hit or first) and p - pos > NEAR_STEPS:
-                            p = self._near_next(input[: min(n, stop)], p)
+                            p = self._near_next(
+                                span_cut(input, 0, min(n, stop)), p
+                            )
                 if work < 0:
                     break
         pos = p
@@ -5001,7 +5003,12 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         comptime if Self._use_rev_literal:
             comptime AHEAD = NEAR_LITERAL + len(Self._inner_lit.bytes)
             var upto = pos + AHEAD
-            if self._near_literal(input[: min(len(input), upto)], pos) >= 0:
+            if (
+                self._near_literal(
+                    span_cut(input, 0, min(len(input), upto)), pos
+                )
+                >= 0
+            ):
                 return False
             work = -1
             return upto >= len(input)
@@ -6458,7 +6465,10 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 var top = gap.anchor - Self._gap.min_off
                 if p <= top:
                     var q = fingerprint_find[fp=Self._fp](
-                        input[: min(len(input), top + Self._fp.min_len)], p
+                        span_cut(
+                            input, 0, min(len(input), top + Self._fp.min_len)
+                        ),
+                        p,
                     )
                     if q >= 0:
                         return q
@@ -7325,7 +7335,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                     # Not `teddy_match_at`, which stops at the first
                     # literal (`foo|foobar`). Literals have no context,
                     # so the bytes before `start` can go.
-                    full = teddy_full_match[alt=Self._lit_alt_rt](input[start:])
+                    full = teddy_full_match[alt=Self._lit_alt_rt](
+                        span_cut(input, start, len(input))
+                    )
                 elif Self._strategy.use_eager_dfa:
                     # The classic table's end is the LONGEST one, so it is
                     # the end of the input exactly when that is an end.
@@ -7374,7 +7386,10 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                             d=Self._edfa,
                             table=Self._EDFA_TABLE,
                             flags=Self._EDFA_FLAGS,
-                        ](input[: start + MATCH_PRECHECK_HEAD], start)
+                        ](
+                            span_cut(input, 0, start + MATCH_PRECHECK_HEAD),
+                            start,
+                        )
                         if head[1] < start + MATCH_PRECHECK_HEAD:
                             return MatchResult[Self._num_slots].no_match()
                         if (
@@ -8587,7 +8602,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 Self._strategy.start_anchor == AnchorKind.bol
             ):
                 return self._search_impl(
-                    input[: min(len(input), WIN)], start
+                    span_cut(input, 0, min(len(input), WIN)), start
                 ).matched
             else:
                 return self._search_impl(input, start).matched
@@ -9392,7 +9407,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 capacity=max(1, Self._group_count)
             )
             comptime if Self._group_count == 0:
-                row.append(text_of(input[start:end]))
+                row.append(text_of(span_cut(input, start, end)))
             for g in range(Self._group_count):
                 row.append(Self._group_text(input, slots, g))
             results.append(row^)
@@ -9416,7 +9431,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         var e = slots[2 * g + 1]
         if s < 0 or e < 0:
             return StringSpan[origin]()
-        return text_of(input[s:e])
+        return text_of(span_cut(input, s, e))
 
     @staticmethod
     @always_inline
@@ -9436,7 +9451,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         comptime if Self._num_slots >= 2:
             results.append(Self._group_text(input, slots, 0))
         else:
-            results.append(text_of(input[pos:end]))
+            results.append(text_of(span_cut(input, pos, end)))
 
     def replace(
         mut self, input: String, replacement: StringSpan[_], count: Int = 0
@@ -9768,7 +9783,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             if left == 0:
                 break
         if left != limit and prev_end < len(input):
-            output += StringSpan(unsafe_from_utf8=input[prev_end:])
+            output += StringSpan(
+                unsafe_from_utf8=span_cut(input, prev_end, len(input))
+            )
         return limit - left
 
     @always_inline
@@ -9930,7 +9947,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
 
         self._each_in[windowed](input, pos, endpos, fill, add)
         if left != limit and prev_end < len(input):
-            output += StringSpan(unsafe_from_utf8=input[prev_end:])
+            output += StringSpan(
+                unsafe_from_utf8=span_cut(input, prev_end, len(input))
+            )
         return limit - left
 
     def split[
@@ -10063,7 +10082,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             var keep_groups,
         } -> Bool:
             _first_reserve(parts)
-            parts.append(text_of(input[prev_end:start]))
+            parts.append(text_of(span_cut(input, prev_end, start)))
             comptime if Self._group_count > 0:
                 if keep_groups:
                     for g in range(Self._group_count):
@@ -10077,7 +10096,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         # Without groups to report the spans are enough.
         self._each_match(input, start, keep_groups, add)
         if left != limit:
-            parts.append(text_of(input[prev_end:]))
+            parts.append(text_of(span_cut(input, prev_end, len(input))))
         return limit - left
 
     @always_inline
@@ -10099,7 +10118,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                     near = pos + PREFIX_NEAR
             var c = teddy_search_forward[
                 alt=Self._alt_prefix_rt, want_end=False
-            ](input[:near], pos)[0]
+            ](span_cut(input, 0, near), pos)[0]
             comptime if Self._prefix_fp.valid:
                 if near < input_len:
                     comptime MOST = _alt_longest(Self._alt_prefix)
@@ -10239,7 +10258,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         start plan goes first. (Asking the whole text here would be a second
         scan as long as the plan's: 2x for a UUID at the end of 256 KB.)"""
         return not self._required_byte_absent(
-            input[: min(len(input), start + NEAR_REQUIRED)], start
+            span_cut(input, 0, min(len(input), start + NEAR_REQUIRED)), start
         )
 
     @always_inline
@@ -10807,7 +10826,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         while p + 4 <= len(table):
             var name_len = Int(table[p]) | (Int(table[p + 1]) << 8)
             var index = Int(table[p + 2]) | (Int(table[p + 3]) << 8)
-            names[index] = string_of(table[p + 4 : p + 4 + name_len])
+            names[index] = string_of(span_cut(table, p + 4, p + 4 + name_len))
             p += 4 + name_len
         return names^
 
@@ -10835,9 +10854,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         while p + 4 <= len(table):
             var name_len = Int(table[p]) | (Int(table[p + 1]) << 8)
             var index = Int(table[p + 2]) | (Int(table[p + 3]) << 8)
-            out[string_of(table[p + 4 : p + 4 + name_len])] = m.group_str(
-                bytes, index
-            )
+            out[
+                string_of(span_cut(table, p + 4, p + 4 + name_len))
+            ] = m.group_str(bytes, index)
             p += 4 + name_len
         return out^
 
@@ -10918,10 +10937,14 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         for i in range(len(pat_bytes)):
             var b = pat_bytes[i]
             if b == 10 or b == 13 or b == 9:
-                out += StringSpan(unsafe_from_utf8=pat_bytes[chunk:i])
+                out += StringSpan(
+                    unsafe_from_utf8=span_cut(pat_bytes, chunk, i)
+                )
                 out += "\\n" if b == 10 else ("\\r" if b == 13 else "\\t")
                 chunk = i + 1
-        out += StringSpan(unsafe_from_utf8=pat_bytes[chunk:])
+        out += StringSpan(
+            unsafe_from_utf8=span_cut(pat_bytes, chunk, len(pat_bytes))
+        )
         out += "\n"
 
         var letters = String()
@@ -11388,7 +11411,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         var bytes = input.as_bytes()
         var prev_end = 0
         for m in self._pike_finditer(input):
-            output += StringSpan(unsafe_from_utf8=bytes[prev_end : m.start])
+            output += StringSpan(
+                unsafe_from_utf8=span_cut(bytes, prev_end, m.start)
+            )
             expand_template(
                 output,
                 replacement.as_bytes(),
@@ -11399,7 +11424,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 m.slots,
             )
             prev_end = m.end
-        output += StringSpan(unsafe_from_utf8=bytes[prev_end:])
+        output += StringSpan(
+            unsafe_from_utf8=span_cut(bytes, prev_end, len(bytes))
+        )
         return output^
 
     def _pike_split[
@@ -11410,7 +11437,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         var bytes = input.as_bytes()
         var prev_end = 0
         for m in self._pike_finditer(input):
-            parts.append(text_of(bytes[prev_end : m.start]))
+            parts.append(text_of(span_cut(bytes, prev_end, m.start)))
             prev_end = m.end
-        parts.append(text_of(bytes[prev_end:]))
+        parts.append(text_of(span_cut(bytes, prev_end, len(bytes))))
         return parts^

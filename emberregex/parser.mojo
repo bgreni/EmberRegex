@@ -8,7 +8,7 @@ Grammar (Milestone 1):
     atom       = CHAR | '.' | '[' charset ']' | '(' regex ')' | '\\' ESCAPE
 """
 
-from .raw import Raw
+from .raw import Raw, span_cut
 from .constants import (
     CHAR_A_LOWER,
     CHAR_A_UPPER,
@@ -1055,7 +1055,7 @@ struct Parser[origin: Origin](Movable):
                 close += 1
             if close < len(self.pattern):
                 var verb = StringSpan(
-                    unsafe_from_utf8=self.pattern[self.pos + 1 : close]
+                    unsafe_from_utf8=span_cut(self.pattern, self.pos + 1, close)
                 )
                 if (
                     verb == "UTF8"
@@ -1071,7 +1071,7 @@ struct Parser[origin: Origin](Movable):
                         self.pos - 1,
                     )
                 raise _unsupported(
-                    string_of(self.pattern[self.pos - 1 : close + 1]),
+                    string_of(span_cut(self.pattern, self.pos - 1, close + 1)),
                     "a PCRE backtracking verb",
                     self.pos - 1,
                 )
@@ -1384,7 +1384,7 @@ struct Parser[origin: Origin](Movable):
             and self.pattern.unsafe_get(close) != CHAR_RPAREN
         ):
             close += 1
-        var text = string_of(self.pattern[self.pos - 2 : close])
+        var text = string_of(span_cut(self.pattern, self.pos - 2, close))
         if close < len(self.pattern):
             text += ")"
         if self.pattern.unsafe_get(self.pos) == CHAR_R_UPPER:
@@ -1581,7 +1581,7 @@ struct Parser[origin: Origin](Movable):
         var n = self._parse_int()
         if term != 0:
             self._expect(term)
-        var written = string_of(self.pattern[at : self.pos])
+        var written = string_of(span_cut(self.pattern, at, self.pos))
         if relative:
             # group_count is the number of groups OPENED so far.
             if n < 1 or n > self.ast.group_count:
@@ -1622,7 +1622,7 @@ struct Parser[origin: Origin](Movable):
             self.pos += 1
         if self.pos == start:
             raise _regex_error("Empty group name", self.pos)
-        return string_of(self.pattern[start : self.pos])
+        return string_of(span_cut(self.pattern, start, self.pos))
 
     def _parse_escape(mut self) raises -> Int:
         """Parse a backslash escape sequence."""

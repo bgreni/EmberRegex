@@ -6,6 +6,7 @@ parses while the program is built and `check_template` at run time, and
 both of those report it.
 """
 
+from .raw import span_cut
 from .constants import (
     CHAR_A_LOWER,
     CHAR_A_UPPER,
@@ -125,7 +126,7 @@ def expand_template[
         from_: Int, to: Int, group: Int
     ) {mut output, var t, var input, var start, var end, imm slots}:
         if to > from_:
-            output += StringSpan(unsafe_from_utf8=t[from_:to])
+            output += StringSpan(unsafe_from_utf8=span_cut(t, from_, to))
         if group >= 0:
             append_group(output, input, start, end, slots, group)
 
@@ -171,7 +172,7 @@ def append_piece[
                     break
             output.resize(unsafe_uninit_length=at + n)
             return
-    output += StringSpan(unsafe_from_utf8=input[start:end])
+    output += StringSpan(unsafe_from_utf8=span_cut(input, start, end))
 
 
 @always_inline
@@ -280,7 +281,7 @@ def parse_template[
                     to += 1
                 fail(TemplateError.octal, i, to)
             else:
-                group = _group_number(t[i + 1 : to], group_count)
+                group = _group_number(span_cut(t, i + 1, to), group_count)
                 if group < 0:
                     fail(TemplateError.bad_group, i, to)
         elif c == CHAR_G_LOWER:
@@ -292,7 +293,7 @@ def parse_template[
             elif close == n:
                 fail(TemplateError.unterminated, i, n)
             else:
-                var name = t[to + 1 : close]
+                var name = span_cut(t, to + 1, close)
                 to = close + 1
                 group = _group_number(name, group_count)
                 if group == -2:
@@ -324,7 +325,7 @@ def template_error[
     origin: Origin, //
 ](parsed: Template, t: Span[Byte, origin], group_count: Int) -> String:
     """The message for a template's first mistake, "" when it has none."""
-    var what = string_of(t[parsed.error_from : parsed.error_to])
+    var what = string_of(span_cut(t, parsed.error_from, parsed.error_to))
     var why: String
     match parsed.error:
         case .none:

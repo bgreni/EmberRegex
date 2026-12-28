@@ -37,6 +37,7 @@ behind, so all of them together read a constant multiple of the text.
 from std.memory import unsafe_memcpy
 from std.os import abort
 
+from .raw import span_cut
 from .ast import AnchorKind
 from .constants import CHAR_NEWLINE, is_word_byte
 from .engine import _min_match_len
@@ -390,7 +391,7 @@ struct RegexStream[
             self._base = at
             Self._walk(self._walk_state, chunk, at, 0, out)
             Self._settle(self._walk_state, chunk, at, out)
-            var keep = chunk[self._walk_state.floor - at :]
+            var keep = span_cut(chunk, self._walk_state.floor - at, len(chunk))
             if len(keep) <= Self.max_hold and not self._walk_state.done:
                 self._buf.extend(keep)
             self._base = self._walk_state.floor

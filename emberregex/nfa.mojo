@@ -7,7 +7,7 @@ a list of dangling output arrows (patch list).
 
 from std.math import max, min
 
-from .raw import Raw, of_ordinal, ordinal
+from .raw import Raw, of_ordinal, ordinal, span_cut
 from .constants import (
     CHAR_A_LOWER,
     CHAR_A_UPPER,
@@ -3467,9 +3467,9 @@ def apply_flags(pattern: String, flag_bits: Int) -> String:
         group = "(?" + letters + ")"
     return (
         ("(*UCP)" if flags.ucp() else "")
-        + string_of(b[:pos])
+        + string_of(span_cut(b, 0, pos))
         + group
-        + string_of(b[pos:])
+        + string_of(span_cut(b, pos, len(b)))
     )
 
 

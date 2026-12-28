@@ -50,7 +50,7 @@ from std.sys import simd_width_of, size_of
 from std.sys.info import CompilationTarget
 from std.sys.intrinsics import likely, llvm_intrinsic, unlikely
 
-from .raw import Raw, ordinal
+from .raw import Raw, ordinal, span_cut
 from .constants import (
     CHAR_NEWLINE,
     ascii_to_lower,
@@ -4070,7 +4070,7 @@ def _sbt_walk[
                     # No further than the last count can reach: the run may
                     # go on for the rest of the input.
                     cur = _sbt_class_skip[stop_bitmap=stop_bits](
-                        input[: min(limit + 1, end)], cur
+                        span_cut(input, 0, min(limit + 1, end)), cur
                     )
                     # Past `limit` every remaining candidate was a body
                     # byte the exit cannot start on, so all of them are
@@ -4503,7 +4503,7 @@ def _sbt_walk[
                 while True:
                     comptime if skip:
                         cur = _sbt_class_skip[stop_bitmap=stop_bits](
-                            input[:input_len], cur
+                            span_cut(input, 0, input_len), cur
                         )
                         if cur >= input_len:
                             # No byte can start the exit and the body has

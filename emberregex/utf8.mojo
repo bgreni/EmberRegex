@@ -19,7 +19,7 @@ lone continuation byte mid-character. With it, `(?u)`
 patterns are codepoint-correct while the engines stay byte-level.
 """
 
-from .raw import Raw
+from .raw import Raw, span_cut
 from .case_tables import (
     CASE_CHAR0,
     CASE_CPS,
@@ -427,7 +427,7 @@ def unicode_property_names() -> List[String]:
         var eq = 1
         while b[eq] != 0x3D:
             eq += 1
-        var name = string_of(b[1:eq])
+        var name = string_of(span_cut(b, 1, eq))
         var ns = Int(b[0])
         if ns == 0x67:
             out.append("gc=" + name)

@@ -18,7 +18,7 @@ from std.collections import Array
 from std.math import iota
 from std.sys import simd_width_of
 
-from .raw import Raw, ordinal
+from .raw import Raw, ordinal, span_cut
 from .ast import AnchorKind
 from .constants import CHAR_NEWLINE, is_word_byte
 from .nfa import NFA, NFAStateKind
@@ -3206,7 +3206,7 @@ def _edfa_walk_from[
                                         )
                                         var q = find_in_class[
                                             kind=km[0], t0=km[1], t1=km[2]
-                                        ](input[:lim], pos)
+                                        ](span_cut(input, 0, lim), pos)
                                         if q > pos:
                                             var nid = Int(
                                                 ladp[
@@ -3658,7 +3658,7 @@ def _find_pivot[
     from is part of every search."""
     var upto = min(len(input), start + PIVOT_SPAN)
     var p = _find_behind_run[pivot=pivot, kind=kind, t0=t0, t1=t1](
-        input[:upto], start
+        span_cut(input, 0, upto), start
     )
     if p < 0 and upto < len(input):
         return simd_find_byte(input, pivot, upto)

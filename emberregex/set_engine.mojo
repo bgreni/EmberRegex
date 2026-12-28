@@ -48,6 +48,7 @@ from std.builtin.globals import global_constant
 from std.math import max, min
 from std.os import abort
 
+from .raw import span_cut
 from .constants import CHAR_NEWLINE
 from .fallback import MatchLimitExceeded
 from .nfa import NFA, NFAStateKind, nfa_pack, nfa_unpack
@@ -1950,7 +1951,9 @@ struct RegexSet[
                         )
                         return want.enough(rest)
             want.base = lo
-            var rest = self._scan_ladder_until(input[lo:], want)
+            var rest = self._scan_ladder_until(
+                span_cut(input, lo, len(input)), want
+            )
             return want.left <= 0 or want.enough(rest)
 
     def _want_confirmed[
@@ -2196,7 +2199,7 @@ struct RegexSet[
                         cut = lo - 1
                     else:
                         return set_pike_scan(self._nfa, input, lo)
-            var reports = self._scan_ladder(input[cut:])
+            var reports = self._scan_ladder(span_cut(input, cut, len(input)))
             for i in range(len(reports)):
                 reports[i].end += cut
             return self._at_boundaries(input, reports^)
@@ -2381,7 +2384,9 @@ struct RegexSet[
                 if limit >= next_head and limit <= n // 16:
                     next_head = 4 * limit
                     gate.only_until(limit - HEAD_MARGIN)
-                    var head = self._scan_residual(input[:limit], gate)
+                    var head = self._scan_residual(
+                        span_cut(input, 0, limit), gate
+                    )
                     var over = gate.enough(head)
                     gate.only_until(Int.max)
                     if over:

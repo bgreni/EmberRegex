@@ -33,7 +33,7 @@ from std.math import iota
 from std.memory import bitcast
 from std.sys import simd_width_of
 
-from .raw import Raw, ordinal
+from .raw import Raw, ordinal, span_cut
 from .constants import is_word_byte
 from .nfa import NFA, NFAStateKind
 from .optimize import LiteralAlt, RANK_SHARES
@@ -1259,7 +1259,9 @@ def _fp_far[
         comptime if p.test == _SetTest.bytes and p.n == 1:
             comptime off = Int(fp.off[k])
             if best + off < near:
-                var at = simd_find_byte(input[:near], p.b[0], best + off)
+                var at = simd_find_byte(
+                    span_cut(input, 0, near), p.b[0], best + off
+                )
                 if at < 0:
                     at = simd_find_byte(input, p.b[0], near)
                     if at < 0:

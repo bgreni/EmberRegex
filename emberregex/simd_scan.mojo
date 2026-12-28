@@ -27,6 +27,8 @@ from std.memory import bitcast, pack_bits
 from std.sys import simd_width_of
 from std.sys.info import CompilationTarget
 
+from .raw import span_cut
+
 comptime _NIBBLE_MASK = (
     CompilationTarget.has_neon() and simd_width_of[DType.uint8]() == 16
 )
@@ -1022,7 +1024,7 @@ def _rare_scan_hop[
     while pos <= last:
         comptime if not c0:
             comptime fb = lit[0]
-            pos = simd_find_byte(input[: last + 1], fb, pos)
+            pos = simd_find_byte(span_cut(input, 0, last + 1), fb, pos)
             if pos < 0:
                 return -1
         if _lit_verify_rest[lit=lit, cl=cl, off_a=j0, off_b=-1](input, pos):

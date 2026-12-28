@@ -53,3 +53,18 @@ def of_ordinal[T: ImplicitlyCopyable](n: Int) -> T:
     comptime assert size_of[T]() == 1, "an enum of plain cases is one byte"
     var b = UInt8(n)
     return Pointer(to=b).unsafe_bitcast[T]()[]
+
+
+@always_inline
+def span_cut[
+    o: Origin, //
+](s: Span[Byte, o], start: Int, end: Int) -> Span[Byte, o]:
+    """`s[start:end]` for bounds that the library has worked out itself. The
+    operator tests them in release builds too, and the text of its complaint
+    brings the formatting of numbers and strings into every program: a tenth
+    of the machine code of one with a single search. Where the bounds come
+    from the caller of a verb (`MatchResult.group_str`), use the operator."""
+    assert 0 <= start and start <= end and end <= len(s), "a cut outside"
+    return Span[Byte, o](
+        unsafe_ptr=s.unsafe_ptr().unsafe_offset(start), length=end - start
+    )
