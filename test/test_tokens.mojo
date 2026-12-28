@@ -116,6 +116,31 @@ def test_loops_and_references() raises:
     _sweep["\\d(?=(?:\\d{3})+(?!\\d))"](["2", "134", " ", "5678", "x"])
 
 
+def _empty_sweep[p: String](pieces: List[String]) raises:
+    assert_true(Regex[p]._EMPTY_RUN[0])
+    var seed = UInt64(7)
+    var found = 0
+    for n in range(100):
+        var text = String()
+        while text.byte_length() < n:
+            # Runs from one byte to more than QUIET_STEP.
+            for _ in range(_next(seed) % 20):
+                text += pieces[0]
+            text += pieces[_next(seed) % len(pieces)]
+        found += _agree[p](text)
+    assert_true(found > 1000, p)
+    # One walk to the end for each of these took 13 s.
+    var re = Regex[p]()
+    assert_equal(re.count("a" * 100_000), 100_001)
+
+
+def test_empty_matches_of_a_run() raises:
+    """Not tokens, but the same loops: an empty match at one letter of a word
+    says the same of the rest of it (`_lane_empty_run`)."""
+    _empty_sweep["(?:([a-z]+)=(\\d+);)*"](["a", "b=1;", "=", "é", "z=23;"])
+    _empty_sweep["a*b|c?"](["a", "b", "c", "x", "cc"])
+
+
 def test_which_patterns() raises:
     """A loop that may have to give back what the way on asks for, or a
     character of several bytes that a match may be empty inside of: not here."""

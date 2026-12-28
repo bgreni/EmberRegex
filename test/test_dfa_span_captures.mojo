@@ -22,6 +22,7 @@ from emberregex.engine import (
     _LFWalk,
     _NearGate,
     _attempts_linear,
+    _empty_run_class,
     _lead_loop_class,
     _steps_to_split,
 )
@@ -451,6 +452,37 @@ def _linear(pattern: String) raises -> Bool:
     return _attempts_linear(
         nfa, _lead_loop_class(nfa), extract_first_byte_bitmap(nfa)
     )
+
+
+def test_empty_matches_come_in_runs() raises:
+    """Patterns whose empty match at one byte of a run says the same of the
+    rest of it, and those where a later byte can do better, or worse."""
+    for p in [
+        "(?:([a-z]+)=(\\d+);)*",
+        "(?:a*b)?",
+        "(?:[a-z]+=){0,3}",
+        "a*b|c?",
+        "a*b|c*?d??",
+    ]:
+        assert_true(_empty_run_class(_nfa(p), False)[0], p)
+    for p in [
+        "(?:[a-z]\\w*=)?",  # `1a=`: fails at the 1
+        "(?:a+b)*?",
+        "a*b|a?",  # takes the `a`
+        "a*b|\\b",
+        "a*b|(c?)",  # has a slot to fill
+        "a*b|cd",
+        "(?:ab)*",
+        "(?:a+b|c)*",
+        "(?:a*b)?c?a?",
+        "(?:(a+)b\\1)?",
+        "(?:a*?(?:ab)?)?",  # empty, but takes the last `a` with the `b`
+        "a*",  # its body does not fail
+    ]:
+        assert_false(_empty_run_class(_nfa(p), False)[0], p)
+    assert_true(_empty_run_class(_nfa("(?:[^,]*,)?"), False)[0])
+    # A match is empty between characters only.
+    assert_false(_empty_run_class(_nfa("(?:[^,]*,)?"), True)[0])
 
 
 def test_failed_attempts_cost_their_run_once() raises:

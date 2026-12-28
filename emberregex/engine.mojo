@@ -699,9 +699,10 @@ comptime LEAD_SKIP_SCALAR = 16
 
 
 def _lead_loop_class(
-    nfa: NFA,
+    nfa: NFA, start: Int = -1
 ) -> Tuple[Bool, SIMD[DType.uint8, BITMAP_WIDTH], Bool]:
-    """Comptime: (True, C, same) when every match opens (through SAVEs)
+    """Comptime: (True, C, same) when every match (or every way from state
+    `start` on, if there is one) opens (through SAVEs)
     with a loop over the one-byte class C, after at most one byte of a
     class A inside C and any number of bytes of C itself — `C+`, `C*`,
     `[a-z_]\\w*`, `\\w{3,}`, `<.*?` — and no backreference makes an
@@ -717,7 +718,7 @@ def _lead_loop_class(
         return none
     var n = len(nfa.states)
     var sp = Raw(nfa.states.unsafe_ptr())
-    var s = nfa.start
+    var s = start if start >= 0 else nfa.start
     # The first state's class, and the class every later one must have.
     var first = SIMD[DType.uint8, BITMAP_WIDTH](0)
     var rest = SIMD[DType.uint8, BITMAP_WIDTH](0)
@@ -750,6 +751,43 @@ def _lead_loop_class(
             case _:
                 return none
     return none
+
+
+@always_inline
+def _past_run[
+    C: SIMD[DType.uint8, BITMAP_WIDTH]
+](input: Span[Byte, _], pos: Int) -> Int:
+    """The end of the run of bytes of `C` at `pos`; `pos` where there is
+    none."""
+    comptime km = class_masks(bitcast[DType.uint64, 4](~C))
+    # A byte at a time first: the walk of a short run is a chain of predicted
+    # branches, and the next attempt starts on it, where the vector scan's
+    # answer is waited for (finditer of `(\\w+) (\\w+)` over short words +30 %).
+    var n = len(input)
+    var p = pos
+    var near = min(pos + LEAD_SKIP_SCALAR, n)
+    while p < near and not _class_contains[kind=km[0], t0=km[1], t1=km[2]](
+        input.unsafe_get(p)
+    ):
+        p += 1
+    if p < near or p >= n:
+        return p
+    return find_in_class[kind=km[0], t0=km[1], t1=km[2]](input, p)
+
+
+# An empty match at one position in so many asks how long the run is that it
+# lies in (`_lane_empty_run`): asking at each cost a text without long runs
+# 4 ns per match, and a long run is walked at most this many times.
+comptime QUIET_STEP = 8
+
+
+@no_inline
+def _quiet_until[
+    C: SIMD[DType.uint8, BITMAP_WIDTH]
+](input: Span[Byte, _], pos: Int) -> Int:
+    """After an empty match at `pos` of a pattern with this `_lane_empty_run`
+    class: up to here all matches are empty."""
+    return _past_run[C](input, pos)
 
 
 def _steps_to_split(nfa: NFA) -> Int:
@@ -3009,6 +3047,72 @@ def _splits(nfa: NFA) -> Int:
     return n
 
 
+def _lane_empty_run[
+    pattern: String, flags: RegexFlags
+]() -> Tuple[Bool, SIMD[DType.uint8, BITMAP_WIDTH]]:
+    """(True, C) for a greedy `(?:BODY)*` or `(?:BODY)?`, or `BODY|c?`, whose
+    BODY begins with a loop over the class C (`_lead_loop_class`) and that
+    takes nothing at a byte of C where BODY fails. An empty match there says
+    that it has failed. Then it fails at every later byte of that run, and a
+    match there is empty too: the list verbs say so without a search, which
+    would walk to the end of the run each time (`(?:([a-z]+)=(\\d+);)*` over
+    32 KB of one letter: 0.7 s)."""
+    comptime R = Regex[pattern, flags]
+    comptime if (
+        R._can_be_empty
+        and not R._use_runs
+        and not R._one_match
+        and not R._has_backref
+        and R.nfa.states[R._start].kind == NFAStateKind.split
+    ):
+        return comptime (_empty_run_class(R.nfa, R._is_unicode))
+    else:
+        return (False, SIMD[DType.uint8, BITMAP_WIDTH](0))
+
+
+def _empty_run_class(
+    nfa: NFA, unicode: Bool
+) -> Tuple[Bool, SIMD[DType.uint8, BITMAP_WIDTH]]:
+    """Comptime: `_lane_empty_run`'s answer for a pattern without references."""
+    var none = (False, SIMD[DType.uint8, BITMAP_WIDTH](0))
+    var sp = Raw(nfa.states.unsafe_ptr())
+    ref st = sp[unsafe_offset=nfa.start]
+    if st.kind != NFAStateKind.split or st.out2 < 0 or not st.greedy:
+        return none
+    # `x*`: the body does not fail at an `x`.
+    if sp[unsafe_offset=st.out1].out1 == nfa.start:
+        return none
+    var lead = _lead_loop_class(nfa, st.out1)
+    if not lead[0] or not lead[2]:
+        return none
+    # A lazy loop may leave a body empty that takes something further on:
+    # `(?:a*?(?:ab)?)?` in front of the `ab`.
+    if _min_match_len(nfa, 1, st.out1) == 0:
+        return none
+    # (In UTF-8 mode every byte of the run has to be a character.)
+    if unicode and lead[1].slice[16, offset=16]().reduce_or() != 0:
+        return none
+    # The other arm: a match, or a choice between one and bytes outside of C.
+    var s = st.out2
+    var empty = False
+    for _ in range(LEAD_CHAIN_MAX):
+        ref x = sp[unsafe_offset=s]
+        match x.kind:
+            case .`match`:
+                return (empty or s == st.out2, lead[1])
+            case .split if x.out2 >= 0:
+                # `c?`, `c*`: one way takes a byte, the other goes on.
+                var body = x.out1 if x.greedy else x.out2
+                var c = loop_body_bitmap(nfa, body)
+                if c.reduce_or() == 0 or (c & lead[1]).reduce_or() != 0:
+                    return none
+                empty = True
+                s = x.out2 if x.greedy else x.out1
+            case _:
+                return none
+    return none
+
+
 def _lane_attempts_linear[pattern: String, flags: RegexFlags]() -> Bool:
     comptime R = Regex[pattern, flags]
     comptime if (
@@ -3502,6 +3606,8 @@ struct MatchIter[
     var _run: RunCursor if Self._R._use_runs else NoneType
     # The window of text the token lane is in (tokens.mojo).
     var _tok: TokWindow
+    # Up to here every match is an empty one (`_lane_empty_run`).
+    var _quiet: Int
 
     def __init__(
         out self,
@@ -3529,6 +3635,7 @@ struct MatchIter[
         self._behind = -1
         self._first = pos
         self._tok = TokWindow()
+        self._quiet = -1
         comptime if Self._R._use_runs:
             self._run = RunCursor()
             Self._R._run_start(input, pos, self._run)
@@ -3551,10 +3658,17 @@ struct MatchIter[
             return Self.Element.no_match()
         while True:
             var m: Self.Element
-            if self._vm.built():
+            if Self._R._EMPTY_RUN[0] and self._pos < self._quiet:
+                m = Self._R._span_result(self._pos, self._pos)
+            elif self._vm.built():
                 m = self._pike_step()
             else:
                 m = self._step()
+                comptime if Self._R._EMPTY_RUN[0]:
+                    if m.start == m.end and m.start % QUIET_STEP == 0:
+                        self._quiet = _quiet_until[Self._R._EMPTY_RUN[1]](
+                            self._input, m.start
+                        )
             if not m.matched:
                 self._pos = len(self._input) + 1
             elif m.end > m.start:
@@ -4410,6 +4524,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     comptime _tok_patient = _lane_tok_patient[Self.pattern, Self.flags]()
     comptime _tok_close = 1 << 62 if Self._tok_patient else TOK_FAR
     comptime _tok_gap = _lane_tok_gap[Self.pattern, Self.flags]()
+    comptime _EMPTY_RUN = _lane_empty_run[Self.pattern, Self.flags]()
     # The run a failed attempt rules out (see `_bt_fail_next`). UTF-8
     # mode: only for an ASCII class, whose run ends between characters.
     comptime _lead_class = _lead_loop_class(Self.nfa)
@@ -8504,6 +8619,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 if pos < 0:
                     return
         var behind = -1
+        var quiet = -1
         comptime if Self._use_runs:
             var cur = RunCursor()
             Self._run_start(input, start, cur)
@@ -8557,8 +8673,13 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             while pos <= input_len:
                 var slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
                 var rng = (-1, -1)
+                comptime if Self._EMPTY_RUN[0]:
+                    # (Not a call of `f` here: a second one takes code out of
+                    # line that the first has in line.)
+                    if pos < quiet:
+                        rng = (pos, pos)
                 comptime if Self._TOK.ok:
-                    if near.asked():
+                    if rng[0] < 0 and near.asked():
                         var since = pos
                         rng = self._tok_next(input, pos, tok, slots)
                         near.token(rng, since, Self._tok_gap, Self._tok_close)
@@ -8581,7 +8702,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                         if pos > input_len:
                             return
                 elif Self._near_behind:
-                    if walk.speculate and near.asked():
+                    if walk.speculate and rng[0] < 0 and near.asked():
                         rng = self._near_token(
                             input,
                             pos,
@@ -8596,6 +8717,13 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                     )
                 if rng[0] < 0:
                     return
+                comptime if Self._EMPTY_RUN[0]:
+                    if (
+                        rng[0] == rng[1]
+                        and rng[0] % QUIET_STEP == 0
+                        and rng[0] >= quiet
+                    ):
+                        quiet = _quiet_until[Self._EMPTY_RUN[1]](input, rng[0])
                 if Self._skip_empty(
                     input, rng[0] == rng[1], rng[1], pos, behind, start
                 ):
@@ -8633,8 +8761,12 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                     var slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
                     var end = -1
                     var token = -1
+                    comptime if Self._EMPTY_RUN[0]:
+                        if pos < quiet:
+                            token = pos
+                            end = pos
                     comptime if Self._TOK.ok and not limited:
-                        if near.asked():
+                        if token < 0 and near.asked():
                             var since = pos
                             var rng = self._tok_next(input, pos, tok, slots)
                             near.token(
@@ -8686,6 +8818,13 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                                 continue
                             comptime if Self._use_plan:
                                 gap.matched()
+                    comptime if Self._EMPTY_RUN[0]:
+                        if (
+                            end == pos
+                            and pos % QUIET_STEP == 0
+                            and pos >= quiet
+                        ):
+                            quiet = _quiet_until[Self._EMPTY_RUN[1]](input, pos)
                     if Self._skip_empty(
                         input, end == pos, end, pos, behind, start
                     ):
@@ -11124,23 +11263,10 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                     input.unsafe_get(pos)
                 ):
                     return _scan_bump[Self._scan_step](input, pos)
-            comptime km = class_masks(bitcast[DType.uint64, 4](~lead[1]))
-            # A byte at a time first: the walk of a short run is a chain
-            # of predicted branches, and the next attempt starts on it,
-            # where the vector scan's answer is waited for (finditer of
-            # `(\\w+) (\\w+)` over short words +30 %).
-            var n = len(input)
-            var p = pos
-            var near = min(pos + LEAD_SKIP_SCALAR, n)
-            while p < near and not _class_contains[
-                kind=km[0], t0=km[1], t1=km[2]
-            ](input.unsafe_get(p)):
-                p += 1
+            var p = _past_run[lead[1]](input, pos)
             if p == pos:
                 return _scan_bump[Self._scan_step](input, pos)
-            if p < near or p >= n:
-                return p
-            return find_in_class[kind=km[0], t0=km[1], t1=km[2]](input, p)
+            return p
         else:
             return _scan_bump[Self._scan_step](input, pos)
 

@@ -840,6 +840,16 @@ where that lane is the bare backtracker with a wide set of start bytes and
 nothing to scan for (`_lane_tok_patient`: `\b(\w+)\s+\1\b`) the tokens go on
 however many attempts fail.
 
+### Empty matches in a row (`_lane_empty_run`)
+
+`(?:([a-z]+)=(\d+);)*` has an empty match in front of every letter of a word
+that is no key, and each search walked to the end of the word to find out. Where
+the body of a greedy `(...)*` or `(...)?`, or the first arm of `a*b|c?`, begins
+with a loop over a class, its failure at one byte of a run holds for the rest of
+the run (`_lead_loop_class`), so the list verbs give out the empty matches up to
+the end of the run without a search. They ask at every eighth position only.
+`a+b|a`, whose matches are not empty, stays quadratic on a long run of `a`.
+
 ### Counting (`counting.mojo`)
 
 `count()` needs no positions. Where 32 matches in a row took up no more than
