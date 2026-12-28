@@ -2591,7 +2591,7 @@ def _lane_tracks_gap[pattern: String, flags: RegexFlags]() -> Bool:
     comptime R = Regex[pattern, flags]
     comptime if R._use_words:
         return R._words_scan
-    elif R._use_plan or R._part.valid or R._use_end:
+    elif R._use_plan or R._asks_part or R._use_end:
         return True
     return False
 
@@ -3065,6 +3065,26 @@ def _lane_part_on[pattern: String, flags: RegexFlags]() -> Bool:
     ):
         return True
     return False
+
+
+def _lane_asks_part[pattern: String, flags: RegexFlags]() -> Bool:
+    """Comptime: the part is asked for. Not where it is the required literal
+    in other words (`[a-z]+://`): the lane has looked for that already."""
+    comptime R = Regex[pattern, flags]
+    comptime if R._part.valid and not (
+        R._use_rev_literal and R._part.fp.full >= _part_least(R._inner_lit)
+    ):
+        return True
+    return False
+
+
+def _part_least(lit: InnerLiteral) -> Float64:
+    """How rare a part has to be to say more than `lit` does."""
+    var p = Float64(0.1)
+    for i in range(len(lit.bytes)):
+        var b = Int(lit.bytes[i])
+        p *= BYTE_PROBS[b] + (BYTE_PROBS[b - 32] if lit.caseless[i] else 0.0)
+    return p
 
 
 def _start_plans[pattern: String, flags: RegexFlags]() -> StartPlans:
@@ -3979,6 +3999,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         # (Its scan has seen the prefix.)
         past=max(1, Self._strategy.fprefix_len),
     )
+    comptime _asks_part = _lane_asks_part[Self.pattern, Self.flags]()
     comptime _use_plan = _lane_use_plan[Self.pattern, Self.flags]()
     comptime _plan_min_rest = Self._plans.min_rest
     comptime _plan_scan_rest = Self._plans.scan_rest
@@ -5501,7 +5522,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                     s0 = self._lf_candidate(input, input_len, p)
                     if s0 < 0:
                         return (-1, -1)
-                comptime if Self._part.valid:
+                comptime if Self._asks_part:
                     if self._part_absent(input, s0, walk.pike[].gap):
                         return (-1, -1)
             comptime if Self._lf_sbt_first and not Self._use_plan:
@@ -5701,7 +5722,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             c = pivot_first_run[d=Self._edfa](input, pos)
             if c[0] < 0:
                 return (-1, -1)
-        comptime if Self._part.valid:
+        comptime if Self._asks_part:
             if self._part_absent(input, c[0], walk.pike[].gap):
                 return (-1, -1)
         var end = self._edfa_match_at(input, c[1] - 1)
@@ -6255,7 +6276,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             ):
                 return (-1, -1)
             var end = self._plan_scan[earliest=earliest](
-                input, s, walk.pike[].gap
+                input, s, walk.pike, slots
             )
             if end < 0:
                 return (-1, -1)
@@ -6269,8 +6290,14 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
 
     @always_inline
     def _plan_scan[
-        origin: Origin, //, earliest: Bool
-    ](self, input: Span[Byte, origin], first: Int, mut gap: GapAt) -> Int:
+        origin: Origin, wo: MutOrigin, //, earliest: Bool
+    ](
+        self,
+        input: Span[Byte, origin],
+        first: Int,
+        pike: Pointer[Self._Pike, wo],
+        mut slots: Array[Int, Self._num_slots],
+    ) -> Int:
         """`_lf_find_end` from the candidate `first` on, for a pattern with
         a start plan: where the walk is back in its start state it goes on
         at the plan's next candidate, until the credit is spent."""
@@ -6300,11 +6327,21 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                     ](input, s, accel)
                 if r >= -1:
                     return r
-                s = self._plan_candidate(input, -2 - r, gap, PLAN_ATTEMPT_COST)
+                s = self._plan_candidate(
+                    input, -2 - r, pike[].gap, PLAN_ATTEMPT_COST
+                )
                 if s < 0:
                     return -1
-                if gap.credit < 0:
-                    return self._plan_leave[earliest=earliest](input, s, accel)
+                if pike[].gap.credit < 0:
+                    comptime if earliest or Self._plan_walks_on:
+                        return self._plan_leave[earliest=earliest](
+                            input, s, accel
+                        )
+                    else:
+                        # The lane's own copy of that.
+                        return self._lf_scan_match(
+                            input, s, pike, slots, False, accel, -1
+                        )[1]
 
     @no_inline
     def _plan_leave[
@@ -6512,9 +6549,18 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         its scans' constants and bounds are set up on every call of
         `_lf_next_match`, whose first attempt mostly succeeds (+29
         instructions per match)."""
-        return self._lf_candidate(
-            input, len(input), self._bt_fail_next(input, failed)
-        )
+        comptime if (
+            Self._lf_pivot[0] >= 0
+            and not Self._use_scan_filter
+            and Self._strategy.start_anchor != AnchorKind.bol_multiline
+            and not Self._use_dfa_span
+        ):
+            # The same, and one copy of that scan less.
+            return self._near_pivot(input, failed, True)
+        else:
+            return self._lf_candidate(
+                input, len(input), self._bt_fail_next(input, failed)
+            )
 
     @no_inline
     def _ri_next[
@@ -8735,7 +8781,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 p = self._lf_candidate(input, len(input), p)
                 if p < 0:
                     return False
-                comptime if Self._part.valid:
+                comptime if Self._asks_part:
                     # As in `_lf_next_match`: the walk from `p` may go to
                     # the end of the input for what is not in it.
                     var gap = GapAt()

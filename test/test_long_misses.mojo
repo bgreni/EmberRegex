@@ -124,6 +124,7 @@ def test_is_match_asks_for_the_second_part() raises:
     # there. The required byte is its `b`, with an `a` behind it, which is.
     comptime Tail = Regex["(?s)foo.*bar"]
     assert_equal(Tail._part.valid, HAS_FAST_BYTE_SHUFFLE)
+    assert_equal(Tail._asks_part, HAS_FAST_BYTE_SHUFFLE)
     _asks_first["(?s)foo.*bar"]("foo ba ")
     # In a text too short for the plan the verb asks for all of it.
     var tail = Tail()
@@ -145,6 +146,14 @@ def test_a_bounded_prefix_is_not_asked_twice() raises:
     assert_true(re._required_byte_absent(text.as_bytes()[:900], 0))
     assert_equal(re.count(text), 0)
     assert_equal(re.search(text + "http://a.b/").span(), (2700, 2710))
+
+
+def test_the_part_is_not_the_literal_again() raises:
+    # The search lane has looked for all of `://` when it would ask.
+    comptime Url = Regex["[a-z]+://\\w+"]
+    assert_equal(Url._part.valid, HAS_FAST_BYTE_SHUFFLE)
+    assert_true(Url._use_rev_literal)
+    assert_false(Url._asks_part)
 
 
 def test_plan_gives_way_to_a_scan_that_hops() raises:
