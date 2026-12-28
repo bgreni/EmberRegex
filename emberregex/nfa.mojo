@@ -952,8 +952,8 @@ def _drop_hidden_slots(mut nfa: NFA, groups: List[Int]):
     back, once no BACKREF is left to read them from inside: a reference
     under `{0}` builds no state (`(a\\1{0})+`), and one in a conditional's
     arm goes when the condition can never hold there. Without a BACKREF the
-    pattern is open to the engines that know no hidden slot (the Pike VM,
-    the one-pass DFA)."""
+    pattern is open to the engines that know no hidden slot (the Pike
+    VM)."""
     for i in range(len(nfa.states)):
         ref st = nfa.states[i]
         if st.kind != NFAStateKind.save:

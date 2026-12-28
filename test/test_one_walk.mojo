@@ -1,283 +1,40 @@
-"""Tests for the one-pass DFA capture engine (`emberregex/onepass.mojo`,
-`Regex._use_onepass`).
+"""Tests for capture patterns whose walk to a known end has one way to go
+(`Regex._one_walk`), and for the shapes next to them.
 
-A one-pass pattern — at most one NFA thread can consume each byte — has
-a unique path through the NFA for any input, so its capture slots can be
-written during a single forward table walk. `match()` (fullmatch) runs
-that walk over the whole input; the DFA-bounded capture lane's span
-confirm (`_span_fill_slots`) runs it over the exact span. Every slot must
-equal the capture-exact Pike VM's, slot for slot.
-
-Not every test here runs the one-pass walk. C1 narrowed `_use_onepass` to
-an alternation inside a general loop, so the simpler capture shapes below
-(`()`, `(a)?b`, `((a)(b))`, the anchor forms) fall to the backtracker and
-the digit-pair form to the DFA-bounded span lane. Those are kept on purpose,
-as the CONTROL group: the same slot expectations must hold whichever lane
-serves them. Every one is pinned with an explicit `_use_onepass`
-assertion so a selection change cannot silently move a test onto — or off
-— the lane it was written to exercise.
+Such a pattern's captures are written by one run of the backtracker's code,
+with no budget, no stack guard and no engine behind it: by `match()` over the
+whole input, by the capture lane's span confirm (`_span_fill_slots`) over the
+span. Every slot must equal the Pike VM's, slot for slot. The patterns that are
+not `_one_walk` are here on purpose, as the CONTROL group: the same slot
+expectations hold whichever lane serves them, and each one's lane is pinned.
 """
 
 from emberregex import Regex
-from emberregex.static_bytes import int_arr, list_arr, static_bytes
-from emberregex.onepass import (
-    ONEPASS_CLASS_LEN,
-    OnePass,
-    OP_MATCH,
-    OP_NEED_EOL,
-    OP_NEED_NONWORD,
-    OP_NEED_WORD,
-    ONEPASS_STATE_CAP,
-    build_onepass,
-    onepass_eps_len,
-    onepass_match,
-    onepass_state_arr,
-    onepass_state_len,
-    onepass_table_str,
-    onepass_table_len,
-)
-from emberregex.engine import SHORT_WALK_BYTES, _build_static_nfa
 from emberregex.executor import PikeVM, _VMBuffers
 from emberregex.result import MatchResult
 from std.testing import assert_true, assert_false, assert_equal, TestSuite
 
 
-# --- Validity pins -----------------------------------------------------------
-
-
-def _valid[p: StaticString]() -> Bool:
-    """Comptime: is `p` one-pass by the builder's verdict (independent of
-    engine selection)?"""
-    comptime op = build_onepass(_build_static_nfa(p), True)
-    return op.valid
-
-
-def test_onepass_valid_patterns() raises:
-    assert_true(_valid["(\\d+)-(\\d+)"]())
-    assert_true(_valid["(\\w+)@(\\w+)\\.com"]())
-    assert_true(_valid["(?P<k>[^=]+)=(?P<v>[^;]*)"]())
-    assert_true(_valid["((a)(b))"]())
-    assert_true(_valid["(a)?b"]())
-    assert_true(_valid["(x)|(y)"]())
-    assert_true(_valid["([a-c]+)([d-f]+)"]())
-    assert_true(_valid["()"]())
-    assert_true(_valid["(a*)"]())
-    assert_true(_valid["(a*?)"]())
-    # After `x` the loop re-enters the alternation; `(x)` and `y` consume
-    # different bytes, so this IS one-pass.
-    assert_true(_valid["(?:(x)|y)+"]())
-    assert_true(_valid["((a)(b))+"]())
-    assert_true(_valid["(?:(\\w+)=(\\w+);)+"]())
-    assert_true(_valid["(a|b)*c"]())
-    # Anchors resolve at build time (BOL kinds against the context, the
-    # end conditions as per-state match flags).
-    assert_true(_valid["^(\\w+)$"]())
-    assert_true(_valid["(?m)^(\\w+)$"]())
-    assert_true(_valid["\\b(\\w+)\\b"]())
-    assert_true(_valid["(a)\\b"]())
-    assert_true(_valid["(\\w+)@(\\w+)\\.(\\w+)"]())
-    assert_true(_valid["(?P<year>\\d{4})-(?P<month>\\d{2})-(?P<day>\\d{2})"]())
-    assert_true(_valid["(https?|ftp)://([^/\\s]+)(/[^\\s]*)?"]())
-    assert_true(_valid["(\\w+)=(\\S+)"]())
-
-
-def test_onepass_invalid_patterns() raises:
-    # Two threads can consume the same byte: the capture assignment
-    # depends on bytes not yet seen.
-    assert_false(_valid["(a|ab)(c|bcd)(d*)"]())
-    assert_false(_valid["(a*)(a*)"]())
-    assert_false(_valid["(a+)(a+)"]())
-    assert_false(_valid["(.*)(.*)"]())
-    assert_false(_valid["(a?)(a?)b"]())
-    assert_false(_valid["(a|aa)+b"]())
-    assert_false(_valid["((\\w+)\\s)+\\w+"]())
-    # Both arms consume `a`; which one wins depends on the byte after.
-    assert_false(_valid["(a)\\b|(a)"]())
-    assert_false(_valid["(a)$|(a)"]())
-    # A duplicate closure visit under DIFFERENT pending-anchor
-    # conditions: the conditioned higher-priority path would shadow the
-    # unconditional one (`(?:\\B|)`: the empty arm must still match at
-    # end of input), so the builder refuses — the review's soundness
-    # hole, pinned. All four have the selected SHAPE; only the
-    # invalidation keeps them off the engine.
-    assert_false(_valid["(?:(a)|b)+(?:\\B|)"]())
-    assert_true(Regex["(?:(a)|b)+(?:\\B|)"]._onepass_shape)
-    assert_false(Regex["(?:(a)|b)+(?:\\B|)"]._use_onepass)
-    assert_false(_valid["(?:(a)|b)+(?:$|c?)"]())
-    assert_true(Regex["(?:(a)|b)+(?:$|c?)"]._onepass_shape)
-    assert_false(Regex["(?:(a)|b)+(?:$|c?)"]._use_onepass)
-    assert_false(_valid["(?:(a)|b)+(?:$|)c"]())
-    assert_false(Regex["(?:(a)|b)+(?:$|)c"]._use_onepass)
-    assert_false(_valid["(?:(a)|b)+(?:\\b|)c"]())
-    assert_false(Regex["(?:(a)|b)+(?:\\b|)c"]._use_onepass)
-    # Constructs no table models.
-    assert_false(_valid["(\\d+)\\1"]())
-    assert_false(_valid["(?=a)(b)"]())
-    assert_false(_valid["(a)(?<=a)"]())
-
-
-def test_onepass_selection() raises:
-    # Selected exactly where the one-pass walk beats the backtracker
-    # (`onepass_shape`): a general loop the backtracker runs by
-    # recursion whose body carries an ALTERNATION — where it re-tries
-    # an arm per iteration — and no simple loop anywhere. 4-9x faster at
-    # every length, and no SBT_BUDGET / SBT_STACK_BUDGET cliff.
-    assert_true(Regex["(?:(x)|y)+"]._use_onepass)
-    assert_true(Regex["(?:(x)|(y)|z)+"]._use_onepass)
-    assert_true(Regex["(a|b)*(c)"]._use_onepass)
-    assert_true(Regex["(?:(ab)|(cd))+"]._use_onepass)
-    assert_true(Regex["(?:([a-z])|(\\d)|[=;&])+"]._use_onepass)
-    assert_true(Regex["(?:(a)|b)+$"]._use_onepass)
-    assert_true(Regex["(?:(x)|y)+"]._onepass_shape)
+def test_one_walk_selection() raises:
+    # Loops with alternations, of any number of arms, other general loops,
+    # and patterns whose loops all end where the next byte says so.
+    assert_true(Regex["(?:(x)|y)+"]._one_walk)
     assert_true(Regex["(?:(x)|y)+"]._sbt_general_loop)
-    # General loop, but no alternation in the body — the backtracker's
-    # recursion is cheap and its leaf checks are SIMD-fast, so it wins.
-    assert_false(Regex["((a)(b))+"]._use_onepass)
-    assert_true(_valid["((a)(b))+"]())
-    assert_false(Regex["(?:([a-z])(\\d))+"]._use_onepass)
-    assert_true(_valid["(?:([a-z])(\\d))+"]())
-    # One-pass but simple loops: backtracker.
-    assert_false(Regex["(\\d+)-(\\d+)"]._use_onepass)
-    assert_false(Regex["(\\d+)-(\\d+)"]._onepass_shape)
-    assert_false(Regex["(\\w+)@(\\w+)\\.com"]._use_onepass)
-    assert_false(Regex["(?P<k>[^=]+)=(?P<v>[^;]*)"]._use_onepass)
-    assert_false(Regex["(a)?b"]._use_onepass)
-    # An alternation loop with a simple loop somewhere: excluded.
-    assert_false(Regex["(?:(\\w+)|(\\d+))+;"]._use_onepass)
-    # Alternation loop, not one-pass: backtracker (Pike when it gives up).
-    assert_false(Regex["(a|aa)+b"]._use_onepass)
-    assert_false(Regex["((\\w+)\\s)+\\w+"]._use_onepass)
-    # Capture-free patterns never take this engine.
-    assert_false(Regex["(?:x|y)+"]._use_onepass)
-    assert_false(Regex["a|ab"]._use_onepass)
-
-
-def _match_states_need(op: OnePass, need: Int, absent: Int) -> Bool:
-    """Comptime: every match state of `op` carries the `need` bits and
-    none of the `absent` bits (and there is at least one)."""
-    var saw = False
-    for s in range(op.num_states):
-        var f = op.match_flags[s]
-        if f & Int(OP_MATCH) == 0:
-            continue
-        saw = True
-        if f & need != need or f & absent != 0:
-            return False
-    return saw
-
-
-def test_onepass_builder_direct() raises:
-    # The builder's own view: state count, the slot writes and the
-    # per-state flags of a small automaton.
-    comptime nfa = _build_static_nfa("(\\d+)-(\\d+)")
-    comptime op = build_onepass(nfa, True)
-    assert_true(op.valid)
-    assert_equal(op.num_states, 4)
-    # Disabled builds are invalid placeholders.
-    comptime off = build_onepass(nfa, False)
-    assert_false(off.valid)
-    # End conditions become match flags.
-    comptime op_eol = build_onepass(_build_static_nfa("(a)$"), True)
-    assert_true(op_eol.valid)
-    comptime eol_ok = _match_states_need(op_eol, Int(OP_NEED_EOL), 0)
-    assert_true(eol_ok)
-    # After a word byte, `\b` needs a non-word next byte.
-    comptime op_wb = build_onepass(_build_static_nfa("(a)\\b"), True)
-    assert_true(op_wb.valid)
-    comptime wb_ok = _match_states_need(
-        op_wb, Int(OP_NEED_NONWORD), Int(OP_NEED_WORD)
-    )
-    assert_true(wb_ok)
-
-
-def test_onepass_walker_acceleration() raises:
-    # A valid (but simple-loop, so not engine-selected) pattern with an
-    # accelerating self-loop state: the walkers must SIMD-skip the run
-    # and land with the right slots. Built and walked directly, since
-    # the shape gate keeps such patterns off `_use_onepass`.
-    comptime op = build_onepass(_build_static_nfa("(a)([^;]*);(b)"), True)
-    assert_true(op.valid)
-    comptime accel = len(op.accel.accel.states) + len(op.accel.accel.nib_states)
-    assert_true(accel >= 1)
-    comptime TN = onepass_table_len(op)
-    comptime TBL = static_bytes[onepass_table_str[TN](op)]()
-    comptime CLS = int_arr[DType.uint8, ONEPASS_CLASS_LEN](op.class_of, 0)
-    comptime NE = onepass_eps_len(op)
-    comptime EPS = list_arr[UInt64, NE](op.eps_sets, 0)
-    comptime NS = onepass_state_len(op)
-    comptime ST = onepass_state_arr[NS](op)
-    # A middle run longer than two of the widest vectors, so that the
-    # acceleration fires on every target.
-    var s = String("a") + String("x") * 138 + ";b"
-    var slots = Array[Int, 8](fill=-1)
-    var e = onepass_match[
-        op=op, table=TBL, classes=CLS, eps=EPS, states=ST, num_slots=8
-    ](s.as_bytes(), 0, s.byte_length(), slots)
-    assert_equal(e, s.byte_length())
-    assert_equal(slots[0], 0)  # (a)
-    assert_equal(slots[1], 1)
-    assert_equal(slots[2], 1)  # ([^;]*)
-    assert_equal(slots[3], 139)
-    assert_equal(slots[4], 140)  # (b)
-    assert_equal(slots[5], 141)
-    # A dead walk: no ';' → no match.
-    var miss = String("a") + String("x") * 140
-    var slots3 = Array[Int, 8](fill=-1)
-    var e3 = onepass_match[
-        op=op, table=TBL, classes=CLS, eps=EPS, states=ST, num_slots=8
-    ](miss.as_bytes(), 0, miss.byte_length(), slots3)
-    assert_equal(e3, -1)
-
-
-def test_onepass_walker_end_conditions() raises:
-    # Pinned in front of the end, `$`, `(?m)$`, `\\b` and `\\B` ask the byte
-    # behind the pin: against the Pike VM pinned the same way, for every
-    # start and end of the text.
-    comptime P = "(a)$|(?m:(b)$)|(c)\\b|(d)\\B"
-    comptime op = build_onepass(_build_static_nfa(P), True)
-    assert_true(op.valid)
-    comptime TN = onepass_table_len(op)
-    comptime TBL = static_bytes[onepass_table_str[TN](op)]()
-    comptime CLS = int_arr[DType.uint8, ONEPASS_CLASS_LEN](op.class_of, 0)
-    comptime NE = onepass_eps_len(op)
-    comptime EPS = list_arr[UInt64, NE](op.eps_sets, 0)
-    comptime NS = onepass_state_len(op)
-    comptime ST = onepass_state_arr[NS](op)
-    var nfa = _build_static_nfa(P)
-    var bufs = _VMBuffers(len(nfa.states), 8)
-    var vm = PikeVM[8](nfa^)
-    var hits = List[Int](length=4, fill=0)
-    for text in ["a-ab a", "b-bc b\nb", "c-cc c\nc", "d-dc d\nd"]:
-        var t = text.as_bytes()
-        for start in range(len(t) + 1):
-            for end in range(start, len(t) + 1):
-                var want = vm._execute_with_bufs(t, start, bufs, end_at=end)
-                var slots = Array[Int, 8](fill=-1)
-                var got = onepass_match[
-                    op=op,
-                    table=TBL,
-                    classes=CLS,
-                    eps=EPS,
-                    states=ST,
-                    num_slots=8,
-                ](t, start, end, slots)
-                assert_equal(got, end if want.matched else -1, text)
-                if want.matched:
-                    hits[Int(t[start]) - ord("a")] += 1
-                    for k in range(8):
-                        assert_equal(slots[k], want.slots[k], text)
-    assert_equal(hits, [1, 2, 6, 1])  # a, b, c, d
-
-
-def test_onepass_state_cap() raises:
-    # A Unicode `\w` trie has far more transition targets than the cap.
-    comptime op = build_onepass(_build_static_nfa("(*UTF8)(\\w+)"), True)
-    assert_true(op.num_states <= ONEPASS_STATE_CAP)
-    # Whatever the builder decided, the verbs agree with the Pike VM
-    # (checked in the differential below).
-
-
-# --- Hand-picked capture semantics -------------------------------------------
+    assert_true(Regex["(?:([a-z])|(\\d)|[=;&])+"]._one_walk)
+    assert_true(Regex["(?:(a)|b)+$"]._one_walk)
+    assert_true(Regex["(?:(a)|(b)|(c)|(d)|(e)|(f)|(g))+"]._one_walk)
+    assert_true(Regex["((a)(b))+"]._one_walk)
+    assert_true(Regex["(\\w+)@(\\w+)\\.com"]._one_walk)
+    # Two ways on at some byte.
+    assert_false(Regex["(a|aa)+b"]._one_walk)
+    assert_false(Regex["((\\w+)\\s)+\\w+"]._one_walk)
+    assert_false(Regex["(?:(a)|b)+(?:$|c?)"]._one_walk)
+    # One way, but a loop that calls itself (its exit can fail behind any
+    # pass where no end is given).
+    assert_false(Regex["(?:(a)|b)+\\b"]._one_walk)
+    # Reads a capture; has none.
+    assert_false(Regex["(\\d+)\\1"]._one_walk)
+    assert_false(Regex["(?:x|y)+"]._one_walk)
 
 
 def _assert_groups[
@@ -296,7 +53,7 @@ def _assert_groups[
 
 def test_match_digits_pair() raises:
     comptime S_re = Regex["(\\d+)-(\\d+)"]
-    assert_false(S_re._use_onepass)
+    assert_true(S_re._one_walk)
     var re = S_re()
     var r = re.match("123-4567")
     assert_true(r.matched)
@@ -311,14 +68,14 @@ def test_match_digits_pair() raises:
 
 def test_match_empty_groups() raises:
     comptime S_re = Regex["()"]
-    assert_false(S_re._use_onepass)
+    assert_true(S_re._one_walk)
     var re = S_re()
     var r = re.match("")
     assert_true(r.matched)
     assert_equal(r.group_span(1)[0], 0)
     assert_equal(r.group_span(1)[1], 0)
     comptime S_re2 = Regex["(a*)"]
-    assert_false(S_re2._use_onepass)
+    assert_true(S_re2._one_walk)
     var re2 = S_re2()
     var r2 = re2.match("")
     assert_true(r2.matched)
@@ -331,7 +88,7 @@ def test_match_empty_groups() raises:
     # Fullmatch is language membership, not leftmost-first: the lazy
     # loop must still consume the whole input.
     comptime S_re3 = Regex["(a*?)"]
-    assert_false(S_re3._use_onepass)
+    assert_true(S_re3._one_walk)
     var re3 = S_re3()
     var r4 = re3.match("aaa")
     assert_true(r4.matched)
@@ -341,7 +98,7 @@ def test_match_empty_groups() raises:
 
 def test_match_unmatched_optional_group() raises:
     comptime S_re = Regex["(a)?b"]
-    assert_false(S_re._use_onepass)
+    assert_true(S_re._one_walk)
     var re = S_re()
     var r = re.match("b")
     assert_true(r.matched)
@@ -352,7 +109,7 @@ def test_match_unmatched_optional_group() raises:
     assert_equal(r2.slots[0], 0)
     assert_equal(r2.slots[1], 1)
     comptime S_re2 = Regex["(x)|(y)"]
-    assert_false(S_re2._use_onepass)
+    assert_true(S_re2._one_walk)
     var re2 = S_re2()
     var ry = re2.match("y")
     assert_true(ry.matched)
@@ -366,7 +123,7 @@ def test_match_last_iteration_capture() raises:
     # Python reports the LAST iteration's capture; an iteration through
     # the other arm does not clear it.
     comptime S_re = Regex["(?:(x)|y)+"]
-    assert_true(S_re._use_onepass)
+    assert_true(S_re._one_walk)
     var re = S_re()
     var r = re.match("xyx")
     assert_true(r.matched)
@@ -385,7 +142,7 @@ def test_match_last_iteration_capture() raises:
 
 def test_match_nested_groups() raises:
     comptime S_re = Regex["((a)(b))"]
-    assert_false(S_re._use_onepass)
+    assert_true(S_re._one_walk)
     var re = S_re()
     var r = re.match("ab")
     assert_true(r.matched)
@@ -397,7 +154,7 @@ def test_match_nested_groups() raises:
 
 def test_match_anchors() raises:
     comptime S_re = Regex["^(\\w+)$"]
-    assert_false(S_re._use_onepass)
+    assert_true(S_re._one_walk)
     # A match is the whole input: search() is match().
     assert_true(S_re._whole_input)
     var re = S_re()
@@ -417,28 +174,28 @@ def test_match_anchors() raises:
     assert_equal(times, 1)
     assert_false(re.match("hel lo").matched)
     comptime S_rm = Regex["(?m)^(\\w+)$"]
-    assert_false(S_rm._use_onepass or S_rm._whole_input or S_rm._one_match)
+    assert_false(S_rm._whole_input or S_rm._one_match)
     var rm = S_rm()
     _assert_groups(rm.match("hello"), rm._pike_match("hello"), "ml")
     assert_false(rm.match("hello\n").matched)
     comptime S_rb = Regex["\\b(\\w+)\\b"]
-    assert_false(S_rb._use_onepass)
+    assert_true(S_rb._one_walk)
     var rb = S_rb()
     _assert_groups(rb.match("hello"), rb._pike_match("hello"), "wb")
     comptime S_rnb = Regex["(\\w+)\\B"]
-    assert_false(S_rnb._use_onepass)
+    assert_true(S_rnb._one_walk)
     var rnb = S_rnb()
     assert_false(rnb.match("hello").matched)
     # `(a)\b|(a)` on "a": the first arm holds at end of input.
     comptime S_ra = Regex["(a)\\b|(a)"]
-    assert_false(S_ra._use_onepass)
+    assert_false(S_ra._one_walk)
     var ra = S_ra()
     _assert_groups(ra.match("a"), ra._pike_match("a"), "a wb")
 
 
 def test_match_general_loop_shapes() raises:
     var re = Regex["(?:(x)|(y)|z)+"]()
-    assert_true(re._use_onepass)
+    assert_true(re._one_walk)
     var input = "xyzxyzxyzxyzxyzxyzxyzxyzxyzxyz"
     var r = re.match(input)
     assert_true(r.matched)
@@ -452,22 +209,17 @@ def test_match_general_loop_shapes() raises:
     _assert_groups(ra.match("ababc"), ra._pike_match("ababc"), "altstar")
     _assert_groups(ra.match("c"), ra._pike_match("c"), "altstar empty")
     assert_false(ra.match("abab").matched)
-    # A non-alternation general loop and a simple-loop loop keep the
-    # backtracker with the same answers.
     var rn = Regex["((a)(b))+"]()
-    assert_false(rn._use_onepass)
+    assert_true(rn._one_walk)
     _assert_groups(rn.match("abab"), rn._pike_match("abab"), "nested")
     var rw = Regex["(?:(\\w+)=(\\w+);)+"]()
-    assert_false(rw._use_onepass)
+    assert_true(rw._one_walk)
     var inw = "host=db01;port=5432;"
     _assert_groups(rw.match(inw), rw._pike_match(inw), "kv words")
 
 
-def test_match_no_backtracker_budget() raises:
-    # A one-pass pattern's match() is one table walk: the pathological
-    # shape `(a*)*b` is not one-pass, but a long run through a one-pass
-    # loop nest must not hit any budget. (`(?:(x)|y)+` over 200 KB would
-    # exceed SBT_STACK_BUDGET on the backtracker.)
+def test_match_has_no_budget() raises:
+    # Loop passes past any budget, with four arms and with five.
     var re = Regex["(?:(x)|y)+"]()
     var input = String("xy") * 100_000
     var r = re.match(input)
@@ -475,10 +227,9 @@ def test_match_no_backtracker_budget() raises:
     assert_equal(r.end, 200_000)
     assert_equal(r.slots[0], 199_998)
     assert_equal(r.slots[1], 199_999)
-    # Up to SHORT_WALK_BYTES the backtracker's code stands in for the table
-    # (one way to go at every byte): the same answers on both sides.
-    assert_true(re._short_walk)
-    for n in range(SHORT_WALK_BYTES - 2, SHORT_WALK_BYTES + 4):
+    assert_equal(re.search("." + input + ".").end, 200_001)
+    assert_false(re.match(input + ".").matched)
+    for n in range(254, 260):
         for tail in ["yyyy", "yyyx", "yyxz", "xyyy"]:
             var text = String("y") * (n - 4) + tail
             _assert_groups(
@@ -487,20 +238,19 @@ def test_match_no_backtracker_budget() raises:
 
 
 def test_search_uses_span_confirm() raises:
-    # The capture lane's anchored attempt and span confirm run the
-    # one-pass walkers for selected patterns; `$` and `\b` at the span
-    # end see the real neighbour, and every slot is the Pike VM's.
+    # `$` and `\b` at the span end see the real neighbour, and every slot is
+    # the Pike VM's.
     var re = Regex["(?:(a)|b)+$"]()
-    assert_true(re._use_onepass)
+    assert_true(re._one_walk)
     assert_true(re._use_dfa_span)
     _assert_groups(re.search("xab"), re._pike_search("xab"), "ab$")
     _assert_groups(re.search("xabx"), re._pike_search("xabx"), "ab$ miss")
     var rb = Regex["(?:(a)|b)+\\b"]()
-    assert_true(rb._use_onepass)
+    assert_false(rb._one_walk)
     _assert_groups(rb.search("xab c"), rb._pike_search("xab c"), "ab\\b")
     _assert_groups(rb.search("xabc"), rb._pike_search("xabc"), "abc\\b")
     var rs = Regex["(?:(x)|(y)|z)+"]()
-    assert_true(rs._use_onepass)
+    assert_true(rs._one_walk)
     assert_true(rs._use_dfa_span)
     var input = (
         String("lorem 42 ipsum ") * 300
@@ -513,8 +263,7 @@ def test_search_uses_span_confirm() raises:
     assert_equal(len(got), len(exp))
     for i in range(len(got)):
         _assert_groups(got[i], exp[i], String("sparse[", i, "]"))
-    # A match longer than the backtracker attempt's budget: the one-pass
-    # attempt is exact and has none.
+    # A match longer than the first attempt's budget.
     var long = String("xyz") * 4000 + " tail"
     var gl = rs.finditer(long)
     var el = rs._pike_finditer(long)
@@ -529,7 +278,7 @@ def test_failed_attempt_leaves_slots_clean() raises:
     # slots back untouched (found by the LCG differential: slot 0 = 61
     # where the Pike VM had -1).
     var re = Regex["(?:(a)|b)+$"]()
-    assert_true(re._use_onepass)
+    assert_true(re._one_walk)
     var r = re.search("xab bbb")
     assert_true(r.matched)
     assert_equal(r.start, 4)
@@ -539,15 +288,8 @@ def test_failed_attempt_leaves_slots_clean() raises:
     _assert_groups(r, re._pike_search("xab bbb"), "clean slots")
 
 
-def test_conditional_path_shadowing_rejected() raises:
-    # The review's probes: a pending-anchor path to MATCH (or to a
-    # consuming state) outranking an unconditional path to the same NFA
-    # state. First-visit-wins on the state id alone dropped the
-    # unconditional arm — `match("ab")` returned no-match while the
-    # Pike VM matched, and the span confirm tripped its assert.
-    # Now such patterns are NOT one-pass (pinned above) and the
-    # backtracker/Pike ladder serves them; every verb must agree with
-    # the Pike VM.
+def test_an_anchored_way_beside_a_free_one() raises:
+    # Two ways to the same state, one of them through an anchor that fails.
     var r1 = Regex["(?:(a)|b)+(?:\\B|)"]()
     _assert_groups(r1.match("ab"), r1._pike_match("ab"), "\\B| ab")
     _assert_groups(r1.match("ab1"), r1._pike_match("ab1"), "\\B| word")
@@ -561,12 +303,9 @@ def test_conditional_path_shadowing_rejected() raises:
         _assert_groups(got[i], exp[i], String("$|c?[", i, "]"))
     _assert_groups(r2.match("abc"), r2._pike_match("abc"), "$|c? abc")
     _assert_groups(r2.match("ab"), r2._pike_match("ab"), "$|c? ab")
-    # Consuming-state variant: the `$`-restricted first visit of `c`
-    # marked it seen with no live classes.
     var r3 = Regex["(?:(a)|b)+(?:$|)c"]()
     _assert_groups(r3.match("abc"), r3._pike_match("abc"), "$| c abc")
     _assert_groups(r3.search("ab c"), r3._pike_search("ab c"), "$| c sp")
-    # \b variant: the boundary-restricted first visit of `c`.
     var r4 = Regex["(?:(a)|b)+(?:\\b|)c"]()
     for inp in ["abc", "ab c", "ab", "babc"]:
         _assert_groups(
@@ -579,15 +318,14 @@ def test_conditional_path_shadowing_rejected() raises:
 
 def test_utf8_mode() raises:
     # `[\\wé]`: é is a 2-byte arm beside the ASCII charset, so the loop
-    # body branches (plain `\\w` is one multi-range charset: a simple
-    # loop, which stays on the backtracker).
+    # body branches.
     comptime S_re = Regex["(*UTF8)([\\wé]+)"]
-    assert_true(S_re._use_onepass)
+    assert_true(S_re._one_walk)
     var re = S_re()
     _assert_groups(re.match("héllo"), re._pike_match("héllo"), "utf8")
     _assert_groups(re.search("  héllo"), re._pike_search("  héllo"), "utf8 s")
     comptime S_re2 = Regex["(*UTF8)([^\\d]+)(\\d+)"]
-    assert_false(S_re2._use_onepass)
+    assert_true(S_re2._one_walk)
     var re2 = S_re2()
     _assert_groups(re2.match("é€x42"), re2._pike_match("é€x42"), "utf8 neg")
 
@@ -780,7 +518,7 @@ def test_differential_loops() raises:
     _differential["(?:(a)|b)+$"](_alpha_ab(), "(?:(a)|b)+$")
     _differential["(?:(a)|b)+\\b"](_alpha_ab(), "(?:(a)|b)+\\b")
     comptime EDGES = "(?:(a)\\>|b\\b{end-half}| \\b{start-half}|x\\<|\\n)+"
-    assert_true(Regex[EDGES]._use_onepass)
+    assert_true(Regex[EDGES]._one_walk)
     _differential[EDGES](_alpha_ab(), "word edges")
     _differential["(?m)(?:(a)|b)+$"](_alpha_ab(), "(?m)(?:(a)|b)+$")
     _differential["(?:(x)|y)+?z"](_alpha_xy(), "(?:(x)|y)+?z")
@@ -807,8 +545,7 @@ def test_differential_loops() raises:
     _fullmatch_differential["(a*?)b"](["b", "ab", "aab", "a", ""], "lazy full")
 
 
-def test_differential_not_onepass_still_agrees() raises:
-    # Not one-pass: the backtracker / Pike ladder still serves these.
+def test_differential_more_ways_than_one() raises:
     _differential["(a|ab)(c|bcd)(d*)"](
         ["a", "b", "c", "d", "ab", "bcd", "abcd", " ", "\n", "é", "€"],
         "(a|ab)(c|bcd)(d*)",

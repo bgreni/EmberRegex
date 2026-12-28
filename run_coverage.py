@@ -349,7 +349,7 @@ OPT_LEVEL = {
     "test/test_eager_dfa.mojo": 1,
     "test/test_engine_paths.mojo": 1,
     "test/test_leftmost_first_dfa.mojo": 1,
-    "test/test_onepass.mojo": 1,
+    "test/test_one_walk.mojo": 1,
     "test/test_verbs.mojo": 1,
     "test/test_word_boundary_dfa.mojo": 1,
 }

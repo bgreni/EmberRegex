@@ -91,8 +91,10 @@ struct SbtChoices(Movable):
     var one_way: Bool
     """In a walk pinned to an end at most one way on can lead to a match, at
     every state and position: it goes over the input once."""
+    var single: Bool
+    """`one_way`, whatever the number of arms."""
     var one_loop: Bool
-    """The same but for one counted single-byte repetition
+    """The same as `one_way` but for one counted single-byte repetition
     (`\\d{1,3}\\d{3}`): no more ways than it has counts."""
 
     def __init__(out self, n: Int):
@@ -108,6 +110,7 @@ struct SbtChoices(Movable):
         self.segments = False
         self.one_way = False
         self.one_loop = False
+        self.single = False
 
 
 def _fill_sets(nfa: NFA, mut ch: SbtChoices) -> Bool:
@@ -692,6 +695,7 @@ def sbt_choices(nfa: NFA, cyclic: List[Bool]) -> SbtChoices:
     _commit(nfa, ch)
     var open = _open_ways(nfa, cyclic, ch)
     ch.one_way = open == 0
+    ch.single = open <= 0
     ch.one_loop = open == 1
     return ch^
 
@@ -702,12 +706,13 @@ comptime _ONE_WAY_ARMS = 4
 
 
 def _open_ways(nfa: NFA, cyclic: List[Bool], ch: SbtChoices) -> Int:
-    """0 for `SbtChoices.one_way`, 1 for `one_loop`, else 2: for an
-    alternation of more than `_ONE_WAY_ARMS` arms too, and for what is no
-    plain step (assertions, backreferences, atomic groups)."""
+    """0 for `SbtChoices.one_way`, -1 where some alternation has more than
+    `_ONE_WAY_ARMS` arms (`single` all the same), 1 for `one_loop`, else 2:
+    for lookaround, backreferences and atomic groups too."""
     if not ch.plain:
         return 2
     var open_exit = -1
+    var many = False
     var sp = Raw(nfa.states.unsafe_ptr())
     var fl = Raw(ch.flags.unsafe_ptr())
     var bd = Raw(ch.body.unsafe_ptr())
@@ -744,8 +749,11 @@ def _open_ways(nfa: NFA, cyclic: List[Bool], ch: SbtChoices) -> Int:
         ):
             arms += 1
             if arms > _ONE_WAY_ARMS:
-                return 2
+                many = True
+                break
             t = sp[unsafe_offset=t].out2
+    if many:
+        return -1 if open_exit < 0 else 2
     return 0 if open_exit < 0 else 1
 
 

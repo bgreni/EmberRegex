@@ -132,7 +132,7 @@ def test_capture_lane() raises:
     comptime W = Regex["(?m)^(\\w+) (\\w+)"]
     assert_true(W._use_dfa_span and W._line_attempts)
     comptime O = Regex["(?:(x)|y)+"]
-    assert_true(O._use_dfa_span and O._use_onepass)
+    assert_true(O._use_dfa_span and O._one_walk)
     _sweep["([A-Za-z_]\\w*): (\\d+)"](
         ["a", "b1", ": ", "12", " ", ":", "9_: 1"]
     )

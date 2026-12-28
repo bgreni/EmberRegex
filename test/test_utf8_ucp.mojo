@@ -119,7 +119,7 @@ def test_ucp_word_boundary() raises:
     # Offsets are CPython's for the str pattern, in bytes. No table models
     # the anchor: backtracker, then the Pike VM.
     comptime R = Regex["(*UCP)(*UTF8)\\b(\u00e9|x+)+\\b"]
-    assert_false(R._strategy.use_dfa or R._use_dfa_span or R._use_onepass)
+    assert_false(R._strategy.use_dfa or R._use_dfa_span or R._one_walk)
     var re = R()
     var out = String()
     for m in re.spans("\u00e9 \u00e9a a\u00e9 x\u00e9, \u65e5x x"):

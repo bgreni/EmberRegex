@@ -28,7 +28,7 @@ def test_explain_format_capture_lane() raises:
     # verbs on the DFA-bounded capture lane.
     comptime R = Regex["(\\d+)-(\\d+)"]
     assert_true(R._use_dfa_span)
-    assert_false(R._use_onepass)
+    assert_true(R._one_walk)
     assert_true(R._use_fp and R._lf_pivot[0] >= 0)
     comptime sheng = (" (Sheng, 16 lanes)" if R._use_lf_sheng else "")
     assert_equal(
@@ -41,11 +41,11 @@ def test_explain_format_capture_lane() raises:
             "group names: none\n",
             "nfa states: 10\n",
             "match engine: backtracker\n",
-            "match fallback: Pike VM\n",
+            "match fallback: none\n",
             "search engine: leftmost-first DFA + backtracker captures",
             sheng,
             "\n",
-            "search fallback: Pike VM\n",
+            "search fallback: none\n",
             "prefilter: fingerprint, pivot byte\n",
             'required byte: "-"\n',
             "start anchor: none\n",
@@ -94,14 +94,14 @@ def test_explain_literal_and_dfa_lanes() raises:
 
 
 def test_explain_capture_engines() raises:
-    # One-pass: match() and the capture fill of the search verbs.
+    # One way to go at every byte: no engine behind the walk.
     comptime O = Regex["(?:([a-z])|(\\d)|;)+"]
-    assert_true(O._use_onepass)
+    assert_true(O._one_walk)
     assert_true(O._use_dfa_span)
     var o = O.explain()
-    _has(o, "match engine: one-pass DFA")
+    _has(o, "match engine: backtracker")
     _has(o, "match fallback: none")
-    assert_true("search engine: leftmost-first DFA + one-pass captures" in o)
+    assert_true("search engine: leftmost-first DFA + backtracker captures" in o)
     _has(o, "search fallback: none")
 
     # A backreference: the backtracker with no Pike VM behind it, and

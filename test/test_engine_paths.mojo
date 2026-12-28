@@ -605,7 +605,7 @@ def test_span_confirm_concedes_to_pike_when_the_backtracker_gives_up() raises:
     # the first arm): match (0, 601), group 1 unset, group 2 == 'a'*600.
     comptime R = Regex["(a+)+c|(a+)+b"]
     assert_true(R._use_dfa_span)
-    assert_false(R._use_onepass)
+    assert_false(R._one_walk)
     var re = R()
     var text = String("a") * 600 + "b"
     var m = re.search(text)
@@ -633,7 +633,7 @@ def test_loop_before_multiline_eol_with_pinned_end() raises:
     #   -> [((31, 33), 'a'), ((34, 36), None)]
     comptime R = Regex["(?m)(a)b*$|(?:x+)+y"]
     assert_true(R._use_dfa_span)
-    assert_false(R._use_onepass)
+    assert_false(R._one_walk)
     assert_true(R._sbt_general_loop)
     var re = R()
     var text = String("x") * 30 + " ab\nxy"

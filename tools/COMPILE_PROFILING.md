@@ -16,7 +16,7 @@ the ones that say 1.3.0 are from Linux x86.
   for each tree, then `mojo build -D ASSERT=all -I DIR file.mojo`. Importing
   the source tree adds ~4 s of parsing to every number.
 - `--emit llvm` skips LLVM optimisation and codegen; LLVM is negligible on
-  small binaries and ~20 % on the 1M-IR-line files (set_ac, onepass).
+  small binaries and ~20 % on the 1M-IR-line files (set_ac).
 
 ## Tools in this directory
 

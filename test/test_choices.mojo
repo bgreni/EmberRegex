@@ -207,7 +207,8 @@ def _nfa_with_flags(pattern: String) raises -> NFA:
 
 def test_how_long_a_match_can_be() raises:
     # (pattern, the fewest bytes, the most or -1, does it end where the
-    # input does, ways to go that stay open: 0, 1 for one counted loop, 2)
+    # input does, ways to go that stay open: 0, 1 for one counted loop, 2;
+    # 5 for none, but as many arms)
     for c in [
         ("abc", 3, 3, False, 0),
         ("^\\d{3}-\\d{4}$", 8, 8, True, 0),
@@ -224,8 +225,9 @@ def test_how_long_a_match_can_be() raises:
         ("\\d{1,3}\\d{3}", 4, 6, False, 1),
         ("\\d{1,3}\\d{3}[a-z]{2,4}[a-f]", 7, 11, False, 2),
         ("(?:a|b|c|d)x", 2, 2, False, 0),
-        ("(?:a|b|c|d|e)x", 2, 2, False, 2),
+        ("(?:a|b|c|d|e)x", 2, 2, False, 5),
         ("a*a", 1, -1, False, 2),
+        ("(?:a|b|c|d|e)\\d{1,3}5", 3, 5, False, 2),
         ("x{70}", MATCH_LEN_MAX, 70, False, 0),
         ("x{70,}", MATCH_LEN_MAX, -1, False, 0),
     ]:
@@ -238,6 +240,7 @@ def test_how_long_a_match_can_be() raises:
         assert_equal(ends_with_input(nfa), c[3], what)
         var ch = sbt_choices(nfa, cyc)
         assert_equal(ch.one_way, c[4] == 0, what)
+        assert_equal(ch.single, c[4] == 0 or c[4] == 5, what)
         assert_equal(ch.one_loop, c[4] == 1, what)
     # No way to a match.
     var none = _nfa("ab")

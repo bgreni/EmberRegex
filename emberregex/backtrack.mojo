@@ -1907,6 +1907,7 @@ comptime _SPF_COMMITS = 1 << 20
 comptime _SPF_CYCLIC = 1 << 21
 comptime _SPF_ONE_WAY = 1 << 22
 comptime _SPF_ONE_LOOP = 1 << 23
+comptime _SPF_SINGLE = 1 << 24
 
 # Byte offsets of the sets within a record.
 comptime _SPS_CHARSET = 4 * _SP_CELLS
@@ -1980,6 +1981,8 @@ struct SbtInfo(Copyable, Movable, TrivialRegisterPassable):
     """`SbtChoices.one_way`: the same in every record."""
     var one_loop: Bool
     """`SbtChoices.one_loop`, likewise."""
+    var single: Bool
+    """`SbtChoices.single`, likewise."""
     var on_cycle: Bool
     """`split_cycle_flags`."""
     var body_saves: Bool
@@ -2695,6 +2698,8 @@ def sbt_state_plan(nfa: NFA, cyclic: List[Bool], needs_guard: Bool) -> String:
     var one_way = _SPF_ONE_WAY if ch.one_way else 0
     if ch.one_loop:
         one_way = _SPF_ONE_LOOP
+    if ch.single:
+        one_way |= _SPF_SINGLE
     for s in range(n):
         var f = Raw(ch.flags.unsafe_ptr())[unsafe_offset=s]
         if f & CH_COMMIT == 0:
@@ -2973,6 +2978,7 @@ def sbt_info_at[origin: Origin, //](p: Pointer[Byte, origin]) -> SbtInfo:
         commits=(flags & _SPF_COMMITS) != 0,
         one_way=(flags & _SPF_ONE_WAY) != 0,
         one_loop=(flags & _SPF_ONE_LOOP) != 0,
+        single=(flags & _SPF_SINGLE) != 0,
         on_cycle=(flags & _SPF_CYCLIC) != 0,
         body_saves=(flags & _SPF_BODY_SAVES) != 0,
         run_len=Int(cells[unsafe_offset=_SPC_RUN_LEN]),

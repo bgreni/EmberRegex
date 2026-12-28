@@ -720,9 +720,9 @@ print(Regex["(\\d+)-(\\d+)"].explain())
 # group names: none
 # nfa states: 10
 # match engine: backtracker
-# match fallback: Pike VM
+# match fallback: none
 # search engine: leftmost-first DFA + backtracker captures (Sheng, 16 lanes)
-# search fallback: Pike VM
+# search fallback: none
 # prefilter: fingerprint, pivot byte
 # required byte: "-"
 # start anchor: none
@@ -734,8 +734,8 @@ print(Regex["(\\d+)-(\\d+)"].explain())
 | `flags` | letters of the `RegexFlags` parameter, or `none` (inline flags are part of `pattern`; `UCP` and `VERSION1` have no letter and are not shown) |
 | `mode` | `bytes`, or `UTF-8` under `(?u)` / `(*UTF8)` |
 | `group names` | `1=year 2=month`, or `none` |
-| `match engine` | what `match()` runs: `literal sandwich`, `SIMD literal`, `Teddy`, `Sheng DFA (N lanes)`, `eager DFA`, `lazy DFA`, `one-pass DFA`, `backtracker`, `heap-stack backtracker` (a pattern too wide for the other) |
-| `search engine` | what `search` / `finditer` / `findall` / `spans` / `replace` / `split` run: `class runs`, `word list (N)`, `SIMD literal`, `leftmost-first DFA`, `leftmost-first DFA + one-pass captures`, `leftmost-first DFA + backtracker captures`, `lazy leftmost-first DFA` (each of these four may end ` (Sheng, N lanes)`), `Teddy`, `backtracker`, `heap-stack backtracker` |
+| `match engine` | what `match()` runs: `literal sandwich`, `SIMD literal`, `Teddy`, `Sheng DFA (N lanes)`, `eager DFA`, `lazy DFA`, `backtracker`, `heap-stack backtracker` (a pattern too wide for the other) |
+| `search engine` | what `search` / `finditer` / `findall` / `spans` / `replace` / `split` run: `class runs`, `word list (N)`, `SIMD literal`, `leftmost-first DFA`, `leftmost-first DFA + backtracker captures`, `lazy leftmost-first DFA` (each of these three may end ` (Sheng, N lanes)`), `Teddy`, `backtracker`, `heap-stack backtracker` |
 | `match fallback`, `search fallback` | the engine a verb continues on when the first gives up: `Pike VM`, `heap-stack backtracker` (patterns with a backreference or an atomic group), or `none` |
 | `prefilter` | how the search verbs find candidate starts, comma-separated: `literal prefix ".."`, `Teddy prefix`, `inner literal ".."`, `reverse-inner literal ".."`, `pivot byte`, `line starts`, `literal window ".."`, `repeated byte`, `word starts`, `first-byte set`, `fingerprint`, `gap before a rare part`, `from the end`, or `none` |
 | `required byte` | a byte every match contains (an input without it fails at once), or `none` |
@@ -743,11 +743,11 @@ print(Regex["(\\d+)-(\\d+)"].explain())
 | `dfa states` | sizes of the classic, leftmost-first and reverse tables; `-` for one the pattern does not build |
 
 A short input can take a shorter way than the line says: up to 256 bytes,
-`match()` of a small pattern that the next byte always decides (`\d{4}-\d\d`,
-`(?:([a-z])|(\d))+`) runs on the backtracker's code, not on its table.
+`match()` of a small pattern that the next byte always decides
+(`\d{4}-\d\d`) runs on the backtracker's code, not on its table.
 
 The keys, their order and the value names are stable, so a test can pin a
-lane with one line — `"match engine: one-pass DFA\n" in R.explain()`.
+lane with one line — `"match engine: eager DFA\n" in R.explain()`.
 The values are whatever this build makes of the pattern: Sheng and Teddy
 exist only on targets with a native byte shuffle, and the numbers move
 when the builders do. The text is assembled at compile time and stored as
@@ -1428,7 +1428,6 @@ At compile time, EmberRegex selects the fastest engine for the pattern:
 | no captures; an alternation, an optional part (`x?`, `x{1,3}`), a repeated group, a loop with something behind it, or `\b` around at least 8 bytes; at most 128 DFA states; `match()` | eager comptime DFA |
 | the same pattern, with or without captures, search-family verbs | leftmost-first DFA for the end + reverse DFA for the start |
 | the same, more than 128 states | lazy DFA; its search verbs run a runtime-built leftmost-first DFA + reverse DFA (`lazy_lf.mojo`) |
-| captures, one-pass NFA with an alternation loop | one-pass DFA |
 | search-family verbs with captures | the DFA's span, then the slots filled on that span |
 | everything else: backreferences, lookaround, captures in `match()`, and short simple shapes (`hello`, `[a-z]+`, `\d{3}-\d{4}`) | specialized backtracker |
 | more than 2500 states for the backtracker's code and no table (`(?u)\b(\p{Lu}{12})\b(!)?`, a list of thousands of words with captures) | the runtime-built DFAs, with the captures filled on the span; `match()` where more than one way is open, lookaround and backreferences: heap-stack backtracker |

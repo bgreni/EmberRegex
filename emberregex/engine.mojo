@@ -130,6 +130,7 @@ from .fingerprint import (
     build_fingerprint,
     fingerprint_find,
 )
+from std.sys.intrinsics import assume
 from std.sys import simd_width_of
 from .charset import BITMAP_WIDTH
 from .choices import (
@@ -246,17 +247,6 @@ from .executor import (
     heapbt_match_limited,
     pike_run,
     HBT_GAVE_UP,
-)
-from .onepass import (
-    ONEPASS_CLASS_LEN,
-    build_onepass,
-    onepass_shape,
-    onepass_eps_len,
-    onepass_match,
-    onepass_state_arr,
-    onepass_state_len,
-    onepass_table_str,
-    onepass_table_len,
 )
 from std.collections import Array
 
@@ -1906,12 +1896,6 @@ def _dfa_candidate(nfa: NFA, cyclic: List[Bool]) -> Bool:
     `_compute_strategy` requires the eager table to have built: behind
     it these shapes are the backtracker's.
 
-    A one-pass capture pattern the one-pass DFA takes (`_use_onepass`)
-    is always an alternation-loop shape, which this heuristic already
-    admits (the alternation is a real SPLIT), so its search verbs ride
-    the capture lane and their span confirm is the exact one-pass walk
-    — no separate admission is needed.
-
     Comptime memoization applies to `comptime` field declarations, not to
     repeated internal calls, so Regex evaluates this ONCE into
     `_use_dfa_candidate` and threads the result — each evaluation walks
@@ -2382,7 +2366,6 @@ def _lane_whole_input[pattern: String, flags: RegexFlags]() -> Bool:
         R.nfa.start_anchor == AnchorKind.bol
         and not R._refuses
         and not R._match_dfa_precheck
-        and (not R._use_onepass or R._short_walk)
         and ends_with_input(R.nfa)
     ):
         return True
@@ -2692,7 +2675,7 @@ def _lane_match_dfa_precheck[pattern: String, flags: RegexFlags]() -> Bool:
         and R._edfa.valid
         and not R._wide
         # One way to go at every byte is one pass as well.
-        and not _SbtSt[R._pat, R._start].info.one_way
+        and not _SbtSt[R._pat, R._start].info.single
     ):
         return True
     return False
@@ -2701,17 +2684,13 @@ def _lane_match_dfa_precheck[pattern: String, flags: RegexFlags]() -> Bool:
 def _lane_short_walk[pattern: String, flags: RegexFlags]() -> Bool:
     comptime R = Regex[pattern, flags]
     comptime if (
-        (
-            R._use_onepass
-            or R._group_count == 0
-            and R._strategy.use_eager_dfa
-            and not R._sbt_general_loop
-        )
+        R._group_count == 0
+        and R._strategy.use_eager_dfa
+        and not R._sbt_general_loop
         and len(R.nfa.states) <= SHORT_WALK_STATES
         and (
             _SbtSt[R._pat, R._start].info.one_way
-            or R._group_count == 0
-            and 0 <= R._lengths[1] <= MATCH_LEN_MAX
+            or 0 <= R._lengths[1] <= MATCH_LEN_MAX
             and _SbtSt[R._pat, R._start].info.one_loop
         )
     ):
@@ -2931,9 +2910,14 @@ def _lane_line_attempts[pattern: String, flags: RegexFlags]() -> Bool:
     return False
 
 
-def _lane_use_onepass[pattern: String, flags: RegexFlags]() -> Bool:
+def _lane_one_walk[pattern: String, flags: RegexFlags]() -> Bool:
     comptime R = Regex[pattern, flags]
-    comptime if R._group_count > 0 and R._onepass_shape and R._onepass.valid:
+    comptime if (
+        R._group_count > 0
+        and not R._wide
+        and not R._sbt_plan.needs_guard
+        and _SbtSt[R._pat, R._start].info.single
+    ):
         return True
     return False
 
@@ -3781,7 +3765,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     # LEAF expression is what must appear in the type. Mojo mangles a
     # comptime Bool parameter as its defining EXPRESSION, not its value,
     # so `_use_dfa_span` there — whose tree repeats `_dfa_shape_ok`, and
-    # through it the one-pass predicates, at every short-circuit — gave
+    # through it other predicates, at every short-circuit — gave
     # the three `@no_inline` lane methods 2 MB symbol names and a linker
     # assertion (`ld: name.size() <= maxLength`). Only ever read where
     # `_use_lf_lane` holds.
@@ -4119,7 +4103,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     # for the last one's load. Without captures general loops stay on the
     # table: their arms are taken in the text's order, which a branch
     # predictor cannot learn, and a missed branch costs more than the DFA's
-    # step (not more than the one-pass walk's, which writes the slots).
+    # step.
     comptime _short_walk = _lane_short_walk[Self.pattern, Self.flags]()
     comptime _lf_anchored_sbt = _lane_lf_anchored_sbt[
         Self.pattern, Self.flags
@@ -4197,48 +4181,11 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     # Backtracker (state, pos) memoization is only sound when a subtree's
     # outcome is a function of (state, pos) — see sbt_memo_ok.
     comptime _sbt_memo_ok = sbt_memo_ok(Self.nfa)
-    # The one-pass DFA (onepass.mojo): capture extraction in a single
-    # forward table walk for patterns where at most one thread can
-    # consume each byte. Serves match() (fullmatch over the whole input)
-    # and the capture lane's span confirm (`_span_fill_slots`, pinned).
-    # Its own field, referenced by `_use_onepass` alone and never by
-    # `_strategy`:
-    # every argument into `_compute_strategy` is elaborated for every
-    # pattern, and this build is only worth paying for where a capture
-    # verb runs. Capture-free patterns have the classic table and the
-    # leftmost-first lane; they never build it.
-    #
-    # Selection is by shape, not by validity alone (`onepass_shape`,
-    # with the measurements): the walk costs ~1.8 ns per byte (a table
-    # load on the critical path), the backtracker pays that per arm it
-    # tries. So the walk takes a general loop (one the backtracker runs
-    # by recursion) whose body carries an ALTERNATION, where the
-    # backtracker re-tries an arm per character (`(?:(x)|y)+`,
-    # `(?:(x)|(y)|z)+`, `(a|b)*c`): 4-9x faster at every length, and no
-    # SBT_BUDGET / SBT_STACK_BUDGET cliff. A simple loop, or a general loop
-    # with no body alternation (`((a)(b))+`, `(?:([a-z])(\d))+`), keeps
-    # the backtracker, whose SIMD class runs and cheap short-body
-    # recursion win. The build is gated on the same predicate so the
-    # other shapes pay no comptime for it. Used in exactly two places
-    # (both `_use_onepass`): match() and `_span_fill_slots`; the capture
-    # lane's anchored attempt stays on the backtracker (an
-    # unbounded-end one-pass walk's per-match slot snapshots make it
-    # slower on short dense inputs).
-    comptime _onepass_shape = onepass_shape(Self.nfa, Self._cyclic)
-    comptime _onepass = build_onepass(
-        Self.nfa, Self._group_count > 0 and Self._onepass_shape
-    )
-    comptime _use_onepass = _lane_use_onepass[Self.pattern, Self.flags]()
-    comptime _OP_TN = onepass_table_len(Self._onepass)
-    comptime _OP_TABLE_S = onepass_table_str[Self._OP_TN](Self._onepass)
-    comptime _OP_TABLE = static_bytes[Self._OP_TABLE_S]()
-    comptime _OP_CLASSES = int_arr[DType.uint8, ONEPASS_CLASS_LEN](
-        Self._onepass.class_of, 0
-    )
-    comptime _OP_NE = onepass_eps_len(Self._onepass)
-    comptime _OP_EPS = list_arr[UInt64, Self._OP_NE](Self._onepass.eps_sets, 0)
-    comptime _OP_NS = onepass_state_len(Self._onepass)
-    comptime _OP_STATES = onepass_state_arr[Self._OP_NS](Self._onepass)
+    # A capture pattern whose walk to a known end has one way to go at every
+    # byte and calls itself nowhere: `match()` and the span confirm of the
+    # capture lane (`_span_fill_slots`) are that walk, with no budget, no
+    # stack guard and no engine behind it.
+    comptime _one_walk = _lane_one_walk[Self.pattern, Self.flags]()
 
     var _dfa_nfa: NFA if (
         Self._use_lazy_dfa or Self._may_go_far or Self._wide
@@ -7116,13 +7063,12 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         pike: Pointer[Self._Pike, wo],
     ):
         """Capture slots of the leftmost-first match `[start, end)` —
-        step three of the DFA-bounded capture lane: the one-pass DFA
-        walked over exactly that span when the pattern takes it
-        (`_use_onepass`: exact, one table step per byte, no budget),
-        else the specialized backtracker anchored at `start` and pinned
-        to end at `end` (`anchored_end` + `end_at`, the confirm shape
-        set_prefilter.mojo also uses); both over the WHOLE input so `$`
-        and `\b` see the real neighbours of the span.
+        step three of the DFA-bounded capture lane: the specialized
+        backtracker anchored at `start` and pinned to end at `end`
+        (`anchored_end` + `end_at`, the confirm shape set_prefilter.mojo
+        also uses), over the WHOLE input so `$` and `\b` see the real
+        neighbours of the span. Under `_one_walk` it needs neither a budget
+        nor a fallback.
 
         Why its first success is Python's capture assignment: the span
         is the leftmost-first match, i.e. the first path in NFA priority
@@ -7150,12 +7096,18 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         left all `-1`: the span is still reported, only its groups read
         as unset — the lane never drops a match the tables found.
         """
-        comptime if Self._use_onepass:
-            # One table walk over the span, exact: a -1 would mean that the
-            # tables and the one-pass automaton disagree about the span
-            # (never, by construction).
-            var got = self._onepass_walk(input, start, end, slots)
-            assert got == end, "one-pass DFA rejects the DFA span"
+        comptime if Self._one_walk:
+            # Exact: a -1 would mean that the tables and the walk disagree
+            # about the span.
+            var budget = Int.max
+            assume(len(input) < 1 << 48)  # (`_match_short`)
+            var got = _sbt_try_match[
+                pattern=Self._pat,
+                state_idx=Self._start,
+                num_slots=Self._num_slots,
+                anchored_end=True,
+            ](input, start, slots, budget, 0, 0, end)
+            assert got == end, "the walk rejects the DFA span"
         else:
             if pike[].sbt_ok:
                 try:
@@ -7173,33 +7125,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                     pass
                 pike[].sbt_ok = False
             # Slots may hold a partial walk's writes: the Pike result
-            # replaces every one of them. Inside the backtracker arm on
-            # purpose: the one-pass arm above is exact by construction,
-            # and naming `_pike_span` there would elaborate the runtime
-            # parser + NFA builder + Pike VM into every one-pass binary.
+            # replaces every one of them. Inside this arm on purpose: naming
+            # `_pike_span` above would build the Pike VM into every binary.
             self._pike_span(input, start, end, slots, pike)
-
-    @always_inline
-    def _onepass_walk[
-        origin: Origin, //
-    ](
-        self,
-        input: Span[Byte, origin],
-        start: Int,
-        end_pin: Int,
-        mut slots: Array[Int, Self._num_slots],
-    ) -> Int:
-        """The one-pass DFA over exactly `[start, end_pin)` (see
-        `onepass_match`): `end_pin` with the slots written, else -1.
-        Only meaningful when `_use_onepass`."""
-        return onepass_match[
-            op=Self._onepass,
-            table=Self._OP_TABLE,
-            classes=Self._OP_CLASSES,
-            eps=Self._OP_EPS,
-            states=Self._OP_STATES,
-            num_slots=Self._num_slots,
-        ](input, start, end_pin, slots)
 
     def _pike_span[
         origin: Origin, wo: MutOrigin, //
@@ -7373,7 +7301,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 if chunk == lit:
                     return Self._span_result(start, len(input))
             return MatchResult[Self._num_slots].no_match()
-        elif (
+        elif (Self._one_walk and not limited) or (
             Self._short_walk
             and Self._lengths[1] >= 0
             and _SbtSt[Self._pat, Self._start].info.one_way
@@ -7424,26 +7352,11 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 else:
                     assert False, "eager DFA walker raised"
                     return MatchResult[Self._num_slots].no_match()
-        elif Self._use_onepass:
-            comptime if Self._short_walk:
-                if len(input) - start <= SHORT_WALK_BYTES:
-                    var budget = Int.max
-                    return self._match_short(input, start, budget)
-            # One-pass capture pattern: one forward table walk writes the
-            # slots; a dead walk is a definitive no-match (no budget, no
-            # fallback engine).
-            var slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
-            var end = self._onepass_walk(input, start, len(input), slots)
-            if end >= 0:
-                return MatchResult[Self._num_slots](
-                    matched=True, start=start, end=end, slots=slots^
-                )
-            return MatchResult[Self._num_slots].no_match()
         else:
             # `else`, not a trailing fallthrough: a bare block after the
             # comptime if/elif chain elaborates even for patterns whose
-            # arm returned (the sandwich, SIMD-literal, DFA and one-pass
-            # lanes all return above), dragging the ~per-NFA-state
+            # arm returned (the sandwich, SIMD-literal and DFA lanes all
+            # return above), dragging the ~per-NFA-state
             # backtracker instantiation into every DFA pattern's binary
             # (e.g. a `(?u)\p{L}+` trie's ~2100 states). As `else` it is
             # elaborated only for patterns that actually reach the
@@ -7559,9 +7472,11 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     ](
         self, input: Span[Byte, origin], start: Int, mut budget: Int
     ) -> MatchResult[Self._num_slots]:
-        """`_match_in` for a `_short_walk` pattern: one walk, short enough
-        to need no stack guard. A miss with `budget` below 0 says nothing.
+        """`_match_in` for a `_short_walk` or `_one_walk` pattern: one walk
+        that needs no stack guard. A miss with `budget` below 0 says nothing.
         """
+        # So that a budget of Int.max costs no test per byte.
+        assume(len(input) < 1 << 48)
         var slots = Array[Int, Self._num_slots](fill=-1)
         var end = _sbt_try_match[
             pattern=Self._pat,
@@ -7569,11 +7484,22 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             num_slots=Self._num_slots,
             anchored_end=True,
         ](input, start, slots, budget, 0, 0, -1)
-        if end < 0:
-            return MatchResult[Self._num_slots].no_match()
-        return MatchResult[Self._num_slots](
-            matched=True, start=start, end=len(input), slots=slots^
-        )
+        comptime if Self._num_slots == 0:
+            # The end is known before the walk: a select over the two results
+            # has a date wait for the walk's last load (11 ns, not 8).
+            if end < 0:
+                return MatchResult[Self._num_slots].no_match()
+            return MatchResult[Self._num_slots](
+                matched=True, start=start, end=len(input), slots=slots^
+            )
+        else:
+            # One result either way, as in `_match_in`.
+            return MatchResult[Self._num_slots](
+                matched=end >= 0,
+                start=start if end >= 0 else -1,
+                end=end,
+                slots=slots^,
+            )
 
     def match_prefix(
         mut self, input: String, pos: Int = 0
@@ -11051,11 +10977,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             else:
                 match_engine = "lazy DFA"
                 match_fallback = "Pike VM"
-        elif Self._use_onepass:
-            match_engine = "one-pass DFA"
         elif Self._has_backref:
             match_fallback = "heap-stack backtracker"
-        else:
+        elif not Self._one_walk:
             match_fallback = "Pike VM"
         out += "match engine: " + match_engine + "\n"
         out += "match fallback: " + match_fallback + "\n"
@@ -11074,10 +10998,8 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 search_engine = "lazy leftmost-first DFA"
                 search_fallback = "Pike VM"
             elif Self._use_dfa_span:
-                comptime if Self._use_onepass:
-                    search_engine = "leftmost-first DFA + one-pass captures"
-                else:
-                    search_engine = "leftmost-first DFA + backtracker captures"
+                search_engine = "leftmost-first DFA + backtracker captures"
+                comptime if not Self._one_walk:
                     search_fallback = "Pike VM"
             else:
                 search_engine = "leftmost-first DFA"
@@ -11267,9 +11189,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             group names: none              or 1=year 2=month
             nfa states: 10
             match engine: backtracker
-            match fallback: Pike VM
+            match fallback: none
             search engine: leftmost-first DFA + backtracker captures
-            search fallback: Pike VM
+            search fallback: none
             prefilter: pivot byte
             required byte: "-"             a byte every match contains
             start anchor: none             or ^, (?m)^, (?mR)^
@@ -11281,9 +11203,8 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
 
         `match engine` (what `match()` runs) is one of: literal sandwich,
         SIMD literal, Teddy, Sheng DFA (N lanes), eager DFA, lazy DFA,
-        one-pass DFA, backtracker. `search engine` (search, finditer,
-        findall, spans, replace, split) is one of: SIMD literal,
-        leftmost-first DFA, leftmost-first DFA + one-pass captures,
+        backtracker. `search engine` (search, finditer, findall, spans,
+        replace, split) is one of: SIMD literal, leftmost-first DFA,
         leftmost-first DFA + backtracker captures, lazy leftmost-first
         DFA — each optionally followed by "(Sheng, N lanes)" — Teddy,
         backtracker. A fallback is the engine a verb continues

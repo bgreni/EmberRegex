@@ -57,7 +57,6 @@ from emberregex.nfa import (
     sbt_fallback,
     split_cycle_flags,
 )
-from emberregex.onepass import build_onepass
 from emberregex.optimize import (
     LiteralAlt,
     PROBE_RANKS,
@@ -231,15 +230,11 @@ def test_leading_anchor_detection() raises:
 
 def test_crlf_mode_lowering() raises:
     # `(?mR)`: `^` and `$` are kinds of their own, which no table models:
-    # `can_use_dfa` is off, and the one-pass builder, which does not ask
-    # it, refuses them by kind.
+    # `can_use_dfa` is off.
     var line = _nfa("(?mR)^(a)$")
     assert_equal(line.start_anchor, AnchorKind.bol_crlf)
     assert_equal(line.states[len(line.states) - 2].anchor_type, .eol_crlf)
     assert_false(line.can_use_dfa)
-    for p in ["(?mR)^(?:(a)|b)*", "(?mR)(?:(a)|b)*$"]:
-        assert_false(build_onepass(_nfa(p), True).valid, p)
-        assert_true(build_onepass(_nfa(p.replace("R", "")), True).valid, p)
     # Without `(?m)` they are the ends of the input as always, and so are
     # `\A` and `\z` with it; a scope can switch either flag.
     for p in ["(?R)^a$", "(?mR)\\Aa\\z", "(?mR)(?-m:^a$)", "(?R)a|^b$"]:
@@ -329,7 +324,6 @@ def test_ucp_word_boundary_lowering() raises:
     for i in range(len(a)):
         assert_equal(a[i].lo, b[i].lo)
         assert_equal(a[i].hi, b[i].hi)
-    assert_false(build_onepass(_nfa("(*UCP)(*UTF8)\\b(?:(a)|b)*"), True).valid)
     # ASCII everywhere else: UTF-8 mode alone, `(?a:...)`, and a byte-mode
     # scope.
     for p in [
@@ -1392,7 +1386,7 @@ def test_backref_state_bakes_icase() raises:
     # A reference that builds no state (`{0}`, an arm no path takes)
     # leaves nothing to hide the start from, and engines that know no
     # hidden slot take such a pattern: its SAVEs are the ordinary pair.
-    # The Pike VM reported group 1 as (-1, 4), and the one-pass DFA wrote
+    # The Pike VM reported group 1 as (-1, 4), and another engine wrote
     # past its slots.
     for pattern in ["(ab\\1{0})+", "(ab(?(2)\\1))+|( )"]:
         var gone = _nfa(pattern)

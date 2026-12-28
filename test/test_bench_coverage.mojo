@@ -742,11 +742,10 @@ def test_bench_capture_findall_sparse() raises:
 
 
 def test_bench_onepass_match_kv() raises:
-    # bench onepass_match_kv: one-pass AND selected (an alternation loop),
-    # the 40-byte input fullmatches, the groups report the last
+    # bench onepass_match_kv: one way to go at every byte, the 40-byte input fullmatches, the groups report the last
     # letter/digit token, and the slots are the Pike VM's.
     comptime S = Regex["(?:([a-z])|(\\d)|[=;&])+"]
-    assert_true(S._use_onepass)
+    assert_true(S._one_walk)
     var re = S()
     var input = "host=db01&port=5432&user=admin&retry=55&"
     assert_equal(input.byte_length(), 40)
@@ -760,9 +759,9 @@ def test_bench_onepass_match_kv() raises:
 
 def test_bench_onepass_findall_2KB() raises:
     # bench onepass_findall_2KB: two long alternation-loop matches on the
-    # one-pass capture lane, same spans and slots as the Pike VM.
+    # capture lane, same spans and slots as the Pike VM.
     comptime S = Regex["(?:(x)|(y)|z)+"]
-    assert_true(S._use_onepass)
+    assert_true(S._one_walk)
     assert_true(S._use_dfa_span)
     var re = S()
     var input = String("xyz") * 340 + " " + String("zyx") * 340

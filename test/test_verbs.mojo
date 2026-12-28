@@ -30,7 +30,7 @@ comptime BT = "(?<=a)b|b(?=c)"
 comptime ALT = "(,)|(;)(?=c)"
 comptime BACKREF = "(\\w)\\1"
 # match() lanes and pre-checks of their own.
-comptime ONEPASS = "(?:(x)|y)+"
+comptime ONE_WALK = "(?:(x)|y)+"
 comptime EMPTY = "x*"
 comptime OPT = "x?"
 comptime EDGE = "\\b|x"
@@ -55,7 +55,7 @@ def test_lane_pins() raises:
     assert_false(Regex[EMPTY]._use_lf_lane or Regex[EMPTY]._strategy.use_dfa)
     assert_true(Regex[OPT]._use_lf_dfa)
     assert_true(Regex[PAIRS]._has_backref)
-    assert_true(Regex[ONEPASS]._use_onepass)
+    assert_true(Regex[ONE_WALK]._one_walk)
     assert_true(Regex[SANDWICH]._strategy.use_sandwich_match)
     assert_true(Regex[PRECHECK]._match_dfa_precheck)
     assert_equal(comptime (len(Regex[PRECHECK]._match_suffix)), 1)
@@ -270,10 +270,10 @@ def test_windows() raises:
     _window[BACKREF]("xaab", 1, 3, "(1, 3) (1, 3)")
     _window[BACKREF]("xaab", 1, 2, "- -")
     _window[BACKREF]("xaab", 2, 4, "- -")
-    _window[ONEPASS]("zxyx", 1, 4, "(1, 4) (1, 4)")
-    _window[ONEPASS]("zxyx", 1, 3, "(1, 3) (1, 3)")
-    _window[ONEPASS]("zxyx", 2, 3, "(2, 3) (2, 3)")
-    _window[ONEPASS]("zxyx", 0, 4, "- (1, 4)")
+    _window[ONE_WALK]("zxyx", 1, 4, "(1, 4) (1, 4)")
+    _window[ONE_WALK]("zxyx", 1, 3, "(1, 3) (1, 3)")
+    _window[ONE_WALK]("zxyx", 2, 3, "(2, 3) (2, 3)")
+    _window[ONE_WALK]("zxyx", 0, 4, "- (1, 4)")
     _window[SANDWICH]("xabx", 0, 4, "(0, 4) (0, 4)")
     _window[SANDWICH]("xabx", 1, 4, "- -")
     _window[SANDWICH]("xabx", 0, 3, "- (0, 1)")
