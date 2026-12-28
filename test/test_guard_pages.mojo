@@ -7,6 +7,7 @@ masked off as a rule and changes no answer, so neither an answer check nor
 front of it. A test here reads one byte too many: the process dies."""
 
 from emberregex import Regex
+from emberregex.backtrack import _sbt_class_skip
 from emberregex.bit_starts import bits_find, build_bit_plan
 from emberregex.class_runs import ByteSet, _skip_short
 from emberregex.fingerprint import build_fingerprint, fingerprint_find
@@ -23,6 +24,7 @@ from emberregex.static_bytes import list_arr
 from emberregex.static_dfa import _find_behind_run
 from emberregex.template import Sheet
 from std.ffi import external_call
+from std.memory import bitcast
 from std.sys.info import CompilationTarget, simd_width_of
 from std.testing import assert_equal, assert_true, TestSuite
 
@@ -327,6 +329,30 @@ def _whole[pattern: String](pieces: List[String]) raises:
                 assert_equal(re.count(s), re.count(alone))
             hits += Int(want.matched)
     assert_true(hits > 50, pattern)
+
+
+def test_lazy_loop_scan() raises:
+    """The way of a lazy loop to its next exit, up to a limit that may be
+    the end of the text or lie in front of it."""
+    comptime STOP = bitcast[DType.uint8, 32](bits_between(0x30, 0x39))
+    var pages = GuardPages()
+    var texts = Texts(23)
+    for n in scan_lengths():
+        for k in range(4):
+            var pieces: List[String] = ["some ", "text", ",", "a" * 40]
+            if k % 2 == 1:
+                pieces.append("7")
+            var text = texts.make(pieces, n)
+            for front in [False, True]:
+                var s = pages.hold(text, front)
+                var cur = texts.draw(min(n, 90) + 1)
+                var limit = n - (texts.draw(n - cur + 1) if k > 1 else 0)
+                var want = cur
+                while want < limit and not 0x30 <= Int(s[want]) <= 0x39:
+                    want += 1
+                assert_equal(
+                    _sbt_class_skip[stop_bitmap=STOP](s, cur, limit), want
+                )
 
 
 def test_from_the_end() raises:

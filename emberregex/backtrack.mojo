@@ -838,28 +838,25 @@ def _sbt_first_byte_test[
 @always_inline
 def _sbt_class_skip[
     origin: Origin, //, stop_bitmap: SIMD[DType.uint8, BITMAP_WIDTH]
-](input: Span[Byte, origin], cur: Int) -> Int:
-    """First position >= `cur` whose byte is in `stop_bitmap`, else
-    len(input). Shufti/truffle where the target has a native byte shuffle,
-    scalar bitmap walk elsewhere."""
+](input: Span[Byte, origin], cur: Int, limit: Int) -> Int:
+    """First position in `[cur, limit)` whose byte is in `stop_bitmap`, else
+    `limit` (or `cur` past it). A few bytes one at a time, as in
+    `_sbt_greedy_loop`: the scan is a call, so that its constants are not
+    loaded, and registers not spilled for them, where the walk begins."""
+    comptime km = class_masks(bitcast[DType.uint64, 4](stop_bitmap))
+    var near = limit
     comptime if HAS_FAST_BYTE_SHUFFLE:
-        comptime km = class_masks(bitcast[DType.uint64, 4](stop_bitmap))
-        # Scalar peek first (same rationale as the search prefilters): the
-        # byte under the cursor already stops most lazy spans, and the peek
-        # resolves that in a few instructions versus the kernel's fixed cost.
-        if cur < len(input) and not _class_contains[
-            kind=km[0], t0=km[1], t1=km[2]
-        ](input.unsafe_get(cur)):
-            return find_in_class[kind=km[0], t0=km[1], t1=km[2]](input, cur + 1)
-        return cur
-    else:
-        var input_len = len(input)
-        var p = cur
-        while p < input_len and not _sbt_bitmap_check[stop_bitmap](
-            False, UInt32(input.unsafe_get(p))
-        ):
-            p += 1
-        return p
+        if limit - cur > SBT_LAZY_NEAR:
+            near = cur + SBT_LAZY_NEAR
+    var p = cur
+    while p < near:
+        if _class_contains[kind=km[0], t0=km[1], t1=km[2]](input.unsafe_get(p)):
+            return p
+        p += 1
+    comptime if HAS_FAST_BYTE_SHUFFLE:
+        if p < limit:
+            return _sbt_eat_run[kind=km[0], t0=km[1], t1=km[2]](input, p, limit)
+    return p
 
 
 # Budget for backtracking work. Each _sbt_try_match call costs one unit.
@@ -1605,6 +1602,8 @@ def _sbt_slots_alive[n: Int](a: Array[Int, n]):
 # Bytes a loop eats (and gives back) one at a time before a vector scan
 # takes over. Most runs end inside it and pay one compare for the split.
 comptime SBT_LOOP_NEAR = 16
+# The same for a lazy loop, which stops at its first exit: `<(.+?)>`.
+comptime SBT_LAZY_NEAR = 4
 # A loop with at most this many bytes to give back hands them back one at a
 # time to the end.
 comptime SBT_LOOP_SCAN = 32
@@ -4070,7 +4069,7 @@ def _sbt_walk[
                     # No further than the last count can reach: the run may
                     # go on for the rest of the input.
                     cur = _sbt_class_skip[stop_bitmap=stop_bits](
-                        span_cut(input, 0, min(limit + 1, end)), cur
+                        input, cur, min(limit + 1, end)
                     )
                     # Past `limit` every remaining candidate was a body
                     # byte the exit cannot start on, so all of them are
@@ -4503,7 +4502,7 @@ def _sbt_walk[
                 while True:
                     comptime if skip:
                         cur = _sbt_class_skip[stop_bitmap=stop_bits](
-                            span_cut(input, 0, input_len), cur
+                            input, cur, input_len
                         )
                         if cur >= input_len:
                             # No byte can start the exit and the body has

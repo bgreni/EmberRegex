@@ -545,7 +545,9 @@ rule alone.
 Two cyclic shapes avoid the recursion altogether: a greedy or lazy SPLIT
 whose body is a single ANY/CHAR/CHARSET looping straight back becomes a
 `while` loop (`is_simple_loop` / `is_simple_lazy`), so `a+`, `[a-z]*` and
-`.*?` iterate. `sbt_depth_plan` computes whether anything is left that can
+`.*?` iterate: a few bytes one at a time (`SBT_LOOP_NEAR` 16, `SBT_LAZY_NEAR`
+4), then a vector scan that is out of line, so that a short run pays neither its
+constants nor the registers spilled for them. `sbt_depth_plan` computes whether anything is left that can
 still recurse without bound — a cycle in the *specialized call graph*, which
 models the simple-loop rewrites, so it is exact rather than an
 over-approximation of the NFA — and drops the whole guard (floor included)
