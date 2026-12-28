@@ -14,10 +14,11 @@ literal length.
 **Two filters**, picked per segment by an estimate of what each costs
 (`_plan`), from the byte frequencies the single-pattern prefilters use:
 
-- *Grams* (Wu-Manber): hash the `g` <= 4 bytes at every `s`-th position
+- *Grams* (Wu-Manber): hash the `g` <= 5 bytes at every `s`-th position
   into a byte table. A literal has `s` consecutive grams in the table, so
   whatever its alignment one of them is looked at; with literals of at
-  least 7 bytes that is one load, multiply and load per 4 input bytes.
+  least 7 bytes that is a load, a multiply and a look into the table per 3
+  input bytes.
 - *Teddy*: a mask per byte over windows of up to 4 bytes, 8 buckets. Faster
   than the grams while the buckets stay pure, which they do for a few dozen
   literals. The masks are two nibble tables, or one table of 64 entries where
@@ -77,8 +78,13 @@ comptime SHORT_LIT = 4
 comptime MAX_STEP = 6
 """Largest distance between two looked-at positions. A literal has that
 many records, and a larger step leaves less choice of window."""
+comptime LONG_GRAM = 5
+"""The gram of literals that four letters say too little about: with a step of
+four `likeish` is looked for by `like`, too (`_gram_cost`)."""
 comptime MAX_CHAIN = 16
 """Literals one gram may lead to: the bound on the work at a position."""
+comptime LONG_CHAIN = 24
+"""The same for a gram of LONG_GRAM bytes, which fewer positions let through."""
 comptime INDEX_MAX_RECORDS = 1 << 15
 """Record numbers are 16 bits."""
 comptime TEDDY_MAX = 512
@@ -90,6 +96,7 @@ comptime TEDDY_GROUPS = 32
 """Different windows the bucket assignment starts from."""
 
 comptime _HASH: UInt32 = 0x9E3779B1
+comptime _HASH_LONG: UInt64 = 0x9E3779B97F4A7C15
 
 
 @always_inline
@@ -98,6 +105,12 @@ def _multiplier(gram: Int) -> UInt32:
     first. A short gram's is shifted up, which drops the bytes behind the
     gram without a mask."""
     return _HASH << UInt32(8 * (4 - gram))
+
+
+@always_inline
+def _hash_long(gram: Int, w: UInt64) -> UInt32:
+    """The hash of a gram of more than four bytes, which `w` begins with."""
+    return UInt32(((w << UInt64(64 - 8 * gram)) * _HASH_LONG) >> 32)
 
 
 comptime _CASELESS = 0x100
@@ -224,8 +237,8 @@ struct _Memo(Movable):
 
     def __init__(out self, pool: LitPool):
         var n = len(pool.cells)
-        self.price = List[Float64](unsafe_uninit_length=5 * n)
-        self.place = List[Int](unsafe_uninit_length=5 * n)
+        self.price = List[Float64](unsafe_uninit_length=(LONG_GRAM + 1) * n)
+        self.place = List[Int](unsafe_uninit_length=(LONG_GRAM + 1) * n)
         self.known = SIMD[DType.bool, 8](fill=False)
         self.shares = List[Float64]()
 
@@ -292,14 +305,15 @@ def _windows(
     """For every selected literal the start of the `gram + step - 1`
     consecutive bytes that are the cheapest to look for. `rate` gets the share
     of positions they let through, or far too much when one gram got more than
-    MAX_CHAIN of them.
+    MAX_CHAIN (LONG_CHAIN) of them.
 
     A gram costs what it lets through: its likelihood in text, times the
     price of a candidate where no other literal looks for it yet, and of
     one more comparison where one does. So literals share the windows of a
-    common ending, up to MAX_CHAIN of them."""
+    common ending, up to MAX_CHAIN (LONG_CHAIN) of them."""
     memo.look(pool, gram)
     var crowded = False
+    var chain = UInt8(LONG_CHAIN if gram > 4 else MAX_CHAIN)
     var out = List[Int](unsafe_uninit_length=len(sel))
     var op = out.unsafe_ptr()
     var sp = sel.unsafe_ptr()
@@ -320,7 +334,7 @@ def _windows(
         for i in range(from_, to):
             var p = price[unsafe_offset=i]
             var others = used[unsafe_offset=place[unsafe_offset=i]]
-            if others >= MAX_CHAIN:
+            if others >= chain:
                 p += 1.0
             elif others > 0:
                 p *= 1.0 / 8.0
@@ -336,7 +350,7 @@ def _windows(
             var others = used[unsafe_offset=h]
             if others == 0:
                 rate += price[unsafe_offset=i]
-            crowded = crowded or others >= MAX_CHAIN
+            crowded = crowded or others >= chain
             if others < 255:
                 used[unsafe_offset=h] = others + 1
         op[unsafe_offset=a] = best - from_
@@ -625,10 +639,18 @@ def _teddy_buckets(
 # Teddy, and a position either lets through (mostly the mispredicted
 # branch).
 comptime _NS_GRAM = 0.42
+comptime _NS_LONG = 0.5
 comptime _NS_TEDDY = 0.055 if HAS_TABLE_64 else (
     0.08 if simd_width_of[DType.uint8]() >= 32 else 0.1
 )
 comptime _NS_CAND = 7.0
+
+
+def _gram_cost(look: Float64, rate: Float64, step: Int) -> Float64:
+    """The filter's cost for the choice between a gram of four and a longer one.
+    What stands in a text is no accident: four letters that go together are
+    seen some fifty times as often as their shares say."""
+    return (look + 50.0 * rate * _NS_CAND) / Float64(step)
 
 
 def _plan_segment(
@@ -645,6 +667,19 @@ def _plan_segment(
         var step = min(MAX_STEP, shortest - gram + 1)
         var rate = 0.0
         var win = _windows(pool, sel, gram, step, rate, memo)
+        if gram == 4 and step >= 4:
+            var steps = min(MAX_STEP, shortest - LONG_GRAM + 1)
+            var longer = 0.0
+            var other = _windows(pool, sel, LONG_GRAM, steps, longer, memo)
+            # (By a tenth: a text that lacks even the short grams pays for the
+            # smaller step.)
+            if _gram_cost(_NS_LONG, longer, steps) < 0.9 * _gram_cost(
+                _NS_GRAM, rate, step
+            ):
+                gram = LONG_GRAM
+                step = steps
+                rate = longer
+                win = other^
         # A shorter window may keep clear of an ending all literals share.
         while rate == _CROWDED and step > 1:
             step -= 1
@@ -752,8 +787,8 @@ def _log2_up(n: Int) -> Int:
 
 
 def _segment_bytes(pool: LitPool, seg: _Segment) -> String:
-    """Comptime: one segment's tables; empty when a slot holds more than
-    MAX_CHAIN records."""
+    """Comptime: one segment's tables; empty when a slot holds more records
+    than two chains of the longest kind."""
     var cells = pool.cells.unsafe_ptr()
     var off = pool.off.unsafe_ptr()
     var n = len(seg.sel)
@@ -768,7 +803,8 @@ def _segment_bytes(pool: LitPool, seg: _Segment) -> String:
             if cells[unsafe_offset=k] >= _CASELESS:
                 fold = 0x20202020
                 break
-    fold &= (1 << (8 * g)) - 1
+    fold &= (1 << (8 * min(g, 4))) - 1
+    var fold_long = UInt64(fold) * 0x100000001
 
     # Hashes of the grams, slots counted, records placed slot by slot.
     var n_recs = n * seg.step
@@ -795,13 +831,17 @@ def _segment_bytes(pool: LitPool, seg: _Segment) -> String:
             var key = 0
             for j in range(g):
                 key |= (cells[unsafe_offset=at + s + j] & 0xFF) << (8 * j)
-            var h = UInt32(key | fold) * _multiplier(g)
+            var h: UInt32
+            if g > 4:
+                h = _hash_long(g, UInt64(key) | fold_long)
+            else:
+                h = UInt32(key | fold) * _multiplier(g)
             hp[unsafe_offset=r] = h
             r += 1
             var slot = Int(h >> UInt32(32 - slot_bits))
             cp[unsafe_offset=slot + 1] = cp[unsafe_offset=slot + 1] + 1
     for s in range(n_slots):
-        if cp[unsafe_offset=s + 1] > 2 * MAX_CHAIN:
+        if cp[unsafe_offset=s + 1] > 2 * (LONG_CHAIN if g > 4 else MAX_CHAIN):
             return String()
         cp[unsafe_offset=s + 1] = cp[unsafe_offset=s + 1] + cp[unsafe_offset=s]
 
@@ -923,7 +963,8 @@ def _try_split(
 
 def build_lit_index(pool: LitPool, out index: LitIndex):
     """Comptime: the index of `pool`. Invalid for no literals, for an
-    empty one, and when no window tells the literals apart (MAX_CHAIN)."""
+    empty one, and when no window tells the literals apart (MAX_CHAIN, LONG_CHAIN).
+    """
     index = LitIndex()
     var short = List[Int]()
     var long = List[Int]()
@@ -1092,6 +1133,17 @@ def _key_at(input: Pointer[Byte, _], n: Int, at: Int) -> UInt32:
     for j in range(n - at):
         k |= UInt32(input[unsafe_offset=at + j]) << UInt32(8 * j)
     return k
+
+
+@always_inline
+def _long_key_at(input: Pointer[Byte, _], n: Int, at: Int) -> UInt64:
+    """The 8 bytes from `at` <= n - 4, zeros past the end."""
+    if at + 8 <= n:
+        return _get[DType.uint64](input, at)
+    # The last four once more, moved to where they belong.
+    var last = UInt64(_get[DType.uint32](input, n - 4))
+    var first = UInt64(_get[DType.uint32](input, at))
+    return first | last << UInt64(8 * (n - 4 - at))
 
 
 @no_inline
@@ -1274,16 +1326,22 @@ def _confirm[
     """Put (id, end) for every literal whose window is at one of the
     candidates (offsets from `base`)."""
     var fold = _get[DType.uint32](seg, 4 * _H_FOLD)
-    comptime hash = _multiplier(gram)
     var shift = _get[DType.uint32](seg, 4 * _H_SLOT)
     var slots = seg.unsafe_offset(Int(_get[DType.int32](seg, 4 * _H_SLOTS)))
     var recs = seg.unsafe_offset(Int(_get[DType.int32](seg, 4 * _H_RECS)))
     for i in range(count):
         var at = base + Int(cands[unsafe_offset=i])
-        var key = _key_at(input, n, at)
-        comptime if not plain:
-            key |= fold
-        var slot = Int((key * hash) >> shift)
+        var slot: Int
+        comptime if gram > 4:
+            var key = _long_key_at(input, n, at)
+            comptime if not plain:
+                key |= UInt64(fold) * 0x100000001
+            slot = Int(_hash_long(gram, key) >> shift)
+        else:
+            var key = _key_at(input, n, at)
+            comptime if not plain:
+                key |= fold
+            slot = Int((key * _multiplier(gram)) >> shift)
         var r = Int(_get[DType.uint16](slots, 2 * slot))
         var stop = Int(_get[DType.uint16](slots, 2 * slot + 2))
         out.reserve(stop - r)
@@ -1332,8 +1390,9 @@ def _gram_fill[
     """The gram filter from `cur` to `limit` or a full batch."""
     var filter = seg.unsafe_offset(Int(_get[DType.int32](seg, 4 * _H_FILTER)))
     var fold = _get[DType.uint32](seg, 4 * _H_FOLD)
-    comptime hash = _multiplier(gram)
     var shift = _get[DType.uint32](seg, 4 * _H_SHIFT)
+    var shift_long = UInt64(shift) + 32
+    var fold_long = UInt64(fold) * 0x100000001
     var cands = Array[Int32, _BATCH](uninitialized=True)
     var cp = cands.unsafe_ptr()
     var count = 0
@@ -1341,19 +1400,36 @@ def _gram_fill[
     var pos = base
 
     @always_inline
-    def look(at: Int) {imm filter, imm shift, imm input, imm fold} -> UInt8:
-        var k = _get[DType.uint32](input, at)
-        comptime if not plain:
-            k |= fold
-        return filter[unsafe_offset=Int((k * hash) >> shift)]
+    def look(
+        at: Int,
+    ) {
+        imm filter,
+        imm shift,
+        imm shift_long,
+        imm input,
+        imm fold,
+        imm fold_long,
+    } -> UInt8:
+        comptime if gram > 4:
+            var k = _get[DType.uint64](input, at)
+            comptime if not plain:
+                k |= fold_long
+            k = (k << UInt64(64 - 8 * gram)) * _HASH_LONG
+            return filter[unsafe_offset=Int(k >> shift_long)]
+        else:
+            var k = _get[DType.uint32](input, at)
+            comptime if not plain:
+                k |= fold
+            return filter[unsafe_offset=Int((k * _multiplier(gram)) >> shift)]
 
     if pos == 0 and gram <= n:
         # The one position without a byte before it.
         cp[unsafe_offset=0] = 0
         count = 1
         pos = s
-    # A position reads the gram and the byte behind it.
-    var last = min(n - 7 * s - 5, limit)
+    # A position reads the gram, as a word, and the byte behind it.
+    comptime ahead = 7 * s + (8 if gram > 4 else 5)
+    var last = min(n - ahead, limit)
     var room = _BATCH - 8
     comptime if S.EARLY:
         if cur.eager and base == 0:
@@ -1376,10 +1452,14 @@ def _gram_fill[
                 cp[unsafe_offset=count] = Int32(at - base)
                 count += Int((cell >> before) & (cell >> (after + 4)) & 1)
         pos = q + 4 * s
-    if pos > n - 7 * s - 5:
+    if pos > n - ahead:
         while pos + gram <= n and count < _BATCH:
             cp[unsafe_offset=count] = Int32(pos - base)
-            var k = (_key_at(input, n, pos) | fold) * hash
+            var k: UInt32
+            comptime if gram > 4:
+                k = _hash_long(gram, _long_key_at(input, n, pos) | fold_long)
+            else:
+                k = (_key_at(input, n, pos) | fold) * _multiplier(gram)
             count += Int(filter[unsafe_offset=Int(k >> shift)] != 0)
             pos += s
         cur.done = pos + gram > n

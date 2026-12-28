@@ -864,8 +864,9 @@ one whose automaton can die (every pattern starts with `^`) has only that.
 **index** — finds every occurrence of any number of literals. A filter lets
 few positions through, and a hash table says which literals to compare there,
 in one masked 8-byte load each. Two filters: up to four Teddy masks over eight
-buckets (nibble tables, or 64-entry tables under AVX-512 VBMI), or a table of hashed 2-4 byte grams looked at in steps of up to six
-bytes (Wu-Manber). An estimate over the byte frequencies picks one, and for
+buckets (nibble tables, or 64-entry tables under AVX-512 VBMI), or a table of
+hashed grams of 2 to 5 bytes looked at in steps of up to six bytes
+(Wu-Manber); the fifth byte where many literals share their common letters. An estimate over the byte frequencies picks one, and for
 each literal its rarest window, not its prefix; a set may get two segments,
 short literals apart from long ones. All of it is data in one string literal,
 so 1000 literals compile to the same code as ten.

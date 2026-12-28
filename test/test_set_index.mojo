@@ -14,6 +14,7 @@ from emberregex.set_index import (
     IndexShape,
     LitIndex,
     LitPool,
+    LONG_GRAM,
     MAX_STEP,
     build_lit_index,
     lit_index_fill,
@@ -98,7 +99,7 @@ def _fill_eager(
     var cur = IndexCursor(0)
     cur.eager = True
     while not cur.done:
-        comptime for g in range(1, 5):
+        comptime for g in range(1, LONG_GRAM + 1):
             comptime for plain in [False, True]:
                 if s.gram == g and s.plain == plain:
                     comptime for step in range(1, MAX_STEP + 1):
@@ -106,10 +107,11 @@ def _fill_eager(
                             lit_index_fill[IndexShape(False, g, step, plain)](
                                 blob, text, cur, len(text), out
                             )
-                    if s.teddy:
-                        lit_index_fill[IndexShape(True, g, 1, plain)](
-                            blob, text, cur, len(text), out
-                        )
+                    comptime if g < 5:
+                        if s.teddy:
+                            lit_index_fill[IndexShape(True, g, 1, plain)](
+                                blob, text, cur, len(text), out
+                            )
         if dense and out.batches == 1:
             assert_true(0 < len(out.list) < 10)
     assert_true(out.batches > 1 or not dense)
@@ -137,7 +139,7 @@ def _fill[
         while not cur.done and not cur.crowded:
             var from_ = cur.pos
             var until = from_ + limit
-            comptime for g in range(1, 5):
+            comptime for g in range(1, LONG_GRAM + 1):
                 comptime for plain in [False, True]:
                     if s.gram == g and s.plain == plain:
                         comptime for step in range(1, MAX_STEP + 1):
@@ -145,10 +147,11 @@ def _fill[
                                 lit_index_fill[
                                     IndexShape(False, g, step, plain), most
                                 ](blob, text, cur, until, out)
-                        if s.teddy:
-                            lit_index_fill[IndexShape(True, g, 1, plain), most](
-                                blob, text, cur, until, out
-                            )
+                        comptime if g < 5:
+                            if s.teddy:
+                                lit_index_fill[
+                                    IndexShape(True, g, 1, plain), most
+                                ](blob, text, cur, until, out)
             assert_true(cur.pos - from_ <= most + 512)
     var list = out.take()
     order_reports(list)
@@ -230,7 +233,7 @@ def test_against_brute_force() raises:
     var r = _Rng(3)
     # Which fillers ran: Teddy by gram, hashed grams by gram and step.
     var teddy = List[Int](fill=0, length=5)
-    var gram = List[Int](fill=0, length=5 * (MAX_STEP + 1))
+    var gram = List[Int](fill=0, length=6 * (MAX_STEP + 1))
     var twice = 0
     var reports = 0
     # count, shortest, longest, letters, fold
@@ -252,10 +255,24 @@ def test_against_brute_force() raises:
         (60, 1, 12, 26, 1),
         (200, 2, 20, 26, 0),
         (200, 3, 3, 26, 0),
+        # (Of the syllables below: grams of four of them are not rare.)
+        (150, 3, 5, 0, 0),
+        (90, 4, 6, 0, 1),
     ]
+    var parts: List[String] = ["the", "ing", "and", "ion", "ent", "ter", "is"]
     for round in range(4):
         for k in kinds:
-            var lits = _random_lits(r, k[0], k[1], k[2], k[3], k[4])
+            var lits = List[_Lit]()
+            if k[3] == 0:
+                for _ in range(k[0]):
+                    var lit = _Lit()
+                    for _ in range(k[1] + r.below(k[2] - k[1] + 1)):
+                        for b in parts[r.below(len(parts))].as_bytes():
+                            lit.bytes.append(Int(b))
+                            lit.fold.append(k[4] == 1)
+                    lits.append(lit^)
+            else:
+                lits = _random_lits(r, k[0], k[1], k[2], k[3], k[4])
             var index = build_lit_index(_pool(lits))
             assert_true(index.valid)
             for s in index.shapes:
@@ -264,7 +281,10 @@ def test_against_brute_force() raises:
                 else:
                     gram[s.gram * (MAX_STEP + 1) + s.step] += 1
             twice += Int(len(index.shapes) == 2)
-            var text = _text_of(r, lits, 700, k[3])
+            var text = _text_of(r, lits, 700, k[3] or 26)
+            # (A literal at the very end: its last gram has no eight bytes.)
+            for b in lits[r.below(len(lits))].bytes:
+                text.append(UInt8(b))
             for n in range(round, 131, 4):
                 # The last bytes of the buffer: a read past them is out.
                 var part = Span(text)[len(text) - n :]
@@ -306,9 +326,13 @@ def test_against_brute_force() raises:
     assert_true(twice > 0)
     for step in range(1, MAX_STEP + 1):
         var seen = 0
-        for g in range(2, 5):
+        for g in range(2, LONG_GRAM + 1):
             seen += gram[g * (MAX_STEP + 1) + step]
         assert_true(seen > 0, String("no index of step ", step))
+    var long = 0
+    for step in range(1, MAX_STEP + 1):
+        long += gram[LONG_GRAM * (MAX_STEP + 1) + step]
+    assert_true(long > 0, String("indexes of long grams: ", long))
     comptime if HAS_FAST_BYTE_SHUFFLE:
         for g in range(1, 5):
             assert_true(teddy[g] > 0, String("no Teddy of ", g, " bytes"))
