@@ -1060,6 +1060,13 @@ def _line_start_after[
 
 
 @always_inline
+def _clamped(pos: Int, length: Int) -> Int:
+    """`pos` brought into `0 .. length`. Written so that the constant 0, where
+    most calls begin, stays one: every test of the start then folds away."""
+    return 0 if pos <= 0 else min(pos, length)
+
+
+@always_inline
 def _window(length: Int, pos: Int, endpos: Int) -> Tuple[Int, Int]:
     """Python's `pos` / `endpos`, clamped to an input of `length` bytes:
     `(start, end)`. The input is cut at `end` (`$`, `\\b` and lookahead
@@ -1069,7 +1076,7 @@ def _window(length: Int, pos: Int, endpos: Int) -> Tuple[Int, Int]:
     var end = length
     if endpos < length:
         end = max(endpos, 0)
-    return (min(max(pos, 0), length), end)
+    return (_clamped(pos, length), end)
 
 
 def _window_bytes[
@@ -7999,7 +8006,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     ) -> MatchResult[Self._num_slots]:
         # No required-byte scan, for match()'s reason.
         var input = whole
-        var start = min(max(pos, 0), len(whole))
+        var start = _clamped(pos, len(whole))
         comptime if windowed:
             var w = _window(len(whole), pos, endpos)
             if start > w[1]:
@@ -8153,7 +8160,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         # `windowed` False: no `endpos`. Not left to constant folding, which
         # comes too late to have the smallest searches inlined.
         var input = whole
-        var start_pos = min(max(pos, 0), len(whole))
+        var start_pos = _clamped(pos, len(whole))
         comptime if windowed:
             var w = _window(len(whole), pos, endpos)
             if start_pos > w[1]:
@@ -8999,7 +9006,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         origin: Origin, //, windowed: Bool
     ](mut self, whole: Span[Byte, origin], pos: Int, endpos: Int) -> Bool:
         var input = whole
-        var start = min(max(pos, 0), len(whole))
+        var start = _clamped(pos, len(whole))
         comptime if windowed:
             var w = _window(len(whole), pos, endpos)
             if start > w[1]:
