@@ -541,6 +541,15 @@ def test_is_match_window() raises:
         assert_true(lane.is_match("y " * n + "@ me@x"))
         assert_false(lane.is_match("me@ x" + " y" * n))
         assert_false(lane.is_match(" y" * n + " @x"))
+    # The one attempt of a `^` pattern is given no more.
+    comptime B = Regex["^foo.*"]
+    assert_true(B._bol_walk)
+    assert_equal(B._im_plan, (True, 3))
+    var bol = B()
+    assert_true(bol.is_match("foo"))
+    assert_true(bol.is_match("foo" + "y" * 100))
+    assert_false(bol.is_match("fo"))
+    assert_false(bol.is_match("xfoo", 1))
     # An attempt that ran its budget out inside its window (2^16 ways to
     # deal 15 letters out) needed the memo: the rest of the input is then
     # searched like search() does it, one memo for all attempts. (`$\\n`

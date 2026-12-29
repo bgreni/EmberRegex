@@ -50,6 +50,17 @@ def test_lookahead_with_capture() raises:
     assert_equal(result.start, 0)
     assert_equal(result.end, 5)
     assert_equal(result.group_str("hello world", 1), "hello")
+    # What an attempt has written when it fails, or gives up on a long run,
+    # is not seen.
+    assert_false(type_of(re)._use_lf_lane)
+    for front in [String("ab-"), String("x") * 5000 + "-", String("-")]:
+        var text = front + "cd ef"
+        result = re.search(text)
+        assert_equal(result.start, front.byte_length())
+        assert_equal(result.group_str(text, 1), "cd")
+        assert_true(re.is_match(text))
+        assert_false(re.search(front).matched)
+        assert_equal(re.search(text, result.start + 1).start, result.start + 1)
 
 
 def test_lookahead_zero_width() raises:

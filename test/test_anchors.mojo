@@ -34,8 +34,13 @@ def test_anchor_empty_bol_eol() raises:
 
 def test_anchor_bol_no_match_midstring() raises:
     var re = Regex["^hello"]()
+    # One walk at the input's start, in every verb.
+    assert_true(type_of(re)._bol_walk)
     assert_true(re.search("hello world").matched)
     assert_false(re.search("say hello").matched)
+    assert_false(re.search("say hello", 4).matched)
+    assert_false(re.search("hell").matched)
+    assert_false(re.search("").matched)
 
 
 def test_word_boundary_basic() raises:

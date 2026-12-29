@@ -340,6 +340,16 @@ text. So:
 Three exceptions. In a text of at most `NEAR_ASK_FIRST` (64) bytes whose first byte
 can start a match, where less than a quarter of a text's bytes can
 (`_near_eager`), the attempt is made first: the answer is most often right there.
+Where more bytes can (`(\w+)@`), but an attempt is one walk without a budget, one
+look for what every match contains goes in front of it (`_short_asks`). Such an
+attempt `search` and `is_match` make in their own code (`_tries_here`,
+`_first_try`), and everything above, the other attempts and the lane included, is
+one call behind it (`_search_rest`), but not behind a literal prefix, where every
+match but one at the start of the text would be a call further away. A
+`^` pattern has no second attempt: a miss is the answer (`_one_absent` in front of
+it), and one that needs no budget and has nothing to ask for is one walk and
+nothing around it, in every verb (`_bol_walk`); `is_match` gives that walk only the
+bytes that decide (`_exists_plan`).
 And in front of a start plan only the next `NEAR_REQUIRED` bytes of a text of
 `ASK_WHOLE` (8192) bytes or more are looked at, because the plan's own scan is as
 long as this one.

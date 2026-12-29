@@ -16,6 +16,7 @@ order (see `Regex._span_fill_slots`).
 """
 
 from emberregex import Regex
+from emberregex.backtrack import _SbtSt
 from emberregex.engine import (
     NEAR_BYTES,
     PLAN_ASKS_FIRST,
@@ -352,12 +353,19 @@ def test_near_match() raises:
     # In a short text whose first byte says something the attempt comes
     # first, and the question behind it.
     comptime Rare = "([A-Z]\\w*)@(\\w+)"
-    assert_true(Regex[Rare]._near_eager and not Regex[R]._near_eager)
+    assert_true(Regex[Rare]._near_eager)
     var rare = Regex[Rare]()
     assert_equal(rare.search("Ab@cd").span(), (0, 5))
     assert_equal(rare.search("Ab, Cd@e").span(), (4, 8))
     assert_false(rare.search("Ab, cd").matched)
     assert_false(rare.search("Ab @ cd").matched)
+    # The same where it goes over the text once, whatever that begins with,
+    # if the byte is there at all.
+    assert_true(Regex[R]._near_eager and Regex[R]._short_asks)
+    assert_true(Regex[R]._tries_here and not Regex[Amb]._tries_here)
+    assert_false(Regex[Rare]._short_asks)
+    assert_true(_SbtSt[R, Regex[R]._start].info.free_search)
+    assert_false(_SbtSt[Amb, Regex[Amb]._start].info.free_search)
     # Every verb begins at the run that leads to the pivot byte, wherever
     # that is.
     comptime Index = "\\w+\\[\\w+\\]"
