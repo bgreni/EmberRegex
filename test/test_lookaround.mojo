@@ -2,7 +2,7 @@
 
 from emberregex import Regex
 from emberregex.engine import _build_static_nfa
-from emberregex.executor import LOOK_TABLE_BUILDS, PikeVM, _VMBuffers
+from emberregex.executor import PikeVM, _VMBuffers
 from emberregex.simd_kernels import HAS_FAST_BYTE_SHUFFLE
 from std.testing import assert_true, assert_false, assert_equal, TestSuite
 
@@ -353,9 +353,8 @@ def test_pike_lookahead_table_decides_every_position_once() raises:
     assert_false(
         vm._execute_with_bufs(miss.as_bytes(), 0, bufs, unanchored=True).matched
     )
-    assert_true(bufs.look.tab_state >= 0)
-    assert_true(bufs.look.supported)
-    assert_equal(bufs.look.builds, 1)
+    assert_equal(len(bufs.look.tabs), 1)
+    assert_true(bufs.look.tabs[0].supported)
     # The same buffers on another input: the table is not kept (`keep`
     # is the verb loops' word that the input is the same), and the hit's
     # captures come from the nested run.
@@ -366,24 +365,32 @@ def test_pike_lookahead_table_decides_every_position_once() raises:
     assert_equal(m.end, 2)
     assert_equal(m.group_span(1)[0], 1)
     assert_equal(m.group_span(1)[1], 3001)
-    assert_equal(bufs.look.builds, 2)
+    assert_equal(len(bufs.look.tabs[0].ok), 3003)
     # The table against the nested simulation at every position, on a
     # body with a `\\b` and a `$` in it and an input that takes both
     # ways out of each; and on `.`, over a newline.
     for c in [
         ("(?m)(?=(\\w+)*\\b!|(?:a|a)*$)\\w", "aa! ab aaa\nb!a a_a! aaaa"),
         ("(?=(?:.|a)*b|a(.)c)a", "axb\naac a\nc abc\na"),
+        # (A lookahead in the body has a table of its own.)
+        ("(?=(\\d{3})+(?!\\d))\\d", "1234567 12 a333 4444444"),
     ]:
         var nfa2 = _build_static_nfa(c[0])
         var sub = -1
+        var look = -1
         for i in range(len(nfa2.states)):
-            if nfa2.states[i].sub_start >= 0:
+            if nfa2.states[i].sub_start >= 0 and not nfa2.states[i].negated:
+                look = i
                 sub = nfa2.states[i].sub_start
         assert_true(sub >= 0)
         var vm2 = PikeVM[2](nfa2^)
         var text = String(c[1])
-        var ok = List[UInt8]()
-        assert_true(vm2._look_build(text.as_bytes(), sub, ok))
+        var memo = _VMBuffers(1, 2)
+        ref tab = memo.look.tabs[
+            vm2._look_tab(text.as_bytes(), look, memo.look)
+        ]
+        assert_true(tab.supported and tab.saves)
+        ref ok = tab.ok
         assert_equal(len(ok), text.byte_length() + 1)
         var yes = 0
         for q in range(text.byte_length() + 1):
@@ -397,10 +404,9 @@ def test_pike_lookahead_table_decides_every_position_once() raises:
 
 
 def test_pike_lookahead_without_a_table() raises:
-    # A body with an assertion of its own has no table: the nested
-    # simulation answers at every position. (Here the inner body gives up,
-    # so the walk of the outer one does.)
-    var nfa = _build_static_nfa("(?=(?=(?:a|a)*b)a|aac)a")
+    # A body with a lookbehind has no table: the nested simulation answers at
+    # every position. (`(?:a|a)*b` gives up on a run of `a`s.)
+    var nfa = _build_static_nfa("(?=(?<!c)(?:a|a)*b|aac)a")
     var num_states = len(nfa.states)
     var vm = PikeVM[0](nfa^)
     var bufs = _VMBuffers(num_states, 0)
@@ -409,11 +415,9 @@ def test_pike_lookahead_without_a_table() raises:
     assert_true(m.matched)
     assert_equal(m.start, 38)
     assert_equal(m.end, 39)
-    assert_true(bufs.look.builds > 0)
-    assert_false(bufs.look.supported)
-    # Two assertions asked in turn take the one table from each other; after
-    # a few builds it stays with the last, and the simulation answers for
-    # the other, with yes to the end.
+    assert_equal(len(bufs.look.tabs), 1)
+    assert_false(bufs.look.tabs[0].supported)
+    # Two assertions asked in turn have a table each.
     var nfa2 = _build_static_nfa("(?:(?=(?:a|a)*b|a+c)a|(?=(?:a|a)*b)a)+c")
     var num_states2 = len(nfa2.states)
     var vm2 = PikeVM[0](nfa2^)
@@ -421,7 +425,32 @@ def test_pike_lookahead_without_a_table() raises:
     var m2 = vm2._execute_with_bufs(text.as_bytes(), 0, bufs2)
     assert_true(m2.matched)
     assert_equal(m2.end, 41)
-    assert_equal(bufs2.look.builds, LOOK_TABLE_BUILDS)
+    assert_equal(len(bufs2.look.tabs), 2)
+
+
+def test_pike_lookahead_that_walks_far_from_every_place() raises:
+    # Every walk of the body is short work for what it reads and reads to the
+    # end of the number: together they were quadratic, 3.7 s for a count of
+    # 4000 digits. Past LOOK_STEPS a byte the table answers.
+    var nfa = _build_static_nfa("\\d(?=(?:\\d{3})+(?!\\d))")
+    var num_states = len(nfa.states)
+    var vm = PikeVM[0](nfa^)
+    var bufs = _VMBuffers(num_states, 0)
+    bufs.look.keep = True
+    var text = String("123") * 1500
+    var pos = 0
+    var found = 0
+    while True:
+        var m = vm._execute_with_bufs(
+            text.as_bytes(), pos, bufs, unanchored=True
+        )
+        if not m.matched:
+            break
+        found += 1
+        pos = m.end
+    assert_equal(found, 1499)
+    assert_true(bufs.look.spent < 9 * 4500 + 4096 + 6000)
+    assert_equal(len(bufs.look.tabs), 2)
 
 
 def test_lookbehind_with_nested_lookahead() raises:
