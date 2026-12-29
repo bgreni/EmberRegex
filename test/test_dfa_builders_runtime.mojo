@@ -732,6 +732,9 @@ def test_leftmost_first_tables_agree_with_the_pike_vm() raises:
         "(?m)$|ab",
         "(?m)[ab]*$|-+",
         "\\b$|a\\b|-\\B",
+        # A `$` behind a `$`, and what stands between them.
+        "[ab]$(?:$|(-)|()$)|-$$",
+        "(?m)a$($|$$)|b$()$",
         # Two ends in one state: either word class, or one beside an open end.
         "a(?:\\b|\\B)|-",
         "a(?:\\b|b??)|--",

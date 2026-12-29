@@ -26,6 +26,11 @@ def _sweep[pattern: String](pieces: List[String], most: Float64) raises:
     comptime P = build_bit_plan(_build_static_nfa(pattern))
     assert_true(P.valid, pattern)
     var nfa = _build_static_nfa(pattern)
+    # Made here it is the plan that the compiler made.
+    var plan = build_bit_plan(nfa)
+    assert_equal((plan.n, plan.root, plan.k), (P.n, P.root, P.k))
+    assert_true(plan.kind.eq(P.kind).reduce_and())
+    assert_true(plan.a.eq(P.a).reduce_and() and plan.b.eq(P.b).reduce_and())
     var seed = UInt64(20261229)
     var found = 0
     var passed = 0
@@ -103,6 +108,15 @@ def test_no_start_is_lost() raises:
 def test_what_has_no_plan() raises:
     for p in [".*", "[a-z]*x?", "(?=ab)", "(?:ab|c)*", "$"]:
         assert_false(build_bit_plan(_build_static_nfa(p)).valid, p)
+    # More values than there is room for, even with a short look ahead; and
+    # more kinds of bytes.
+    var steps = String("[ab]")
+    var kinds = String("a")
+    for i in range(1, 40):
+        steps += String("|", "x" * (i % 7), "\\d" * (i % 5), "[ab]" * (i % 9))
+        kinds += String("|", chr(98 + i), "x")
+    assert_false(build_bit_plan(_build_static_nfa(steps)).valid)
+    assert_false(build_bit_plan(_build_static_nfa(kinds)).valid)
 
 
 def test_lane() raises:

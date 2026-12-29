@@ -109,6 +109,12 @@ def test_what_is_a_list() raises:
         ("\\b(?:" + EIGHT + "|)\\b", False),
         ("\\b(?:" + EIGHT + ")\\b\\d", False),
         ("\\b(?:" + EIGHT + "|x\\b y)\\b", False),
+        ("\\b(?:" + EIGHT + ")\\<", False),
+        ("\\b(?:" + EIGHT + "|(?=x)xy)\\b", False),
+        # A set of too many letters, and one behind too many bytes.
+        ("\\b(?:" + EIGHT + "|x[aceg])\\b", True),
+        ("\\b(?:" + EIGHT + "|x[acegi])\\b", False),
+        ("\\b(?:" + EIGHT + "|" + "x" * 64 + "[ab])\\b", False),
         # A group that is not the whole match.
         ("\\b(?:" + EIGHT + "|(xx))\\b", False),
         ("\\b(x)?(?:" + EIGHT + ")\\b", False),

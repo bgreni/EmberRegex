@@ -47,6 +47,8 @@ def _sweep[
     assert_equal(P.n, entries)
     assert_equal(P.k > 0, masks)
     var nfa = materialize[_build_static_nfa(pattern)]()
+    # (Every byte of the tables is written: made here they are the same.)
+    assert_true(LiteralList(nfa, masks).tables == materialize[list.tables]())
     var seed = UInt64(20261228)
     var found = 0
     for n in range(201):
