@@ -43,7 +43,7 @@ from .raw import Raw, ordinal
 from .charset import BITMAP_WIDTH
 from .constants import CHAR_NEWLINE, is_word_byte
 from .flags import RegexFlags
-from .nfa import NFA, RUN_TAIL_MAX, RunEdge
+from .nfa import NFA, RUN_TAIL_MAX, RunEdge, _leaf_points
 from .simd_kernels import (
     AccelKind,
     HAS_FAST_BYTE_SHUFFLE,
@@ -144,7 +144,8 @@ struct RunPlan(Copyable, Movable, TrivialRegisterPassable):
     """The class holds characters above U+007F, in UTF-8 mode."""
     var lo: Int
     var hi: Int
-    """-1: no upper bound."""
+    """-1: no upper bound. 0: an empty match in front of every byte of `low`
+    with one of `before` behind it."""
     var left: RunEdge
     var right: RunEdge
     var low: ByteSet
@@ -193,7 +194,7 @@ struct RunPlan(Copyable, Movable, TrivialRegisterPassable):
                 return True
             case .word | .word_u:
                 return self.whole_word
-            case .line:
+            case .line | .byte | .no_byte:
                 return False
 
     @always_inline
@@ -201,8 +202,7 @@ struct RunPlan(Copyable, Movable, TrivialRegisterPassable):
         """One character, no conditions: a match per member."""
         return not (self.tail_n > 0 or self.boxed) and (
             self.lo == 1
-            and self.hi == 1
-            and self.left == RunEdge.free
+            and (self.hi == 1 and self.left == RunEdge.free or self.hi == 0)
             and self.right == RunEdge.free
         )
 
@@ -475,6 +475,24 @@ struct ClassRuns(Movable):
         var wide = flags.unicode() and n > 0 and rp[unsafe_offset=n - 1] > 0x7F
         if n == 0 or (count == 0 and not wide):
             return
+        if nfa.run.hi == 0:
+            # (Positions in front of an ASCII character are never inside one.)
+            if wide:
+                return
+            if nfa.run.left != RunEdge.free:
+                var set = ByteBits(0)
+                var prior = _leaf_points(
+                    nfa, nfa.run.prior, -2 - nfa.run.prior, nfa.run.flags
+                )
+                for r in range(0, len(prior), 2):
+                    if prior[r + 1] > top:
+                        return
+                    set |= bits_between(prior[r], prior[r + 1])
+                if nfa.run.left == RunEdge.no_byte:
+                    set = ~set
+                if set.reduce_or() == 0:
+                    return
+                self.plan.before = ByteSet(set, 255)
         if nfa.run.tail_n > 0:
             var tail = ByteBits(0)
             for i in range(nfa.run.tail_n):
@@ -487,7 +505,7 @@ struct ClassRuns(Movable):
         # Neither condition may hold between two members.
         for edge in [self.plan.left, self.plan.right]:
             match edge:
-                case .free:
+                case .free | .byte | .no_byte:
                     pass
                 case .line:
                     if (low[0] >> UInt64(CHAR_NEWLINE)) & 1 != 0:
@@ -503,7 +521,8 @@ struct ClassRuns(Movable):
                     self.plan.whole_word = _contained(all, ranges)
         self.plan.low = ByteSet(low, top)
         self.plan.first = self.plan.low
-        self.plan.before = _edge_set(self.plan.left)
+        if nfa.run.hi != 0:
+            self.plan.before = _edge_set(self.plan.left)
         self.plan.behind = _edge_set(self.plan.right)
         self.plan.wide = wide
         self.plan.valid = True
@@ -576,7 +595,7 @@ def _box_plan(mut plan: RunPlan, nfa: NFA):
 def _edge_set(edge: RunEdge) -> ByteSet:
     """Comptime: the bytes beside a run that satisfy `edge`."""
     match edge:
-        case .free | .word_u:
+        case .free | .word_u | .byte | .no_byte:
             return materialize[_NO_BYTES]()
         case .line:
             return ByteSet(bits_of([Int(CHAR_NEWLINE)]), 255)
@@ -1520,7 +1539,7 @@ struct RunCursor(ImplicitlyCopyable, Movable, TrivialRegisterPassable):
                 self.base = len(input)
                 return
         comptime if _by_starts[P]():
-            self.left_ok = UInt64(_edge_open[P.left, False](input, at))
+            self.left_ok = UInt64(_left_open[P](input, at))
         self.load[P](input, tables, at)
 
     @always_inline
@@ -1570,7 +1589,7 @@ struct RunCursor(ImplicitlyCopyable, Movable, TrivialRegisterPassable):
         else:
             self.bits = _block_bits[P.low](input, base)[0]
             comptime if P.single():
-                self.marks = self.bits
+                self.marks = self.bits & behind
                 return
         var moved = (self.bits << 1) | self.last
         self.last = self.bits >> 63
@@ -1625,9 +1644,7 @@ struct RunCursor(ImplicitlyCopyable, Movable, TrivialRegisterPassable):
                 else:
                     base = _skip_blocks[P.first](input, base)
                 comptime if _by_starts[P]() and P.before.n > 0:
-                    self.left_ok = UInt64(
-                        _edge_open[P.left, False](input, base)
-                    )
+                    self.left_ok = UInt64(_left_open[P](input, base))
                 comptime if _by_ends[P]():
                     self.open = base
                 if base >= len(input):
@@ -1845,10 +1862,25 @@ def _edge_open[
                 return b == CHAR_NEWLINE
             else:
                 return not is_word_byte(b)
+        case .byte | .no_byte:
+            # (`_left_open`.)
+            return False
         case .word_u:
             return (
                 unicode_word_sides(input, len(input), at) & (1 if right else 2)
             ) == 0
+
+
+@always_inline
+def _left_open[P: RunPlan](input: Span[Byte, _], at: Int) -> Bool:
+    """The same for the left end, whichever condition it is."""
+    comptime if P.hi == 0:
+        if at == 0:
+            return P.left == RunEdge.no_byte
+        comptime S = P.before
+        return _set_bits[S](_B64(input.unsafe_get(at - 1))) != 0
+    else:
+        return _edge_open[P.left, False](input, at)
 
 
 @always_inline
@@ -1867,6 +1899,12 @@ def run_next[
         return _box_next[P](input, cur)
     comptime if P.tail_n > 0:
         return _tail_next[P, start_only](input, cur)
+    comptime if P.hi == 0:
+        if not cur.next[P](input, tables):
+            return (-1, -1)
+        var at = cur.base + Int(count_trailing_zeros(cur.marks))
+        cur.marks &= cur.marks - 1
+        return (at, at)
     comptime CUT = P.hi >= 0 and P.right == RunEdge.free and not P.single()
     comptime if CUT and not _by_starts[P]():
         comptime ENOUGH = _enough[P, False]()
@@ -2017,7 +2055,7 @@ def count_runs[
     comptime if EVERY:
         # A match per member, or per run: count the marks (of a run, the one
         # it starts at).
-        comptime if P.left != RunEdge.free:
+        comptime if P.left != RunEdge.free and P.hi != 0:
             if cur.bits & 1 != 0 and not _edge_open[P.left, False](
                 input, cur.origin
             ):
@@ -2039,11 +2077,16 @@ def count_runs[
             # The whole blocks, with nothing else in the loop.
             var p = Pointer(input.unsafe_ptr())
             var last = cur.last
+            comptime if P.hi == 0:
+                last = cur.left_ok
             var base = cur.base + 64
             while base + 64 <= len(input):
-                var bits = _set_bits[P.low](
-                    p.unsafe_offset(base).unsafe_load[width=64]()
-                )
+                var v = p.unsafe_offset(base).unsafe_load[width=64]()
+                var bits = _set_bits[P.low](v)
+                comptime if P.hi == 0 and P.before.n > 0:
+                    var ok = _set_bits[P.before](v)
+                    bits &= (ok << 1) | last
+                    last = ok >> 63
                 comptime if not P.single():
                     var starts = bits & ~((bits << 1) | last)
                     last = bits >> 63
@@ -2051,7 +2094,10 @@ def count_runs[
                 n += Int(pop_count(bits))
                 base += 64
             if base < len(input):
-                cur.last = last
+                comptime if P.hi == 0:
+                    cur.left_ok = last
+                else:
+                    cur.last = last
                 cur.load[P](input, tables, base)
                 n += _found[P](cur)
         return n

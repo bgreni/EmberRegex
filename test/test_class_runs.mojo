@@ -57,7 +57,7 @@ def _against_pike[p: String](pieces: List[String]) raises:
             cur.start[PLAN](bytes, tables, start)
             var at = start
             var found = 0
-            while True:
+            while at <= len(text):
                 var want = vm._execute_with_bufs(
                     bytes, at, bufs, unanchored=True
                 )
@@ -75,7 +75,7 @@ def _against_pike[p: String](pieces: List[String]) raises:
                 if not want.matched:
                     break
                 found += 1
-                at = want.end
+                at = want.end + Int(want.end == want.start)
             assert_equal(count_runs[PLAN](bytes, tables, start), found, p)
         # A window that ends before it starts.
         var cur = RunCursor()
@@ -91,6 +91,7 @@ def test_byte_kernels_agree_with_pike() raises:
     _against_pike["[^,\\n]{2,}"](pieces)
     _against_pike["\\d"](pieces)
     _against_pike["\\w{2,5}"](pieces)
+    _against_pike["\\b\\w+\\b"](pieces)
     _against_pike["\\b\\w{2,5}\\b"](pieces)
     _against_pike["\\b\\d+\\b"](pieces)
     _against_pike["\\b\\d+"](pieces)
@@ -108,6 +109,14 @@ def test_byte_kernels_agree_with_pike() raises:
     _against_pike["-{3,}"](
         ["some words, and more of them", "-", "--", "---", " -", "-------- "]
     )
+
+
+def test_places_between_two_bytes_agree_with_pike() raises:
+    var pieces: List[String] = ["a", "Z", "aZ", "9", ",", "é", " ", "\n"]
+    _against_pike["(?<=[a-z0-9])(?=[A-Z])"](pieces)
+    _against_pike["(?<![a-z])(?=[A-Z])"](pieces)
+    _against_pike["(?iu)(?<![\\d,])(?=a)"](pieces)
+    _against_pike["(?=[^a-z])"](pieces)
 
 
 def _check_long_runs[L: Int]() raises:
@@ -295,6 +304,11 @@ def test_shapes() raises:
         # Parts that take nothing, and parts in groups that capture nothing.
         assert_equal(shape("<(?:(?:)[^>]*)>"), "box 0 1 0")
         assert_equal(shape("<[^>^]*+(?:\\^.[^>^]*)*+>"), "box 0 1 0 94")
+        assert_equal(
+            shape("(?<=[a-z])(?=[A-Z])"),
+            "RunEdge.byte 1,0 RunEdge.free False",
+        )
+        assert_equal(shape("(?=x)"), "RunEdge.free 1,0 RunEdge.free False")
         assert_equal(shape("(?R)(.+)"), "RunEdge.free 1,-1 RunEdge.free False")
         assert_equal(shape("'((?:[^'^]|(?:\\^.))+?)'"), "box 1 1 1 94")
         assert_equal(shape('(?>"[^"\\\\]*+(?:\\\\.[^\\\\"]*)*+")'), "no")
@@ -323,6 +337,20 @@ def test_shapes() raises:
         "\\w{2,4}+\\b",
         "(?>\\w{2,4})\\b",
         "\\w+(?=x)",
+        "(?!x)",
+        "(?<=x)",
+        "(?<=ab)(?=c)",
+        "(?=([a-z]))",
+        "(?=a)(?=b)",
+        "x(?<=x)(?=b)",
+        "(?<=a)(?!b)",
+        "((?=a))",
+        "(?=a)+",
+        "(?m)^(?=a)$",
+        "\\b(?=a)\\b",
+        "(?u)(?<=é)(?=a)",
+        "(?u)(?<=a)(?=[^b])",
+        "(?iu)(?=k)",
         # A class between two bytes, but it takes the second one as well, or
         # one of three is not a byte, or the loop has an upper bound.
         "<.*>",
@@ -399,6 +427,28 @@ def test_verbs_on_the_lane() raises:
     assert_equal(ends, [2, 7])
     comptime if HAS_FAST_BYTE_SHUFFLE:
         assert_true("class runs" in re.explain())
+
+
+def test_verbs_between_two_bytes() raises:
+    comptime R = Regex["(?<=[a-z0-9])(?=[A-Z])"]
+    comptime assert R._use_runs == HAS_FAST_BYTE_SHUFFLE
+    var re = R()
+    var text = String("oneTwo") + " " * 700 + "3Four"
+    assert_equal(re.spans(text), [(3, 3), (707, 707)])
+    assert_equal(re.count(text), 2)
+    assert_equal(re.split("oneTwo3Four"), ["one", "Two3", "Four"])
+    assert_equal(re.replace("oneTwo3Four", "_"), "one_Two3_Four")
+    # What stands in front of a window counts, not what is behind it.
+    assert_equal(re.search(text, 3).start, 3)
+    assert_equal(re.search(text, 4).start, 707)
+    assert_false(re.search(text, 4, 707).matched)
+    assert_false(re.is_match("ONE two"))
+    # Not a search: only the empty input could match, and does not.
+    assert_false(re.match("").matched)
+    var at = List[Int]()
+    for m in re.iter(text, 1):
+        at.append(m.start)
+    assert_equal(at, [3, 707])
 
 
 def test_groups_between_two_bytes() raises:

@@ -303,6 +303,10 @@ enum RunEdge(Writable):
     """No word character of UCP."""
     case line
     """A newline, or the end of the input: `(?m)^`, `(?m)$`."""
+    case byte
+    """A byte of `ClassRunShape.prior`: `(?<=[a-z])(?=[A-Z])`."""
+    case no_byte
+    """None of them: `(?<![a-z])(?=[A-Z])`."""
 
     def __eq__(self, other: Self) -> Bool:
         return ordinal(self) == ordinal(other)
@@ -322,7 +326,7 @@ struct ClassRunShape(Copyable, Movable, TrivialRegisterPassable):
     var valid: Bool
     var lo: Int
     var hi: Int
-    """-1: no upper bound."""
+    """-1: no upper bound. 0: the class is only looked at, `(?=[A-Z])`."""
     var left: RunEdge
     var right: RunEdge
     var charset: Int
@@ -338,6 +342,8 @@ struct ClassRunShape(Copyable, Movable, TrivialRegisterPassable):
     var tail: SIMD[DType.uint8, RUN_TAIL_MAX]
     """They, and as `tail_alt` each in its other case under (?i)."""
     var tail_alt: SIMD[DType.uint8, RUN_TAIL_MAX]
+    var prior: Int
+    """The class of `RunEdge.byte`: `charset`, or -2 less the character."""
 
     @staticmethod
     def none() -> Self:
@@ -353,6 +359,7 @@ struct ClassRunShape(Copyable, Movable, TrivialRegisterPassable):
             0,
             SIMD[DType.uint8, RUN_TAIL_MAX](0),
             SIMD[DType.uint8, RUN_TAIL_MAX](0),
+            -1,
         )
 
     def add_tail(mut self, ch: Int, flags: RegexFlags) -> Bool:
@@ -690,7 +697,36 @@ def _class_run_shape(ast: AST, var flags: RegexFlags) -> ClassRunShape:
                 out.hi = nd.quantifier_max
                 greedy = nd.greedy
                 n = nd.children[0]
+            case .lookahead if not (nd.negated or counted or groups > 0):
+                # (`\b(?=a)\b` has an edge on either side.)
+                _ = (
+                    out.left == RunEdge.free
+                    and out.right == RunEdge.free
+                    and _look_shape(nodes, n, -1, flags, out)
+                )
+                return out
             case .concat:
+                var last = len(nd.children) - 1
+                if (
+                    last > 0
+                    and groups == 0
+                    and out.left == RunEdge.free
+                    and out.right == RunEdge.free
+                    and _look_shape(
+                        nodes,
+                        nd.children[last],
+                        nd.children[last - 1],
+                        flags,
+                        out,
+                    )
+                ):
+                    # In front of them only what flags leave.
+                    for i in range(last - 1):
+                        ref part = nodes[unsafe_offset=nd.children[i]]
+                        out.valid &= part.kind == ASTNodeKind.concat and (
+                            len(part.children) == 0
+                        )
+                    return out
                 var body = -1
                 for i in range(len(nd.children)):
                     var c = nd.children[i]
@@ -754,6 +790,47 @@ def _class_run_shape(ast: AST, var flags: RegexFlags) -> ClassRunShape:
     out.flags = flags.value
     out.valid = True
     return out
+
+
+def _look_shape(
+    nodes: Raw[ASTNode, _],
+    ahead: Int,
+    behind: Int,
+    flags: RegexFlags,
+    mut out: ClassRunShape,
+) -> Bool:
+    """`(?=[A-Z])` at node `ahead`, behind `(?<=[a-z])` or `(?<![a-z])` at node
+    `behind` if there is one, each of one class or character."""
+
+    def leaf(n: Int) {imm nodes} -> Int:
+        """As `prior` has it, or -1."""
+        ref nd = nodes[unsafe_offset=n]
+        if nd.kind == ASTNodeKind.char_class:
+            return nd.charset_index
+        if nd.kind == ASTNodeKind.literal and nd.char_value <= 0x7F:
+            return -2 - Int(nd.char_value)
+        return -1
+
+    ref look = nodes[unsafe_offset=ahead]
+    if look.kind != ASTNodeKind.lookahead or look.negated:
+        return False
+    var set = leaf(look.children[0])
+    if behind >= 0:
+        ref look = nodes[unsafe_offset=behind]
+        if look.kind != ASTNodeKind.lookbehind:
+            return False
+        out.prior = leaf(look.children[0])
+        if out.prior == -1:
+            return False
+        out.left = RunEdge.no_byte if look.negated else RunEdge.byte
+    if set == -1:
+        return False
+    out.charset = max(set, -1)
+    out.literal = max(-2 - set, -1)
+    out.flags = flags.value
+    out.hi = 0
+    out.valid = True
+    return True
 
 
 def _endless(ast: AST, n: Int, lo: Int) -> Int:

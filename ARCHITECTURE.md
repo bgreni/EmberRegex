@@ -825,6 +825,12 @@ and of both ends, so that a string can be read in one way only.
 Not taken: more than three closing bytes, bytes above ASCII in UTF-8 mode, an
 upper bound on the loop, anything before or behind.
 
+A lookahead for one ASCII class, alone or behind a lookbehind for one
+(`(?<=[a-z])(?=[A-Z])`, `(?<![a-z])(?=[A-Z])`, `(?=[A-Z])`; `_look_shape`,
+`RunPlan.hi` 0) matches the empty string in front of every byte of the one with
+a byte of the other behind it: both masks, one of them shifted by a place, and
+`count` is their population count.
+
 In UTF-8 mode the mask marks the bytes of whole, well-formed characters. A
 lead byte decides by itself for most of the code space (all of its characters
 are in the class, or none); for the other leads the block is asked once per

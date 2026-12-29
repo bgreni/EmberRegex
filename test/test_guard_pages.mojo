@@ -290,6 +290,7 @@ def test_start_scans() raises:
     )
     # Class runs in UTF-8 mode: characters cut off at the end of the text.
     _whole["(?u)[а-я中-龥]{2,}"](["при", "вет", " ", "中文", "é", "x"])
+    _whole["(?<=[a-z])(?=[A-Z])"](["ab", "C", " "])
     # Lists of strings, by masks and by grams.
     _whole["(?i)jan|feb|mar|apr|may|jun|jul|august|sep(?:tember)?|oct"](
         ["Jan", "au", "gust", " ", "sept", "ember", "ju"]
