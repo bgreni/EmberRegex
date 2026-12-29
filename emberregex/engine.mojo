@@ -3698,7 +3698,7 @@ struct MatchIter[
     def _advance(mut self) -> Self.Element:
         """The next match, or `no_match()` when there is none left, on this
         call and every later one."""
-        if self._pos > len(self._input):
+        if len(self._input) - self._pos < max(Self._R._lengths[0], 0):
             return Self.Element.no_match()
         while True:
             var m: Self.Element
@@ -3741,7 +3741,7 @@ struct MatchIter[
         ref re = self._re[]
         var input = self._input
         comptime if Self._R._TOK.ok:
-            if self._near.asked():
+            if Self._R._tok_turn(len(input) - self._pos, self._near):
                 var slots = materialize[ALL_NEG_ONES[Self._R._num_slots]]()
                 var since = self._pos
                 var rng = re._tok_next(input, self._pos, self._tok, slots)
@@ -8561,8 +8561,11 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
 
         `limited` and `steps_addr`: see `_try_steps`."""
         var input_len = len(input)
-        comptime if Self._lengths[0] > 0:
-            if input_len - start < Self._lengths[0]:
+        # (The loops ask as well: most short texts end with their match, and
+        # what the lanes set up for the next one costs more than the test.)
+        comptime LEAST = max(Self._lengths[0], 0)
+        comptime if LEAST > 0:
+            if input_len - start < LEAST:
                 return
         var pos = start
         var at = -1
@@ -8638,7 +8641,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             var near = Self._near_gate(input_len - pos, at - pos)
             var tok = TokWindow()
             at = Self._hint(at)
-            while pos <= input_len:
+            while input_len - pos >= LEAST:
                 var slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
                 var rng = (-1, -1)
                 comptime if Self._EMPTY_RUN[0]:
@@ -8647,7 +8650,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                     if pos < quiet:
                         rng = (pos, pos)
                 comptime if Self._TOK.ok:
-                    if rng[0] < 0 and near.asked():
+                    if rng[0] < 0 and Self._tok_turn(input_len - pos, near):
                         var since = pos
                         rng = self._tok_next(input, pos, tok, slots)
                         near.token(rng, since, Self._tok_gap, Self._tok_close)
@@ -8706,7 +8709,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                     return
                 pos = Self._go_on(input, rng[0], rng[1])
         elif Self._strategy.use_teddy:
-            while pos <= input_len:
+            while input_len - pos >= LEAST:
                 var rng = self._teddy_next(input, pos)
                 if rng[0] < 0:
                     return
@@ -8733,7 +8736,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             var near = Self._near_gate(input_len - pos, at - pos)
             var tok = TokWindow()
             try:
-                while pos <= input_len:
+                while input_len - pos >= LEAST:
                     var slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
                     var end = -1
                     var token = -1
@@ -8742,7 +8745,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                             token = pos
                             end = pos
                     comptime if Self._TOK.ok and not limited:
-                        if token < 0 and near.asked():
+                        if token < 0 and Self._tok_turn(input_len - pos, near):
                             var since = pos
                             var rng = self._tok_next(input, pos, tok, slots)
                             near.token(
@@ -10850,6 +10853,17 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             patient=Self._tok_patient,
             far=not Self._tok_second,
         ](input, pos, w, slots)
+
+    @staticmethod
+    @always_inline
+    def _tok_turn(rest: Int, mut near: _NearGate) -> Bool:
+        """Is the token lane asked for the next match, with `rest` bytes to go?
+        Not for the one or two that the last few have room for, where the search
+        lane is a scan for one or two bytes and a loop (`,\\s*`)."""
+        comptime if Self._tok_gap == TOK_GAP:
+            if rest <= TOK_GAP:
+                return False
+        return near.asked()
 
     @staticmethod
     @always_inline

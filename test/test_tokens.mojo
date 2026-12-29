@@ -169,6 +169,13 @@ def test_matches_far_apart() raises:
         var gate = _NearGate()
         gate.token((m[0], m[1]), 0, GAP, TOK_FAR)
         assert_equal(gate.asked(), m[2])
+    # Nor is its turn in the last few bytes of a text, and the gate is not
+    # charged for that.
+    var gate = _NearGate()
+    assert_false(R[",\\s*"]._tok_turn(TOK_GAP, gate))
+    assert_equal(gate.skip, 0)
+    assert_true(R[",\\s*"]._tok_turn(TOK_GAP + 1, gate))
+    assert_true(R["<(\\w+)[^>]*>"]._tok_turn(1, gate))
 
 
 def main() raises:

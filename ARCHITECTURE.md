@@ -158,6 +158,8 @@ engine that gives up half-way leaves the rest of the input to the Pike VM.
 call; `replace` with a function runs on it. A window is the input cut at
 `endpos` plus a start position, so no engine knows about it: the start
 context comes from the byte before `pos`, `$` and `\b` from the cut end.
+The loops end where fewer bytes are left than the shortest match takes, before
+a lane sets anything up for a match that cannot be there.
 The forms without a window are overloads of their own because two more
 arguments cost the smallest searches their inlining. Replacement templates
 are parsed in `template.mojo`.
@@ -864,7 +866,9 @@ line without a `#`. A match that ends more than `TOK_FAR` bytes on counts for
 the gate as none would, so that in a text of few matches the search lane does
 the work. So does one that begins more than `TOK_GAP` (16) bytes and twice its
 length on, where that lane scans for one or two bytes and has one loop to walk
-(`_lane_tok_gap`): `,\s*` over prose took 1.8 times as long in masks. Only
+(`_lane_tok_gap`): `,\s*` over prose took 1.8 times as long in masks. Such a
+pattern does not ask the tokens for what the last `TOK_GAP` bytes hold either
+(`_tok_turn`). Only
 where that lane is the bare backtracker with a wide set of start bytes and
 nothing to scan for (`_lane_tok_patient`: `\b(\w+)\s+\1\b`) the tokens go on
 however many attempts fail.
