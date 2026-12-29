@@ -498,6 +498,11 @@ def test_failed_attempts_cost_their_run_once() raises:
     assert_equal(lead("(\\w{3,})=x"), (True, True))
     assert_equal(lead("([a-z]\\w*)=x"), (True, False))
     assert_equal(lead("<(.*?)>"), (True, False))
+    # A newline is no first byte of `.`, but in the loop's class: an attempt
+    # that failed at one says nothing about the run behind it.
+    assert_equal(lead("(.[\\s\\S]*)=x"), (True, True))
+    var dot = Regex["(.[\\s\\S]*)x"]()
+    assert_equal(dot.search("\nabx").span(), (1, 4))
     # The second byte is narrower than the loop too: a later start can
     # pass where this one failed (`aa1=`).
     assert_equal(lead("([a-z][0-9]\\w*)=x"), (False, False))

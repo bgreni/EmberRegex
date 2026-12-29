@@ -56,6 +56,7 @@ from .tokens import TOK_STATES, TokPlan, TokWindow, tok_next, tok_plan
 from .fallback import EngineGaveUp, MatchLimitExceeded, SbtFallback
 from .flags import RegexFlags
 from .optimize import (
+    _any_byte_bitmap,
     FilterPrefix,
     InnerLiteral,
     first_byte_bitmap_of,
@@ -758,6 +759,12 @@ def _lead_loop_class(
                     or (k >= 2 and rest.ne(c).reduce_or())
                 ):
                     return none
+                if k > 0 and not first.ne(_any_byte_bitmap()).reduce_or():
+                    # What tells an attempt that began in the run from one
+                    # that did not is `_first_byte_bitmap`, which has the
+                    # newline that `.` does not take. The run of `.` has not:
+                    # shorter, and right for the rest of C too.
+                    return (True, first, True)
                 return (True, c, k == 0 or not first.ne(c).reduce_or())
             case .char | .charset | .any:
                 var c = loop_body_bitmap(nfa, s)
