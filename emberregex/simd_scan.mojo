@@ -997,33 +997,41 @@ def _rare_scan[
         pos -= Int(ptr.unsafe_offset(pos + off_a)) & (W - 1)
     while True:
         while pos + 4 * W + last_off <= input_len:
-            var b0 = ptr.unsafe_offset(pos + off_a).unsafe_load[width=W]()
-            var b1 = ptr.unsafe_offset(pos + W + off_a).unsafe_load[width=W]()
-            var b2 = ptr.unsafe_offset(pos + 2 * W + off_a).unsafe_load[
-                width=W
-            ]()
-            var b3 = ptr.unsafe_offset(pos + 3 * W + off_a).unsafe_load[
-                width=W
-            ]()
-            e0 = probe_eq[caseless=ca, target=byte_a](b0)
-            e1 = probe_eq[caseless=ca, target=byte_a](b1)
-            e2 = probe_eq[caseless=ca, target=byte_a](b2)
-            e3 = probe_eq[caseless=ca, target=byte_a](b3)
+            # The two loads of a vector side by side: with the four of the
+            # rarer byte first, 256 KB in the second cache took 1.3 times as
+            # long (AVX-512, the same instructions).
+            e0 = probe_eq[caseless=ca, target=byte_a](
+                ptr.unsafe_offset(pos + off_a).unsafe_load[width=W]()
+            )
             comptime if paired:
-                var c0 = ptr.unsafe_offset(pos + off_b).unsafe_load[width=W]()
-                var c1 = ptr.unsafe_offset(pos + W + off_b).unsafe_load[
-                    width=W
-                ]()
-                var c2 = ptr.unsafe_offset(pos + 2 * W + off_b).unsafe_load[
-                    width=W
-                ]()
-                var c3 = ptr.unsafe_offset(pos + 3 * W + off_b).unsafe_load[
-                    width=W
-                ]()
-                e0 = e0 & probe_eq[caseless=cb, target=byte_b](c0)
-                e1 = e1 & probe_eq[caseless=cb, target=byte_b](c1)
-                e2 = e2 & probe_eq[caseless=cb, target=byte_b](c2)
-                e3 = e3 & probe_eq[caseless=cb, target=byte_b](c3)
+                e0 = e0 & probe_eq[caseless=cb, target=byte_b](
+                    ptr.unsafe_offset(pos + off_b).unsafe_load[width=W]()
+                )
+            e1 = probe_eq[caseless=ca, target=byte_a](
+                ptr.unsafe_offset(pos + W + off_a).unsafe_load[width=W]()
+            )
+            comptime if paired:
+                e1 = e1 & probe_eq[caseless=cb, target=byte_b](
+                    ptr.unsafe_offset(pos + W + off_b).unsafe_load[width=W]()
+                )
+            e2 = probe_eq[caseless=ca, target=byte_a](
+                ptr.unsafe_offset(pos + 2 * W + off_a).unsafe_load[width=W]()
+            )
+            comptime if paired:
+                e2 = e2 & probe_eq[caseless=cb, target=byte_b](
+                    ptr.unsafe_offset(pos + 2 * W + off_b).unsafe_load[
+                        width=W
+                    ]()
+                )
+            e3 = probe_eq[caseless=ca, target=byte_a](
+                ptr.unsafe_offset(pos + 3 * W + off_a).unsafe_load[width=W]()
+            )
+            comptime if paired:
+                e3 = e3 & probe_eq[caseless=cb, target=byte_b](
+                    ptr.unsafe_offset(pos + 3 * W + off_b).unsafe_load[
+                        width=W
+                    ]()
+                )
             if (e0 | e1 | e2 | e3).reduce_or():
                 break
             pos += 4 * W
