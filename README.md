@@ -426,8 +426,9 @@ and an empty match at `pos` itself counts.
 
 Most patterns cannot run away: they run on a DFA, or on a backtracker with
 the linear-time Pike VM behind it. A pattern with a **backreference** has no
-such engine, so its worst case is exponential, as in Python and PCRE. When
-such a pattern meets input you do not trust, use the verbs that take a
+such engine. A walk that turns out long remembers what failed with which
+captures, so the worst case is not exponential in the input as in Python and
+PCRE, but it can be a high power of it. When such a pattern meets input you do not trust, use the verbs that take a
 limit. They raise `MatchLimitExceeded` instead of running on:
 
 ```mojo
@@ -1338,8 +1339,8 @@ reports no end inside a character.
 Hyperscan rejects both. EmberRegex accepts them in a set and reports them
 exactly, by widening the pattern into a superset for the fast lanes and
 confirming each candidate on the exact backtracking engine (a backreference
-confirm is unbudgeted and continues on the heap-stack backtracker if it
-exhausts the stack bound; a lookaround-only confirm that exhausts its work
+confirm continues on the heap-stack backtracker if it exhausts its budget or
+the stack bound; a lookaround-only confirm that exhausts its work
 budget is finished on the Pike VM — neither ever reports a superset). For
 untrusted input there are [verbs with a limit](#limiting-the-work-of-a-set):
 
@@ -1411,7 +1412,7 @@ out raises, and never returns a part of the answer.
 
 `Regex` parses the pattern and builds the NFA at compile time. The backtracking engine is specialized per NFA state via comptime parameters: each state becomes a distinct function instantiation whose body is an exhaustive `comptime match` over the state kind, so every branch belonging to the other kinds is eliminated and what is left is straight-line code for that one state with its fields baked in. There is no runtime dispatch on state kind, the leaf primitives (charset bitmap tests, anchor checks, case folding) are `@always_inline`, and the acyclic parts of the call graph inline aggressively.
 
-Where the next byte leaves one way to go on, there is nothing to backtrack to: the arms of `(?:(cat)|(\d+));` and the passes of `(?:(\w+)=(\d+);)*` are picked by a byte test and run as straight-line code and as a loop. Recursion does not disappear entirely: a loop that the next byte does not decide — `(ab|a)+b`, `(a+)+` — recurses for real, which is why the engine carries both a work budget and a stack bound, and falls back to the Pike VM when either is hit. Simple greedy and lazy quantifiers (`a+`, `[a-z]*`, `.*?`) are compiled to iteration instead and never grow the stack. A pattern with a backreference is the exception: the Pike VM cannot execute one (a thread's own captures decide the match), so such a pattern runs unbudgeted — like Python and PCRE, the exponential worst case is inherent, and [`try_search`](#limiting-the-work-on-untrusted-input) bounds it — and when its walk exhausts the stack bound it continues on a second backtracker whose frames live on the heap, bounded by memory rather than by the thread's stack. An atomic group rules the Pike VM out too; it has the work budget, and the heap backtracker behind it remembers what failed.
+Where the next byte leaves one way to go on, there is nothing to backtrack to: the arms of `(?:(cat)|(\d+));` and the passes of `(?:(\w+)=(\d+);)*` are picked by a byte test and run as straight-line code and as a loop. Recursion does not disappear entirely: a loop that the next byte does not decide — `(ab|a)+b`, `(a+)+` — recurses for real, which is why the engine carries both a work budget and a stack bound, and falls back to the Pike VM when either is hit. Simple greedy and lazy quantifiers (`a+`, `[a-z]*`, `.*?`) are compiled to iteration instead and never grow the stack. A pattern with a backreference is the exception: the Pike VM cannot execute one (a thread's own captures decide the match), so when its walk exhausts a budget of some milliseconds, or the stack bound, it continues on a second backtracker whose frames live on the heap, bounded by memory rather than by the thread's stack. That one writes down which places failed with which captures and explores none of them twice: `(["'])(?:\\.|(?!\1).)*\1` on an open quote and 1000 backslashes takes 10 ms, where the ways through it are beyond counting. ([`try_search`](#limiting-the-work-on-untrusted-input) bounds what is left.) An atomic group rules the Pike VM out too; the heap backtracker behind it remembers what failed as well.
 
 The stack bound is measured in bytes, not in calls: the walk compares the stack pointer against a floor that is the higher of "4 MiB below where this walk started" and "512 KiB above the end of this thread's stack", the latter read from the platform (`pthread_get_stackaddr_np` on macOS, `pthread_getattr_np` on Linux) once per `Regex` and cached. So a pattern that would otherwise recurse per input byte concedes to the linear-time Pike VM rather than overflowing — including when it is called from a caller that has already consumed most of the stack, or on a thread whose stack was never 8 MiB. On a platform that cannot report its stack bounds only the relative rule applies, which bounds the walk's own growth but not the caller's.
 

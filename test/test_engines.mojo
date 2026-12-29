@@ -383,18 +383,18 @@ def test_backref_pattern_never_falls_to_pike() raises:
     # must keep backtracking unbudgeted — like Python/PCRE — instead of
     # falling back. The optional nested quantifier burns ~2^18 steps
     # (> SBT_BUDGET) failing at position 0 before the true match.
+    # With 60 `a`s the ways are beyond counting: past its budget the walk goes
+    # on where it remembers what failed.
     # Python: re.search(r'(x?)(?:(a+)+b)?c\1', 'a'*18+'c') -> (18,19).
     comptime S = Regex["(x?)(?:(a+)+b)?c\\1"]
     assert_true(S._has_backref)
     var re = Regex["(x?)(?:(a+)+b)?c\\1"]()
-    var input = String("")
-    for _ in range(18):
-        input += "a"
-    input += "c"
-    var m = re.search(input)
-    assert_true(m.matched)
-    assert_equal(m.start, 18)
-    assert_equal(m.end, 19)
+    for n in [18, 60]:
+        var input = String("a") * n + "c"
+        var m = re.search(input)
+        assert_true(m.matched)
+        assert_equal(m.start, n)
+        assert_equal(m.end, n + 1)
 
 
 def test_backref_stack_exhaustion_continues_on_heap_backtracker() raises:

@@ -136,7 +136,7 @@ Selected fastest-first at compile time:
 | shapes `_dfa_candidate` refuses; captures in `match()`; also a greedy pattern whose classic table fits but whose leftmost-first table overflowed | specialized backtracker | `backtrack.mojo` |
 | more than `WALK_MAX_STATES` (2500) states for the specialized walk and no table (`_wide`) | search verbs: the lazy leftmost-first + reverse DFA, `^`, `$` and `\b` included, and `LazySlots` for the captures; `match()`, and what those cannot run (lookaround, backreferences): heap-stack backtracker with a failure memo | `lazy_lf.mojo`, `lazy_look.mojo`, `executor.mojo` |
 | backtracker budget exhausted | Pike VM | `executor.mojo` |
-| backreference pattern (unbudgeted) whose walk exhausts the stack bound | heap-stack backtracker (`heapbt_match`) — the Pike VM has no BACKREF arm | `executor.mojo` |
+| backreference pattern whose walk exhausts its budget (`sbt_backref_budget`) or the stack bound | heap-stack backtracker (`heapbt_match`) — the Pike VM has no BACKREF arm | `executor.mojo` |
 | atomic group left in the NFA, budget or stack bound exhausted | heap-stack backtracker with a failure memo (`sbt_fallback` = `heap_memo`) | `executor.mojo` |
 
 A DFA has to be possible (`can_use_dfa`: no lookaround, no CRLF or Unicode
@@ -547,10 +547,14 @@ budget alone does not, since a group loop like `(ab)+` recurses once per
 iteration. Exhausting either falls through to the
 Pike VM — except for a pattern with a backreference, which the Pike VM cannot
 execute (a thread's own captures decide the match, so threads cannot be merged
-by state): such a pattern runs unbudgeted, like Python and PCRE, and when its
-walk exhausts the stack bound it continues on `heapbt_match` (executor.mojo),
+by state): such a pattern has a larger budget (`sbt_backref_budget`) and
+continues on `heapbt_match` (executor.mojo),
 the same leftmost-first walk over the materialized NFA with its frames on a
-heap `List`, so it is bounded by memory rather than by the thread's stack. No
+heap `List`, so it is bounded by memory rather than by the thread's stack. That
+walk keeps a set of what failed, `_HbtFails`: a SPLIT, a position, and the slots
+of every group that a BACKREF reads, because two walks that agree in these go on
+alike. It starts to fill it after some SPLITs per byte, so that a long walk that
+only ran out of stack pays nothing for it. No
 walker needs a rule for an empty loop iteration (`(a*)*`): the NFA builder leaves
 no loop that can go round without consuming (`_wrap_nullable_loop`). Both are gated at compile time on
 the pattern actually carrying a BACKREF, so no other pattern's binary
@@ -1087,8 +1091,8 @@ superset you confirm yourself) or the separate Chimera library
    which `_lower_conditionals` has removed it.
 2. **Confirm** each candidate on the exact specialized backtracker, anchored
    at the superset's start-of-match and pinned to the candidate end. A
-   backreference confirm is exact all the way down: it runs unbudgeted and,
-   when the walk exhausts the stack bound, continues on the heap-stack
+   backreference confirm is exact all the way down: when the walk exhausts
+   its budget or the stack bound, it continues on the heap-stack
    backtracker (`heapbt_match`) with the same pin — the single-pattern
    lane's policy, since the Pike VM cannot execute a backreference. A
    lookaround-only confirm that exhausts its work budget is finished by the

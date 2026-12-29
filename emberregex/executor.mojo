@@ -1060,9 +1060,93 @@ union _HbtFrame:
     `entry_pos` for a state (first)."""
 
 
+# The SPLITs a heap walk with `reads` makes before it writes down what failed
+# (and a few per byte: a linear walk that only ran out of stack never does),
+# and how many failures it keeps.
+comptime HBT_FAILS_FROM = 1 << 12
+comptime HBT_FAILS_MAX = 1 << 22
+
+
+struct _HbtFails(Movable):
+    """The failure memo of a heap walk whose way on reads captures: a set of
+    (SPLIT and position, the slots that decide). Two walks that come to one
+    place with the same groups captured go on alike, so no such pair is
+    explored twice, and what was exponential in the input
+    (`(["'])(?:\\\\.|(?!\\1).)*\\1` on an open quote and backslashes) is bounded
+    by the places times the captures that reach them."""
+
+    var reads: List[Int]
+    """The slots of the groups that a BACKREF reads, and the hidden ones."""
+    var keys: List[Int]
+    """For each member its hash, the place and the slots."""
+    var index: List[Int32]
+    """The members by hash (open addressing), or -1."""
+    var wait: Int
+    """So many SPLITs yet without it."""
+
+    def __init__(out self, nfa: NFA, num_slots: Int, input_len: Int):
+        self.reads = List[Int]()
+        self.keys = List[Int]()
+        self.index = List[Int32](length=1024, fill=-1)
+        self.wait = HBT_FAILS_FROM + 8 * input_len
+        for slot in range(num_slots):
+            var wanted = slot >= num_slots - nfa.hidden_slots
+            for i in range(len(nfa.states)):
+                ref st = nfa.states.unsafe_get(i)
+                if st.kind == NFAStateKind.backref:
+                    wanted = wanted or st.backref_group == (slot >> 1) + 1
+            if wanted:
+                self.reads.append(slot)
+
+    def holds(
+        mut self, place: Int, sl: Pointer[Int, MutAnyOrigin], add: Bool
+    ) -> Bool:
+        """Is `place` with these slots a member; with `add` it is one from now
+        on."""
+        var width = 2 + len(self.reads)
+        var bits = UInt64(place) * 0x9E3779B97F4A7C15
+        for r in self.reads:
+            bits ^= bits >> 29
+            bits = (bits + UInt64(sl[unsafe_offset=r] + 1)) * 0xBF58476D1CE4E5B9
+        var hash = Int((bits ^ (bits >> 32)) & 0x7FFFFFFF)
+        var mask = len(self.index) - 1
+        var at = hash & mask
+        while self.index.unsafe_get(at) >= 0:
+            var m = Int(self.index.unsafe_get(at)) * width
+            if self.keys.unsafe_get(m) == hash:
+                var same = self.keys.unsafe_get(m + 1) == place
+                for i in range(width - 2):
+                    var slot = self.reads.unsafe_get(i)
+                    if (
+                        self.keys.unsafe_get(m + 2 + i)
+                        != sl[unsafe_offset=slot]
+                    ):
+                        same = False
+                if same:
+                    return True
+            at = (at + 1) & mask
+        var n = len(self.keys) // width
+        if not add or n >= HBT_FAILS_MAX:
+            return False
+        self.index.unsafe_set(at, Int32(n))
+        self.keys.append(hash)
+        self.keys.append(place)
+        for r in self.reads:
+            self.keys.append(sl[unsafe_offset=r])
+        if 2 * n > mask:
+            mask = 2 * mask + 1
+            self.index = List[Int32](length=mask + 1, fill=-1)
+            for m in range(n + 1):
+                at = self.keys.unsafe_get(m * width) & mask
+                while self.index.unsafe_get(at) >= 0:
+                    at = (at + 1) & mask
+                self.index.unsafe_set(at, Int32(m))
+        return False
+
+
 @always_inline
 def heapbt_match[
-    origin: Origin, //, num_slots: Int
+    origin: Origin, //, num_slots: Int, reads: Bool = False
 ](
     nfa: NFA,
     input: Span[Byte, origin],
@@ -1078,7 +1162,7 @@ def heapbt_match[
     backreference pattern on when the specialized walk's stack guard
     trips. Returns the match end, or -1."""
     var steps = Int.max
-    return heapbt_match_limited[num_slots=num_slots](
+    return heapbt_match_limited[num_slots=num_slots, reads=reads](
         nfa,
         input,
         start_state,
@@ -1092,7 +1176,11 @@ def heapbt_match[
 
 
 def heapbt_match_limited[
-    origin: Origin, //, num_slots: Int, every_state: Bool = False
+    origin: Origin,
+    //,
+    num_slots: Int,
+    every_state: Bool = False,
+    reads: Bool = False,
 ](
     nfa: NFA,
     input: Span[Byte, origin],
@@ -1109,12 +1197,21 @@ def heapbt_match_limited[
     `_heapbt_core` for the walk. Returns the match end, -1, or
     `HBT_GAVE_UP` when `steps` ran out; `steps` is what is left of it. An
     NFA with hidden slots (`NFA.hidden_slots`) walks a wider copy of
-    `slots`."""
+    `slots`. `reads`: the pattern has a BACKREF, and the walk writes down what
+    failed (`_HbtFails`)."""
+    var memo = memo_addr
+    var fails: _HbtFails if reads else NoneType
+    comptime if reads:
+        fails = _HbtFails(nfa, num_slots + nfa.hidden_slots, len(input))
+        memo = Int(Pointer(to=fails))
+    else:
+        fails = None
+    var end: Int
     if nfa.hidden_slots > 0:
         var wide = List[Int](length=num_slots + nfa.hidden_slots, fill=-1)
         for i in range(num_slots):
             wide[i] = slots[i]
-        var r = _heapbt_core[every_state=every_state](
+        end = _heapbt_core[every_state=every_state, reads=reads](
             nfa,
             input,
             start_state,
@@ -1124,22 +1221,26 @@ def heapbt_match_limited[
             steps,
             anchored_end,
             end_at,
+            memo if reads else 0,
         )
         for i in range(num_slots):
             slots[i] = wide[i]
-        return r
-    return _heapbt_core[every_state=every_state](
-        nfa,
-        input,
-        start_state,
-        start_pos,
-        Int(slots.unsafe_ptr()),
-        num_slots,
-        steps,
-        anchored_end,
-        end_at,
-        memo_addr,
-    )
+    else:
+        end = _heapbt_core[every_state=every_state, reads=reads](
+            nfa,
+            input,
+            start_state,
+            start_pos,
+            Int(slots.unsafe_ptr()),
+            num_slots,
+            steps,
+            anchored_end,
+            end_at,
+            memo,
+        )
+    # (The walk had its address.)
+    _ = fails^
+    return end
 
 
 # Bits the failure memo of `_heapbt_core` may take: 32 MB. A walk over more
@@ -1157,7 +1258,7 @@ def hbt_memo_words(num_states: Int, input_len: Int) -> Int:
 
 
 def _heapbt_core[
-    origin: Origin, //, every_state: Bool = False
+    origin: Origin, //, every_state: Bool = False, reads: Bool = False
 ](
     nfa: NFA,
     input: Span[Byte, origin],
@@ -1221,7 +1322,8 @@ def _heapbt_core[
     to the CUT", which does not depend on the rest either. A walk that
     succeeds leaves no bits for what was still open. The body of a
     lookbehind of several widths is pinned to a different end each time,
-    so it runs without the bitset.
+    so it runs without the bitset. With `reads` it is the address of an
+    `_HbtFails`, which also knows what was captured, for this one walk.
     """
     var sl = Pointer[Int, MutAnyOrigin](unsafe_from_address=slots_addr)
     var input_len = len(input)
@@ -1243,6 +1345,14 @@ def _heapbt_core[
                 if memo_addr != 0:
                     # Both arms failed from where this SPLIT was entered.
                     var bit = split * (input_len + 1) + entry_pos[split]
+                    comptime if reads:
+                        ref fails = Pointer[_HbtFails, MutAnyOrigin](
+                            unsafe_from_address=memo_addr
+                        )[]
+                        if fails.wait < 0:
+                            _ = fails.holds(bit, sl, add=True)
+                        entry_pos[split] = old
+                        continue
                     var mp = Pointer[UInt64, MutAnyOrigin](
                         unsafe_from_address=memo_addr
                     )
@@ -1301,13 +1411,23 @@ def _heapbt_core[
                         break
                     if memo_addr != 0:
                         var bit = s * (input_len + 1) + pos
-                        var mp = Pointer[UInt64, MutAnyOrigin](
-                            unsafe_from_address=memo_addr
-                        )
-                        if (
-                            mp[unsafe_offset=bit >> 6] >> UInt64(bit & 63)
-                        ) & 1 != 0:
-                            break
+                        comptime if reads:
+                            ref fails = Pointer[_HbtFails, MutAnyOrigin](
+                                unsafe_from_address=memo_addr
+                            )[]
+                            fails.wait -= 1
+                            if fails.wait < 0 and fails.holds(
+                                bit, sl, add=False
+                            ):
+                                break
+                        else:
+                            var mp = Pointer[UInt64, MutAnyOrigin](
+                                unsafe_from_address=memo_addr
+                            )
+                            if (
+                                mp[unsafe_offset=bit >> 6] >> UInt64(bit & 63)
+                            ) & 1 != 0:
+                                break
                     # Every unbounded stretch of the walk passes a SPLIT
                     # (the states between two are a straight chain), so
                     # this one counter bounds all of it.
@@ -1361,7 +1481,9 @@ def _heapbt_core[
                         if state.lookbehind_max != state.lookbehind_len:
                             pin = pos
                     while sub_pos <= last_pos and not matched:
-                        var sub_end = _heapbt_core[every_state=every_state](
+                        var sub_end = _heapbt_core[
+                            every_state=every_state, reads=reads
+                        ](
                             nfa,
                             input,
                             state.sub_start,
@@ -1399,7 +1521,9 @@ def _heapbt_core[
                     var before = List[Int](capacity=num_slots)
                     for i in range(num_slots):
                         before.append(sl[unsafe_offset=i])
-                    var sub_end = _heapbt_core[every_state=every_state](
+                    var sub_end = _heapbt_core[
+                        every_state=every_state, reads=reads
+                    ](
                         nfa,
                         input,
                         state.out1,

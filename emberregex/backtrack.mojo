@@ -872,6 +872,17 @@ comptime SBT_BUDGET = 200_000
 # every start.
 comptime SBT_HEAP_RETRY_BUDGET = 2_000
 
+
+@always_inline
+def sbt_backref_budget(rest: Int, first: Bool) -> Int:
+    """The budget of a walk that reads captures, with `rest` bytes in front of
+    it: what stays linear, or is a few milliseconds of work, never leaves it.
+    An attempt after the `first` that gave up gets less."""
+    if first:
+        return (1 << 21) + 256 * rest
+    return SBT_HEAP_RETRY_BUDGET + 32 * rest
+
+
 # What the failed attempts of one walk may spend together, per byte of input
 # behind them, on top of one SBT_BUDGET (see `_sbt_run`). A linear pattern
 # spends a few steps per byte.

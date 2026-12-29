@@ -172,6 +172,7 @@ from .backtrack import (
     sbt_stack_floor,
     SBT_BUDGET,
     SBT_HEAP_RETRY_BUDGET,
+    sbt_backref_budget,
     SBT_MEMO_BITS,
     SBT_WALK_STEPS,
     SBT_WALK_STEPS_PIKE,
@@ -342,9 +343,10 @@ def _sbt_run[
                         anchored_end=anchored_end,
                     ](input, pos, slots, memo, end_at, stack_lo, stack_hi)
                 memo.clear()
-    # The Pike VM cannot execute BACKREF states, so there is no fallback
-    # engine for backreference patterns: run unbudgeted, like Python and
-    # PCRE (worst-case exponential is inherent to backreferences).
+    # The Pike VM cannot execute BACKREF states. Behind the walk of such a
+    # pattern is the heap walk, which writes down what failed with which
+    # captures (`_HbtFails`); it is many times slower, so the budget is a
+    # large one, and the first give-up leaves one word in `memo`.
     # An atomic group rules the Pike VM out too, but such a pattern reads no
     # capture: its walk has a budget, and the heap walk behind it a failure
     # memo (`SbtFallback.heap_memo`). The memo lives in the caller's `memo`
@@ -355,7 +357,7 @@ def _sbt_run[
     comptime if fallback == SbtFallback.heap_memo:
         budget = SBT_BUDGET if len(memo) == 0 else SBT_HEAP_RETRY_BUDGET
     elif unbudgeted:
-        budget = Int.max
+        budget = sbt_backref_budget(len(input) - pos, len(memo) == 0)
     else:
         budget = SBT_BUDGET
     var result = _sbt_try_match[
@@ -391,13 +393,15 @@ def _sbt_run[
                 Int(memo.unsafe_ptr()) if words > 0 else 0,
             )
         elif unbudgeted:
-            # Only the stack guard can get here (the budget is MAX). The
-            # Pike VM cannot run a BACKREF, so the walk continues on the
-            # heap-stack backtracker: the same leftmost-first walk over
-            # the materialized NFA with its frames on the heap, bounded
-            # by memory rather than by the thread's stack. Every SAVE on
+            # The budget or the stack ran out. The Pike VM cannot run a
+            # BACKREF, so the walk continues on the heap-stack
+            # backtracker: the same leftmost-first walk over the
+            # materialized NFA with its frames on the heap, bounded by
+            # memory rather than by the thread's stack. Every SAVE on
             # the unwind restored its slot, so `slots` are as this
             # attempt found them and the restart is exact.
+            if len(memo) == 0:
+                memo = List[UInt64](fill=0, length=1)
             return _sbt_stack_continue[pattern=pattern, num_slots=num_slots](
                 input, state_idx, pos, slots, anchored_end, end_at
             )
@@ -522,7 +526,8 @@ def _sbt_stack_continue[
     names it under `comptime if` — so no other pattern's binary pays for
     the runtime NFA copy or the engine."""
     var rt = runtime_nfa[pattern]()
-    return heapbt_match[num_slots=num_slots](
+    comptime reads = sbt_fallback(_build_static_nfa(pattern)) == .heap
+    return heapbt_match[num_slots=num_slots, reads=reads](
         rt, input, state_idx, pos, slots, anchored_end, end_at, memo_addr
     )
 
@@ -4832,7 +4837,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         SBT_WALK_STEPS per byte the search goes on with the memo."""
         ref nfa = rebind[NFA](self._dfa_nfa)
         comptime if sbt_fallback(Self.nfa) == SbtFallback.heap:
-            return heapbt_match[num_slots=Self._num_slots](
+            return heapbt_match[num_slots=Self._num_slots, reads=True](
                 nfa, input, state_idx, pos, slots, anchored_end, end_at
             )
         ref spent = loops.cells[0]

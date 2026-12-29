@@ -57,6 +57,7 @@ from .charset import CharSet
 from .backtrack import (
     SBT_BUDGET,
     SBT_HEAP_RETRY_BUDGET,
+    sbt_backref_budget,
     SBT_WALK_STEPS,
     SbtLoopMemo,
     _SbtSt,
@@ -813,10 +814,8 @@ def confirm_span[
     Two policies, by what the pattern carries (the same split as the
     single-pattern engine's `_sbt_run`):
 
-    - **backreference** — the confirm is EXACT. It runs unbudgeted, like
-      Python and PCRE (the exponential worst case is inherent to
-      backreferences), and when the specialized walk's stack guard trips
-      it continues on the heap-stack backtracker (`heapbt_match`) over
+    - **backreference** — the confirm is EXACT. When the specialized walk
+      runs out of its budget, a large one, or of stack, it continues on the heap-stack backtracker (`heapbt_match`) over
       the materialized NFA, with the same start and the same end pin.
       The Pike VM cannot execute a BACKREF, so before this the only
       alternative was to keep the candidate — a superset report that a
@@ -873,7 +872,7 @@ def confirm_span[
         comptime if fallback == SbtFallback.heap_memo:
             budget = SBT_BUDGET if len(memo) == 0 else SBT_HEAP_RETRY_BUDGET
         elif unbudgeted:
-            budget = Int.max
+            budget = sbt_backref_budget(len(input) - s, len(memo) == 0)
         else:
             budget = SBT_BUDGET
         # Full input, not a slice: `end_at` pins the match end while
@@ -911,10 +910,10 @@ def confirm_span[
                     Int(memo.unsafe_ptr()) if words > 0 else 0,
                 )
             elif unbudgeted:
-                # Only the stack guard can get here (the budget is MAX):
-                # finish this start on the heap-stack backtracker, same
-                # end pin. Every SAVE on the unwind restored its slot,
+                # The budget or the stack ran out: finish this start on the
+                # heap-stack backtracker, same end pin. Every SAVE on the unwind restored its slot,
                 # so `slots` are as this attempt found them.
+                memo = _new_memo(1)
                 r = _confirm_stack_continue[pattern=pattern, NS=NS](
                     input, s, slots, end
                 )
@@ -1141,7 +1140,8 @@ def _confirm_stack_continue[
     (`confirm_span` names it under `comptime if`)."""
     comptime nfa = _build_static_nfa(pattern)
     var rt = runtime_nfa[pattern]()
-    return heapbt_match[num_slots=NS](
+    comptime reads = sbt_fallback(nfa) == .heap
+    return heapbt_match[num_slots=NS, reads=reads](
         rt,
         input,
         nfa.start,

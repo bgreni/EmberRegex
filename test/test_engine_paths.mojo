@@ -39,7 +39,7 @@ from std.testing import assert_true, assert_false, assert_equal, TestSuite
 
 
 def _hbt[
-    n: Int
+    n: Int, reads: Bool = False
 ](
     p: String,
     input: String,
@@ -50,7 +50,7 @@ def _hbt[
 ) -> Int:
     """`heapbt_match` over a runtime-built NFA from `start`."""
     var nfa = _build_static_nfa(p)
-    return heapbt_match[num_slots=n](
+    return heapbt_match[num_slots=n, reads=reads](
         nfa, input.as_bytes(), nfa.start, start, slots, anchored_end, end_at
     )
 
@@ -228,6 +228,29 @@ def test_backreference_inside_its_own_group() raises:
     assert_equal(r.end, 3)
     assert_equal(r.slots[0], 1)
     assert_equal(r.slots[1], 2)
+
+
+def test_heap_backtracker_remembers_with_the_captures() raises:
+    """What failed is written down with the captures that a reference reads:
+    the same place fails behind one quote and leads on behind the other."""
+    var s = Array[Int, 2](fill=-1)
+    var many = String("\\") * 3001
+    # An open quote: the ways through the backslashes are beyond counting.
+    var p = "(?:(\")|')*(?:\\\\.|(?!\\1).)*(?:\\1y|\\\\x)"
+    assert_equal(_hbt[2, True](p, String('"', many, "z"), s), -1)
+    assert_equal(s[0], -1)
+    assert_equal(_hbt[2, True](p, String('"', many, "x"), s), 3003)
+    assert_equal(s[0], 0)
+    # Every way behind group 1 = `a` fails; the same places behind `aa` do not.
+    p = "(a|aa)(?:a|aa)*b\\1c"
+    assert_equal(_hbt[2, True](p, String("a") * 40 + "baac", s), 44)
+    assert_equal(s[1], 2)
+    # `a+` in group 1 decides what follows; every length of it is another key.
+    var text = String("a") * 60
+    p = "(a+)(?:b|a|aa)*x|(a+)\\2\\2a{12}"
+    var t = Array[Int, 4](fill=-1)
+    assert_equal(_hbt[4, True](p, text, t, anchored_end=True), 60)
+    assert_equal(t[3], 16)
 
 
 # --- Pike VM, driven directly -----------------------------------------------
