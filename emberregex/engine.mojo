@@ -11106,6 +11106,15 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 gate.answer(False)
         return gate^
 
+    # `_ask`: the plan's scan may stop often in a text that the byte or literal
+    # asked for is missing from. Not where it looks for that byte itself.
+    comptime _ask_may_go_on = (
+        Self._ask_kind == _Ask.literal
+        or Self._ask_kind == _Ask.byte
+        and Int((Self._fp if Self._use_fp else Self._gap.fp).only[0])
+        != Self._strategy.required_byte
+    )
+
     @always_inline
     def _ask[
         origin: Origin, //, later: Bool = False
@@ -11143,7 +11152,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             end = min(end, start + NEAR_REQUIRED)
         elif Self._use_plan:
             if len(input) - start >= ASK_WHOLE:
-                comptime if K == _Ask.byte or K == _Ask.literal:
+                comptime if Self._ask_may_go_on:
                     return self._ask_long(input, start)
                 end = start + NEAR_REQUIRED
         return self._ask_in[later=later](input, end, start)

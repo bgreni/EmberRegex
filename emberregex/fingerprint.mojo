@@ -757,9 +757,7 @@ def _fp_rest[
             ](at.unsafe_offset(i * _W - 1).unsafe_load[width=_W]())
 
 
-def fp_lead_in[
-    fp: Fingerprint
-](input: Span[Byte, _], start: Int) -> Bool:
+def fp_lead_in[fp: Fingerprint](input: Span[Byte, _], start: Int) -> Bool:
     """Is there a byte from `start` on that the scan for `fp` stops at, its
     last chunk aside?"""
     var p = Pointer(input.unsafe_ptr())

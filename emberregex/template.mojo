@@ -293,6 +293,10 @@ def append_group[
     output.put(input, s, e)
 
 
+comptime _ESCAPES = UInt32(0x2A2023)
+"""The letters of "abfnrtv", a bit each from `a` on."""
+
+
 @always_inline
 def _is_octal(b: Byte) -> Bool:
     return b >= CHAR_ZERO and b <= CHAR_SEVEN
@@ -402,7 +406,10 @@ def parse_template[
         ):
             # Python writes a control character for these. Mojo's own
             # string escapes do, so here they stay as written.
-            if c not in "abfnrtv".as_bytes():
+            if (
+                c < CHAR_A_LOWER
+                or (_ESCAPES >> UInt32(c - CHAR_A_LOWER)) & 1 == 0
+            ):
                 fail(TemplateError.bad_escape, i, to)
         if group >= 0:
             piece(from_, i, group)
