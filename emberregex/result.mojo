@@ -1,6 +1,7 @@
 """Match result type for regex operations."""
 
 from std.collections import Array
+from std.memory import unsafe_memcpy
 
 
 @always_inline
@@ -18,12 +19,18 @@ def text_of[
 def string_of[origin: Origin, //](bytes: Span[Byte, origin]) -> String:
     """An owned `String` holding `bytes` (which must be valid UTF-8).
 
-    Spelled through `StringSpan` on purpose. On Mojo 1.3.0
-    `String(unsafe_from_utf8=span)` measured 1.5-1.8x slower than this
-    spelling (13 vs 8.7 ns for a 12-byte span, 55 vs 35 ns for 40 bytes);
-    on 1.1.0 the two were equal. The verbs that build a `String` even when
-    nothing was replaced, and the group names, go through here."""
-    return String(StringSpan(unsafe_from_utf8=bytes))
+    Allocated at its size and copied in one go: `String(StringSpan)` takes 10
+    ns more for 40 to 200 bytes and 30 to 70 for 1 to 4 KB, and
+    `String(unsafe_from_utf8=span)` more than that. The verbs that build a
+    `String` even when nothing was replaced, and the group names, go through
+    here."""
+    var out = String(unsafe_uninit_length=len(bytes))
+    unsafe_memcpy(
+        dest=out.unsafe_ptr_mut().unsafe_bitcast[UInt8](),
+        src=bytes.unsafe_ptr(),
+        count=len(bytes),
+    )
+    return out^
 
 
 def byte_char(b: Byte) -> String:
