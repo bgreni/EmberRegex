@@ -94,7 +94,7 @@ except the `try_` ones and a `replace` / `subn` whose function does.
 | `is_match(input, pos, endpos)` | `Bool` |
 | `count(input, pos, endpos)` | `Int` |
 | `finditer(input, pos, endpos)` | `List[Match]` |
-| `iter(input, pos, endpos)` | `MatchIter`, for a `for` loop |
+| `iter(input, pos, endpos)` | `MatchIter`, for a `for` loop; `iter[captures=False](...)` leaves the groups out |
 | `spans(input, pos, endpos)` | `List[Tuple[Int, Int]]` |
 | `findall(input, pos, endpos)` | `List[StringSpan]` |
 | `findall_groups(input, pos, endpos)` | `List[List[StringSpan]]` |
@@ -102,6 +102,7 @@ except the `try_` ones and a `replace` / `subn` whose function does.
 | `replace[template](input, count, *, pos, endpos)` | `String` |
 | `subn(...)`, `subn[template](...)` | `Tuple[String, Int]`; the arguments of `replace` |
 | `split(input, maxsplit, *, keep_groups, pos, endpos)` | `List[StringSpan]` |
+| `split_iter(input, maxsplit, *, pos, endpos)` | `SplitIter`: the pieces of `split`, for a `for` loop |
 | `try_match`, `try_search`, `try_finditer` | see [Limiting the work](#limiting-the-work-on-untrusted-input) |
 
 Only `input` and `replacement` are required. `count` and `maxsplit` default to
@@ -114,7 +115,7 @@ Every verb takes its input as a `String` or as a `Span[Byte]`, so a slice
 of a file or a network buffer is searched where it lies, without a copy.
 A `List[Byte]` converts to a span by itself. A `StringSpan`, such as a
 piece another verb returned, goes into `findall`, `findall_groups`,
-`split` and `group_str` as it is, and into the other verbs as
+`split`, `split_iter` and `group_str` as it is, and into the other verbs as
 `s.as_bytes()`. All offsets are byte offsets into the span:
 
 ```mojo
@@ -132,7 +133,8 @@ the input must be valid UTF-8. For arbitrary bytes use `finditer()` or
 
 Text that is cut out of the input comes back as a `StringSpan`: a pointer
 into the input and a length, not a copy, as in Rust. That is `findall`,
-`findall_groups`, `split`, `group_str` and the values of `groupdict`.
+`findall_groups`, `split`, `split_iter`, `group_str` and the values of
+`groupdict`.
 Verbs that build new text (`replace`, `subn`, `escape`) return a `String`.
 
 The compiler keeps the input alive for as long as a view of it is used,
@@ -293,6 +295,16 @@ for m in re.iter(input):
 The iterator borrows the `Regex` and the input; the compiler rejects a
 program that moves or changes either while it is in use.
 
+A loop that only asks where the matches are can leave the groups out. Its
+matches are a `MatchResult[0]`, and a pattern with groups is not walked a
+second time to fill them, which is half of the time for long matches:
+
+```mojo
+for m in re.iter[captures=False](input):
+    print(m.start, m.end, m.group_str(input, 0))
+# 5 13 bob@host
+```
+
 ### Spans
 
 `spans()` returns the `(start, end)` of every match `finditer()` would
@@ -385,6 +397,14 @@ groups between the pieces, which Python always does:
 var op = Regex["\\s*([-+*/])\\s*"]()
 op.split("a + b*c", 1)                   # ["a", "b*c"]
 op.split("a + b*c", keep_groups=True)    # ["a", "+", "b", "*", "c"]
+```
+
+`split_iter()` yields the pieces one at a time, as `iter()` does the matches.
+It makes no list, which on a short line is half of the time:
+
+```mojo
+for word in re.split_iter("one, two; three   four"):
+    print(word)
 ```
 
 ### Searching part of the input: `pos` and `endpos`
@@ -1165,7 +1185,7 @@ named.
 | `(a\|)*` on `aa` ends with an empty iteration: group 1 is `(2, 2)`, as in Python | group 1 is `(1, 2)` |
 | A template says `\1`, `\g<name>`; a reference to a group that does not exist is copied | `$1`, `${name}`; it expands to nothing |
 | `split(s, maxsplit=1)` cuts once, and `maxsplit=0` means no limit | `splitn(s, 2)` counts the pieces, and `splitn(s, 0)` gives none |
-| `findall()` returns group 1's text when the pattern has a group | `find_iter` gives whole matches |
+| `findall()` returns group 1's text when the pattern has a group | `find_iter` gives whole matches, as `iter[captures=False]()` does |
 | `(?(n)x\|y)`, as `(?(<n>)x\|y)`, asks for the group named `n`, as in Python | in `fancy-regex` the bare `n` is a pattern to match; `(?(<n>)x\|y)` is as here |
 | `(?:(a)\|a)(?(1)x\|b)` matches `ab`, as in Perl and PCRE | `fancy-regex` does not go back into a part that it hands to `regex`, so it finds nothing |
 | Under `(?U)`, `a*+`, `a++` and `a?+` stay greedy, as in PCRE | in `fancy-regex` they take the lazy choice: `(?U)a*+` on `aa` gives `(0, 0)` |

@@ -3534,7 +3534,11 @@ struct _LFWalk[num_slots: Int, span: Bool, rows: Int, origin: MutOrigin](
 
 
 struct MatchIter[
-    pattern: String, flags: RegexFlags, re_origin: MutOrigin, io: ImmOrigin
+    pattern: String,
+    flags: RegexFlags,
+    re_origin: MutOrigin,
+    io: ImmOrigin,
+    captures: Bool = True,
 ](Iterator, Movable):
     """The matches of `Regex.iter()`, found one at a time as they are asked
     for: the sequence `finditer` returns, without the List and without the
@@ -3544,10 +3548,13 @@ struct MatchIter[
     while it lives, which the compiler checks; other verbs of the same
     `Regex` may run between two steps, because all a step leaves behind is
     the next start position and the end of the match before it.
+
+    Without `captures` its matches have no groups, and what a lane does only to
+    fill them is not done.
     """
 
     comptime _R = Regex[Self.pattern, Self.flags]
-    comptime Element = MatchResult[Self._R._num_slots]
+    comptime Element = MatchResult[Self._R._num_slots if Self.captures else 0]
 
     var _re: Pointer[Self._R, Self.re_origin]
     var _input: Span[Byte, Self.io]
@@ -3644,7 +3651,7 @@ struct MatchIter[
         while True:
             var m: Self.Element
             if Self._R._EMPTY_RUN[0] and self._pos < self._quiet:
-                m = Self._R._span_result(self._pos, self._pos)
+                m = Self._span(self._pos, self._pos)
             elif self._vm.built():
                 m = self._pike_step()
             else:
@@ -3676,6 +3683,51 @@ struct MatchIter[
                         return Self.Element.no_match()
             return m^
 
+    @staticmethod
+    @always_inline
+    def _found(
+        rng: Tuple[Int, Int], slots: Array[Int, Self._R._num_slots]
+    ) -> Self.Element:
+        """The match `rng`, or none (< 0)."""
+        comptime if Self.captures:
+            return Self.Element(
+                matched=rng[0] >= 0,
+                start=rng[0],
+                end=rng[1],
+                slots=rebind[Array[Int, Self.Element.num_slots]](slots).copy(),
+            )
+        else:
+            return Self.Element(
+                matched=rng[0] >= 0,
+                start=rng[0],
+                end=rng[1],
+                slots=Array[Int, Self.Element.num_slots](fill=-1),
+            )
+
+    @staticmethod
+    @always_inline
+    def _span(start: Int, end: Int) -> Self.Element:
+        """A match without groups."""
+        return Self.Element(
+            matched=True,
+            start=start,
+            end=end,
+            slots=Array[Int, Self.Element.num_slots](fill=-1),
+        )
+
+    @staticmethod
+    @always_inline
+    def _of(var m: MatchResult[Self._R._num_slots]) -> Self.Element:
+        comptime if Self.captures:
+            return rebind_var[Self.Element](m^)
+        else:
+            return Self.Element(
+                matched=m.matched,
+                start=m.start,
+                end=m.end,
+                slots=Array[Int, Self.Element.num_slots](fill=-1),
+            )
+
     @always_inline
     def _step(mut self) -> Self.Element:
         """One turn of `_each_match`'s loop on the pattern's lane."""
@@ -3690,10 +3742,9 @@ struct MatchIter[
                     self._far,
                     slots,
                     Pointer(to=self._pike),
+                    fill=Self.captures,
                 )
-                return Self.Element(
-                    matched=rng[0] >= 0, start=rng[0], end=rng[1], slots=slots^
-                )
+                return Self._found(rng, slots)
         comptime if Self._R._TOK.ok:
             if Self._R._tok_turn(len(input) - self._pos, self._near):
                 var slots = materialize[ALL_NEG_ONES[Self._R._num_slots]]()
@@ -3703,32 +3754,26 @@ struct MatchIter[
                     rng, since, Self._R._tok_gap, Self._R._tok_close
                 )
                 if rng[0] >= 0 or self._pos > len(input):
-                    return Self.Element(
-                        matched=rng[0] >= 0,
-                        start=rng[0],
-                        end=rng[1],
-                        slots=slots^,
-                    )
+                    return Self._found(rng, slots)
         comptime if Self._R._use_runs:
             var rng = Self._R._run_step(input, self._pos, self._run)
             var slots = materialize[ALL_NEG_ONES[Self._R._num_slots]]()
             Self._R._run_slots(rng, slots)
-            return Self.Element(
-                matched=rng[0] >= 0, start=rng[0], end=rng[1], slots=slots^
-            )
+            return Self._found(rng, slots)
         elif Self._R._use_words:
-            return Self._R._words_result(
-                re._words_next(input, self._pos, Pointer(to=self._pike.gap))
+            var rng = re._words_next(
+                input, self._pos, Pointer(to=self._pike.gap)
             )
+            return Self._found(rng, Self._R._words_slots(rng))
         elif Self._R._one_match:
             if self._pos > 0:
                 return Self.Element.no_match()
-            return re._search_in[False](input, 0, Int.max)
+            return Self._of(re._search_in[False](input, 0, Int.max))
         elif Self._R._strategy.use_simd_literal:
             var at = re._lit_find(input, re._simd_lit, self._pos)
             if at < 0:
                 return Self.Element.no_match()
-            return Self._R._span_result(at, at + Self._R._strategy.prefix_len)
+            return Self._span(at, at + Self._R._strategy.prefix_len)
         elif Self._R._use_lf_lane:
             var walk = _LFWalk(Pointer(to=self._pike))
             walk.speculate = self._speculate
@@ -3749,12 +3794,7 @@ struct MatchIter[
                     comptime if not Self._R._TOK.ok:
                         self._near.answer(rng[0] >= 0)
                     if rng[0] >= 0 or self._pos > len(input):
-                        return Self.Element(
-                            matched=rng[0] >= 0,
-                            start=rng[0],
-                            end=rng[1],
-                            slots=slots^,
-                        )
+                        return Self._found(rng, slots)
                     walk.speculate = self._speculate
             elif Self._R._near_behind:
                 if self._speculate and self._near.asked():
@@ -3767,27 +3807,20 @@ struct MatchIter[
                         self._near,
                     )
                     if rng[0] >= 0:
-                        return Self.Element(
-                            matched=True,
-                            start=rng[0],
-                            end=rng[1],
-                            slots=slots^,
-                        )
+                        return Self._found(rng, slots)
                     walk.speculate = self._speculate
             var rng = re._lf_next_match(
-                input, self._pos, walk, slots, fill=True
+                input, self._pos, walk, slots, fill=Self.captures
             )
             self._speculate = walk.speculate
             self._credit = walk.credit
             self._accel = walk.accel
-            return Self.Element(
-                matched=rng[0] >= 0, start=rng[0], end=rng[1], slots=slots^
-            )
+            return Self._found(rng, slots)
         elif Self._R._strategy.use_teddy:
             var rng = re._teddy_next(input, self._pos)
             if rng[0] < 0:
                 return Self.Element.no_match()
-            return Self._R._span_result(rng[0], rng[1])
+            return Self._span(rng[0], rng[1])
         else:
             try:
                 var slots = materialize[ALL_NEG_ONES[Self._R._num_slots]]()
@@ -3795,12 +3828,7 @@ struct MatchIter[
                     var rng = re._bt_next_bol[filtered=False](
                         input, self._pos, slots, self._memo, self._loops
                     )
-                    return Self.Element(
-                        matched=rng[0] >= 0,
-                        start=rng[0],
-                        end=rng[1],
-                        slots=slots^,
-                    )
+                    return Self._found(rng, slots)
                 else:
                     var pos = self._pos
                     while pos <= len(input):
@@ -3819,9 +3847,7 @@ struct MatchIter[
                         if end >= 0:
                             comptime if Self._R._use_plan:
                                 self._pike.gap.matched()
-                            return Self.Element(
-                                matched=True, start=pos, end=end, slots=slots^
-                            )
+                            return Self._found((pos, end), slots)
                         pos = re._bt_failed(
                             input, pos, self._far_at, self._loops
                         )
@@ -3860,7 +3886,71 @@ struct MatchIter[
         comptime if Self._R._has_backref:
             return Self.Element.no_match()
         else:
-            return self._vm.run(self._input, self._pos, unanchored=True)
+            comptime if Self._R._num_slots > 32:
+                return self._pike_apart()
+            else:
+                return Self._of(
+                    self._vm.run(self._input, self._pos, unanchored=True)
+                )
+
+    @no_inline
+    def _pike_apart(mut self) -> Self.Element:
+        """`_pike_step` out of line: a match with many groups lies in memory
+        anyway, and the VM's code in the loop takes its registers (a lexer of
+        88 groups: 1.25 times as long). With few groups the call costs more
+        than it saves: the iterator then has to be in memory."""
+        return Self._of(self._vm.run(self._input, self._pos, unanchored=True))
+
+
+struct SplitIter[
+    pattern: String, flags: RegexFlags, re_origin: MutOrigin, io: ImmOrigin
+](Iterator, Movable):
+    """The pieces of `Regex.split_iter()`, cut out one at a time as they are
+    asked for: what `split` returns, without the List. Borrows what `MatchIter`
+    does."""
+
+    comptime Element = StringSpan[Self.io]
+
+    var _matches: MatchIter[
+        Self.pattern, Self.flags, Self.re_origin, Self.io, False
+    ]
+    # Where the next piece begins, -1 when there is none.
+    var _from: Int
+    # Counts down to the last match to split at; from 0 it never gets there.
+    var _left: Int
+
+    @always_inline
+    def __init__(
+        out self,
+        var matches: MatchIter[
+            Self.pattern, Self.flags, Self.re_origin, Self.io, False
+        ],
+        start: Int,
+        limit: Int,
+    ):
+        self._matches = matches^
+        self._from = start
+        self._left = limit
+        if limit < 0:
+            self._matches._pos = len(self._matches._input) + 1
+
+    def __iter__(var self) -> Self:
+        return self^
+
+    @always_inline
+    def __next__(mut self) raises StopIteration -> Self.Element:
+        var start = self._from
+        if start < 0:
+            raise StopIteration()
+        var m = self._matches._advance()
+        self._from = m.end
+        if not m.matched:
+            m.start = len(self._matches._input)
+        else:
+            self._left -= 1
+            if self._left == 0:
+                self._matches._pos = len(self._matches._input) + 1
+        return text_of(span_cut(self._matches._input, start, m.start))
 
 
 struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
@@ -9927,36 +10017,45 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         if steps < 0:
             raise MatchLimitExceeded.steps
 
-    def iter(
+    def iter[
+        captures: Bool = True
+    ](
         mut self, input: String, pos: Int = 0, endpos: Int = Int.max
     ) -> MatchIter[
         Self.pattern,
         Self.flags,
         origin_of(self),
         ImmOrigin(type_of(input.as_bytes()).origin),
+        captures,
     ]:
         """The matches of `finditer`, one at a time as they are found:
         `for m in re.iter(text)`. Leaving the loop leaves the rest of the
-        input unread. See `MatchIter`."""
-        return self._iter_in(input.as_bytes(), pos, endpos)
+        input unread. See `MatchIter`.
+
+        `re.iter[captures=False](text)` is for a loop that only reads where the
+        matches are: they have no groups (`MatchResult[0]`), and a pattern with
+        groups is not walked a second time to fill them."""
+        return self._iter_in[captures](input.as_bytes(), pos, endpos)
 
     def iter[
-        origin: Origin, //
+        origin: Origin, //, captures: Bool = True
     ](
         mut self,
         input: Span[Byte, origin],
         pos: Int = 0,
         endpos: Int = Int.max,
     ) -> MatchIter[
-        Self.pattern, Self.flags, origin_of(self), ImmOrigin(origin)
+        Self.pattern, Self.flags, origin_of(self), ImmOrigin(origin), captures
     ]:
         """`iter` over a byte span."""
-        return self._iter_in(Span[Byte, ImmOrigin(origin)](input), pos, endpos)
+        return self._iter_in[captures](
+            Span[Byte, ImmOrigin(origin)](input), pos, endpos
+        )
 
     def _iter_in[
-        origin: ImmOrigin, //
+        origin: ImmOrigin, //, captures: Bool
     ](mut self, input: Span[Byte, origin], pos: Int, endpos: Int) -> MatchIter[
-        Self.pattern, Self.flags, origin_of(self), origin
+        Self.pattern, Self.flags, origin_of(self), origin, captures
     ]:
         var w = _window(len(input), pos, endpos)
         var cut = span_cut(input, 0, w[1])
@@ -9967,9 +10066,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         comptime if not (Self._use_runs or Self._one_match):
             if start <= w[1] and self._asked_absent(cut, start, at):
                 start = w[1] + 1
-        return MatchIter[Self.pattern, Self.flags, origin_of(self), origin](
-            Pointer(to=self), cut, start, at
-        )
+        return {Pointer(to=self), cut, start, at}
 
     def spans(mut self, input: String) -> List[Tuple[Int, Int]]:
         """All non-overlapping match spans `(start, end)`, leftmost-first
@@ -10486,7 +10583,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         var prev_end = 0
         var left = limit
         var sheet = Sheet(len(input))
-        var matches = self._iter_in(input, pos, endpos)
+        var matches = self._iter_in[True](input, pos, endpos)
         while True:
             var m = matches._advance()
             if not m.matched:
@@ -10750,6 +10847,45 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         ):
             parts.append(text_of(_window_bytes(bytes, pos, endpos)))
         return parts^
+
+    def split_iter[
+        origin: ImmOrigin, //
+    ](
+        mut self,
+        input: StringSpan[origin],
+        maxsplit: Int = 0,
+        *,
+        pos: Int = 0,
+        endpos: Int = Int.max,
+    ) -> SplitIter[Self.pattern, Self.flags, origin_of(self), origin]:
+        """The pieces of `split`, one at a time as they are found:
+        `for piece in re.split_iter(text)`. No list is made, and leaving the
+        loop leaves the rest of the input unread."""
+        return self.split_iter(
+            input.as_bytes(), maxsplit, pos=pos, endpos=endpos
+        )
+
+    def split_iter[
+        origin: Origin, //
+    ](
+        mut self,
+        input: Span[Byte, origin],
+        maxsplit: Int = 0,
+        *,
+        pos: Int = 0,
+        endpos: Int = Int.max,
+    ) -> SplitIter[
+        Self.pattern, Self.flags, origin_of(self), ImmOrigin(origin)
+    ]:
+        """`split_iter` over a byte span."""
+        var w = _window(len(input), pos, endpos)
+        return {
+            self._iter_in[False](
+                Span[Byte, ImmOrigin(origin)](input), pos, endpos
+            ),
+            min(w[0], w[1]),
+            maxsplit,
+        }
 
     @always_inline
     def _split_in[

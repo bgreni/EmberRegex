@@ -146,6 +146,12 @@ def _window[p: String](text: String, i: Int, j: Int, want: String) raises:
         assert_equal(m.span(), spans[stepped])
         stepped += 1
     assert_equal(stepped, len(spans))
+    stepped = 0
+    for m in re.iter[captures=False](text, i, j):
+        assert_equal(m.span(), spans[stepped])
+        assert_equal(m.group_count, 0)
+        stepped += 1
+    assert_equal(stepped, len(spans))
     var all = re.finditer(text, i, j)
     var texts = re.findall(text, i, j)
     assert_equal(len(all), len(spans))
@@ -167,6 +173,11 @@ def _window[p: String](text: String, i: Int, j: Int, want: String) raises:
         replaced + string_of(bytes[prev:]),
     )
     assert_equal(re.split(text, pos=i, endpos=j), parts)
+    stepped = 0
+    for piece in re.split_iter(text, pos=i, endpos=j):
+        assert_equal(piece, parts[stepped])
+        stepped += 1
+    assert_equal(stepped, len(parts))
 
 
 def test_text_is_a_view_of_the_input() raises:
@@ -277,6 +288,10 @@ def test_windows() raises:
     _window[SANDWICH]("xabx", 0, 4, "(0, 4) (0, 4)")
     _window[SANDWICH]("xabx", 1, 4, "- -")
     _window[SANDWICH]("xabx", 0, 3, "- (0, 1)")
+    # One match at most, and groups that the capture-free iterator leaves out.
+    _window["^(a)b*"]("abba", 0, 3, "(0, 3) (0, 3)")
+    _window["^(a)b*"]("abba", 0, 4, "- (0, 3)")
+    _window["^(a)b*"]("aba", 2, 3, "- -")
 
 
 def test_ranged_match_prechecks() raises:
@@ -443,6 +458,27 @@ def test_iter() raises:
     assert_equal(seen, [0, 4])
     for m in re.iter(text.as_bytes(), 5):
         assert_equal(m.span(), (8, 11))
+
+
+def test_split_iter() raises:
+    # `_window` compares it with split() lane by lane; here the limit.
+    var re = Regex[SPAN]()
+    var text = String("p a@b q c@d r")
+    for limit in range(-1, 4):
+        var parts = re.split(text, limit)
+        var i = 0
+        for piece in re.split_iter(text, limit):
+            assert_equal(piece, parts[i])
+            i += 1
+        assert_equal(i, len(parts))
+    var it = re.split_iter(text.as_bytes())
+    assert_equal(next(it), "p ")
+    assert_equal(re.count("x@y x@y"), 2)
+    assert_equal(next(it), " q ")
+    assert_equal(next(it), " r")
+    for _ in range(2):
+        with assert_raises():
+            _ = next(it)
 
 
 def test_replace_with_a_function() raises:

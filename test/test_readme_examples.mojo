@@ -126,6 +126,8 @@ def test_function_replacement_example() raises:
         starts.append(m.start)
         break
     assert_equal(starts, [0])
+    for m in re.iter[captures=False](text, 5):
+        assert_equal(m.group_str(text, 0), "bob@work")
 
 
 def test_window_example() raises:

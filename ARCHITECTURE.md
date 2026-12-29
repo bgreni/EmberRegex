@@ -155,7 +155,10 @@ to match (`finditer`, `findall`, `findall_groups`, `spans`, `count`,
 copy of the lanes' iteration loops, always inlined with its closure. An
 engine that gives up half-way leaves the rest of the input to the Pike VM.
 `iter()` (`MatchIter`) is the same loop turned inside out, one step per
-call; `replace` with a function runs on it. A window is the input cut at
+call; `replace` with a function runs on it, and `split_iter()` cuts its pieces
+out between its matches. `iter[captures=False]()` is the same iterator with
+matches without slots, so a lane that finds the span first (`fill`) stops there.
+A window is the input cut at
 `endpos` plus a start position, so no engine knows about it: the start
 context comes from the byte before `pos`, `$` and `\b` from the cut end.
 The loops end where fewer bytes are left than the shortest match takes, before
