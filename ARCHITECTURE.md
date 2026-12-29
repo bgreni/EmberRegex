@@ -322,7 +322,9 @@ text. So:
 
 1. Not there: no match, for the price of one memchr. A literal is asked for by
    its rarest byte alone first (`simd_find_literal_lone`), and only where that
-   byte turns up without the literal does the two-byte scan take over.
+   byte turns up without the literal does the two-byte scan take over. A text
+   shorter than a vector has its answer from one load (`_rare_scan_short`,
+   `_short_absent_from`), before anything is set up for a scan.
 2. A prefix is there: the search begins at it, and what else a match contains is
    looked for from there on, if an attempt could walk far without it (a match of
    unbounded length) or it is much rarer (`_ask_behind`).

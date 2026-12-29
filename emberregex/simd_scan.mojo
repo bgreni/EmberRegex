@@ -196,6 +196,28 @@ def any_nonzero_lane[W: Int, //](v: SIMD[DType.uint8, W]) -> Bool:
         return v.ne(0).reduce_or()
 
 
+@always_inline
+def find_byte_short[
+    origin: Origin, //
+](input: Span[Byte, origin], byte_val: UInt8, start: Int) -> Int:
+    """`simd_find_byte` for an input shorter than a chunk."""
+    var length = len(input)
+    var i = start
+    var ptr = Pointer(input.unsafe_ptr())
+    comptime if SHORT_PAIR:
+        if length - i >= SHORT_MIN:
+            var c = load_short(ptr.unsafe_offset(i), length - i)
+            var bits = lane_bits(c[0].eq(byte_val))
+            if bits == 0:
+                return -1
+            return i + first_lane_index(short_bits(bits, length - i, c[1]))
+    while i < length:
+        if ptr[unsafe_offset=i] == byte_val:
+            return i
+        i += 1
+    return -1
+
+
 def simd_find_byte[
     origin: Origin, //
 ](input: Span[Byte, origin], byte_val: UInt8, start: Int) -> Int:
@@ -221,18 +243,7 @@ def simd_find_byte[
     # the flag's register: in a loop of searches, the previous search's
     # result (13.3 -> 16.3 ns to find the '-' of a date in 410 bytes).
     if length < W:
-        comptime if SHORT_PAIR:
-            if length - i >= SHORT_MIN:
-                var c = load_short(ptr.unsafe_offset(i), length - i)
-                var bits = lane_bits(c[0].eq(target))
-                if bits == 0:
-                    return -1
-                return i + first_lane_index(short_bits(bits, length - i, c[1]))
-        while i < length:
-            if UInt8(ptr[unsafe_offset=i]) == byte_val:
-                return i
-            i += 1
-        return -1
+        return find_byte_short(input, byte_val, start)
 
     # SIMD scan W bytes at a time. The miss check (xor + `any_zero_lane`,
     # a min-reduce on NEON) is deliberately separate from the hit-index
@@ -599,6 +610,16 @@ def simd_find_literal_rare[
     ](input, -2 - r)
 
 
+# How close by the first gate byte that is not the literal's says that it is a
+# common one.
+comptime LONE_NEAR = 256
+# With more bytes than this to go, one gate byte at the head of the text says
+# nothing about the rest: the scan that changes over when candidates fail finds
+# out about a gate byte that is not there again in half the time (`id=7`, then
+# 256 KB of prose without a `=`).
+comptime LONE_DENSE = 2048
+
+
 @always_inline
 def simd_find_literal_lone[
     origin: Origin,
@@ -615,6 +636,14 @@ def simd_find_literal_lone[
     the literal have none, which one memchr says, and the first one there is
     is very often the literal's. Then, out of line, the scan for both."""
     var from_ = start
+    comptime if SHORT_PAIR:
+        if (
+            len(input) < simd_width_of[DType.uint8]() + n - 1
+            and len(input) - start >= SHORT_MIN + n - 1
+        ):
+            return _rare_scan_near[lit=lit, cl=cl, off_a=off_a, off_b=off_b](
+                input, start
+            )
     comptime if not cl[off_a]:
         comptime gate = lit[off_a]
         from_ = simd_find_byte(input, gate, start + off_a) - off_a
@@ -625,6 +654,11 @@ def simd_find_literal_lone[
         ](input, from_):
             return from_
         from_ += 1
+        if from_ - start < LONE_NEAR and len(input) - from_ < LONE_DENSE:
+            # The gate is common here: both probes, from the next one on.
+            return _rare_scan_dense[
+                lit=lit, cl=cl, off_a=off_a, off_b=off_b, alt=alt
+            ](input, from_)
     return _rare_scan_far[lit=lit, cl=cl, off_a=off_a, off_b=off_b, alt=alt](
         input, from_
     )
@@ -843,6 +877,54 @@ def _lit_differs[
     return -1
 
 
+@always_inline
+def _rare_scan_short[
+    origin: Origin,
+    n: Int,
+    //,
+    lit: Array[UInt8, n],
+    cl: Array[Bool, n],
+    off_a: Int,
+    off_b: Int,
+](input: Span[Byte, origin], pos: Int) -> Int:
+    """The literal's first occurrence from `pos` on where SHORT_MIN places are
+    left, and fewer than a vector of them: both probes in one look."""
+    var left = len(input) - (n - 1) - pos
+    var at = Pointer(input.unsafe_ptr()).unsafe_offset(pos)
+    var va = load_short(at.unsafe_offset(off_a), left)
+    var vb = load_short(at.unsafe_offset(off_b), left)
+    var bits = lane_bits(
+        probe_eq[caseless=cl[off_a], target=lit[off_a]](va[0])
+        & probe_eq[caseless=cl[off_b], target=lit[off_b]](vb[0])
+    )
+    if bits == 0:
+        return -1
+    bits = short_bits(bits, left, va[1])
+    while bits != 0:
+        var j = pos + first_lane_index(bits)
+        if _lit_verify_rest[lit=lit, cl=cl, off_a=off_a, off_b=off_b](input, j):
+            return j
+        bits = clear_first_lane(bits)
+    return -1
+
+
+@no_inline
+def _rare_scan_near[
+    origin: Origin,
+    n: Int,
+    //,
+    lit: Array[UInt8, n],
+    cl: Array[Bool, n],
+    off_a: Int,
+    off_b: Int,
+](input: Span[Byte, origin], pos: Int) -> Int:
+    """`_rare_scan_short` where it is not the whole of a search: in line there
+    it is 2 to 4 ns faster."""
+    return _rare_scan_short[lit=lit, cl=cl, off_a=off_a, off_b=off_b](
+        input, pos
+    )
+
+
 def _rare_scan[
     origin: Origin,
     n: Int,
@@ -877,27 +959,11 @@ def _rare_scan[
         # Shorter than a native chunk of candidates: leave before any
         # chunk code (see `simd_find_byte`).
         if input_len < W + last_off:
-            var left = input_len - last_off - pos
-            if left < SHORT_MIN:
+            if input_len - last_off - pos < SHORT_MIN:
                 return _rare_scan_hop[lit=lit, cl=cl](input, pos)
-            var at = ptr.unsafe_offset(pos)
-            var va = load_short(at.unsafe_offset(off_a), left)
-            var vb = load_short(at.unsafe_offset(off_b), left)
-            var bits = lane_bits(
-                probe_eq[caseless=ca, target=byte_a](va[0])
-                & probe_eq[caseless=cb, target=byte_b](vb[0])
+            return _rare_scan_short[lit=lit, cl=cl, off_a=off_a, off_b=off_b](
+                input, pos
             )
-            if bits == 0:
-                return -1
-            bits = short_bits(bits, left, va[1])
-            while bits != 0:
-                var j = pos + first_lane_index(bits)
-                if _lit_verify_rest[lit=lit, cl=cl, off_a=off_a, off_b=off_b](
-                    input, j
-                ):
-                    return j
-                bits = clear_first_lane(bits)
-            return -1
     # A gate byte that misses costs a second load; a joint hit that fails,
     # and the scan that learns from it, are dear only where most blocks have
     # one.

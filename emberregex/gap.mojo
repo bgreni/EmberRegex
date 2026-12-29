@@ -796,6 +796,9 @@ struct GapAt(TrivialRegisterPassable):
         if not tracks:
             return
         self.near = 0
+        self.near_skip = 0
+        self.near_backoff = 0
+        self.seen = False
         self.known = -1
         self.end_open = True
         self.credit = GAP_NOT_BEGUN
@@ -812,14 +815,11 @@ struct GapAt(TrivialRegisterPassable):
         self.lo = 0
         self.ask = GAP_ASK
         self.asked = False
-        self.seen = False
         self.credit = GAP_CREDIT
         self.again = 0
         self.wait = GAP_WAIT
         self.rate = -1
         self.masks = False
-        self.near_skip = 0
-        self.near_backoff = 0
 
     @always_inline
     def earn(mut self, skipped: Int, cost: Int):

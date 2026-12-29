@@ -92,6 +92,8 @@ from .simd_scan import (
     first_lane_index,
     lane_bits,
     simd_find_any,
+    _rare_scan_far,
+    find_byte_short,
     simd_find_byte,
     simd_find_literal,
     simd_find_literal_lone,
@@ -1552,6 +1554,9 @@ comptime NEAR_BYTES = 32
 # How many bytes `_near_match` looks at one by one in a single search before
 # it scans for a candidate.
 comptime NEAR_CLOSE = 4
+# From this share of a text's bytes on, one to three bytes that can begin a
+# match are looked for that way first by the list verbs too.
+comptime CLOSE_COMMON = 0.1
 # The list verbs' results grow from this many entries, not from one: up to
 # here a call allocates once.
 comptime FIRST_CAPACITY = 8
@@ -3845,7 +3850,7 @@ struct MatchIter[
                 else:
                     var pos = self._pos
                     while pos <= len(input):
-                        pos = re._bt_next(
+                        pos = re._bt_next[True](
                             input,
                             len(input),
                             pos,
@@ -5281,6 +5286,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 comptime if ASKS:
                     if ask:
                         ask = False
+                        if self._short_absent_from(input, p):
+                            p = n + 1
+                            break
                         var q = self._ask_on(
                             input,
                             p if BY_LINE else self._bt_fail_next(input, p),
@@ -8772,7 +8780,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                             # `_search_general`'s loop, folded into this one:
                             # as a step returning a tuple it cost 5-10% on
                             # short inputs.
-                            pos = self._bt_next(
+                            pos = self._bt_next[True](
                                 input, input_len, pos, gap, far_at
                             )
                             if pos < 0:
@@ -10848,7 +10856,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
 
     @always_inline
     def _ask[
-        origin: Origin, //
+        origin: Origin, //, later: Bool = False
     ](self, input: Span[Byte, origin], start: Int) -> Tuple[Int, Int]:
         """Where a search from `start` on begins, and where the thing is that
         every match contains; (-1, -1) when it is not there, and nothing
@@ -10865,9 +10873,13 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         With a start plan and ASK_WHOLE bytes to go only the next
         NEAR_REQUIRED are looked at: the plan's scan is as long as this one,
         and it asks the rest when it stops paying (`_ask_required`). ASK_FAR
-        is the position then."""
+        is the position then. `later`: this question is not the verb's first,
+        and is asked with less code."""
         comptime K = Self._ask_kind
         var text = input
+        comptime if K == _Ask.pivot:
+            if self._short_absent_from(input, start):
+                return (-1, -1)
         comptime if Self._strategy.start_anchor == AnchorKind.bol:
             # There is one attempt, which may end in the first line.
             if start < len(input) and not self._first_byte_hit(
@@ -10891,7 +10903,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             from_ = run[0]
             at = run[1] if run[1] >= 0 else ASK_FAR
         elif K == _Ask.literal:
-            at = self._inner_find(text, start + Self._inner_lit.min_offset)
+            at = self._inner_find[later](
+                text, start + Self._inner_lit.min_offset
+            )
             if at < 0:
                 return (none, far)
             comptime if Self._inner_lit.max_offset >= 0:
@@ -10931,12 +10945,30 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                     )
         return (from_, at)
 
+    @always_inline
+    def _short_absent_from[
+        origin: Origin, //
+    ](self, input: Span[Byte, origin], start: Int) -> Bool:
+        """Is the text shorter than a vector, and without the byte that every
+        match contains from `start` on? One look, before the scans of `_ask`
+        load what they need for a long text."""
+        comptime ONE = Self._lf_pivot[1] if (
+            Self._ask_kind == _Ask.pivot
+        ) else Self._strategy.required_byte
+        comptime if ONE >= 0:
+            return (
+                len(input) < simd_width_of[DType.uint8]()
+                and find_byte_short(input, UInt8(ONE), start) < 0
+            )
+        else:
+            return False
+
     @no_inline
     def _ask_on[
         origin: Origin, //
     ](self, input: Span[Byte, origin], start: Int) -> Tuple[Int, Int]:
         """`_ask` out of line, for a question that comes later."""
-        return self._ask(input, start)
+        return self._ask[later=True](input, start)
 
     @always_inline
     def _first_says[
@@ -10947,7 +10979,10 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         return (
             len(input) - start <= NEAR_ASK_FIRST
             and start < len(input)
-            and self._first_byte_hit(input.unsafe_get(start))
+            and _sbt_first_byte_test[
+                Self._first_byte_bitmap,
+                _sbt_single_byte(Self._first_byte_bitmap),
+            ](input.unsafe_get(start))
         )
 
     @always_inline
@@ -11037,9 +11072,17 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
 
     @always_inline
     def _inner_find[
-        origin: Origin, //
+        origin: Origin, //, later: Bool = False
     ](self, input: Span[Byte, origin], pos: Int) -> Int:
         """The required literal's first occurrence from `pos` on, or -1."""
+        comptime if later:
+            return _rare_scan_far[
+                lit=Self._IL_LIT,
+                cl=Self._IL_CL,
+                off_a=Self._IL_PROBES[0],
+                off_b=Self._IL_PROBES[1],
+                alt=Self._IL_PROBES[2],
+            ](input, pos)
         return simd_find_literal_lone[
             lit=Self._IL_LIT,
             cl=Self._IL_CL,
@@ -11151,20 +11194,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         walk's `GapAt` behind a pointer: a short text pays for neither."""
         ref gap = gap_at[]
         gap.begin()
-        if gap.near_now():
-            # The lane's own candidate first, however far: a match is very
-            # often there, found at the price it always had. In a long text
-            # it may spend its whole budget on a run before it misses what
-            # every match contains, if that is not close by (`_ask`).
-            if (
-                gap.seen
-                or not self._plan_first(input, pos)
-                or gap.known < pos
-                or gap.known - pos <= NEAR_REQUIRED
-            ):
-                gap.seen = True
-                gap.near = 1
-                return self._bt_candidate(input, len(input), pos, far_at)
+        _ = gap.near_now()
         var c = self._plan_candidate(input, pos, gap, PLAN_ATTEMPT_COST // 4)
         if c >= 0 and not gap.seen and self._plan_first(input, pos):
             # An attempt may walk far before it misses what is not there.
@@ -11177,7 +11207,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
 
     @always_inline
     def _bt_next[
-        origin: Origin, //
+        origin: Origin, //, close: Bool = False
     ](
         mut self,
         input: Span[Byte, origin],
@@ -11189,7 +11219,8 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         """`_bt_candidate` behind the pattern's start plan, while that pays.
         A candidate is one more start the backtracker steps through either
         way, so it costs a quarter of an attempt on a table. Before both, the
-        match from the end of a pattern that has one (`_use_end`)."""
+        match from the end of a pattern that has one (`_use_end`). `close`:
+        nobody has looked at the next bytes yet (`_near_match` does)."""
         comptime if Self._use_end:
             if gap.end_open and input_len - pos >= Self._end_min_rest:
                 var m = self._end_next(input, pos, gap.end_open)
@@ -11197,12 +11228,26 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                     return m[0]
         comptime if Self._use_plan:
             if self._plan_worth(input, pos) and gap.on(pos):
-                return self._bt_plan_next(input, pos, Pointer(to=gap), far_at)
-        return self._bt_candidate(input, input_len, pos, far_at)
+                # The lane's own candidate first, however far: a match is very
+                # often there, found at the price it always had. In a long text
+                # it may spend its whole budget on a run before it misses what
+                # every match contains, if that is not close by (`_ask`).
+                if (
+                    gap.near + gap.near_skip != 0
+                    or self._plan_first(input, pos)
+                    and not gap.seen
+                    and gap.known - pos > NEAR_REQUIRED
+                ):
+                    return self._bt_plan_next(
+                        input, pos, Pointer(to=gap), far_at
+                    )
+                gap.seen = True
+                gap.near = 1
+        return self._bt_candidate[close](input, input_len, pos, far_at)
 
     @always_inline
     def _bt_candidate[
-        origin: Origin, //
+        origin: Origin, //, close: Bool = False
     ](
         mut self,
         input: Span[Byte, origin],
@@ -11259,10 +11304,10 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             return c if c > pos else pos
         elif Self._use_bt_far:
             if far_at > -FAR_FAILS:
-                return self._bt_first_byte(input, input_len, pos)
+                return self._bt_first_byte[close](input, input_len, pos)
             return self._bt_far(input, pos, far_at)
         else:
-            return self._bt_first_byte(input, input_len, pos)
+            return self._bt_first_byte[close](input, input_len, pos)
 
     @always_inline
     def _bt_failed[
@@ -11330,13 +11375,13 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
 
     @always_inline
     def _bt_first_byte[
-        origin: Origin, //
+        origin: Origin, //, close: Bool = False
     ](self, input: Span[Byte, origin], input_len: Int, pos: Int) -> Int:
         """`_bt_candidate` without a literal to look for."""
         comptime if Self._use_word_start:
             return self._next_word_start(input, pos)
         elif Self._strategy.first_byte_useful:
-            return self._next_candidate_pos(input, input_len, pos)
+            return self._next_candidate_pos[close](input, input_len, pos)
         else:
             return pos
 
@@ -11380,7 +11425,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             return _scan_bump[Self._scan_step](input, pos)
 
     def _next_candidate_pos[
-        origin: Origin, //
+        origin: Origin, //, close: Bool = False
     ](self, input: Span[Byte, origin], input_len: Int, pos: Int) -> Int:
         """Next position >= pos whose byte is in the pattern's first-byte
         set, or input_len when none remains (the end position is still
@@ -11400,7 +11445,16 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         elif FN <= 3:
             # A set of one to three bytes: direct compares (memchr2/3),
             # four vectors per iteration, instead of nibble shuffles.
-            var r = simd_find_any[n=FN, targets=few_bytes(fb)](input, pos)
+            var from_ = pos
+            comptime if close and bits_prob(fb) >= CLOSE_COMMON:
+                # Common ones are close by, and the scan is a call.
+                while from_ < min(input_len, pos + NEAR_CLOSE):
+                    if _sbt_first_byte_test[Self._first_byte_bitmap, -1](
+                        input.unsafe_get(from_)
+                    ):
+                        return from_
+                    from_ += 1
+            var r = simd_find_any[n=FN, targets=few_bytes(fb)](input, from_)
             return r if r >= 0 else input_len
         elif HAS_FAST_BYTE_SHUFFLE:
             comptime km = class_masks(fb)
