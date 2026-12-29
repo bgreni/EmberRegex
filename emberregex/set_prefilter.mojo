@@ -77,7 +77,7 @@ from .executor import (
     PikeVM,
     _VMBuffers,
 )
-from .engine import _min_match_len
+from .choices import _min_match_len
 from .fallback import SbtFallback
 from .flags import RegexFlags
 from .nfa import (

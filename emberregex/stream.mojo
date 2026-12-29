@@ -40,7 +40,7 @@ from std.os import abort
 from .raw import span_cut
 from .ast import AnchorKind
 from .constants import CHAR_NEWLINE, is_word_byte
-from .engine import _min_match_len
+from .choices import _min_match_len
 from .flags import RegexFlags
 from .nfa import NFA, NFAState, NFAStateKind, _build_static_nfa
 from .static_bytes import int_arr, static_bytes, table_bytes

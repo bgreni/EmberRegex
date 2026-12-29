@@ -1548,24 +1548,7 @@ def prefix_nfa(nfa: NFA, lit_state: Int) -> NFA:
 
 def _state_bytes(nfa: NFA, s: Int) -> SIMD[DType.uint8, 32]:
     """The bytes a consuming state accepts, as a 256-bit set."""
-    var sp = Raw(nfa.states.unsafe_ptr())
-    ref st = sp[unsafe_offset=s]
-    var bm = SIMD[DType.uint8, 32](0)
-    match st.kind:
-        case .char:
-            var c = Int(st.char_value)
-            if c < 256:
-                bm[c >> 3] = UInt8(1) << UInt8(c & 7)
-        case .any:
-            bm = SIMD[DType.uint8, 32](0xFF)
-            bm[1] = bm[1] & ~(UInt8(1) << 2)  # not '\n' (10)
-        case .charset:
-            bm = nfa.charsets[st.charset_index].bitmap
-            if nfa.charsets[st.charset_index].negated:
-                bm = ~bm
-        case _:
-            pass
-    return bm
+    return loop_body_bitmap(nfa, s)
 
 
 def rev_inner_safe(nfa: NFA, lit: InnerLiteral) -> Bool:
@@ -2092,24 +2075,22 @@ def loop_body_bitmap(
     Empty for every other kind, which reads as "nothing known" to callers
     and disables the optimizations built on it.
     """
-    if state_idx < 0 or state_idx >= len(nfa.states):
-        return SIMD[DType.uint8, BITMAP_WIDTH](0)
-    var kind = nfa.states[state_idx].kind
-    match kind:
+    var out = SIMD[DType.uint8, BITMAP_WIDTH](0)
+    if not 0 <= state_idx < len(nfa.states):
+        return out
+    ref st = Raw(nfa.states.unsafe_ptr())[unsafe_offset=state_idx]
+    match st.kind:
         case .char:
-            var ch = Int(nfa.states[state_idx].char_value)
+            var ch = Int(st.char_value)
             assert ch < 256, "a CHAR state takes a byte"
-            var m = SIMD[DType.uint8, BITMAP_WIDTH](0)
-            m[ch >> 3] = UInt8(1) << UInt8(ch & 7)
-            return m
+            out[ch >> 3] = UInt8(1) << UInt8(ch & 7)
         case .charset:
-            var cs_idx = nfa.states[state_idx].charset_index
-            var cs_bitmap = nfa.charsets[cs_idx].bitmap
-            if nfa.charsets[cs_idx].negated:
-                return ~cs_bitmap
-            return cs_bitmap
+            ref cs = Raw(nfa.charsets.unsafe_ptr())[
+                unsafe_offset=st.charset_index
+            ]
+            out = ~cs.bitmap if cs.negated else cs.bitmap
         case .any:
-            return _any_byte_bitmap()
+            out = _any_byte_bitmap()
         case _:
             pass
-    return SIMD[DType.uint8, BITMAP_WIDTH](0)
+    return out

@@ -26,7 +26,7 @@ pattern with one goes into the union widened, and its reports are confirmed
 """
 
 from .ast import AST, ASTNodeKind, AnchorKind
-from .engine import _min_match_len
+from .choices import _min_match_len
 from .set_approx import approx_nfa, splice_nfa
 from .set_prefilter import prefilter_ast, widened_constructs
 from .set_semantics import EXT_EDIT_DISTANCE, EXT_HAMMING_DISTANCE, ext_of

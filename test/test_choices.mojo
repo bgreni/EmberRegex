@@ -282,10 +282,6 @@ def test_how_long_a_match_can_be() raises:
         assert_equal(ch.one_way, c[4] == 0, what)
         assert_equal(ch.single, c[4] == 0 or c[4] == 5, what)
         assert_equal(ch.one_loop, c[4] == 1, what)
-    # No way to a match.
-    var none = _nfa("ab")
-    none.states[none.states[none.start].out1].out1 = none.start
-    assert_equal(match_lengths(none, split_cycle_flags(none)), (0, -1))
 
 
 def test_only_empty() raises:

@@ -154,8 +154,12 @@ from std.sys.intrinsics import assume
 from std.sys import simd_width_of
 from .charset import BITMAP_WIDTH
 from .choices import (
+    CH_AT_END,
     MATCH_LEN_MAX,
     LINE_NEEDS,
+    SbtChoices,
+    _fill_sets,
+    _min_match_len,
     ends_with_input,
     line_needs,
     match_lengths,
@@ -1351,141 +1355,65 @@ def _lf_end_single_loop(nfa: NFA, cyclic: List[Bool]) -> Bool:
     uses the maximal repetition count that still lets the fixed suffix
     match, which is also the longest end.
     """
-    var num_states = len(nfa.states)
+    var sp = Raw(nfa.states.unsafe_ptr())
     var cycle_split = -1
-    for i in range(num_states):
-        if nfa.states[i].kind != NFAStateKind.split:
-            continue
-        if nfa.states[i].out2 == -1:
-            continue  # single-armed epsilon SPLIT
-        if not nfa.states[i].greedy:
+    for i in range(len(nfa.states)):
+        ref st = sp[unsafe_offset=i]
+        if st.out2 < 0:
+            continue  # (A single-armed epsilon SPLIT too.)
+        # An alternation's arm priority affects the end, and so may a second
+        # quantifier loop.
+        if (
+            not st.greedy
+            or not Raw(cyclic.unsafe_ptr())[unsafe_offset=i]
+            or cycle_split >= 0
+        ):
             return False
-        if not cyclic[i]:
-            return False  # alternation: arm priority affects the end
-        if cycle_split >= 0:
-            return False  # more than one quantifier loop
         cycle_split = i
     if cycle_split < 0:
         return True  # branch-free pattern: only one possible end
-    var idx = nfa.states[cycle_split].out2
+    var idx = sp[unsafe_offset=cycle_split].out2
     # (No loop without a second two-armed SPLIT: the walk comes to an end.)
     while True:
-        var kind = nfa.states[idx].kind
-        match kind:
+        ref st = sp[unsafe_offset=idx]
+        match st.kind:
             case .match:
                 return True
             case .char | .charset | .any | .anchor | .save:
-                idx = nfa.states[idx].out1
-            case .split if nfa.states[idx].out2 == -1:
-                idx = nfa.states[idx].out1
+                pass
+            case .split if st.out2 < 0:
+                pass
             case _:
                 return False
+        idx = st.out1
 
 
 def _lf_end_deterministic(nfa: NFA) -> Bool:
-    """Every greedy two-armed SPLIT branches on disjoint first bytes.
+    """Every greedy two-armed SPLIT branches on disjoint first bytes
+    (`_fill_sets`).
 
     Then at every choice point the next input byte selects at most one
     arm, so the higher-priority (leftmost-first) arm can never end sooner
-    than the lower-priority one: leftmost-first == leftmost-longest. A
-    monotonic fixpoint gives, per state, the set of bytes that can be
-    FIRST-consumed from its epsilon-closure and whether MATCH is reachable
-    through epsilon alone; the per-SPLIT check is then an AND of two sets.
+    than the lower-priority one: leftmost-first == leftmost-longest.
     Assumes `not nfa.has_lazy`.
     """
-    comptime SET = SIMD[DType.uint64, 4]
-    var n = len(nfa.states)
-    var sp = Raw(nfa.states.unsafe_ptr())
-    var fb_l = List[SET](unsafe_uninit_length=n + 1)
-    var rm_l = List[Bool](unsafe_uninit_length=n + 1)
-    var eps_l = List[Int](unsafe_uninit_length=n + 1)
-    var fb = Raw(fb_l.unsafe_ptr())
-    var rm = Raw(rm_l.unsafe_ptr())
-    var eps = Raw(eps_l.unsafe_ptr())
-    var ne = 0
-    # The states whose value is fixed: consuming ones carry their own byte
-    # set, MATCH is the end marker, and the assertion and backreference kinds
-    # are taken so that any SPLIT that reaches them is unsafe.
-    for i in range(n):
-        ref st = sp[unsafe_offset=i]
-        var set = SET(0)
-        var ends = False
-        match st.kind:
-            case .char:
-                var ch = Int(st.char_value)
-                if ch < 256:
-                    set[ch >> 6] = UInt64(1) << UInt64(ch & 63)
-                else:
-                    set = ~set
-            case .charset:
-                ref cs = Raw(nfa.charsets.unsafe_ptr())[
-                    unsafe_offset=st.charset_index
-                ]
-                set = bitcast[DType.uint64, 4](cs.bitmap)
-                if cs.negated:
-                    set = ~set
-            case .any:
-                set = ~set
-            case .match:
-                ends = True
-            case .backref | .lookahead | .lookbehind | .atomic | .cut:
-                set = ~set
-                ends = True
-            case .split | .save | .anchor:
-                eps[unsafe_offset=ne] = i
-                ne += 1
-        fb[unsafe_offset=i] = set
-        rm[unsafe_offset=i] = ends
-    # Fixpoint: epsilon states take the union of their successors. Monotonic
-    # (sets only grow), so it converges. The sweep alternates direction: the
-    # UTF-8 trie numbers a split's targets BELOW it (a forward sweep settles
-    # it in ~2 passes) while the `{n,m}` ladder patches each SPLIT's out2 to
-    # the NEXT split (higher index), so a forward-only sweep moved one hop
-    # per pass — thousands of passes over thousands of states for
-    # `a{1,2000}`.
-    var changed = True
-    var forward = True
-    while changed:
-        changed = False
-        for step in range(ne):
-            var i = eps[unsafe_offset=step if forward else ne - 1 - step]
-            ref st = sp[unsafe_offset=i]
-            var o1 = st.out1
-            # SPLITs only: any other state's `out2` is -1.
-            var o2 = st.out2
-            var set = SET(0)
-            var ends = False
-            if o1 >= 0 and o1 < n:
-                set = fb[unsafe_offset=o1]
-                ends = rm[unsafe_offset=o1]
-            if o2 >= 0 and o2 < n:
-                set |= fb[unsafe_offset=o2]
-                ends = ends or rm[unsafe_offset=o2]
-            if (
-                ends != rm[unsafe_offset=i]
-                or (set ^ fb[unsafe_offset=i]).reduce_or() != 0
-            ):
-                fb[unsafe_offset=i] = set
-                rm[unsafe_offset=i] = ends
-                changed = True
-        forward = not forward
-    for k in range(ne):
-        ref st = sp[unsafe_offset=eps[unsafe_offset=k]]
-        match st.kind:
-            case .split:
-                pass
-            case _:
-                continue
-        var o1 = st.out1
-        var o2 = st.out2
-        if o2 == -1:
-            continue  # single-armed epsilon SPLIT
-        if not st.greedy or o1 < 0 or o1 >= n or o2 >= n:
+    var ch = SbtChoices(len(nfa.states))
+    if not _fill_sets(nfa, ch) or not ch.plain:
+        return False
+    var sets = Raw(ch.pinned.unsafe_ptr())
+    for i in range(len(nfa.states)):
+        ref st = Raw(nfa.states.unsafe_ptr())[unsafe_offset=i]
+        if st.out2 < 0:
+            continue
+        # A greedy arm that can end without a byte may prefer the shorter.
+        if (
+            not st.greedy
+            or Raw(ch.flags.unsafe_ptr())[unsafe_offset=st.out1] & CH_AT_END > 0
+            or (sets[unsafe_offset=st.out1] & sets[unsafe_offset=st.out2])
+            .ne(0)
+            .reduce_or()
+        ):
             return False
-        if rm[unsafe_offset=o1]:
-            return False  # greedy arm can end via epsilon: may prefer shorter
-        if (fb[unsafe_offset=o1] & fb[unsafe_offset=o2]).reduce_or() != 0:
-            return False  # arms share a first byte: non-deterministic branch
     return True
 
 
@@ -1776,53 +1704,6 @@ comptime TypeForPrefixLength[width: Int] = SIMD[Byte.dtype, width]
 # word) are cheaper there than a forward + reverse walk per match (254
 # vs 481 us on all-english).
 comptime WB_DFA_MIN_LEN = 8
-
-
-def _min_match_len(nfa: NFA, cap: Int, start: Int = -1) -> Int:
-    """Comptime: the fewest bytes a match consumes, or `cap` when that is
-    at least `cap`. Breadth-first by bytes consumed; zero-width states
-    (anchors, lookaround, backreferences, SAVEs) cost nothing. `start`: the
-    entry of one pattern in a union NFA."""
-    var n = len(nfa.states)
-    var sp = Raw(nfa.states.unsafe_ptr())
-    var seen_l = List[Bool](unsafe_uninit_length=n + 1)
-    var seen = Raw(seen_l.unsafe_ptr())
-    for i in range(n):
-        seen[unsafe_offset=i] = False
-    # This layer from the bottom of the buffer, the next one from its top:
-    # one entry per edge into a state.
-    var room = 2 * n + 2
-    var layer_l = List[Int](unsafe_uninit_length=2 * room)
-    var layer = Raw(layer_l.unsafe_ptr())
-    var next = layer.unsafe_offset(room)
-    layer[unsafe_offset=0] = start if start >= 0 else nfa.start
-    var top = 1
-    for d in range(cap):
-        var ntop = 0
-        while top > 0:
-            top -= 1
-            var s = layer[unsafe_offset=top]
-            if s < 0 or s >= n or seen[unsafe_offset=s]:
-                continue
-            seen[unsafe_offset=s] = True
-            ref st = sp[unsafe_offset=s]
-            match st.kind:
-                case .match:
-                    return d
-                case .split:
-                    layer[unsafe_offset=top] = st.out1
-                    layer[unsafe_offset=top + 1] = st.out2
-                    top += 2
-                case .char | .charset | .any:
-                    next[unsafe_offset=ntop] = st.out1
-                    ntop += 1
-                case _:
-                    layer[unsafe_offset=top] = st.out1
-                    top += 1
-        for i in range(ntop):
-            layer[unsafe_offset=i] = next[unsafe_offset=i]
-        top = ntop
-    return cap
 
 
 def _exists_plan(nfa: NFA, cyclic: List[Bool]) -> Tuple[Bool, Int]:

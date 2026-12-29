@@ -32,7 +32,7 @@ from std.sys import simd_width_of
 from .raw import Raw, span_cut
 from .constants import is_word_byte
 from .nfa import NFA, NFAStateKind
-from .optimize import LiteralAlt, RANK_SHARES
+from .optimize import LiteralAlt, RANK_SHARES, loop_body_bitmap
 from .simd_kernels import (
     HAS_FAST_BYTE_SHUFFLE,
     _NibbleTable,
@@ -228,26 +228,7 @@ comptime _V = SIMD[DType.uint8, _W]
 
 def _state_set(nfa: NFA, s: Int) -> ByteBits:
     """Comptime: the bytes a consuming state accepts."""
-    var sp = Raw(nfa.states.unsafe_ptr())
-    ref st = sp[unsafe_offset=s]
-    match st.kind:
-        case .char:
-            var c = Int(st.char_value)
-            var v = ByteBits(0)
-            if c < 256:
-                v[c >> 6] = UInt64(1) << UInt64(c & 63)
-            return v
-        case .charset:
-            ref cs = Raw(nfa.charsets.unsafe_ptr())[
-                unsafe_offset=st.charset_index
-            ]
-            var v = bitcast[DType.uint64, 4](cs.bitmap)
-            return ~v if cs.negated else v
-        case _:
-            assert st.kind.is_consuming(), "a state that takes no byte"
-            var v = ByteBits(~UInt64(0))
-            v[0] = ~(UInt64(1) << 10)
-            return v
+    return bitcast[DType.uint64, 4](loop_body_bitmap(nfa, s))
 
 
 struct _Offsets(Movable):

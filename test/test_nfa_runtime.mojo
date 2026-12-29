@@ -34,7 +34,7 @@ from emberregex.backtrack import (
     sbt_depth_plan,
     sbt_info_at,
     sbt_last_bytes,
-    sbt_save_once_bytes,
+    sbt_saves_once,
     sbt_state_plan,
 )
 from emberregex.executor import (
@@ -1868,7 +1868,7 @@ def _check_state_plan(
     var cyc = split_cycle_flags(nfa)
     var plan = sbt_state_plan(nfa, cyc, needs_guard)
     var ch = sbt_choices(nfa, cyc)
-    var once = sbt_save_once_bytes(nfa, cyc)
+    var once = sbt_saves_once(nfa, cyc)
     var lb = sbt_last_bytes(nfa)
     var meets = List[Bool](length=n, fill=False)
     for s in range(n):
@@ -1901,7 +1901,7 @@ def _check_state_plan(
             assert_true(_same_set(info.cs_bitmap, cs.bitmap), what)
             assert_equal(info.cs_negated, cs.negated, what)
         assert_equal(info.eol_then_match, _exit_is_eol_then_match(nfa, s), what)
-        assert_equal(info.save_once, once.as_bytes()[s] != 0, what)
+        assert_equal(info.save_once, once[s], what)
         assert_equal(info.choice, ch.flags[s], what)
         assert_equal(info.join, ch.join[s], what)
         assert_equal(info.enters, ch.enters[s], what)

@@ -24,13 +24,13 @@ whole pattern. It reads through everything of zero width, MATCH included, which
 
 from std.memory import bitcast
 
-from .raw import Raw
+from .raw import Raw, filled
 from .ast import AnchorKind
 from .charset import BITMAP_WIDTH
 from .constants import CHAR_CR, CHAR_NEWLINE
 from .nfa import NFA, NFAStateKind
 from .fingerprint import bits_prob
-from .optimize import _any_byte_bitmap, _state_bytes
+from .optimize import _state_bytes, loop_body_bitmap
 
 
 comptime _Set = SIMD[DType.uint8, BITMAP_WIDTH]
@@ -130,7 +130,6 @@ def _fill_sets(nfa: NFA, mut ch: SbtChoices) -> Bool:
     it has not settled after `_ROUNDS_MAX` rounds."""
     var n = len(nfa.states)
     var sp = Raw(nfa.states.unsafe_ptr())
-    var cp = Raw(nfa.charsets.unsafe_ptr())
     var fu = Raw(ch.search.unsafe_ptr())
     var fp = Raw(ch.pinned.unsafe_ptr())
     var fl = Raw(ch.flags.unsafe_ptr())
@@ -148,17 +147,8 @@ def _fill_sets(nfa: NFA, mut ch: SbtChoices) -> Bool:
         var p = _Set(0)
         var f = 0
         match st.kind:
-            case .char:
-                var ch0 = Int(st.char_value)
-                if ch0 < 256:
-                    u[ch0 >> 3] = UInt8(1) << UInt8(ch0 & 7)
-                p = u
-            case .any:
-                u = _any_byte_bitmap()
-                p = u
-            case .charset:
-                ref cs = cp[unsafe_offset=st.charset_index]
-                u = ~cs.bitmap if cs.negated else cs.bitmap
+            case .char | .any | .charset:
+                u = loop_body_bitmap(nfa, s)
                 p = u
             case .match:
                 u = _Set(0xFF)
@@ -311,17 +301,14 @@ def _nullable(nfa: NFA, start: Int, stop: Int, mut m: _Marks) -> Bool:
         match st.kind:
             case .char | .charset | .any | .match | .cut:
                 pass
-            case .split:
-                stk[unsafe_offset=top] = st.out1
-                stk[unsafe_offset=top + 1] = st.out2
-                top += 2
             case .atomic:
                 # The group may match empty.
                 stk[unsafe_offset=top] = sp[unsafe_offset=st.sub_start].out1
                 top += 1
             case _:
                 stk[unsafe_offset=top] = st.out1
-                top += 1
+                stk[unsafe_offset=top + 1] = st.out2
+                top += 2
     return False
 
 
@@ -822,94 +809,97 @@ def _open_ways(nfa: NFA, cyclic: List[Bool], ch: SbtChoices) -> Int:
 comptime MATCH_LEN_MAX = 64
 
 
-def match_lengths(nfa: NFA, cyclic: List[Bool]) -> Tuple[Int, Int]:
-    """Comptime: (a match takes at least so many bytes, at most so many).
-    The first is no more than MATCH_LEN_MAX, the second -1 when there is no
-    bound or none is known. An `nfa` without a match says (0, -1)."""
+def _min_match_len(
+    nfa: NFA, cap: Int, start: Int = -1, nonempty: Bool = False
+) -> Int:
+    """Comptime: the fewest bytes a match consumes, or `cap` when that is
+    at least `cap`. Breadth-first by bytes consumed; zero-width states
+    (anchors, lookaround, backreferences, SAVEs) cost nothing. `start`: the
+    entry of one pattern in a union NFA. `nonempty`: `shortest_nonempty`."""
     var n = len(nfa.states)
     var sp = Raw(nfa.states.unsafe_ptr())
-    # The fewest: breadth first, a layer per byte.
-    var low = 0
-    var seen_l = List[Int](unsafe_uninit_length=n + 1)
-    var a_l = List[Int](unsafe_uninit_length=2 * n + 2)
-    var b_l = List[Int](unsafe_uninit_length=2 * n + 2)
-    var seen = Raw(seen_l.unsafe_ptr())
-    var now = Raw(a_l.unsafe_ptr())
-    var next = Raw(b_l.unsafe_ptr())
-    for i in range(n):
-        seen[unsafe_offset=i] = 0
-    now[unsafe_offset=0] = nfa.start
+    var seen_l = filled(2 * n + 2, 0)
+    # This layer from the bottom of the buffer, the next one from its top:
+    # one entry per edge into a state.
+    var room = 2 * n + 4
+    var layer_l = List[Int](unsafe_uninit_length=2 * room)
+    var layer = Raw(layer_l.unsafe_ptr())
+    var next = layer.unsafe_offset(room)
+    layer[unsafe_offset=0] = start if start >= 0 else nfa.start
     var top = 1
-    var bounded = True
-    var cyc = Raw(cyclic.unsafe_ptr())
-    var done = False
-    while top > 0 and not done:
-        var nt = 0
+    var empty = not nonempty
+    for d in range(cap):
+        # With `nonempty` the states of a walk that has taken something count
+        # for themselves.
+        var seen = Raw(seen_l.unsafe_ptr()).unsafe_offset(
+            n if nonempty and d > 0 else 0
+        )
+        var ntop = 0
         while top > 0:
             top -= 1
-            var s = now[unsafe_offset=top]
-            if s < 0 or s >= n or seen[unsafe_offset=s] != 0:
+            var s = layer[unsafe_offset=top]
+            if s < 0 or seen[unsafe_offset=s] > 0:
                 continue
             seen[unsafe_offset=s] = 1
-            if cyc[unsafe_offset=s]:
-                bounded = False
             ref st = sp[unsafe_offset=s]
             match st.kind:
                 case .match:
-                    done = True
-                case .split:
-                    now[unsafe_offset=top] = st.out1
-                    now[unsafe_offset=top + 1] = st.out2
-                    top += 2
+                    if d > 0 or not nonempty:
+                        return d if empty else 0
+                    empty = True
                 case .char | .charset | .any:
-                    next[unsafe_offset=nt] = st.out1
-                    nt += 1
-                case .backref:
-                    bounded = False
-                    now[unsafe_offset=top] = st.out1
-                    top += 1
+                    next[unsafe_offset=ntop] = st.out1
+                    ntop += 1
+                case .split | .save:
+                    layer[unsafe_offset=top] = st.out1
+                    layer[unsafe_offset=top + 1] = st.out2
+                    top += 2
                 case _:
-                    now[unsafe_offset=top] = st.out1
+                    if nonempty:
+                        return 0
+                    layer[unsafe_offset=top] = st.out1
                     top += 1
-        if done:
-            break
-        if low == MATCH_LEN_MAX:
-            break
-        low += 1
-        for i in range(nt):
-            now[unsafe_offset=i] = next[unsafe_offset=i]
-        top = nt
-    if not done and low < MATCH_LEN_MAX:
-        return (0, -1)
-    if not bounded:
-        return (low, -1)
+        for i in range(ntop):
+            layer[unsafe_offset=i] = next[unsafe_offset=i]
+        top = ntop
+    return 0 if nonempty else cap
+
+
+def shortest_nonempty(nfa: NFA) -> Int:
+    """Comptime: the fewest bytes that a match takes which is not empty, or 0
+    when an empty match depends on where it is (or there is no other): with
+    fewer bytes to go than this, `(?:A+){200}|` matches the empty string."""
+    return _min_match_len(nfa, len(nfa.states) + 1, nonempty=True)
+
+
+def match_lengths(nfa: NFA, cyclic: List[Bool]) -> Tuple[Int, Int]:
+    """Comptime: (a match takes at least so many bytes, at most so many).
+    The first is no more than MATCH_LEN_MAX, the second -1 when there is no
+    bound or none is known."""
+    var n = len(nfa.states)
+    var sp = Raw(nfa.states.unsafe_ptr())
+    var cyc = Raw(cyclic.unsafe_ptr())
+    var low = _min_match_len(nfa, MATCH_LEN_MAX)
+    # 2 = on the stack, 3 = `most` is final.
+    var seen_l = filled(n + 1, 0)
+    var now_l = List[Int](unsafe_uninit_length=n + 2)
+    var seen = Raw(seen_l.unsafe_ptr())
+    var now = Raw(now_l.unsafe_ptr())
+    var top = 1
     # The most: the longest way to a MATCH, from the back, in depth-first
-    # postorder. `seen`: 2 = on the stack, 3 = `most` is final.
+    # postorder.
     var most_l = List[Int](unsafe_uninit_length=n + 1)
     var most = Raw(most_l.unsafe_ptr())
-    top = 1
     now[unsafe_offset=0] = nfa.start
     while top > 0:
         var s = now[unsafe_offset=top - 1]
         ref st = sp[unsafe_offset=s]
         var o1 = st.out1
-        var o2 = -1
-        match st.kind:
-            case .match:
-                o1 = -1
-            case .split:
-                o2 = st.out2
-            case _:
-                pass
+        var o2 = st.out2
         if seen[unsafe_offset=s] < 2:
             seen[unsafe_offset=s] = 2
-            if cyc[unsafe_offset=s]:
+            if cyc[unsafe_offset=s] or st.backref_group >= 0:
                 return (low, -1)
-            match st.kind:
-                case .backref:
-                    return (low, -1)
-                case _:
-                    pass
             if o1 >= 0 and seen[unsafe_offset=o1] < 2:
                 now[unsafe_offset=top] = o1
                 top += 1
@@ -963,57 +953,6 @@ def ends_with_input(nfa: NFA) -> Bool:
             case _:
                 stack.append(st.out1)
     return True
-
-
-def shortest_nonempty(nfa: NFA) -> Int:
-    """Comptime: the fewest bytes that a match takes which is not empty, or 0
-    when an empty match depends on where it is (or there is no other): with
-    fewer bytes to go than this, `(?:A+){200}|` matches the empty string."""
-    var n = len(nfa.states)
-    var sp = Raw(nfa.states.unsafe_ptr())
-    var seen_l = List[Bool](fill=False, length=2 * n + 2)
-    var a_l = List[Int](unsafe_uninit_length=2 * n + 4)
-    var b_l = List[Int](unsafe_uninit_length=2 * n + 4)
-    var seen = Raw(seen_l.unsafe_ptr())
-    var now = Raw(a_l.unsafe_ptr())
-    var next = Raw(b_l.unsafe_ptr())
-    now[unsafe_offset=0] = nfa.start
-    var top = 1
-    var taken = 0
-    var empty = False
-    while top > 0:
-        # The states of a walk that has taken something count for themselves.
-        var base = n if taken > 0 else 0
-        var nt = 0
-        while top > 0:
-            top -= 1
-            var s = now[unsafe_offset=top]
-            if s < 0 or s >= n or seen[unsafe_offset=base + s]:
-                continue
-            seen[unsafe_offset=base + s] = True
-            ref st = sp[unsafe_offset=s]
-            match st.kind:
-                case .match:
-                    if taken > 0:
-                        return taken if empty else 0
-                    empty = True
-                case .split:
-                    now[unsafe_offset=top] = st.out1
-                    now[unsafe_offset=top + 1] = st.out2
-                    top += 2
-                case .save:
-                    now[unsafe_offset=top] = st.out1
-                    top += 1
-                case .char | .charset | .any:
-                    next[unsafe_offset=nt] = st.out1
-                    nt += 1
-                case _:
-                    return 0
-        taken += 1
-        for i in range(nt):
-            now[unsafe_offset=i] = next[unsafe_offset=i]
-        top = nt
-    return 0
 
 
 # A byte this common is on most lines.

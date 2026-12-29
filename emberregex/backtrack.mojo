@@ -50,7 +50,7 @@ from std.sys import simd_width_of, size_of
 from std.sys.info import CompilationTarget
 from std.sys.intrinsics import likely, llvm_intrinsic, unlikely
 
-from .raw import Raw, ordinal, span_cut
+from .raw import Raw, filled, ordinal, span_cut
 from .constants import (
     CHAR_NEWLINE,
     ascii_to_lower,
@@ -595,126 +595,74 @@ def sbt_last_bytes(nfa: NFA) -> SbtLastBytes:
         return lb^
     comptime ALL = SIMD[DType.uint8, 32](0xFF)
     var sp = Raw(nfa.states.unsafe_ptr())
-    var cp = Raw(nfa.charsets.unsafe_ptr())
     var nep = Raw(lb.ne.unsafe_ptr())
     var epp = Raw(lb.ep.unsafe_ptr())
-    # In-edges in CSR form: `pred[first[o] .. first[o + 1])` are the
-    # states whose value reads state `o`'s.
-    var first_l = List[Int](unsafe_uninit_length=n + 2)
-    var fill_l = List[Int](unsafe_uninit_length=n + 2)
-    var pred_l = List[Int](unsafe_uninit_length=2 * n + 2)
+    # The edges by the state they lead to, as chains: 2 * s is the one from
+    # `s` to its out1, the next number the one to its out2.
+    var head_l = filled(n + 1, -1)
+    var next_l = List[Int](unsafe_uninit_length=2 * n + 2)
     var queue_l = List[Int](unsafe_uninit_length=n + 1)
     var inq_l = List[Bool](unsafe_uninit_length=n + 1)
-    var first = Raw(first_l.unsafe_ptr())
-    var fill = Raw(fill_l.unsafe_ptr())
-    var pred = Raw(pred_l.unsafe_ptr())
+    var head = Raw(head_l.unsafe_ptr())
+    var next = Raw(next_l.unsafe_ptr())
     var queue = Raw(queue_l.unsafe_ptr())
     var inq = Raw(inq_l.unsafe_ptr())
-    for i in range(n + 2):
-        first[unsafe_offset=i] = 0
-    for s in range(n):
-        ref st = sp[unsafe_offset=s]
-        match st.kind:
-            case .split:
-                if st.out1 >= 0 and st.out1 < n:
-                    first[unsafe_offset=st.out1 + 1] += 1
-                if st.out2 >= 0 and st.out2 < n:
-                    first[unsafe_offset=st.out2 + 1] += 1
-            case .save | .anchor | .char | .charset | .any:
-                if st.out1 >= 0 and st.out1 < n:
-                    first[unsafe_offset=st.out1 + 1] += 1
-            case _:
-                pass
-    for i in range(n):
-        first[unsafe_offset=i + 1] += first[unsafe_offset=i]
-        fill[unsafe_offset=i] = first[unsafe_offset=i]
-    for s in range(n):
-        ref st = sp[unsafe_offset=s]
-        match st.kind:
-            case .split:
-                if st.out1 >= 0 and st.out1 < n:
-                    pred[unsafe_offset=fill[unsafe_offset=st.out1]] = s
-                    fill[unsafe_offset=st.out1] += 1
-                if st.out2 >= 0 and st.out2 < n:
-                    pred[unsafe_offset=fill[unsafe_offset=st.out2]] = s
-                    fill[unsafe_offset=st.out2] += 1
-            case .save | .anchor | .char | .charset | .any:
-                if st.out1 >= 0 and st.out1 < n:
-                    pred[unsafe_offset=fill[unsafe_offset=st.out1]] = s
-                    fill[unsafe_offset=st.out1] += 1
-            case _:
-                pass
     # Every state starts queued, highest index first (the builder mostly
     # emits a state before its successors, so most are final when read).
     # The queue is a ring of `n + 1` slots; `inq` keeps a state in it at
     # most once.
-    for i in range(n):
-        queue[unsafe_offset=i] = n - 1 - i
-        inq[unsafe_offset=i] = True
-    var head = 0
+    for s in range(n):
+        queue[unsafe_offset=s] = n - 1 - s
+        inq[unsafe_offset=s] = True
+        var o = sp[unsafe_offset=s].out1
+        for e in range(2 * s, 2 * s + 2):
+            if o >= 0:
+                next[unsafe_offset=e] = head[unsafe_offset=o]
+                head[unsafe_offset=o] = e
+            o = sp[unsafe_offset=s].out2
+    var at = 0
     var tail = n
     var count = n
     while count > 0:
-        var s = queue[unsafe_offset=head]
-        head += 1
-        if head > n:
-            head = 0
+        var s = queue[unsafe_offset=at]
+        at = at + 1 if at < n else 0
         count -= 1
         inq[unsafe_offset=s] = False
         ref st = sp[unsafe_offset=s]
         var ne = SIMD[DType.uint8, 32](0)
         var ep = False
+        var o = st.out1
+        for _ in range(2):
+            if o >= 0:
+                ne |= nep[unsafe_offset=o]
+                ep = ep or epp[unsafe_offset=o]
+            o = st.out2
         match st.kind:
             case .match:
                 ep = True
-            case .split:
-                if st.out1 >= 0 and st.out1 < n:
-                    ne |= nep[unsafe_offset=st.out1]
-                    ep = ep or epp[unsafe_offset=st.out1]
-                if st.out2 >= 0 and st.out2 < n:
-                    ne |= nep[unsafe_offset=st.out2]
-                    ep = ep or epp[unsafe_offset=st.out2]
-            case .save | .anchor:
-                if st.out1 >= 0 and st.out1 < n:
-                    ne = nep[unsafe_offset=st.out1]
-                    ep = epp[unsafe_offset=st.out1]
+            case .split | .save | .anchor:
+                pass
             case .char | .charset | .any:
-                var o = st.out1
-                if o >= 0 and o < n:
-                    ne = nep[unsafe_offset=o]
-                    if epp[unsafe_offset=o]:
-                        # The bytes this state accepts (`_state_bytes`).
-                        match st.kind:
-                            case .char:
-                                var c = Int(st.char_value)
-                                if c < 256:
-                                    ne[c >> 3] = ne[c >> 3] | (
-                                        UInt8(1) << UInt8(c & 7)
-                                    )
-                            case .any:
-                                ne |= _any_byte_bitmap()
-                            case _:
-                                ref cs = cp[unsafe_offset=st.charset_index]
-                                if cs.negated:
-                                    ne |= ~cs.bitmap
-                                else:
-                                    ne |= cs.bitmap
+                if ep:
+                    ne |= loop_body_bitmap(nfa, s)
+                ep = False
             case _:
                 # Lookaround, backreference: unknown.
                 ne = ALL
                 ep = True
         var old = nep[unsafe_offset=s]
-        if ne.ne(old).reduce_or() or ep != epp[unsafe_offset=s]:
+        # (Both only ever grow.)
+        if ne.ne(old).reduce_or() or (ep and not epp[unsafe_offset=s]):
             nep[unsafe_offset=s] = ne | old
-            epp[unsafe_offset=s] = ep or epp[unsafe_offset=s]
-            for k in range(first[unsafe_offset=s], first[unsafe_offset=s + 1]):
-                var q = pred[unsafe_offset=k]
+            epp[unsafe_offset=s] = ep
+            var e = head[unsafe_offset=s]
+            while e >= 0:
+                var q = e >> 1
+                e = next[unsafe_offset=e]
                 if not inq[unsafe_offset=q]:
                     inq[unsafe_offset=q] = True
                     queue[unsafe_offset=tail] = q
-                    tail += 1
-                    if tail > n:
-                        tail = 0
+                    tail = tail + 1 if tail < n else 0
                     count += 1
     var pp = Raw(lb.prunable.unsafe_ptr())
     for s in range(n):
@@ -1212,63 +1160,46 @@ def sbt_depth_plan(nfa: NFA, cyclic: List[Bool]) -> SbtDepthPlan:
     var n = len(nfa.states)
     var sp = Raw(nfa.states.unsafe_ptr())
     var cyc = Raw(cyclic.unsafe_ptr())
-    # c0/c1: the (at most two) states `_sbt_try_match[i]` can call.
-    var c0_l = List[Int](unsafe_uninit_length=n + 1)
-    var c1_l = List[Int](unsafe_uninit_length=n + 1)
-    var gs_l = List[Bool](unsafe_uninit_length=n + 1)
-    var color_l = List[Int](unsafe_uninit_length=n + 1)
-    var fs_l = List[Int](unsafe_uninit_length=n + 1)
-    var fc_l = List[Int](unsafe_uninit_length=n + 1)
-    var c0 = Raw(c0_l.unsafe_ptr())
-    var c1 = Raw(c1_l.unsafe_ptr())
+    # The (at most two) states `_sbt_try_match[i]` can call, at 2i and 2i + 1.
+    var calls_l = List[Int](unsafe_uninit_length=2 * n + 2)
+    var calls = Raw(calls_l.unsafe_ptr())
+    var gs_l = List[Bool](length=n + 1, fill=False)
     var gsplit = Raw(gs_l.unsafe_ptr())
-    var color = Raw(color_l.unsafe_ptr())  # 0 white, 1 grey, 2 black
-    var fs = Raw(fs_l.unsafe_ptr())  # DFS frame: state
-    var fc = Raw(fc_l.unsafe_ptr())  # DFS frame: next child cursor
-    for i in range(n):
-        ref s = sp[unsafe_offset=i]
-        var kind = s.kind
-        c0[unsafe_offset=i] = -1
-        c1[unsafe_offset=i] = -1
-        gsplit[unsafe_offset=i] = False
-        if kind == NFAStateKind.match:
-            continue
-        if kind == NFAStateKind.split:
-            # Greedy loops carry the body in out1, lazy ones in out2.
-            var b = s.out1 if s.greedy else s.out2
-            var simple = False
-            if b >= 0 and b < n and sp[unsafe_offset=b].out1 == i:
-                simple = sp[unsafe_offset=b].kind.is_consuming()
-            if simple:
-                # Iterative: the body is never called, only the exit.
-                c0[unsafe_offset=i] = s.out2 if s.greedy else s.out1
-            else:
-                # A join is never entered, so it holds no stack check:
-                # an edge of the state in front of it, not a cut point; nor
-                # does a SPLIT on no cycle.
-                gsplit[unsafe_offset=i] = not s.negated and cyc[unsafe_offset=i]
-                c0[unsafe_offset=i] = s.out1
-                c1[unsafe_offset=i] = s.out2
-            continue
-        if kind == NFAStateKind.lookahead or kind == NFAStateKind.lookbehind:
-            c0[unsafe_offset=i] = s.sub_start
-            c1[unsafe_offset=i] = s.out1
-            continue
-        if kind == NFAStateKind.atomic:
-            # The body, then what is behind the CUT (or its join).
-            c0[unsafe_offset=i] = s.out1
-            c1[unsafe_offset=i] = sp[unsafe_offset=s.sub_start].out1
-            continue
-        if kind == NFAStateKind.cut:
-            continue
-        c0[unsafe_offset=i] = s.out1
-
     # The older predicate: a cyclic SPLIT the walker runs recursively.
     var old = False
     for i in range(n):
-        if gsplit[unsafe_offset=i] and sp[unsafe_offset=i].out2 != -1:
-            old = True
-            break
+        ref s = sp[unsafe_offset=i]
+        var a = s.out1
+        var b = s.out2
+        match s.kind:
+            case .split:
+                # Greedy loops carry the body in out1, lazy ones in out2.
+                var body = a if s.greedy else b
+                if (
+                    body >= 0
+                    and sp[unsafe_offset=body].out1 == i
+                    and sp[unsafe_offset=body].kind.is_consuming()
+                ):
+                    # Iterative: the body is never called, only the exit.
+                    a = b if s.greedy else a
+                    b = -1
+                elif cyc[unsafe_offset=i] and not s.negated:
+                    # (A join is never entered, so it holds no stack check:
+                    # an edge of the state in front of it, not a cut point;
+                    # nor does a SPLIT on no cycle.)
+                    gsplit[unsafe_offset=i] = True
+                    old = old or b >= 0
+            case .lookahead | .lookbehind:
+                b = s.sub_start
+            case .atomic:
+                # The body, then what is behind the CUT (or its join).
+                b = sp[unsafe_offset=s.sub_start].out1
+            case .match | .cut:
+                a = -1
+            case _:
+                pass
+        calls[unsafe_offset=2 * i] = a
+        calls[unsafe_offset=2 * i + 1] = b
 
     # The loops walked as loops: a walk of the body returns at the loop's
     # SPLIT, and the loop calls the exit from there.
@@ -1279,24 +1210,25 @@ def sbt_depth_plan(nfa: NFA, cyclic: List[Bool]) -> SbtDepthPlan:
         var ch = sbt_choices(nfa, cyclic)
         var fl = Raw(ch.flags.unsafe_ptr())
         for i in range(n):
-            if fl[unsafe_offset=i] & CH_LOOP != 0:
+            if fl[unsafe_offset=i] & CH_LOOP > 0:
                 ref s = sp[unsafe_offset=i]
-                c0[unsafe_offset=i] = s.out2 if s.greedy else s.out1
-                c1[unsafe_offset=i] = -1
+                calls[unsafe_offset=2 * i] = s.out2 if s.greedy else s.out1
+                calls[unsafe_offset=2 * i + 1] = -1
                 iterates = True
             elif fl[unsafe_offset=i] & CH_PIN_LOOP != 0 and ch.plain:
                 # (A lookaround's body is walked without the pin.)
                 pins.append(i)
 
-    # Two iterative three-colour DFS passes over the call graph, rooted
-    # at every state so entry points other than `nfa.start` (a
-    # lookaround's sub-NFA, a caller starting mid-graph) are covered. A
-    # grey child is a back edge, which is a cycle. Pass 1 deletes the
-    # general-SPLIT states first. A third one is for the walks with an end
-    # pin, where they have loops of their own.
+    # Is there a cycle in the call graph? What is left of it when the states
+    # that nothing calls are taken away, again and again. Not only what
+    # `nfa.start` reaches: a caller may start in the middle, or in a
+    # lookaround. Pass 1 deletes the general-SPLIT states first; a third one
+    # is for the walks with an end pin, where they have loops of their own.
     var found0 = False
     var found1 = False
     var pinned = True
+    var stk_l = List[Int](unsafe_uninit_length=n + 1)
+    var stk = Raw(stk_l.unsafe_ptr())
     for p in range(3):
         var cut = p == 1
         if cut and not old and not found0:
@@ -1306,59 +1238,46 @@ def sbt_depth_plan(nfa: NFA, cyclic: List[Bool]) -> SbtDepthPlan:
                 break
             for i in pins:
                 ref s = sp[unsafe_offset=i]
-                c0[unsafe_offset=i] = s.out2 if s.greedy else s.out1
-                c1[unsafe_offset=i] = -1
+                calls[unsafe_offset=2 * i] = s.out2 if s.greedy else s.out1
+                calls[unsafe_offset=2 * i + 1] = -1
+        var into_l = filled(n + 1, 0)
+        var into = Raw(into_l.unsafe_ptr())
+        # A state that is out, from the first: no edge brings it to 0.
+        var left = n
         for i in range(n):
-            color[unsafe_offset=i] = 0
-        var nf = 0
-        var hit = False
-        for root in range(n):
-            if hit:
-                break
-            if color[unsafe_offset=root] != 0:
+            if cut and gsplit[unsafe_offset=i]:
+                into[unsafe_offset=i] = 4 * n
+                left -= 1
                 continue
-            if cut and gsplit[unsafe_offset=root]:
-                color[unsafe_offset=root] = 2
-                continue
-            color[unsafe_offset=root] = 1
-            fs[unsafe_offset=nf] = root
-            fc[unsafe_offset=nf] = 0
-            nf += 1
-            while nf > 0:
-                var top = nf - 1
-                var v = fs[unsafe_offset=top]
-                var k = fc[unsafe_offset=top]
-                if k > 1:
-                    color[unsafe_offset=v] = 2
-                    nf -= 1
-                    continue
-                fc[unsafe_offset=top] = k + 1
-                var child = (
-                    c0[unsafe_offset=v] if k == 0 else c1[unsafe_offset=v]
-                )
-                if child < 0 or child >= n:
-                    continue
-                if cut and gsplit[unsafe_offset=child]:
-                    continue
-                if color[unsafe_offset=child] == 1:
-                    hit = True
-                    break
-                if color[unsafe_offset=child] == 0:
-                    color[unsafe_offset=child] = 1
-                    fs[unsafe_offset=nf] = child
-                    fc[unsafe_offset=nf] = 0
-                    nf += 1
+            for k in range(2 * i, 2 * i + 2):
+                var c = calls[unsafe_offset=k]
+                if c >= 0:
+                    into[unsafe_offset=c] += 1
+        var top = 0
+        for i in range(n):
+            if into[unsafe_offset=i] < 1:
+                stk[unsafe_offset=top] = i
+                top += 1
+        while top > 0:
+            top -= 1
+            left -= 1
+            var i = stk[unsafe_offset=top]
+            for k in range(2 * i, 2 * i + 2):
+                var c = calls[unsafe_offset=k]
+                if c >= 0:
+                    into[unsafe_offset=c] -= 1
+                    if into[unsafe_offset=c] < 1:
+                        stk[unsafe_offset=top] = c
+                        top += 1
         if p == 0:
-            found0 = hit
+            found0 = left > 0
         elif cut:
-            found1 = hit
+            found1 = left > 0
         else:
-            pinned = hit
+            pinned = left > 0
 
-    if not old and not found0:
-        return SbtDepthPlan(False, False, False, True)
-    if iterates and not found0:
-        return SbtDepthPlan(True, False, False, True)
+    if not found0 and (iterates or not old):
+        return SbtDepthPlan(old, False, False, True)
     return SbtDepthPlan(True, pinned, True, not found1)
 
 
@@ -1467,21 +1386,12 @@ def sbt_memo_ok(nfa: NFA) -> Bool:
     ends at its CUT, never at MATCH, so "no way to the CUT from here" is as
     good a fact as any other.
     """
+    var sp = Raw(nfa.states.unsafe_ptr())
     for i in range(len(nfa.states)):
-        match nfa.states[i].kind:
+        match sp[unsafe_offset=i].kind:
             case .backref | .lookahead | .lookbehind:
                 return False
-            case (
-                .char
-                | .charset
-                | .any
-                | .split
-                | .save
-                | .match
-                | .anchor
-                | .atomic
-                | .cut
-            ):
+            case _:
                 pass
     return True
 
@@ -1548,66 +1458,70 @@ def sbt_saves_eagerly(nfa: NFA) -> Bool:
     return False
 
 
+def _sbt_flood(nfa: NFA, from_: Int, mut seen: List[Bool]):
+    """Comptime: marks the state `from_` and those behind it, the bodies of
+    assertions included. It does not go past a state that is marked."""
+    var sp = Raw(nfa.states.unsafe_ptr())
+    var mark = Raw(seen.unsafe_ptr())
+    var stack = List[Int](unsafe_uninit_length=3 * len(nfa.states) + 4)
+    var stk = Raw(stack.unsafe_ptr())
+    stk[unsafe_offset=0] = from_
+    var top = 1
+    while top > 0:
+        top -= 1
+        var s = stk[unsafe_offset=top]
+        if s < 0 or mark[unsafe_offset=s]:
+            continue
+        mark[unsafe_offset=s] = True
+        ref st = sp[unsafe_offset=s]
+        stk[unsafe_offset=top] = st.out1
+        stk[unsafe_offset=top + 1] = st.out2
+        stk[unsafe_offset=top + 2] = st.sub_start
+        top += 3
+
+
 def sbt_atomic_saves(nfa: NFA, idx: Int) -> Bool:
     """Comptime: does the body of the ATOMIC state `idx` write a slot (a
     kept lookaround inside it included)?"""
-    var cut = nfa.states[idx].sub_start
-    var seen = List[Bool](length=len(nfa.states), fill=False)
-    var stack: List[Int] = [nfa.states[idx].out1]
-    while len(stack) > 0:
-        var s = stack.pop()
-        if s < 0 or s == cut or seen[s]:
-            continue
-        seen[s] = True
-        ref st = nfa.states[s]
-        if st.kind == NFAStateKind.save:
+    var n = len(nfa.states)
+    var sp = Raw(nfa.states.unsafe_ptr())
+    var seen = List[Bool](length=n, fill=False)
+    # The body ends at the CUT.
+    Raw(seen.unsafe_ptr())[unsafe_offset=sp[unsafe_offset=idx].sub_start] = True
+    _sbt_flood(nfa, sp[unsafe_offset=idx].out1, seen)
+    for s in range(n):
+        if (
+            Raw(seen.unsafe_ptr())[unsafe_offset=s]
+            and sp[unsafe_offset=s].save_slot >= 0
+        ):
             return True
-        stack.append(st.out1)
-        stack.append(st.out2)
-        stack.append(st.sub_start)
     return False
 
 
-def sbt_save_once_bytes(nfa: NFA, cyclic: List[Bool]) -> String:
-    """Comptime: one byte per state, 1 for a SAVE whose slot it alone
-    writes and which lies on no cycle (`cyclic`, `split_cycle_flags`) —
-    so it runs at most once on any path, and on a successful one it is
-    the slot's only write. A group under a quantifier (cyclic) or copied
-    by a counted repetition (several SAVE states per slot) reads 0."""
+def sbt_saves_once(nfa: NFA, cyclic: List[Bool]) -> List[Bool]:
+    """Comptime, per state: is it a SAVE whose slot it alone writes and which
+    lies on no cycle (`cyclic`, `split_cycle_flags`)? It then runs at most
+    once on any path, and on a successful one it is the slot's only write. Not
+    in a group under a quantifier (cyclic), or copied by a counted repetition
+    (several SAVE states per slot)."""
     var n = len(nfa.states)
     var sp = Raw(nfa.states.unsafe_ptr())
-    var cyc = Raw(cyclic.unsafe_ptr())
     var nw = 2 * nfa.group_count + 2
-    var writers_l = List[Int](unsafe_uninit_length=nw)
-    var writers = Raw(writers_l.unsafe_ptr())
-    for i in range(nw):
-        writers[unsafe_offset=i] = 0
+    var writer_l = filled(nw, -1)
+    var writer = Raw(writer_l.unsafe_ptr())
+    var out = List[Bool](length=n, fill=False)
+    var once = Raw(out.unsafe_ptr())
     for i in range(n):
-        ref st = sp[unsafe_offset=i]
-        match st.kind:
-            case .save:
-                var slot = st.save_slot
-                if slot >= 0 and slot < nw:
-                    writers[unsafe_offset=slot] += 1
-            case _:
-                pass
-    var out = String(unsafe_uninit_length=n)
-    var p = out.unsafe_ptr_mut()
-    for i in range(n):
-        ref st = sp[unsafe_offset=i]
-        var once = False
-        match st.kind:
-            case .save:
-                var slot = st.save_slot
-                once = (
-                    slot >= 0
-                    and slot < nw
-                    and writers[unsafe_offset=slot] == 1
-                    and not cyc[unsafe_offset=i]
-                )
-            case _:
-                pass
-        Pointer(to=p[unsafe_offset=i]).unsafe_store(UInt8(1 if once else 0))
+        var slot = sp[unsafe_offset=i].save_slot
+        if 0 <= slot < nw:
+            var first = writer[unsafe_offset=slot]
+            if first < 0:
+                writer[unsafe_offset=slot] = i
+                once[unsafe_offset=i] = not Raw(cyclic.unsafe_ptr())[
+                    unsafe_offset=i
+                ]
+            else:
+                once[unsafe_offset=first] = False
     return out^
 
 
@@ -1998,7 +1912,7 @@ struct SbtInfo(Copyable, Movable, TrivialRegisterPassable):
     var eol_then_match: Bool
     """`_exit_is_eol_then_match` of this state."""
     var save_once: Bool
-    """`sbt_save_once_bytes` of this state."""
+    """`sbt_saves_once` of this state."""
     var cnt_known: Bool
     """`counted` holds `_sbt_counted_shape` of this state (with `ok`
     already False under a depth guard). False for a state the plan's
@@ -2095,35 +2009,14 @@ def _sbt_counted_none() -> SbtCounted:
 
 
 def _sbt_same_body(nfa: NFA, a: Int, b: Int) -> Bool:
-    """Comptime: `b` is a state of `a`'s kind consuming exactly `a`'s byte
-    set — `_sbt_body_eq` plus its caller's kind test, over raw pointers.
-    `a` is a consuming state; both indices are in range."""
-    var sp = Raw(nfa.states.unsafe_ptr())
-    ref sa = sp[unsafe_offset=a]
-    ref sb = sp[unsafe_offset=b]
-    match sa.kind:
-        case .char:
-            match sb.kind:
-                case .char:
-                    return sa.char_value == sb.char_value
-                case _:
-                    return False
-        case .charset:
-            match sb.kind:
-                case .charset:
-                    if sa.charset_index == sb.charset_index:
-                        return True
-                    var cp = Raw(nfa.charsets.unsafe_ptr())
-                    ref ca = cp[unsafe_offset=sa.charset_index]
-                    ref cb = cp[unsafe_offset=sb.charset_index]
-                    if ca.negated != cb.negated:
-                        return False
-                    return (ca.bitmap ^ cb.bitmap).reduce_or() == 0
-                case _:
-                    return False
-        case _:
-            assert sa.kind == NFAStateKind.any, "`a` takes a byte"
-            return sb.kind == NFAStateKind.any
+    """Comptime: does the state `b` take a byte, and exactly those that the
+    consuming state `a` takes?"""
+    return (
+        Raw(nfa.states.unsafe_ptr())[unsafe_offset=b].kind.is_consuming()
+        and not loop_body_bitmap(nfa, a)
+        .ne(loop_body_bitmap(nfa, b))
+        .reduce_or()
+    )
 
 
 def _sbt_required_run(
@@ -2293,18 +2186,10 @@ def _sbt_entered_again(
     var n = len(nfa.states)
     var sp = Raw(nfa.states.unsafe_ptr())
     var again = List[Bool](length=n + 1, fill=False)
-    var ap = Raw(again.unsafe_ptr())
-    var stack = List[Int](unsafe_uninit_length=5 * n + 4)
-    var stk = Raw(stack.unsafe_ptr())
-    var top = 0
     for s in range(n):
         ref st = sp[unsafe_offset=s]
-        match st.kind:
-            case .split:
-                if not Raw(cyclic.unsafe_ptr())[unsafe_offset=s]:
-                    continue
-            case _:
-                continue
+        if st.out2 < 0 or not Raw(cyclic.unsafe_ptr())[unsafe_offset=s]:
+            continue
         var body = st.out1 if st.greedy else st.out2
         var exit = st.out2 if st.greedy else st.out1
         if _sbt_is_simple_body(nfa, s, body):
@@ -2318,47 +2203,16 @@ def _sbt_entered_again(
             ):
                 continue
         else:
-            stk[unsafe_offset=top] = body
-            top += 1
-        stk[unsafe_offset=top] = exit
-        top += 1
-    while top > 0:
-        top -= 1
-        var s = stk[unsafe_offset=top]
-        if s < 0 or s >= n or ap[unsafe_offset=s]:
-            continue
-        ap[unsafe_offset=s] = True
-        ref st = sp[unsafe_offset=s]
-        stk[unsafe_offset=top] = st.out1
-        stk[unsafe_offset=top + 1] = st.out2
-        stk[unsafe_offset=top + 2] = st.sub_start
-        top += 3
+            _sbt_flood(nfa, body, again)
+        _sbt_flood(nfa, exit, again)
     return again^
 
 
 def _sbt_reaches(nfa: NFA, start: Int, goal: Int) -> Bool:
     """Comptime: does some path from `start` lead to `goal`?"""
-    var n = len(nfa.states)
-    var sp = Raw(nfa.states.unsafe_ptr())
-    var seen = List[Bool](length=n + 1, fill=False)
-    var vp = Raw(seen.unsafe_ptr())
-    var stack = List[Int](unsafe_uninit_length=2 * n + 4)
-    var stk = Raw(stack.unsafe_ptr())
-    stk[unsafe_offset=0] = start
-    var top = 1
-    while top > 0:
-        top -= 1
-        var s = stk[unsafe_offset=top]
-        if s == goal:
-            return True
-        if s < 0 or s >= n or vp[unsafe_offset=s]:
-            continue
-        vp[unsafe_offset=s] = True
-        ref st = sp[unsafe_offset=s]
-        stk[unsafe_offset=top] = st.out1
-        stk[unsafe_offset=top + 1] = st.out2
-        top += 2
-    return False
+    var seen = List[Bool](length=len(nfa.states) + 1, fill=False)
+    _sbt_flood(nfa, start, seen)
+    return Raw(seen.unsafe_ptr())[unsafe_offset=goal]
 
 
 def _sbt_set_confirms(nfa: NFA) -> Bool:
@@ -2375,32 +2229,14 @@ def _sbt_set_confirms(nfa: NFA) -> Bool:
 
 def _sbt_nested_states(nfa: NFA) -> List[Bool]:
     """Comptime: per state, is it inside a lookaround's body?"""
-    var n = len(nfa.states)
+    var nested = List[Bool](length=len(nfa.states) + 1, fill=False)
     var sp = Raw(nfa.states.unsafe_ptr())
-    var nested = List[Bool](length=n + 1, fill=False)
-    var np = Raw(nested.unsafe_ptr())
-    var stack = List[Int](unsafe_uninit_length=4 * n + 4)
-    var stk = Raw(stack.unsafe_ptr())
-    var top = 0
-    for s in range(n):
-        ref st = sp[unsafe_offset=s]
-        match st.kind:
+    for s in range(len(nfa.states)):
+        match sp[unsafe_offset=s].kind:
             case .lookahead | .lookbehind:
-                stk[unsafe_offset=top] = st.sub_start
-                top += 1
+                _sbt_flood(nfa, sp[unsafe_offset=s].sub_start, nested)
             case _:
                 pass
-    while top > 0:
-        top -= 1
-        var s = stk[unsafe_offset=top]
-        if s < 0 or s >= n or np[unsafe_offset=s]:
-            continue
-        np[unsafe_offset=s] = True
-        ref st = sp[unsafe_offset=s]
-        stk[unsafe_offset=top] = st.out1
-        stk[unsafe_offset=top + 1] = st.out2
-        stk[unsafe_offset=top + 2] = st.sub_start
-        top += 3
     return nested^
 
 
@@ -2439,23 +2275,13 @@ def _sbt_loop_remembers(
     if not backrefs:
         return True
     var seen = List[Bool](length=n, fill=False)
-    var stack: List[Int] = [exit_idx]
-    while len(stack) > 0:
-        var s = stack.pop()
-        if s < 0 or s >= n or seen[s]:
-            continue
-        seen[s] = True
-        ref st = sp[unsafe_offset=s]
-        match st.kind:
-            case .backref:
-                return False
-            case .match:
-                continue
-            case _:
-                pass
-        stack.append(st.out1)
-        stack.append(st.out2)
-        stack.append(st.sub_start)
+    _sbt_flood(nfa, exit_idx, seen)
+    for i in range(n):
+        if (
+            Raw(seen.unsafe_ptr())[unsafe_offset=i]
+            and sp[unsafe_offset=i].backref_group >= 0
+        ):
+            return False
     return True
 
 
@@ -2504,7 +2330,7 @@ def sbt_state_plan(nfa: NFA, cyclic: List[Bool], needs_guard: Bool) -> String:
     assert n > 0, "there is a MATCH"
     var sp = Raw(nfa.states.unsafe_ptr())
     var cp = Raw(nfa.charsets.unsafe_ptr())
-    var once = sbt_save_once_bytes(nfa, cyclic)
+    var once = sbt_saves_once(nfa, cyclic)
     var oncep = Raw(once.unsafe_ptr())
     var ch = sbt_choices(nfa, cyclic)
     # The states at which the walk of an alternation's arm ends: nothing may
@@ -2815,7 +2641,7 @@ def sbt_state_plan(nfa: NFA, cyclic: List[Bool], needs_guard: Bool) -> String:
             flags |= _SPF_ICASE
         if st.icase_unicode:
             flags |= _SPF_ICASE_UNICODE
-        if oncep[unsafe_offset=s] != 0:
+        if oncep[unsafe_offset=s]:
             flags |= _SPF_SAVE_ONCE
         if lb_pr[unsafe_offset=s]:
             flags |= _SPF_LB_PRUNABLE
