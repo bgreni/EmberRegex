@@ -45,6 +45,7 @@ the Pike VM.
 
 from std.collections import Array
 from std.memory import bitcast
+from std.memory.alloc import unsafe_alloc
 
 from .ast import AnchorKind
 from .charset import BITMAP_WIDTH, CharSet
@@ -563,6 +564,69 @@ struct StartJumps(Copyable, Movable):
                 tr[unsafe_offset=i] = Int32(t & ~LLF_START_TAG)
 
 
+struct FarLF(Copyable, Movable):
+    """The automaton of `Regex._bt_far`, for which hardly any pattern that may
+    ask it does: the address of what `build` made, 0 until then. Setting up an
+    empty one and taking it down was more code than the match() of such a
+    pattern. A copy has none yet."""
+
+    var at: Int
+    var asked: Int
+    """How often it was called without being used yet."""
+    var free: def(Int) thin -> None
+    """The way back, known to those only that call `build`."""
+    var room: Array[Int, 32]
+    """Never read. A `mut` argument of up to 256 bytes is passed by value and
+    handed back, field by field, by every out-of-line function that takes it:
+    with this a `Regex` is larger and goes by address."""
+
+    @always_inline
+    def __init__(out self):
+        self.at = 0
+        self.asked = 0
+        self.free = _far_none
+        self.room = Array[Int, 32](uninitialized=True)
+
+    @always_inline
+    def __init__(out self, *, copy: Self):
+        self = Self()
+
+    @always_inline
+    def __deinit__(deinit self):
+        if self.at != 0:
+            self.free(self.at)
+
+    def build(mut self, var nfa: NFA):
+        assert self.at == 0, "the lazy automaton is already built"
+        var p = unsafe_alloc[FarLFStore](1)
+        p.unsafe_write(FarLFStore(nfa^, LazyLF()))
+        self.at = Int(p)
+        self.free = _far_free
+
+    @always_inline
+    def store(self) -> Pointer[FarLFStore, MutAnyOrigin]:
+        assert self.at != 0, "the lazy automaton is not built"
+        return Pointer[FarLFStore, MutAnyOrigin](unsafe_from_address=self.at)
+
+
+@fieldwise_init
+struct FarLFStore(Movable):
+    """What `FarLF` points at."""
+
+    var nfa: NFA
+    var llf: LazyLF
+
+
+def _far_none(at: Int):
+    pass
+
+
+def _far_free(at: Int):
+    var p = Pointer[FarLFStore, MutAnyOrigin](unsafe_from_address=at)
+    p.unsafe_deinit_pointee()
+    p.unsafe_free()
+
+
 struct LazyLF(Copyable, Movable):
     """Forward and reverse lazy automata of one NFA.
 
@@ -577,8 +641,6 @@ struct LazyLF(Copyable, Movable):
     """For `match()`: a forward state is a sorted set of NFA states, nothing
     starts later, and nothing is dropped behind a MATCH."""
     var ready: Bool
-    var asked: Int
-    """`Regex._bt_far`: how often it was called without being used yet."""
     var sides: Bool
     """There are anchors."""
     var cls: List[UInt8]
@@ -622,7 +684,6 @@ struct LazyLF(Copyable, Movable):
         self.track_fresh = track_fresh
         self.mid_char = List[Bool]()
         self.ready = False
-        self.asked = 0
         self.sides = False
         self.jumps = StartJumps()
         self.rests = Rests()

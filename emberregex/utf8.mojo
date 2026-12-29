@@ -639,9 +639,7 @@ def ranges_combine(a: List[Int], b: List[Int], op: Int) -> List[Int]:
 
 def _case_vec(t: StringSpan[_]) -> SIMD[DType.int32, CASE_W]:
     """A case table (three planes of 6 bits per entry, see
-    tools/gen_case_tables.py) as one vector: a handful of whole-vector ops
-    in the comptime interpreter, which evaluates these for every program
-    that has a pattern at all, `(?iu)` or not."""
+    tools/gen_case_tables.py) as one vector."""
     var p = Raw(t.unsafe_ptr())
     var v = SIMD[DType.int32, CASE_W](0)
     for plane in range(3):
@@ -663,20 +661,33 @@ def _case_bytes(t: StringSpan[_], n: Int) -> String:
     return out^
 
 
-comptime _CPS = _case_vec(CASE_CPS)
-comptime _ORBIT_OF = _case_vec(CASE_ORBIT_OF)
-comptime _ORBIT_START = _case_vec(CASE_ORBIT_START)
-comptime _ORBIT_MEMBERS = _case_vec(CASE_ORBIT_MEMBERS)
+struct _CaseTable(TrivialRegisterPassable):
+    """A case table read entry by entry out of its literal. As a vector in a
+    module-level `comptime` it would be evaluated for every program that has a
+    pattern at all, `(?iu)` or not."""
+
+    var planes: Raw[UInt8, ImmStaticOrigin]
+
+    @always_inline
+    def __init__(out self, t: StaticString):
+        self.planes = Raw(t.unsafe_ptr())
+
+    @always_inline
+    def __getitem__(self, i: Int) -> Int:
+        var a = Int(self.planes[unsafe_offset=i])
+        var b = Int(self.planes[unsafe_offset=CASE_W + i])
+        var c = Int(self.planes[unsafe_offset=2 * CASE_W + i])
+        return (a << 12) + (b << 6) + c - CASE_CHAR0 * 4161
 
 
-def _case_index(cps: SIMD[DType.int32, CASE_W], cp: Int, start: Int) -> Int:
+def _case_index(cps: _CaseTable, cp: Int, start: Int) -> Int:
     """First index `>= start` of the ascending case codepoints whose value
     is `>= cp` (`CASE_NCPS` when there is none)."""
     var lo = start
     var hi = CASE_NCPS
     while lo < hi:
         var mid = (lo + hi) // 2
-        if Int(cps[mid]) < cp:
+        if cps[mid] < cp:
             lo = mid + 1
         else:
             hi = mid
@@ -688,16 +699,16 @@ def case_orbit(cp: Int) -> List[Int]:
     """Comptime: the codepoints `(?iu)` matches for literal `cp`, ascending —
     those with its simple case folding, as in Rust's regex
     (case_tables.mojo), or `[cp]` when `cp` is uncased."""
-    var cps = _CPS
+    var cps = _CaseTable(CASE_CPS)
     var i = _case_index(cps, cp, 0)
-    if i == CASE_NCPS or Int(cps[i]) != cp:
+    if i == CASE_NCPS or cps[i] != cp:
         return [cp]
-    var starts = _ORBIT_START
-    var members = _ORBIT_MEMBERS
-    var oid = Int(_ORBIT_OF[i])
+    var starts = _CaseTable(CASE_ORBIT_START)
+    var members = _CaseTable(CASE_ORBIT_MEMBERS)
+    var oid = _CaseTable(CASE_ORBIT_OF)[i]
     var out = List[Int]()
-    for k in range(Int(starts[oid]), Int(starts[oid + 1])):
-        out.append(Int(members[k]))
+    for k in range(starts[oid], starts[oid + 1]):
+        out.append(members[k])
     return out^
 
 
@@ -757,16 +768,16 @@ def case_fold_ranges(ranges: List[Int]) -> List[Int]:
     them when few orbits were hit, by one walk of the table otherwise.
     """
     var norm = normalize_ranges(ranges)
-    var cps = _CPS
-    var orbit_of = _ORBIT_OF
+    var cps = _CaseTable(CASE_CPS)
+    var orbit_of = _CaseTable(CASE_ORBIT_OF)
     var hit = List[Bool](length=CASE_NORBITS, fill=False)
     var hit_ids = List[Int]()
     var i = 0
     for r in range(len(norm) // 2):
         i = _case_index(cps, norm[2 * r], i)
         var hi = norm[2 * r + 1]
-        while i < CASE_NCPS and Int(cps[i]) <= hi:
-            var o = Int(orbit_of[i])
+        while i < CASE_NCPS and cps[i] <= hi:
+            var o = orbit_of[i]
             if not hit[o]:
                 hit[o] = True
                 hit_ids.append(o)
@@ -776,11 +787,11 @@ def case_fold_ranges(ranges: List[Int]) -> List[Int]:
 
     var added = List[Int]()
     if len(hit_ids) <= 32:
-        var starts = _ORBIT_START
-        var members = _ORBIT_MEMBERS
+        var starts = _CaseTable(CASE_ORBIT_START)
+        var members = _CaseTable(CASE_ORBIT_MEMBERS)
         for o in hit_ids:
-            for k in range(Int(starts[o]), Int(starts[o + 1])):
-                var v = Int(members[k])
+            for k in range(starts[o], starts[o + 1]):
+                var v = members[k]
                 var j = len(added)
                 added.append(v)
                 while j > 0 and added[j - 1] > v:
@@ -789,8 +800,8 @@ def case_fold_ranges(ranges: List[Int]) -> List[Int]:
                 added[j] = v
     else:
         for j in range(CASE_NCPS):
-            if hit[Int(orbit_of[j])]:
-                added.append(Int(cps[j]))
+            if hit[orbit_of[j]]:
+                added.append(cps[j])
 
     # Merge the class ranges with the (ascending) orbit members.
     var both = List[Int]()

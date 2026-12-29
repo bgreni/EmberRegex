@@ -201,6 +201,8 @@ from .lazy_lf import (
     LLF_UNKNOWN,
     LLK_BEFORE,
     LLK_DEAD_BEFORE,
+    FarLF,
+    FarLFStore,
     LazyLF,
     _Cache,
     has_anchor,
@@ -2470,7 +2472,6 @@ def _lane_may_go_far[pattern: String, flags: RegexFlags]() -> Bool:
         and not R._use_runs
         and R._strategy.start_anchor == AnchorKind.none
         and not R._use_scan_filter
-        and not R._use_bt_window
         and not R._can_be_empty
         and not R._use_lazy_lf
         and lazy_eligible(R.nfa)
@@ -2482,14 +2483,7 @@ def _lane_may_go_far[pattern: String, flags: RegexFlags]() -> Bool:
 
 def _lane_use_bt_far[pattern: String, flags: RegexFlags]() -> Bool:
     comptime R = Regex[pattern, flags]
-    comptime if R._may_go_far and not R._use_dfa_span:
-        return True
-    return False
-
-
-def _lane_has_llf[pattern: String, flags: RegexFlags]() -> Bool:
-    comptime R = Regex[pattern, flags]
-    comptime if R._use_lazy_lf or R._may_go_far:
+    comptime if R._may_go_far and not (R._use_dfa_span or R._use_bt_window):
         return True
     return False
 
@@ -2874,6 +2868,13 @@ def _lane_near_eager[pattern: String, flags: RegexFlags]() -> Bool:
     return (
         bits_prob(bitcast[DType.uint64, 4](R._first_byte_bitmap)) < NEAR_COMMON
     )
+
+
+def _lane_span_lane[pattern: String, flags: RegexFlags]() -> Bool:
+    comptime R = Regex[pattern, flags]
+    comptime if R._group_count > 0 and not R._one_walk:
+        return True
+    return False
 
 
 def _lane_loop_rows[pattern: String, flags: RegexFlags]() -> Int:
@@ -4099,7 +4100,6 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     # fields, or a program that only calls match() would build them.
     comptime _may_go_far = _lane_may_go_far[Self.pattern, Self.flags]()
     comptime _use_bt_far = _lane_use_bt_far[Self.pattern, Self.flags]()
-    comptime _has_llf = _lane_has_llf[Self.pattern, Self.flags]()
     # An anchor asks for a step at the end of the input. A `_wide` pattern
     # has no backtracker for its captures (lazy_look.mojo).
     comptime _use_look = _lane_use_look[Self.pattern, Self.flags]()
@@ -4142,7 +4142,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     # the three `@no_inline` lane methods 2 MB symbol names and a linker
     # assertion (`ld: name.size() <= maxLength`). Only ever read where
     # `_use_lf_lane` holds.
-    comptime _span_lane = Self._group_count > 0
+    # The capture lane may need the Pike VM for a span: not where the walk is
+    # exact, and its groups are those of the span.
+    comptime _span_lane = _lane_span_lane[Self.pattern, Self.flags]()
     comptime _use_lf_sheng = _lane_use_lf_sheng[Self.pattern, Self.flags]()
     # A list of strings, whole words or not (literal_list.mojo), serves the
     # search verbs without one either, and comes second in their chains.
@@ -4594,11 +4596,11 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     # with no budget, no stack guard and no engine behind it.
     comptime _one_walk = _lane_one_walk[Self.pattern, Self.flags]()
 
-    var _dfa_nfa: NFA if (
-        Self._use_lazy_dfa or Self._may_go_far or Self._wide
-    ) else NoneType
+    var _dfa_nfa: NFA if (Self._use_lazy_dfa or Self._wide) else NoneType
     var _dfa: LazyLF if Self._use_lazy_dfa else NoneType
-    var _llf: LazyLF if Self._has_llf else NoneType
+    var _llf: LazyLF if Self._use_lazy_lf else NoneType
+    # The same for `_bt_far`.
+    var _far_lf: FarLF if Self._may_go_far else NoneType
     var _lazy_slots: LazySlots if Self._use_lazy_slots else NoneType
     var _simd_lit: TypeForPrefixLength[
         Self._strategy.prefix_len
@@ -4614,6 +4616,10 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     var _stack_hi: Int
 
     def __init__(out self):
+        comptime if Self._may_go_far:
+            self._far_lf = FarLF()
+        else:
+            self._far_lf = None
         comptime if Self._sbt_plan.needs_guard:
             var bounds = sbt_stack_bounds()
             self._stack_lo = bounds.low
@@ -4637,14 +4643,10 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             comptime if Self._wide:
                 var nfa = runtime_nfa[Self._pat]()
                 self._dfa_nfa = rebind_var[type_of(self._dfa_nfa)](nfa^)
-            elif Self._may_go_far:
-                # `_bt_far` puts the real one here when it is called.
-                var nfa = NFA()
-                self._dfa_nfa = rebind_var[type_of(self._dfa_nfa)](nfa^)
             else:
                 self._dfa_nfa = rebind_var[type_of(self._dfa_nfa)](None)
             self._dfa = rebind_var[type_of(self._dfa)](None)
-        comptime if Self._has_llf:
+        comptime if Self._use_lazy_lf:
             var llf = LazyLF(
                 track_fresh=Self._llf_start_from_walk and Self._is_unicode
             )
@@ -4662,6 +4664,33 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             self._simd_lit = vec
         else:
             self._simd_lit = None
+
+    @always_inline
+    def _lf_store(mut self) -> Pointer[FarLFStore, MutAnyOrigin]:
+        """What `_bt_far` built."""
+        comptime if Self._may_go_far:
+            return self._far_lf.store()
+        else:
+            comptime assert False, "a pattern without `_bt_far`"
+
+    @always_inline
+    def _rt_nfa(mut self) -> ref[MutAnyOrigin] NFA:
+        """The NFA of the lazy leftmost-first automaton."""
+        comptime if Self._use_lazy_lf:
+            return Pointer(to=rebind[NFA](self._dfa_nfa)).unsafe_origin_cast[
+                MutAnyOrigin
+            ]()[]
+        else:
+            return self._lf_store()[].nfa
+
+    @always_inline
+    def _rt_llf(mut self) -> ref[MutAnyOrigin] LazyLF:
+        comptime if Self._use_lazy_lf:
+            return Pointer(to=rebind[LazyLF](self._llf)).unsafe_origin_cast[
+                MutAnyOrigin
+            ]()[]
+        else:
+            return self._lf_store()[].llf
 
     # --- match() on a table, or on the lazy automaton ---------------------
     # Only the lazy one can raise (EngineGaveUp -> Pike VM fallback); the
@@ -7129,8 +7158,8 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         at `q` and the start plan is on, for `_llf_try` to go on there.
         `anchored`: of the match that starts at `p`."""
         ref gap = gap_at[]
-        ref nfa = rebind[NFA](self._dfa_nfa)
-        ref llf = rebind[LazyLF](self._llf)
+        ref nfa = self._rt_nfa()
+        ref llf = self._rt_llf()
         llf.ensure_init(nfa)
         var input_len = len(input)
         var row = llf.ncls * LLF_ROW_BYTES
@@ -11270,24 +11299,23 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         """`_bt_candidate` for `_use_bt_far` after many failures: the start
         of the next match, from the lazy leftmost-first DFA, or -1."""
         var n = len(input)
-        ref nfa = rebind[NFA](self._dfa_nfa)
-        ref llf = rebind[LazyLF](self._llf)
-        if len(nfa.states) == 0:
-            # Counted over all searches: short inputs add up.
-            llf.asked += 1
-            if llf.asked <= FAR_FAILS_COLD and far_at != FAR_NOW:
-                return self._bt_first_byte(input, n, pos)
-            nfa = runtime_nfa[Self._pat]()
+        comptime if Self._may_go_far:
+            if self._far_lf.at == 0:
+                # Counted over all searches: short inputs add up.
+                self._far_lf.asked += 1
+                if self._far_lf.asked <= FAR_FAILS_COLD and far_at != FAR_NOW:
+                    return self._bt_first_byte(input, n, pos)
+                self._far_lf.build(runtime_nfa[Self._pat]())
         try:
             var p = self._llf_candidate(input, n, pos)
-            var read = llf.fwd.bytes
+            var read = self._rt_llf().fwd.bytes
             var gap = GapAt(Self._use_plan)
             var end = self._llf_find_end(input, p, Pointer(to=gap))[0]
             if end < 0:
                 return -1
-            read = rebind[LazyLF](self._llf).fwd.bytes - read
-            var start = rebind[LazyLF](self._llf).rev_find_start(
-                rebind[NFA](self._dfa_nfa), input, end, p
+            read = self._rt_llf().fwd.bytes - read
+            var start = self._rt_llf().rev_find_start(
+                self._rt_nfa(), input, end, p
             )
             assert start >= 0, "lazy reverse DFA lost the match start"
             if read > 4 * (start - pos) + FAR_SLACK:

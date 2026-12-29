@@ -117,6 +117,16 @@ seconds per pass, and the IR in front of any pass. Rules found with it:
   lookahead table and a nested simulation into every program that has a
   fallback, 9,000 lines of LLVM IR (`PikeVM.looks`): -3 % for ten searches.
 - A set of bytes is a `ByteBits` (simd_kernels.mojo), never a `List`.
+- **`iota` of std is a `comptime for`**: the elaborator writes out each step,
+  256 of them for the byte ramp of the determinizers, in every program.
+  `ramp` (raw.mojo) is a loop: -9 M blocks for one findall.
+- An analysis that is asked for in the TYPE of a field is paid by a program
+  with one match() too: whether a pattern has a literal window decided a
+  field's type, -25 M once it did not.
+- **What a field sets up and takes down is code in every program.** The lazy
+  automaton behind a capture pattern's failures was an empty `NFA` and
+  `LazyLF` in each `Regex`. It is an address now, with the function that frees
+  it next to it, which only the code that builds one names (`FarLF`): -10 M.
 - An empty `def main()` is 960 M blocks, `import emberregex` 971 M: the floor of
   a file is Mojo's own prelude (121,000 lines of IR), not the library.
 - What did NOT matter: the size of `Regex` as a type (fields made `NoneType`:
@@ -126,6 +136,15 @@ seconds per pass, and the IR in front of any pass. Rules found with it:
   -1.3 % for one search, +0.3 % for ten), the parser's `name == "alpha"` and
   error strings (-0.03 % for 120 places), `--run-parameter-verifier=false`
   (nothing).
+
+## `mut` arguments go by value (Mojo 1.3.0, 2026-12)
+
+A `mut` argument of up to 256 bytes of an out-of-line function is passed field
+by field and handed back the same way, whether or not the function changes it;
+one that is never touched is dropped. From 264 bytes on it is an address. A
+`Regex` that shrank from a kilobyte to 40 bytes made every search of its
+pattern 10 ns slower: ten registers in and out of `_search_general`
+(`FarLF.room`).
 
 ## Symbolicated profiles of the compiler
 

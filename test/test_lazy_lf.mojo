@@ -10,6 +10,7 @@ give up) are pinned in test_lazy_dfa_cache.mojo.
 from emberregex import Regex
 from emberregex.executor import PikeVM, _VMBuffers
 from emberregex.lazy_lf import (
+    FarLF,
     LazyLF,
     LLF_FRESH_TAG,
     LLF_ID_MASK,
@@ -99,7 +100,7 @@ def test_capture_patterns_ask_it_after_failures() raises:
     text += (" " + "a" * 8 + "b" * 13 + "c") * 60
     var re = R()
     assert_equal(re.count(text, 0, 300), 0)
-    assert_equal(len(rebind[NFA](re._dfa_nfa).states), 0)
+    assert_equal(rebind[FarLF](re._far_lf).at, 0)
     for _ in range(3):
         var ms = re.finditer(text)
         assert_equal(len(ms), 2)
@@ -108,7 +109,7 @@ def test_capture_patterns_ask_it_after_failures() raises:
         assert_equal(ms[1].span(), (430, 456))
         assert_equal((ms[1].slots[2], ms[1].slots[3]), (454, 455))
         assert_equal((ms[1].slots[4], ms[1].slots[5]), (455, 456))
-    assert_true(len(rebind[NFA](re._dfa_nfa).states) > 0)
+    assert_true(rebind[FarLF](re._far_lf).at != 0)
     # One run that spends the backtracker's budget; the match is behind it.
     var run = "ab" * 3000 + "b" * 12 + "c."
     for verb in range(4):
@@ -124,7 +125,7 @@ def test_capture_patterns_ask_it_after_failures() raises:
         elif cold.is_match(run + hit) and not cold.is_match(run):
             at = 6014
         assert_equal(at, 6014)
-        assert_true(len(rebind[NFA](cold._dfa_nfa).states) > 0)
+        assert_true(rebind[FarLF](cold._far_lf).at != 0)
     # Behind it the matches are close together, with starts that fail in
     # between: the attempts have their turn again. One verb wants the first
     # match alone.

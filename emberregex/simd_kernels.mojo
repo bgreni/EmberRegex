@@ -31,7 +31,7 @@ from std.sys import simd_width_of
 from std.sys.info import CompilationTarget
 from std.sys.intrinsics import llvm_intrinsic
 
-from .raw import Raw, ordinal, span_cut
+from .raw import Raw, ordinal, ramp, span_cut
 from .charset import BITMAP_WIDTH
 from .simd_scan import (
     SHORT_MIN,
@@ -262,7 +262,7 @@ def bits_are_span(set: ByteBits, k: Int) -> Bool:
     )
 
 
-comptime _BIT16 = SIMD[DType.uint16, 16](1) << iota[DType.uint16, 16]()
+comptime _BIT16 = SIMD[DType.uint16, 16](1) << ramp[DType.uint16, 16]()
 
 
 def class_masks(

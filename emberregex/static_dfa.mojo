@@ -18,7 +18,7 @@ from std.collections import Array
 from std.math import iota
 from std.sys import simd_width_of
 
-from .raw import Raw, ordinal, span_cut
+from .raw import Raw, ordinal, ramp, span_cut
 from .ast import AnchorKind
 from .constants import CHAR_NEWLINE, is_word_byte
 from .nfa import NFA, NFAStateKind
@@ -891,7 +891,7 @@ def _classic_flags(
     return fl
 
 
-comptime _IOTA256_I64 = iota[DType.int64, 256]()
+comptime _IOTA256_I64 = ramp[DType.int64, 256]()
 
 
 @always_inline
@@ -1277,8 +1277,8 @@ def _bs_members(bits: _StateBits, nw: Int = 64) -> List[Int]:
 comptime _MIN_CAP = 128
 
 
-comptime _BIT64 = SIMD[DType.uint64, 64](1) << iota[DType.uint64, 64]()
-comptime _IOTA256 = iota[DType.int32, 256]()
+comptime _BIT64 = SIMD[DType.uint64, 64](1) << ramp[DType.uint64, 64]()
+comptime _IOTA256 = ramp[DType.int32, 256]()
 
 
 def _minimize(
@@ -2741,15 +2741,18 @@ def _pivot_prefilter(d: EagerDFA) -> Tuple[Int, Int]:
     var ranks = PROBE_RANKS
     var pivot = -1
     var best_rank = 1_000_000
-    for b in range(256):
-        var t1 = Int(row1[b])
-        if t1 < 0 or t1 == s1:
-            continue
-        if Int(live[b]) != 1:  # another state's live entry in column b
-            continue
-        if Int(ranks[b]) < best_rank:
-            best_rank = Int(ranks[b])
-            pivot = b
+    var alone = pack_bits[dtype=DType.uint64, width=4](
+        row1.ge(zero) & ~loops1 & live.eq(one)
+    )
+    for w in range(4):
+        var bits = alone[w]
+        while bits != 0:
+            var b = w * 64 + Int(count_trailing_zeros(bits))
+            bits &= bits - 1
+            var rank = Int(ranks[b])
+            if rank < best_rank:
+                best_rank = rank
+                pivot = b
     if pivot < 0:
         return (-1, -1)
 
@@ -2956,7 +2959,7 @@ def _edfa_start_bytes(after_nl: Int, after_word: Int, other: Int) -> String:
     """Comptime: for every byte `b`, the id of the state a walk starts in
     right after `b` — 256 UInt8 ids (they fit: EDFA_STATE_CAP)."""
     comptime V = SIMD[DType.int32, 256]
-    var b = iota[DType.int32, 256]()
+    var b = ramp[DType.int32, 256]()
     var lower = b.ge(V(ord("a"))) & b.le(V(ord("z")))
     var upper = b.ge(V(ord("A"))) & b.le(V(ord("Z")))
     var digit = b.ge(V(ord("0"))) & b.le(V(ord("9")))

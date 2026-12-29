@@ -38,6 +38,16 @@ def filled(n: Int, v: Int) -> List[Int]:
     return out^
 
 
+def ramp[dt: DType, n: Int]() -> SIMD[dt, n]:
+    """Comptime: `std.math.iota`, which is a `comptime for`: the compiler
+    writes out each of its steps, 256 of them in every program."""
+    var v = SIMD[dt, n](0)
+    var p = Pointer(to=v).unsafe_bitcast[Scalar[dt]]()
+    for i in range(n):
+        p[unsafe_offset=i] = Scalar[dt](i)
+    return v
+
+
 def ordinal[T: AnyType, //](e: T) -> Int:
     """The place of an enum's case among its cases, for enums without a
     payload, which are one byte. Their `__eq__` compares it: the one that Mojo

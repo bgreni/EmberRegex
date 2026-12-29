@@ -38,6 +38,7 @@ shuffle-engine search_forward here any more.
 """
 
 from std.collections import Array
+from std.memory import pack_bits
 from std.sys import simd_width_of
 
 from .raw import Raw
@@ -121,17 +122,44 @@ def sheng_masks_str[cap: Int](d: EagerDFA, enabled: Bool) -> String:
     if not enabled:
         return out^
     var p = out.unsafe_ptr_mut()
-    # The masks are the table transposed (byte-major): each live cell is
-    # read and written through a raw pointer, ~2 us a cell in the comptime
-    # interpreter. (The lane form this replaces paid a ~12 us lane write
-    # per cell into a 256-lane vector, plus sixteen loads of every row.)
+    # The masks are the table transposed (byte-major). Most bytes have the
+    # mask of the byte before them, so a mask is made cell by cell only where
+    # some row changes (`new`, a bit per byte), and copied otherwise.
+    comptime Half = SIMD[DType.int64, 128]
     var tp = Raw(d.table.unsafe_ptr())
+    var new = SIMD[DType.uint64, 4](1, 0, 0, 0)
     for s in range(d.num_states):
-        var base = s * 256
-        for b in range(256):
-            var t = tp[unsafe_offset=base + b]
-            if t >= 0:
-                p[unsafe_offset=b * cap + s] = UInt8(t)
+        var row = tp.p.unsafe_offset(s * 256).unsafe_bitcast[Int64]()
+        # The rows' places 0..127 against 1..128, and 127..254 against
+        # 128..255.
+        var lo = row.unsafe_load[width=128]().ne(
+            row.unsafe_offset(1).unsafe_load[width=128]()
+        )
+        var hi = (
+            row.unsafe_offset(127)
+            .unsafe_load[width=128]()
+            .ne(row.unsafe_offset(128).unsafe_load[width=128]())
+        )
+        var l = pack_bits[dtype=DType.uint64, width=2](lo)
+        var h = pack_bits[dtype=DType.uint64, width=2](hi)
+        new |= SIMD[DType.uint64, 4](
+            l[0] << 1, (l[1] << 1) | (l[0] >> 63), h[0], h[1]
+        )
+    var fresh = UInt64(0)
+    for b in range(256):
+        if b & 63 == 0:
+            fresh = new[b >> 6]
+        var at = b * cap
+        if fresh & 1 != 0:
+            for s in range(d.num_states):
+                var t = tp[unsafe_offset=s * 256 + b]
+                if t >= 0:
+                    p[unsafe_offset=at + s] = UInt8(t)
+        else:
+            for k in range(0, cap, 16):
+                var to = p.unsafe_offset(at + k)
+                to.unsafe_store(to.unsafe_offset(-cap).unsafe_load[width=16]())
+        fresh >>= 1
     return out^
 
 

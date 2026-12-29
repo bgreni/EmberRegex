@@ -1532,15 +1532,17 @@ def prefix_nfa(nfa: NFA, lit_state: Int) -> NFA:
     DFA, walked left from a literal occurrence, finds where a match
     using that occurrence can start (the reverse-inner prefilter)."""
     var p = nfa.copy()
+    var sp = Raw(p.states.unsafe_ptr())
     for i in range(len(p.states)):
-        if p.states[i].kind == NFAStateKind.match:
-            p.states[i].kind = NFAStateKind.split
-            p.states[i].out1 = -1
-            p.states[i].out2 = -1
-    if lit_state >= 0 and lit_state < len(p.states):
-        p.states[lit_state].kind = NFAStateKind.match
-        p.states[lit_state].out1 = -1
-        p.states[lit_state].out2 = -1
+        ref st = sp[unsafe_offset=i]
+        if i == lit_state:
+            st.kind = NFAStateKind.match
+        elif st.kind == NFAStateKind.match:
+            st.kind = NFAStateKind.split
+        else:
+            continue
+        st.out1 = -1
+        st.out2 = -1
     return p^
 
 

@@ -45,9 +45,8 @@ Continuation closures are memoized per target state in one flat pool.
 """
 
 from std.bit import count_leading_zeros
-from std.math import iota
 
-from .raw import Raw
+from .raw import Raw, ramp
 from .ast import AnchorKind
 from .nfa import NFA, NFAStateKind
 from .static_dfa import (
@@ -238,7 +237,7 @@ comptime _LF_TAIL_SALT_O: UInt64 = 0x165667B19E3779F9
 comptime _LF_TAIL_SALT_N: UInt64 = 0x27D4EB2F165667C5
 
 
-comptime _IOTA64 = iota[DType.uint64, 64]()
+comptime _IOTA64 = ramp[DType.uint64, 64]()
 
 
 def _lf_memo_closure(

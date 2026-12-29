@@ -1,75 +1,73 @@
-"""Compile-time character constants."""
+"""Compile-time character constants, as numbers: `ord()` of a literal is some
+seven calls in the comptime interpreter, and every program with a pattern
+evaluates all of these."""
 
 
-def __to_byte[c: StringLiteral]() -> Byte:
-    return Byte(ord(c))
-
-
-comptime CHAR_A_LOWER = __to_byte["a"]()
-comptime CHAR_A_UPPER = __to_byte["A"]()
-comptime CHAR_BACKSLASH = __to_byte["\\"]()
-comptime CHAR_BANG = __to_byte["!"]()
-comptime CHAR_B_LOWER = __to_byte["b"]()
-comptime CHAR_B_UPPER = __to_byte["B"]()
-comptime CHAR_C_LOWER = __to_byte["c"]()
-comptime CHAR_CARET = __to_byte["^"]()
-comptime CHAR_COLON = __to_byte[":"]()
-comptime CHAR_COMMA = __to_byte[","]()
-comptime CHAR_CR = __to_byte["\r"]()
-comptime CHAR_DOLLAR = __to_byte["$"]()
-comptime CHAR_DOT = __to_byte["."]()
-comptime CHAR_D_LOWER = __to_byte["d"]()
-comptime CHAR_D_UPPER = __to_byte["D"]()
-comptime CHAR_EQUALS = __to_byte["="]()
-comptime CHAR_F_LOWER = __to_byte["f"]()
-comptime CHAR_F_UPPER = __to_byte["F"]()
-comptime CHAR_GREATER_THAN = __to_byte[">"]()
-comptime CHAR_G_LOWER = __to_byte["g"]()
-comptime CHAR_HASH = __to_byte["#"]()
-comptime CHAR_I_LOWER = __to_byte["i"]()
-comptime CHAR_LBRACE = __to_byte["{"]()
-comptime CHAR_LBRACKET = __to_byte["["]()
-comptime CHAR_LESS_THAN = __to_byte["<"]()
-comptime CHAR_LPAREN = __to_byte["("]()
-comptime CHAR_MINUS = __to_byte["-"]()
-comptime CHAR_M_LOWER = __to_byte["m"]()
-comptime CHAR_NEWLINE = __to_byte["\n"]()
-comptime CHAR_NINE = __to_byte["9"]()
-comptime CHAR_ONE = __to_byte["1"]()
-comptime CHAR_PIPE = __to_byte["|"]()
-comptime CHAR_PLUS = __to_byte["+"]()
-comptime CHAR_P_LOWER = __to_byte["p"]()
-comptime CHAR_P_UPPER = __to_byte["P"]()
-comptime CHAR_QUESTION = __to_byte["?"]()
-comptime CHAR_RBRACE = __to_byte["}"]()
-comptime CHAR_RBRACKET = __to_byte["]"]()
-comptime CHAR_RPAREN = __to_byte[")"]()
-comptime CHAR_S = __to_byte["S"]()
-comptime CHAR_SEVEN = __to_byte["7"]()
-comptime CHAR_SPACE = __to_byte[" "]()
-comptime CHAR_STAR = __to_byte["*"]()
-comptime CHAR_S_LOWER = __to_byte["s"]()
-comptime CHAR_TAB = __to_byte["\t"]()
-comptime CHAR_U_LOWER = __to_byte["u"]()
-comptime CHAR_U_UPPER = __to_byte["U"]()
-comptime CHAR_UNDERSCORE = __to_byte["_"]()
-comptime CHAR_W_LOWER = __to_byte["w"]()
-comptime CHAR_W_UPPER = __to_byte["W"]()
-comptime CHAR_X_LOWER = __to_byte["x"]()
-comptime CHAR_ZERO = __to_byte["0"]()
-comptime CHAR_Z_LOWER = __to_byte["z"]()
-comptime CHAR_Z_UPPER = __to_byte["Z"]()
-comptime CHAR_H_LOWER = __to_byte["h"]()
-comptime CHAR_H_UPPER = __to_byte["H"]()
-comptime CHAR_V_LOWER = __to_byte["v"]()
-comptime CHAR_V_UPPER = __to_byte["V"]()
-comptime CHAR_VTAB = __to_byte["\x0b"]()
-comptime CHAR_FF = __to_byte["\x0c"]()
-comptime CHAR_BELL = __to_byte["\x07"]()
-comptime CHAR_BACKSPACE = __to_byte["\x08"]()
-comptime CHAR_n = __to_byte["n"]()
-comptime CHAR_r = __to_byte["r"]()
-comptime CHAR_t = __to_byte["t"]()
+comptime CHAR_A_LOWER: Byte = 0x61  # `a`
+comptime CHAR_A_UPPER: Byte = 0x41  # `A`
+comptime CHAR_BACKSLASH: Byte = 0x5C  # `\\`
+comptime CHAR_BANG: Byte = 0x21  # `!`
+comptime CHAR_B_LOWER: Byte = 0x62  # `b`
+comptime CHAR_B_UPPER: Byte = 0x42  # `B`
+comptime CHAR_C_LOWER: Byte = 0x63  # `c`
+comptime CHAR_CARET: Byte = 0x5E  # `^`
+comptime CHAR_COLON: Byte = 0x3A  # `:`
+comptime CHAR_COMMA: Byte = 0x2C  # `,`
+comptime CHAR_CR: Byte = 0x0D  # `\r`
+comptime CHAR_DOLLAR: Byte = 0x24  # `$`
+comptime CHAR_DOT: Byte = 0x2E  # `.`
+comptime CHAR_D_LOWER: Byte = 0x64  # `d`
+comptime CHAR_D_UPPER: Byte = 0x44  # `D`
+comptime CHAR_EQUALS: Byte = 0x3D  # `=`
+comptime CHAR_F_LOWER: Byte = 0x66  # `f`
+comptime CHAR_F_UPPER: Byte = 0x46  # `F`
+comptime CHAR_GREATER_THAN: Byte = 0x3E  # `>`
+comptime CHAR_G_LOWER: Byte = 0x67  # `g`
+comptime CHAR_HASH: Byte = 0x23  # `#`
+comptime CHAR_I_LOWER: Byte = 0x69  # `i`
+comptime CHAR_LBRACE: Byte = 0x7B  # `{`
+comptime CHAR_LBRACKET: Byte = 0x5B  # `[`
+comptime CHAR_LESS_THAN: Byte = 0x3C  # `<`
+comptime CHAR_LPAREN: Byte = 0x28  # `(`
+comptime CHAR_MINUS: Byte = 0x2D  # `-`
+comptime CHAR_M_LOWER: Byte = 0x6D  # `m`
+comptime CHAR_NEWLINE: Byte = 0x0A  # `\n`
+comptime CHAR_NINE: Byte = 0x39  # `9`
+comptime CHAR_ONE: Byte = 0x31  # `1`
+comptime CHAR_PIPE: Byte = 0x7C  # `|`
+comptime CHAR_PLUS: Byte = 0x2B  # `+`
+comptime CHAR_P_LOWER: Byte = 0x70  # `p`
+comptime CHAR_P_UPPER: Byte = 0x50  # `P`
+comptime CHAR_QUESTION: Byte = 0x3F  # `?`
+comptime CHAR_RBRACE: Byte = 0x7D  # `}`
+comptime CHAR_RBRACKET: Byte = 0x5D  # `]`
+comptime CHAR_RPAREN: Byte = 0x29  # `)`
+comptime CHAR_S: Byte = 0x53  # `S`
+comptime CHAR_SEVEN: Byte = 0x37  # `7`
+comptime CHAR_SPACE: Byte = 0x20
+comptime CHAR_STAR: Byte = 0x2A  # `*`
+comptime CHAR_S_LOWER: Byte = 0x73  # `s`
+comptime CHAR_TAB: Byte = 0x09  # `\t`
+comptime CHAR_U_LOWER: Byte = 0x75  # `u`
+comptime CHAR_U_UPPER: Byte = 0x55  # `U`
+comptime CHAR_UNDERSCORE: Byte = 0x5F  # `_`
+comptime CHAR_W_LOWER: Byte = 0x77  # `w`
+comptime CHAR_W_UPPER: Byte = 0x57  # `W`
+comptime CHAR_X_LOWER: Byte = 0x78  # `x`
+comptime CHAR_ZERO: Byte = 0x30  # `0`
+comptime CHAR_Z_LOWER: Byte = 0x7A  # `z`
+comptime CHAR_Z_UPPER: Byte = 0x5A  # `Z`
+comptime CHAR_H_LOWER: Byte = 0x68  # `h`
+comptime CHAR_H_UPPER: Byte = 0x48  # `H`
+comptime CHAR_V_LOWER: Byte = 0x76  # `v`
+comptime CHAR_V_UPPER: Byte = 0x56  # `V`
+comptime CHAR_VTAB: Byte = 0x0B
+comptime CHAR_FF: Byte = 0x0C
+comptime CHAR_BELL: Byte = 0x07
+comptime CHAR_BACKSPACE: Byte = 0x08
+comptime CHAR_n: Byte = 0x6E  # `n`
+comptime CHAR_r: Byte = 0x72  # `r`
+comptime CHAR_t: Byte = 0x74  # `t`
 
 
 @always_inline
