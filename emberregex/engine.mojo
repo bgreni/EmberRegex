@@ -148,6 +148,7 @@ from .fingerprint import (
     fingerprint_cost,
     fingerprint_holds,
     build_fingerprint,
+    fp_lead_in,
     fingerprint_find,
 )
 from std.sys import simd_width_of
@@ -11124,24 +11125,51 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         With a start plan and ASK_WHOLE bytes to go only the next
         NEAR_REQUIRED are looked at: the plan's scan is as long as this one,
         and it asks the rest when it stops paying (`_ask_required`). ASK_FAR
-        is the position then. `later`: this question is not the verb's first,
-        and is asked with less code."""
+        is the position then. But where these bytes have the one the plan's scan
+        looks for first, and not the one asked for, that is the rarer one in
+        this text, and it is looked for to the end. `later`: this question is
+        not the verb's first, and is asked with less code."""
         comptime K = Self._ask_kind
-        var text = input
         comptime if K == _Ask.pivot:
             if self._short_absent_from(input, start):
                 return (-1, -1)
+        var end = len(input)
         comptime if Self._strategy.start_anchor == AnchorKind.bol:
             # There is one attempt, which may end in the first line.
             if start < len(input) and not self._first_byte_hit(
                 input.unsafe_get(start)
             ):
                 return (-1, -1)
-            text = span_cut(input, 0, min(len(input), start + NEAR_REQUIRED))
+            end = min(end, start + NEAR_REQUIRED)
         elif Self._use_plan:
             if len(input) - start >= ASK_WHOLE:
-                text = span_cut(input, 0, start + NEAR_REQUIRED)
-        var none = -1 if len(text) == len(input) else start
+                comptime if K == _Ask.byte or K == _Ask.literal:
+                    return self._ask_long(input, start)
+                end = start + NEAR_REQUIRED
+        return self._ask_in[later=later](input, end, start)
+
+    @no_inline
+    def _ask_long[
+        origin: Origin, //
+    ](self, input: Span[Byte, origin], start: Int) -> Tuple[Int, Int]:
+        """`_ask` for one byte or literal in a long text with a start plan."""
+        var end = start + NEAR_REQUIRED
+        comptime LEAD = Self._fp if Self._use_fp else Self._gap.fp
+        var r = self._ask_in(input, end, start)
+        if r[1] == ASK_FAR and fp_lead_in[fp=LEAD](
+            span_cut(input, 0, end), start
+        ):
+            return self._ask_in(input, len(input), start)
+        return r
+
+    @always_inline
+    def _ask_in[
+        origin: Origin, //, later: Bool = False
+    ](self, input: Span[Byte, origin], end: Int, start: Int) -> Tuple[Int, Int]:
+        """The scan of `_ask`, over the text before `end`."""
+        comptime K = Self._ask_kind
+        var text = span_cut(input, 0, end)
+        var none = -1 if end == len(input) else start
         var far = -1 if none < 0 else ASK_FAR
         var from_ = start
         var at = start

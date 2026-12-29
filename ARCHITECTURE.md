@@ -355,7 +355,9 @@ nothing around it, in every verb (`_bol_walk`); `is_match` gives that walk only 
 bytes that decide (`_exists_plan`).
 And in front of a start plan only the next `NEAR_REQUIRED` bytes of a text of
 `ASK_WHOLE` (8192) bytes or more are looked at, because the plan's own scan is as
-long as this one.
+long as this one. If those bytes have what the plan's scan stops at and not what
+is asked for, the question goes on to the end after all (`_ask_long`): in prose
+the `]` of a log line is rarer than the `P` of its `HTTP/`.
 
 The class runs ask too, but not in `iter()`, and only in texts of 64 to 2048
 bytes unless they end in a literal (`\w+ing`): in longer ones their kernel reads

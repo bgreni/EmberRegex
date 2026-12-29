@@ -170,6 +170,23 @@ def test_a_part_of_the_literal_moves_no_start() raises:
     assert_equal(re.count("abcabczxy abcabcabczxyxz"), 2)
 
 
+def test_the_question_of_a_text_full_of_the_plans_byte() raises:
+    # The next bytes have digits, which the plan looks for first, and no `]`:
+    # that is asked for to the end. Without a digit there the plan goes on.
+    comptime R = Regex["\\d+P\\w+\\]"]
+    comptime if HAS_FAST_BYTE_SHUFFLE:
+        comptime assert R._use_fp and R._ask_kind == _Ask.byte
+        var re = R()
+        var digits = String("12 ab ") * 2000
+        assert_equal(re._ask(digits.as_bytes(), 0)[0], -1)
+        assert_equal(re._ask((digits + "7P_]").as_bytes(), 0)[1], 12003)
+        assert_equal(re.search(digits + "7P_]").span(), (12000, 12004))
+        for begin in ["", "ab " * 400]:
+            var none = begin + "ab " * 3000 + "12"
+            assert_equal(re._ask(none.as_bytes(), 0)[1], ASK_FAR)
+            assert_equal(re.count(none), 0)
+
+
 def test_the_part_is_not_the_literal_again() raises:
     # The search lane has looked for all of `://` when it would ask.
     comptime Url = Regex["[a-z]+://\\w+"]
