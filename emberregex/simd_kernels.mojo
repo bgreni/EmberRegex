@@ -58,8 +58,12 @@ enum AccelKind(Writable):
     case shufti
     """One bucket bit per distinct high nibble; exact for <= 8 of
     them."""
+    case outside
+    """The shufti tables of the bytes that are NOT in the set, for one like the
+    exits of `\\w+`: all of the high nibbles in it, a few in the rest."""
     case truffle
-    """A 16x16 membership bitmap; encodes any byte set."""
+    """A 16x16 membership bitmap; encodes any byte set, with a shuffle and a
+    select more."""
 
     def __eq__(self, other: Self) -> Bool:
         return ordinal(self) == ordinal(other)
@@ -269,20 +273,27 @@ def class_masks(
     set: ByteBits,
 ) -> Tuple[AccelKind, _NibbleTable, _NibbleTable]:
     """Comptime: a byte set as (kind, t0, t1) for `find_in_class`: shufti,
-    a bucket bit per high nibble that occurs, when these are at most eight,
-    else truffle, the 16x16 bitmap with the rows of high nibbles 0-7 in t0
-    and 8-15 in t1.
+    a bucket bit per high nibble that occurs, when these are at most eight, or
+    the same of the other bytes when theirs are, else truffle, the 16x16
+    bitmap with the rows of high nibbles 0-7 in t0 and 8-15 in t1.
 
     `b in set <=> t0[b & 0xF] & t1[b >> 4] != 0` is exact because each entry
     of shufti's t1 has one bucket bit."""
     # Rows of the grid = high nibbles, 16 bits each (bit = low nibble).
     var rows = SIMD[DType.uint16, 16](0)
     var nrows = 0
+    var full = 0
     for hi in range(16):
         var bits = (set[hi >> 2] >> UInt64(16 * (hi & 3))) & 0xFFFF
         if bits != 0:
             rows[hi] = UInt16(bits)
             nrows += 1
+            full += Int(bits == 0xFFFF)
+    var kind = AccelKind.shufti if nrows <= 8 else AccelKind.truffle
+    if nrows > 8 and full >= 8:
+        kind = AccelKind.outside
+        rows = ~rows
+        nrows = 16 - full
     var t0 = _NibbleTable(0)
     var t1 = _NibbleTable(0)
     var next_bucket = 0
@@ -302,7 +313,7 @@ def class_masks(
                 t0 |= row.select(bit, _NibbleTable(0))
             else:
                 t1 |= row.select(bit, _NibbleTable(0))
-    return (AccelKind.shufti if nrows <= 8 else AccelKind.truffle, t0, t1)
+    return (kind, t0, t1)
 
 
 def build_class_masks(
@@ -413,6 +424,8 @@ def _class_hit[
     comptime match kind:
         case .shufti:
             return (nibble_lookup(t0, lo) & nibble_lookup(t1, hi)).ne(0)
+        case .outside:
+            return (nibble_lookup(t0, lo) & nibble_lookup(t1, hi)).eq(0)
         case .truffle:
             var rows_low = nibble_lookup(t0, lo)
             var rows_high = nibble_lookup(t1, lo)
@@ -432,6 +445,12 @@ def _class_table_bytes(
         match kind:
             case .shufti:
                 row = t0 & _NibbleTable(t1[hi])
+            case .outside:
+                row = (
+                    (t0 & _NibbleTable(t1[hi]))
+                    .eq(0)
+                    .select(_NibbleTable(1), _NibbleTable(0))
+                )
             case .truffle:
                 row = (t0 if hi < 8 else t1) & _NibbleTable(
                     UInt8(1) << UInt8(hi & 7)

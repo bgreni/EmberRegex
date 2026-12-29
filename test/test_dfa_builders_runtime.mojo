@@ -541,11 +541,11 @@ def test_reverse_dfa_reuses_states_and_accelerates_runs() raises:
     assert_equal(_find_start(bol, "abx", 3), 0)
     comptime if HAS_FAST_BYTE_SHUFFLE:
         assert_equal(loop.accel.nib_states, [2])
-        assert_equal(loop.accel.nib_kind, [AccelKind.truffle])
+        assert_equal(loop.accel.nib_kind, [AccelKind.outside])
         assert_equal(len(loop.accel.nib_t0), NIBBLE_TABLE_SIZE)
         assert_equal(len(loop.accel.nib_t1), NIBBLE_TABLE_SIZE)
         # Three exits in one high nibble: shufti. `[\x01-\x7f]*x` exits
-        # on 0x00 and 0x80-0xFF — nine high nibbles — so truffle.
+        # on 0x00 and 0x80-0xFF, nine high nibbles, and stays on eight.
         var sh = _rdfa("[^abc]*x")
         assert_equal(len(sh.accel.states), 0)
         assert_equal(sh.accel.nib_states, [1])
@@ -554,7 +554,7 @@ def test_reverse_dfa_reuses_states_and_accelerates_runs() raises:
         var tr = _rdfa("[\\x01-\\x7f]*x")
         assert_equal(len(tr.accel.states), 0)
         assert_equal(tr.accel.nib_states, [1])
-        assert_equal(tr.accel.nib_kind, [AccelKind.truffle])
+        assert_equal(tr.accel.nib_kind, [AccelKind.outside])
         assert_equal(_find_start(tr, "\nxyyx", 5), 0)
     else:
         assert_equal(len(loop.accel.nib_states), 0)

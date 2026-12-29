@@ -52,7 +52,8 @@ def _digit_dot_stops() -> List[Int]:
 
 
 def _nonword_stops() -> List[Int]:
-    """Complement of [A-Za-z0-9_]: spans all 16 high nibbles -> truffle."""
+    """Complement of [A-Za-z0-9_]: all 16 high nibbles, and
+    five in the class -> outside."""
     var stops = List[Int]()
     for b in range(256):
         var is_word = (
@@ -215,12 +216,30 @@ def test_shufti_kernel_all_bytes() raises:
     )
 
 
-def test_truffle_kernel_all_bytes() raises:
+def test_outside_kernel_all_bytes() raises:
     comptime stops = _nonword_stops()
+    comptime m = build_class_masks(stops)
+    assert_equal(m[0], AccelKind.outside)
+    _check_all_bytes[AccelKind.outside, m[1], m[2]](
+        _nonword_stops(), Byte(ord("a"))
+    )
+
+
+def _odd_stops() -> List[Int]:
+    """Neither these bytes nor the others leave a high nibble out."""
+    var stops = List[Int]()
+    for b in range(256):
+        if (b & 0x0F) % 5 == 2 or b == 0x40:
+            stops.append(b)
+    return stops^
+
+
+def test_truffle_kernel_all_bytes() raises:
+    comptime stops = _odd_stops()
     comptime m = build_class_masks(stops)
     assert_equal(m[0], AccelKind.truffle)
     _check_all_bytes[AccelKind.truffle, m[1], m[2]](
-        _nonword_stops(), Byte(ord("a"))
+        _odd_stops(), Byte(ord("a"))
     )
 
 
@@ -340,7 +359,7 @@ def test_class_scans_match_scalar() raises:
     comptime lm = build_class_masks(_abc_bytes())
     comptime wm = build_class_masks(_word_stops_complement())
     comptime nw = build_class_masks(_nonword_stops())
-    comptime assert nw[0] == AccelKind.truffle
+    comptime assert nw[0] == AccelKind.outside
     var is_stop = List[Bool](fill=False, length=256)
     for b in _digit_dot_stops():
         is_stop[b] = True
@@ -589,9 +608,16 @@ def _add_both(
     comptime if HAS_FAST_BYTE_SHUFFLE:
         var t0 = List[Int]()
         var t1 = List[Int]()
+        var rest = List[Int]()
+        for b in range(256):
+            if b not in exits:
+                rest.append(b)
         if shufti_encodable(exits):
             build_shufti_masks(exits, t0, t1)
             by_list.nib_kind.append(AccelKind.shufti)
+        elif shufti_encodable(rest):
+            build_shufti_masks(rest, t0, t1)
+            by_list.nib_kind.append(AccelKind.outside)
         else:
             build_truffle_masks(exits, t0, t1)
             by_list.nib_kind.append(AccelKind.truffle)
@@ -606,8 +632,8 @@ def test_add_lanes_builds_the_tables_of_the_byte_list() raises:
     # entry for entry — same lane, same exit bytes, same kind, same
     # nibble tables. Byte sets by rule, covering every branch: nothing to
     # skip (none / all), the 1- and 2-exit compare forms, shufti sets
-    # (<= 8 high nibbles, one and several rows) and truffle sets (a word
-    # class's complement, a sparse set over 16 rows, everything but one).
+    # (<= 8 high nibbles, one and several rows), their complements (all but
+    # a word class, or but one) and truffle sets (sparse ones over 16 rows).
     var io = SIMD[DType.int32, 256](0)
     for b in range(256):
         io[b] = Int32(b)
@@ -656,6 +682,8 @@ def test_add_lanes_builds_the_tables_of_the_byte_list() raises:
             if k == AccelKind.shufti:
                 n_shufti += 1
         assert_equal(n_shufti, 4)
+        assert_true(by_lanes.nib_kind[4] == AccelKind.truffle)
+        assert_true(by_lanes.nib_kind[5] == AccelKind.outside)
 
 
 def test_repeated_byte_scan_matches_scalar() raises:

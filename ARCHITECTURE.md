@@ -663,8 +663,9 @@ Search gets its own prefilters: literal prefixes drive a two-rarest-probe
 memmem (it switches to testing both probe bytes per chunk when the rarer
 one turns out common in the input, memchr's packed pair), an alternation
 of literals at the start drives a Teddy scan, required-byte and
-first-byte bitmaps drive shufti/truffle skips, and the `[class]+ P …`
-shape gets a pivot-anchored search that hops between occurrences of a
+first-byte bitmaps drive nibble-table skips (`class_masks`: the tables of
+the set, or of the bytes outside of it for the end of a `\w+`, or a bitmap
+of three shuffles where neither fits), and the `[class]+ P …` shape gets a pivot-anchored search that hops between occurrences of a
 rare byte (from the third one on that has no byte of the class in front, it
 looks for the two together for PIVOT_SPAN bytes, `_find_pivot`: the full stops
 of prose, for `\d+\.\d+`).
