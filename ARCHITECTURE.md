@@ -429,16 +429,21 @@ every decision of a walk to a known end (`SbtChoices.single`) and every
 general loop is walked as a loop (`CH_LOOP`), the walk is linear whatever the
 input. `match()` of a pattern with captures or without a table (`\s+`), and the
 span confirm, are then that walk alone: no budget, no stack guard, no memo, no
-Pike VM in the binary. That holds for
-most capture patterns (`(\d+)-(\d+)`, `(?:([a-z]+)=(\d+);)*`, `(?:(x)|(y)|z)+`);
-not for `(a|ab)(c|bcd)`, `(a*)(a*)`, `(?:(a)|b)+\b`, whose loop can end only
-where the byte behind it says so, or `(?:(a)|(b))+?`, a lazy loop at the very
-end. The last two call themselves once per pass, which the table below did not:
-`match()` takes 3 to 5 times its time at 1.5 KB and 15 at 64 KB, where the Pike
-VM has to finish, and the searches of the first 2 to 10. (A one-pass DFA, `onepass.mojo`, served the
-alternation loops until the backtracker walked them as loops. It read a table
-for every byte: 0.3 to 1.7 times the speed of the walk on 366 pattern and text
-pairs, 0.8 in the mean.)
+Pike VM in the binary. That holds for most capture patterns (`(\d+)-(\d+)`,
+`(?:([a-z]+)=(\d+);)*`, `(?:(x)|(y)|z)+`); not for `(a|ab)(c|bcd)` or
+`(a*)(a*)`. Two things are known only where the end is given: that the loop of
+`(?:(a)|b)+\b` or of `(?:(a)|(b))+?` stops where no arm can go on
+(`CH_PIN_LOOP`; without a pin its exit may be taken, or fail, behind any pass),
+and that the `\d+` in `(?:(\d+)|([a-z]+)|;)+` never gives a digit back, although
+the loop around it takes digits: only the same `\d+` would take them, and end
+where it did (`CH_OWN_PINNED`; `CH_OWN_SEARCH` where no match can end inside the
+run either).
+
+An alternation of four or more single bytes, each in a group of its own or in
+none, reads its arm from a table by the byte (`_sbt_byte_arms`): no branch
+depends on the text, 1.1 to 2 ns per byte where a chain of tests mispredicts at
+9 to 12. (A one-pass DFA, `onepass.mojo`, once served these loops with a table
+for every byte. The walk is as fast or faster on all of them.)
 
 **Word boundaries ride all three tables.** `\b` needs the byte on both
 sides, and a closure only knows the one behind it, so — regex-automata's

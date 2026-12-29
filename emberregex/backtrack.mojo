@@ -75,6 +75,9 @@ from .choices import (
     CH_EXCL_PINNED,
     CH_EXCL_SEARCH,
     CH_LOOP,
+    CH_OWN_PINNED,
+    CH_OWN_SEARCH,
+    CH_PIN_LOOP,
     CH_SAVES,
     SbtChoices,
     sbt_choices,
@@ -1108,6 +1111,9 @@ struct SbtDepthPlan(Copyable, Movable, TrivialRegisterPassable):
 
     var general_loop: Bool
     """The pattern has a loop whose body is not a single consuming state."""
+    var pinned_guard: Bool
+    """`needs_guard` of the walks pinned to an end, for which more loops are
+    loops (`CH_PIN_LOOP`)."""
     var needs_guard: Bool
     """The specialized call graph has a cycle, so recursion depth grows
     with the INPUT rather than with the pattern. Everything about the
@@ -1123,7 +1129,7 @@ struct SbtDepthPlan(Copyable, Movable, TrivialRegisterPassable):
     @staticmethod
     def unknown() -> Self:
         """The plan that claims nothing."""
-        return Self(True, True, False)
+        return Self(True, True, True, False)
 
 
 def sbt_depth_plan(nfa: NFA, cyclic: List[Bool]) -> SbtDepthPlan:
@@ -1245,6 +1251,7 @@ def sbt_depth_plan(nfa: NFA, cyclic: List[Bool]) -> SbtDepthPlan:
     # SPLIT, and the loop calls the exit from there.
     # The body is covered as every state is, by the walk that begins there.
     var iterates = False
+    var pins = List[Int]()
     if old:
         var ch = sbt_choices(nfa, cyclic)
         var fl = Raw(ch.flags.unsafe_ptr())
@@ -1254,18 +1261,30 @@ def sbt_depth_plan(nfa: NFA, cyclic: List[Bool]) -> SbtDepthPlan:
                 c0[unsafe_offset=i] = s.out2 if s.greedy else s.out1
                 c1[unsafe_offset=i] = -1
                 iterates = True
+            elif fl[unsafe_offset=i] & CH_PIN_LOOP != 0 and ch.plain:
+                # (A lookaround's body is walked without the pin.)
+                pins.append(i)
 
     # Two iterative three-colour DFS passes over the call graph, rooted
     # at every state so entry points other than `nfa.start` (a
     # lookaround's sub-NFA, a caller starting mid-graph) are covered. A
     # grey child is a back edge, which is a cycle. Pass 1 deletes the
-    # general-SPLIT states first.
+    # general-SPLIT states first. A third one is for the walks with an end
+    # pin, where they have loops of their own.
     var found0 = False
     var found1 = False
-    for p in range(2):
+    var pinned = True
+    for p in range(3):
         var cut = p == 1
         if cut and not old and not found0:
             break
+        if p == 2:
+            if len(pins) == 0:
+                break
+            for i in pins:
+                ref s = sp[unsafe_offset=i]
+                c0[unsafe_offset=i] = s.out2 if s.greedy else s.out1
+                c1[unsafe_offset=i] = -1
         for i in range(n):
             color[unsafe_offset=i] = 0
         var nf = 0
@@ -1308,14 +1327,16 @@ def sbt_depth_plan(nfa: NFA, cyclic: List[Bool]) -> SbtDepthPlan:
                     nf += 1
         if p == 0:
             found0 = hit
-        else:
+        elif cut:
             found1 = hit
+        else:
+            pinned = hit
 
     if not old and not found0:
-        return SbtDepthPlan(False, False, True)
+        return SbtDepthPlan(False, False, False, True)
     if iterates and not found0:
-        return SbtDepthPlan(True, False, True)
-    return SbtDepthPlan(True, True, not found1)
+        return SbtDepthPlan(True, False, False, True)
+    return SbtDepthPlan(True, pinned, True, not found1)
 
 
 def sbt_depth_plan_of(nfa: NFA) -> SbtDepthPlan:
@@ -2040,6 +2061,10 @@ struct SbtInfo(Copyable, Movable, TrivialRegisterPassable):
         """Comptime: at most one arm of this general SPLIT can lead to a
         match."""
         return self.has(CH_EXCL_PINNED if anchored_end else CH_EXCL_SEARCH)
+
+    def loops(self, anchored_end: Bool) -> Bool:
+        """Comptime: this general SPLIT is walked as a loop."""
+        return self.has(CH_LOOP) or (anchored_end and self.has(CH_PIN_LOOP))
 
 
 def _sbt_counted_none() -> SbtCounted:
@@ -3183,6 +3208,7 @@ def _sbt_greedy_loop[
     again: Bool,
     round: Bool,
     stop: Int,
+    own: Bool = False,
 ](
     input: Span[Byte, origin],
     pos: Int,
@@ -3199,7 +3225,8 @@ def _sbt_greedy_loop[
     tried from there back down to `lo_pos`. Shared by the simple loop
     (`lo_pos` = its entry) and the counted greedy chain (`lo_pos` = past
     its required copies). `row` is its row of the loop memo (-1 = none),
-    from the per-state plan of the state that owns it.
+    from the per-state plan of the state that owns it. `own`: CH_OWN_SEARCH or
+    CH_OWN_PINNED, no byte of the run can go to the exit.
 
     Past SBT_LOOP_NEAR bytes the run is scanned, and handed back, a vector
     at a time, and the walk consults the memo (`SbtLoopMemo`).
@@ -3234,7 +3261,13 @@ def _sbt_greedy_loop[
 
     comptime body = _SbtSt[pattern, body_idx].info
     comptime lf = _sbt_loop_filter(
-        exit_info.admits(anchored_end), _sbt_body_stops(body)
+        exit_info.admits(anchored_end)
+        & (
+            _sbt_body_stops(body) if own else SIMD[DType.uint8, BITMAP_WIDTH](
+                0xFF
+            )
+        ),
+        _sbt_body_stops(body),
     )
     # Can the exit do without another byte (at the end of the input, or at
     # the end the walk is pinned to)?
@@ -3524,6 +3557,102 @@ def _sbt_memo_mark[state_idx: Int](memo_addr: Int, input_len: Int, pos: Int):
     Pointer[UInt64, MutAnyOrigin](unsafe_from_address=memo_addr)[
         unsafe_offset=idx >> 6
     ] |= UInt64(1) << UInt64(idx & 63)
+
+
+comptime SBT_ARMS_MIN = 4
+"""From so many arms on, an alternation of single bytes, each in a group of its
+own or in none (`(a)|(b)|[cd]|(e)`), reads its arm out of a table. The chain of
+tests is as fast where the branch predictor knows the text by heart, and half as
+fast where it does not."""
+
+
+def _sbt_byte_arm[pattern: String, at: Int, stop: Int]() -> String:
+    """Comptime: the arm that begins in state `at` and ends in `stop`, for
+    `_sbt_arm_table`: the number of the group around its one byte (0: none) and
+    the set of the bytes it does not take. Empty for an arm of any other
+    form."""
+    comptime st = _SbtSt[pattern, at].info
+    comptime if st.valid and st.kind.is_consuming():
+        comptime if st.out1 == stop:
+            return _sbt_arm_record(0, _sbt_body_stops(st))
+        else:
+            return String()
+    elif st.valid and st.kind == NFAStateKind.save and st.save_slot % 2 == 0:
+        comptime body = _SbtSt[pattern, st.out1].info
+        comptime if body.valid and body.kind.is_consuming():
+            comptime close = _SbtSt[pattern, body.out1].info
+            comptime if (
+                close.kind == NFAStateKind.save
+                and close.save_slot == st.save_slot + 1
+                and close.backref_group < 0
+                and close.out1 == stop
+                and st.save_slot < 508
+            ):
+                return _sbt_arm_record(
+                    close.save_slot + 1 >> 1, _sbt_body_stops(body)
+                )
+            else:
+                return String()
+        else:
+            return String()
+    else:
+        return String()
+
+
+def _sbt_arm_record(
+    group: Int, stops: SIMD[DType.uint8, BITMAP_WIDTH]
+) -> String:
+    var out = filled_string(1 + BITMAP_WIDTH, UInt8(group))
+    var p = out.unsafe_ptr_mut()
+    for i in range(BITMAP_WIDTH):
+        p[unsafe_offset=1 + i] = stops[i]
+    return out^
+
+
+def _sbt_byte_arms[pattern: String, at: Int, stop: Int]() -> String:
+    """Comptime: the records (`_sbt_byte_arm`) of all arms of the alternation
+    in `at`, whose arms meet in `stop`, in their order; empty if one of them
+    has none."""
+    comptime st = _SbtSt[pattern, at].info
+    comptime if st.valid and st.kind == NFAStateKind.split:
+        comptime if st.join == stop:
+            comptime one = _sbt_byte_arms[pattern, st.out1, stop]()
+            comptime if one.byte_length() == 0:
+                return String()
+            else:
+                comptime two = _sbt_byte_arms[pattern, st.out2, stop]()
+                comptime if two.byte_length() == 0:
+                    return String()
+                else:
+                    return one + two
+        else:
+            return String()
+    else:
+        return _sbt_byte_arm[pattern, at, stop]()
+
+
+def _sbt_arm_table(arms: String) -> String:
+    """Comptime: for each byte the group of the first arm that takes it, 0 if
+    that has none and 255 if there is no such arm."""
+    var out = filled_string(256, 255)
+    var p = out.unsafe_ptr_mut()
+    var a = arms.unsafe_ptr()
+    for i in reversed(range(arms.byte_length() // (1 + BITMAP_WIDTH))):
+        var at = i * (1 + BITMAP_WIDTH)
+        for b in range(256):
+            if a[unsafe_offset=at + 1 + (b >> 3)] >> UInt8(b & 7) & 1 == 0:
+                p[unsafe_offset=b] = a[unsafe_offset=at]
+    return out^
+
+
+def _sbt_free_loop[pattern: String, at: Int]() -> Int:
+    """Comptime: `at` or the next loop inside it that is one in a walk without
+    an end pin too (`CH_LOOP`), or -1."""
+    comptime st = _SbtSt[pattern, at].info
+    comptime if at < 0 or st.has(CH_LOOP):
+        return at
+    else:
+        return _sbt_free_loop[pattern, st.inner]()
 
 
 @always_inline
@@ -3929,11 +4058,14 @@ def _sbt_walk[
     # The first state of a loop's body, come to from in front of the loop
     # (`stop` is another one's, or none): the loop begins with a pass.
     comptime around = _SbtSt[pattern, stop].info
-    comptime FIRST = around.inner if (
+    comptime LOOPS = around.inner if (
         around.valid
-        and around.has(CH_LOOP)
+        and around.loops(anchored_end)
         and (around.out1 if around.greedy else around.out2) == state_idx
     ) else state.enters
+    comptime FIRST = LOOPS if LOOPS < 0 or anchored_end else _sbt_free_loop[
+        pattern, LOOPS
+    ]()
     comptime guard FIRST < 0 else:
         return _sbt_general_loop[
             pattern=pattern,
@@ -3953,7 +4085,9 @@ def _sbt_walk[
     # `_SbtPlanOf` holds the depth plan: the same cache entries
     # `Regex._cyclic` / `Regex._sbt_plan` filled, so neither pass
     # re-runs per state instantiation (see `sbt_depth_plan`).
-    comptime GUARD = _SbtPlanOf[pattern].needs_guard
+    comptime GUARD = _SbtPlanOf[
+        pattern
+    ].depth.pinned_guard if anchored_end else _SbtPlanOf[pattern].needs_guard
     # Where the check goes. General SPLITs are a feedback vertex set
     # of the call graph for every shape seen so far, so the check
     # normally lives in that one (already-recursive) branch and the
@@ -3984,7 +4118,7 @@ def _sbt_walk[
     # makes `a{1,2000}` compile in seconds rather than minutes, and
     # what keeps its walk one frame deep instead of 2000.
     #
-    # `not GUARD` is a correctness gate: the counted form must not be
+    # `not needs_guard` is a correctness gate: the counted form must not be
     # used in an NFA that recurses per input byte (`_sbt_counted_shape`).
     # The shape itself is the plan's (`SbtInfo.counted`, with `ok`
     # already False under a guard); `_SbtSt.counted` asks
@@ -3994,7 +4128,8 @@ def _sbt_walk[
     # When the branch fires, every path of it returns, so nothing below
     # the guard — the kind dispatch — is elaborated for that state.
     comptime guard not (
-        not GUARD and _SbtSt[pattern, state_idx].counted.ok
+        not _SbtPlanOf[pattern].needs_guard
+        and _SbtSt[pattern, state_idx].counted.ok
     ) else:
         comptime counted = _SbtSt[pattern, state_idx].counted
         comptime clo = counted.lo
@@ -4460,6 +4595,9 @@ def _sbt_walk[
                     again=state.loop_again,
                     round=state.loop_round,
                     stop=stop,
+                    own=state.has(
+                        CH_OWN_PINNED if anchored_end else CH_OWN_SEARCH
+                    ),
                 ](
                     input,
                     pos,
@@ -4613,7 +4751,7 @@ def _sbt_walk[
                 # `EXCL`: the next byte leaves at most one arm that can lead
                 # to a match, so the other is never tried.
                 comptime EXCL = state.exclusive(anchored_end)
-                comptime LOOP = state.has(CH_LOOP)
+                comptime LOOP = state.loops(anchored_end)
                 comptime JOIN = state.join
                 comptime arm1 = _SbtSt[pattern, out1].info
                 comptime arm2 = _SbtSt[pattern, out2].info
@@ -4712,7 +4850,15 @@ def _sbt_walk[
                         return -1
                 var take1 = True
                 var take2 = True
-                comptime if P1 or P2 or EXCL:
+                comptime ARMS = _sbt_byte_arms[
+                    pattern, state_idx, JOIN
+                ]() if JOIN >= 0 else String()
+                comptime TABLE = ARMS.byte_length() >= SBT_ARMS_MIN * (
+                    1 + BITMAP_WIDTH
+                )
+                comptime if TABLE:
+                    pass
+                elif P1 or P2 or EXCL:
                     if pos < end:
                         var b0 = input.unsafe_get(pos)
                         comptime if P1:
@@ -4736,42 +4882,63 @@ def _sbt_walk[
                     ) else 0
                     var saved = _sbt_slots_load[KEPT](slots_addr)
                     var at = -1
-                    if take1:
-                        at = _sbt_walk[
-                            pattern=pattern,
-                            state_idx=out1,
-                            num_slots=num_slots,
-                            anchored_end=anchored_end,
-                            memo_on=memo_on,
-                            stop=JOIN,
-                        ](
-                            input,
-                            pos,
-                            slots_addr,
-                            budget,
-                            memo_addr,
-                            stack_floor,
-                            end_at,
-                        )
-                        comptime if not EXCL:
-                            take2 = take2 and at < 0 and budget >= 0
-                    if not take1 if EXCL else take2:
-                        at = _sbt_walk[
-                            pattern=pattern,
-                            state_idx=out2,
-                            num_slots=num_slots,
-                            anchored_end=anchored_end,
-                            memo_on=memo_on,
-                            stop=JOIN,
-                        ](
-                            input,
-                            pos,
-                            slots_addr,
-                            budget,
-                            memo_addr,
-                            stack_floor,
-                            end_at,
-                        )
+                    comptime if TABLE:
+                        comptime table = static_bytes[_sbt_arm_table(ARMS)]()
+                        budget -= 1
+                        if pos < end:
+                            var group = Int(
+                                table.ptr()[
+                                    unsafe_offset=Int(input.unsafe_get(pos))
+                                ]
+                            )
+                            if likely(group != 255):
+                                # No branch on the arm: one without a group
+                                # writes to a place of its own.
+                                var none = SIMD[DType.int64, 2](0)
+                                var to = slots_addr + 16 * (group - 1)
+                                if group == 0:
+                                    to = Int(Pointer(to=none))
+                                var sl = _sbt_at(to)
+                                sl[unsafe_offset=0] = pos
+                                sl[unsafe_offset=1] = pos + 1
+                                at = pos + 1
+                    else:
+                        if take1:
+                            at = _sbt_walk[
+                                pattern=pattern,
+                                state_idx=out1,
+                                num_slots=num_slots,
+                                anchored_end=anchored_end,
+                                memo_on=memo_on,
+                                stop=JOIN,
+                            ](
+                                input,
+                                pos,
+                                slots_addr,
+                                budget,
+                                memo_addr,
+                                stack_floor,
+                                end_at,
+                            )
+                            comptime if not EXCL:
+                                take2 = take2 and at < 0 and budget >= 0
+                        if not take1 if EXCL else take2:
+                            at = _sbt_walk[
+                                pattern=pattern,
+                                state_idx=out2,
+                                num_slots=num_slots,
+                                anchored_end=anchored_end,
+                                memo_on=memo_on,
+                                stop=JOIN,
+                            ](
+                                input,
+                                pos,
+                                slots_addr,
+                                budget,
+                                memo_addr,
+                                stack_floor,
+                                end_at,
+                            )
                     if at < 0:
                         comptime if memo_on:
                             _sbt_memo_mark[state_idx](

@@ -649,12 +649,12 @@ def test_loop_before_multiline_eol_with_pinned_end() raises:
     # greedy loop whose exit is a multiline `$` then MATCH reduces to
     # "the loop reaches the pin and a newline follows it". The capture
     # lane's cheap anchored attempt would fill the slots itself, so the
-    # first candidate is a run of `x` on which the `(?:x+)+y` arm burns
+    # first candidate is a run of `x` on which the `(?:x|xx)+y` arm burns
     # the attempt budget: the lane stops speculating and confirms spans.
     # Python: [(m.span(), m.group(1)) for m in re.finditer(
-    #   r'(?m)(a)b*$|(?:x+)+y', 'x'*30 + ' ab\nxy')]
+    #   r'(?m)(a)b*$|(?:x|xx)+y', 'x'*30 + ' ab\nxy')]
     #   -> [((31, 33), 'a'), ((34, 36), None)]
-    comptime R = Regex["(?m)(a)b*$|(?:x+)+y"]
+    comptime R = Regex["(?m)(a)b*$|(?:x|xx)+y"]
     assert_true(R._use_dfa_span)
     assert_false(R._one_walk)
     assert_true(R._sbt_general_loop)

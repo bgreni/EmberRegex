@@ -3138,7 +3138,7 @@ def _lane_one_walk[pattern: String, flags: RegexFlags]() -> Bool:
     comptime if (
         (R._group_count > 0 or not R._strategy.use_dfa)
         and not R._wide
-        and not R._sbt_plan.needs_guard
+        and not R._sbt_plan.pinned_guard
         and _SbtSt[R._pat, R._start].info.single
     ):
         return True

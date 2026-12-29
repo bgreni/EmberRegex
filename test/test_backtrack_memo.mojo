@@ -297,7 +297,7 @@ def test_memo_budget_is_table_proportional() raises:
 
 
 def test_memo_concedes_when_it_cannot_collapse_the_search() raises:
-    # `(a+)+b` re-explores through a general SPLIT, so it gets a memo —
+    # `(a+|ab)+c` re-explores through a general SPLIT, so it gets a memo —
     # but its blow-up is the *iterative* giveback of the inner `a+`, which
     # the memo cannot collapse: every memoized visit still hands back one
     # byte at a time, so the memoized walk is O(n^2) where the Pike VM is
@@ -306,7 +306,8 @@ def test_memo_concedes_when_it_cannot_collapse_the_search() raises:
     # `sbt_memo_budget` exists to make the walk concede here, and this
     # test is what pins that (before it, this returned -1 without ever
     # raising, and the whole search stayed in the backtracker).
-    comptime P = "(a+)+b"
+    # (`(a+)+b` is a loop: what its `a+` gives back only `a+` would take.)
+    comptime P = "(a+|ab)+c"
     assert_true(_sbt_concedes[P](String("a") * 600))
     # The concession is not a wrong answer: the fallback still agrees.
     var re = Regex[P]()

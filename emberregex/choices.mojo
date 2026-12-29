@@ -46,10 +46,20 @@ comptime CH_EXCL_PINNED = 1 << 3
 """The same in a walk pinned to an end."""
 comptime CH_LOOP = 1 << 4
 """A general loop that can be walked as one (see `_loop_ok`)."""
+comptime CH_PIN_LOOP = 1 << 7
+"""The same in a walk pinned to an end only: `(?:(a)|b)+\\b`, whose exit
+without a pin may be in front of any byte."""
 comptime CH_SAVES = 1 << 5
 """A CH_LOOP's body, or an arm in front of `join`, writes a slot."""
 comptime CH_COMMIT = 1 << 6
 """No alternative is tried after a walk from this state has failed."""
+
+comptime CH_OWN_SEARCH = 1 << 8
+"""A greedy single-byte loop that gives nothing back, though what is behind it
+may take the bytes it took: only its own body does, as in `(?:(\\d+)|;)+`. A
+second run would end where this one did."""
+comptime CH_OWN_PINNED = 1 << 9
+"""The same in a walk pinned to an end."""
 
 # States a walk over a loop's body, or over the arms of an alternation, may
 # visit before the shape is left to the general code.
@@ -73,10 +83,11 @@ struct SbtChoices(Movable):
     """A general SPLIT whose arms are walked up to the state they meet at:
     that state. -1 for every other one."""
     var enters: List[Int]
-    """A state that is the first of the body of CH_LOOPs, as in `(?:ab)+`,
-    whose first pass begins behind the SPLIT: the outermost of them."""
+    """A state that is the first of the body of CH_LOOPs or CH_PIN_LOOPs, as in
+    `(?:ab)+`, whose first pass begins behind the SPLIT: the outermost of
+    them."""
     var inner: List[Int]
-    """A CH_LOOP's SPLIT: the next one inside it with the same first state."""
+    """The SPLIT of such a loop: the next one inside it with the same first state."""
     var body: List[Int]
     """A SPLIT the walker takes a decision at: the body of its single-byte
     loop, or -1 when it is no such loop. Any other state has -2, a no-op
@@ -87,7 +98,7 @@ struct SbtChoices(Movable):
     var plain: Bool
     """No lookaround, backreference or atomic group."""
     var segments: Bool
-    """Some state has CH_LOOP or a `join`."""
+    """Some state has CH_LOOP, CH_PIN_LOOP or a `join`."""
     var one_way: Bool
     """In a walk pinned to an end at most one way on can lead to a match, at
     every state and position: it goes over the input once."""
@@ -367,9 +378,10 @@ def _region(
                 var b = bd[unsafe_offset=s]
                 if b >= 0:
                     var exit = st.out2 if st.greedy else st.out1
+                    var own = excl * (CH_OWN_SEARCH // CH_EXCL_SEARCH)
                     if (
                         sets[unsafe_offset=b] & sets[unsafe_offset=exit]
-                    ).reduce_or() != 0:
+                    ).reduce_or() != 0 and fl[unsafe_offset=s] & own == 0:
                         single = False
                 elif b == -1 and fl[unsafe_offset=s] & excl == 0:
                     single = False
@@ -391,6 +403,41 @@ def _region(
                 stk[unsafe_offset=top] = st.out1
                 top += 1
     return 1 + 2 * Int(saves) + 4 * Int(single)
+
+
+def _own_loop(nfa: NFA, ch: SbtChoices, d: Int, mut m: _Marks) -> Int:
+    """CH_OWN_SEARCH and CH_OWN_PINNED for the greedy single-byte loop `d`."""
+    var sp = Raw(nfa.states.unsafe_ptr())
+    var pins = Raw(ch.pinned.unsafe_ptr())
+    var stk = Raw(m.stack.unsafe_ptr())
+    var seen = Raw(m.seen.unsafe_ptr())
+    var body = sp[unsafe_offset=d].out1
+    var eats = pins[unsafe_offset=body]
+    m.mark += 1
+    var ends = False
+    stk[unsafe_offset=0] = sp[unsafe_offset=d].out2
+    var top = 1
+    while top > 0:
+        top -= 1
+        var s = stk[unsafe_offset=top]
+        if s < 0 or s == body or seen[unsafe_offset=s] == m.mark:
+            continue
+        seen[unsafe_offset=s] = m.mark
+        ref st = sp[unsafe_offset=s]
+        match st.kind:
+            case .char | .charset | .any:
+                if (eats & pins[unsafe_offset=s]).reduce_or() != 0:
+                    return 0
+            case .match:
+                ends = True
+            case _:
+                stk[unsafe_offset=top] = st.out1
+                stk[unsafe_offset=top + 1] = st.out2
+                top += 2
+    # A match may end behind any byte of the run: the first one ends it where
+    # nothing can keep that from being one.
+    var sure = ch.flags.unsafe_get(sp[unsafe_offset=d].out2) & CH_SURE != 0
+    return CH_OWN_PINNED | (0 if ends and not sure else CH_OWN_SEARCH)
 
 
 def _meeting_points(nfa: NFA) -> List[Int]:
@@ -528,10 +575,14 @@ def _commit(nfa: NFA, mut ch: SbtChoices):
             if b >= 0:
                 from_ = st.out2 if st.greedy else st.out1
                 var eats = sets[unsafe_offset=b]
-                if (eats & sets[unsafe_offset=from_]).reduce_or() == 0 or (
-                    st.greedy
-                    and fl[unsafe_offset=from_] & CH_SURE != 0
-                    and (eats & pins[unsafe_offset=from_]).reduce_or() == 0
+                if (
+                    (eats & sets[unsafe_offset=from_]).reduce_or() == 0
+                    or fl[unsafe_offset=d] & CH_OWN_SEARCH != 0
+                    or (
+                        st.greedy
+                        and fl[unsafe_offset=from_] & CH_SURE != 0
+                        and (eats & pins[unsafe_offset=from_]).reduce_or() == 0
+                    )
                 ):
                     continue
             elif fl[unsafe_offset=d] & CH_EXCL_SEARCH != 0:
@@ -617,6 +668,18 @@ def sbt_choices(nfa: NFA, cyclic: List[Bool]) -> SbtChoices:
         var m = _Marks(n)
         var cyc = Raw(cyclic.unsafe_ptr())
         var meet = List[Int]()
+        if ch.plain:
+            for s in ch.decisions:
+                ref st = sp[unsafe_offset=s]
+                if (
+                    bd[unsafe_offset=s] >= 0
+                    and st.greedy
+                    and (
+                        fp[unsafe_offset=st.out1] & fp[unsafe_offset=st.out2]
+                    ).reduce_or()
+                    != 0
+                ):
+                    fl[unsafe_offset=s] |= _own_loop(nfa, ch, s, m)
         for s in ch.decisions:
             if bd[unsafe_offset=s] >= 0:
                 continue
@@ -638,16 +701,14 @@ def sbt_choices(nfa: NFA, cyclic: List[Bool]) -> SbtChoices:
                     var sure = (
                         st.greedy and fl[unsafe_offset=exit] & CH_SURE != 0
                     )
-                    if r & 4 == 0:
-                        sure = False
-                    elif not sure and both:
+                    if not sure and both and r & 4 != 0:
                         sure = (
                             _region(nfa, ch, body, s, CH_EXCL_SEARCH, m, left)
                             & 4
                             != 0
                         )
-                    if sure and not _nullable(nfa, body, s, m):
-                        fl[unsafe_offset=s] |= CH_LOOP
+                    if r & 4 != 0 and not _nullable(nfa, body, s, m):
+                        fl[unsafe_offset=s] |= CH_LOOP if sure else CH_PIN_LOOP
                         if r & 2 != 0:
                             fl[unsafe_offset=s] |= CH_SAVES
                         ch.segments = True
@@ -681,7 +742,7 @@ def sbt_choices(nfa: NFA, cyclic: List[Bool]) -> SbtChoices:
         # an inner loop are built before the outer one's SPLIT.
         for i in range(n):
             var s = n - 1 - i
-            if fl[unsafe_offset=s] & CH_LOOP == 0:
+            if fl[unsafe_offset=s] & (CH_LOOP | CH_PIN_LOOP) == 0:
                 continue
             ref st = sp[unsafe_offset=s]
             var b = st.out1 if st.greedy else st.out2
@@ -725,7 +786,7 @@ def _open_ways(nfa: NFA, cyclic: List[Bool], ch: SbtChoices) -> Int:
             var exit = st.out2 if st.greedy else st.out1
             if (
                 pins[unsafe_offset=b] & pins[unsafe_offset=exit]
-            ).reduce_or() != 0:
+            ).reduce_or() != 0 and fl[unsafe_offset=s] & CH_OWN_PINNED == 0:
                 return 2
             continue
         if fl[unsafe_offset=s] & CH_EXCL_PINNED == 0:

@@ -9,6 +9,9 @@ from emberregex.choices import (
     CH_AT_END,
     CH_COMMIT,
     CH_LOOP,
+    CH_OWN_PINNED,
+    CH_OWN_SEARCH,
+    CH_PIN_LOOP,
     CH_SURE,
     LINE_NEEDS,
     MATCH_LEN_MAX,
@@ -186,6 +189,43 @@ def test_which_loops_and_alternations_are_taken_apart() raises:
         assert_equal(joins, c[2], what)
         assert_equal(commits, c[3], what)
         assert_equal(sbt_depth_plan(nfa, cyc).needs_guard, c[4], what)
+
+
+def test_what_only_a_pinned_walk_can_do_as_a_loop() raises:
+    # (pattern, loops with a pin only, does a pinned walk recurse, single-byte
+    # loops that only a way back to their own body follows, with a pin and
+    # without one)
+    for c in [
+        ("(?:(a)|b)+\\b", 1, False, 0, 0),
+        ("(?:(a)|b)+?", 1, False, 0, 0),
+        ("(?:(a)|bc)+(?:(a)|b(?!\\d))", 0, True, 0, 0),
+        # (Lookarounds: their bodies are walked without the pin.)
+        ("(?:(a)|b)+\\b(?!-)", 1, True, 0, 0),
+        ("(?:(\\d+)|([a-z]+)|;)+", 0, False, 2, 2),
+        ("(?:(\\d+)|([a-z]+)|;)+?", 1, False, 2, 2),
+        ("(?:(\\d+)|;)+\\b", 1, False, 1, 0),
+        # Another way takes a digit too.
+        ("(?:(\\d+)|;)+1", 0, True, 0, 0),
+        ("(?:(\\d+)|;\\d|x)+", 0, False, 1, 1),
+        ("(?:(\\d+)|\\w;)+", 0, True, 0, 0),
+        ("(?:(\\d+?)|;)+", 0, True, 0, 0),
+    ]:
+        var nfa = _nfa(c[0])
+        var cyc = split_cycle_flags(nfa)
+        var ch = sbt_choices(nfa, cyc)
+        var loops = 0
+        var pinned = 0
+        var free = 0
+        for i in range(len(nfa.states)):
+            var f = ch.flags[i]
+            loops += Int(f & CH_PIN_LOOP != 0)
+            pinned += Int(f & CH_OWN_PINNED != 0)
+            free += Int(f & CH_OWN_SEARCH != 0)
+        var what = String(c[0])
+        assert_equal(loops, c[1], what)
+        assert_equal(sbt_depth_plan(nfa, cyc).pinned_guard, c[2], what)
+        assert_equal(pinned, c[3], what)
+        assert_equal(free, c[4], what)
 
 
 def test_what_is_not_settled_is_not_used() raises:

@@ -20,7 +20,7 @@ def test_one_walk_selection() raises:
     # and patterns whose loops all end where the next byte says so.
     assert_true(Regex["(?:(x)|y)+"]._one_walk)
     assert_true(Regex["(?:(x)|y)+"]._sbt_general_loop)
-    assert_true(Regex["(?:([a-z])|(\\d)|[=;&])+"]._one_walk)
+    assert_true(Regex["(?:([a-z])|(\\d)|[=;&]|( ))+"]._one_walk)
     assert_true(Regex["(?:(a)|b)+$"]._one_walk)
     assert_true(Regex["(?:(a)|(b)|(c)|(d)|(e)|(f)|(g))+"]._one_walk)
     assert_true(Regex["((a)(b))+"]._one_walk)
@@ -29,9 +29,10 @@ def test_one_walk_selection() raises:
     assert_false(Regex["(a|aa)+b"]._one_walk)
     assert_false(Regex["((\\w+)\\s)+\\w+"]._one_walk)
     assert_false(Regex["(?:(a)|b)+(?:$|c?)"]._one_walk)
-    # One way, but a loop that calls itself (its exit can fail behind any
-    # pass where no end is given).
-    assert_false(Regex["(?:(a)|b)+\\b"]._one_walk)
+    # A loop only where the end is given: without one its exit can fail behind
+    # any pass, or is taken behind the first.
+    assert_true(Regex["(?:(a)|b)+\\b"]._one_walk)
+    assert_true(Regex["(?:(\\d+)|([a-z])|;)+?"]._one_walk)
     # Reads a capture; has none, and a table.
     assert_false(Regex["(\\d+)\\1"]._one_walk)
     assert_false(Regex["(?:x|y)+"]._one_walk)
@@ -246,7 +247,7 @@ def test_search_uses_span_confirm() raises:
     _assert_groups(re.search("xab"), re._pike_search("xab"), "ab$")
     _assert_groups(re.search("xabx"), re._pike_search("xabx"), "ab$ miss")
     var rb = Regex["(?:(a)|b)+\\b"]()
-    assert_false(rb._one_walk)
+    assert_true(rb._one_walk)
     _assert_groups(rb.search("xab c"), rb._pike_search("xab c"), "ab\\b")
     _assert_groups(rb.search("xabc"), rb._pike_search("xabc"), "abc\\b")
     var rs = Regex["(?:(x)|(y)|z)+"]()
@@ -514,7 +515,7 @@ def test_differential_loops() raises:
     _differential["(?:(ab)|(cd))+"](_alpha_abcdef(), "(?:(ab)|(cd))+")
     _differential["(a|b)*(c)"](_alpha_abcdef(), "(a|b)*(c)")
     _differential["(?:(x)|(y)|z)+"](_alpha_xy(), "(?:(x)|(y)|z)+")
-    _differential["(?:([a-z])|(\\d)|[=;&])+"](_alpha_kvloop(), "kvtok")
+    _differential["(?:([a-z])|(\\d)|[=;&]|( ))+"](_alpha_kvloop(), "kvtok")
     _differential["(?:(a)|b)+$"](_alpha_ab(), "(?:(a)|b)+$")
     _differential["(?:(a)|b)+\\b"](_alpha_ab(), "(?:(a)|b)+\\b")
     comptime EDGES = "(?:(a)\\>|b\\b{end-half}| \\b{start-half}|x\\<|\\n)+"
@@ -541,6 +542,12 @@ def test_differential_loops() raises:
     )
     _fullmatch_differential["(?:(x)|y)+?z"](
         ["xz", "yz", "xyxz", "z", "xy"], "lazy loop full"
+    )
+    _fullmatch_differential["(?:(a)|b)+\\b"](
+        ["a", "ba", "abab", "", "abc"], "edge full"
+    )
+    _fullmatch_differential["(?:(\\d+)|([a-z])|;)+?"](
+        ["1", "12;a", "a12b345", "", "12-", "x;;007"], "tokens full"
     )
     _fullmatch_differential["(a*?)b"](["b", "ab", "aab", "a", ""], "lazy full")
 

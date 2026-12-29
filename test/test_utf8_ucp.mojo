@@ -117,8 +117,9 @@ def test_unicode_word_boundary_at_every_kind_of_edge() raises:
 
 def test_ucp_word_boundary() raises:
     # Offsets are CPython's for the str pattern, in bytes. No table models
-    # the anchor: backtracker, then the Pike VM.
-    comptime R = Regex["(*UCP)(*UTF8)\\b(\u00e9|x+)+\\b"]
+    # the anchor: backtracker, then the Pike VM. (Without the `xx` it is a loop
+    # and one walk.)
+    comptime R = Regex["(*UCP)(*UTF8)\\b(\u00e9|x+|xx)+\\b"]
     assert_false(R._strategy.use_dfa or R._use_dfa_span or R._one_walk)
     var re = R()
     var out = String()

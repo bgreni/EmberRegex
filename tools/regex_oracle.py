@@ -1958,6 +1958,52 @@ def t_ahead(ctx):
     return Node("alt", arms)
 
 
+def t_arms(ctx):
+    """A loop over arms that the next byte tells apart, most in groups, and an
+    exit that an anchor, a lazy loop or a byte of an arm decides:
+    `(?:(\\d+)|([a-z])|;)+\\b`. For the loops of `_sbt_general_loop` and the
+    table of single-byte arms."""
+    rng = ctx.rng
+
+    def cap(sub):
+        idx = ctx.ngroups + 1
+        ctx.ngroups = idx
+        ctx.closed.append(idx)
+        return Node("grp", sub, "cap", idx)
+
+    def arm(c):
+        x = Node("set", c) if c[0] in "[\\" else Node("lit", c)
+        r = rng.random()
+        if r < 0.3:
+            x = Node("rep", x, 1, None, rng.random() < 0.15)
+        elif r < 0.38:
+            x = Node("cat", [x, Node("set", rng.choice(["[a-c]", "\\d", "[;=]", "\\w"]))])
+        elif r < 0.43:
+            x = Node("cat", [Node("anc", "\\b"), x])
+        return cap(x) if rng.random() < 0.65 else x
+
+    kinds = ["a", "b", "c", "x", "\\d", "[A-Z]", ";", "=", " ", "-"]
+    if rng.random() < 0.25:
+        kinds += ["[a-c]", "\\w", "\\n"]
+    if rng.random() < 0.5:
+        # Both sides of a \\b in one arm: giving bytes back finds an exit.
+        kinds = [k for k in kinds if k not in ("a", ";", " ", "b")]
+        kinds += ["[a;]", "[ b]"] * 2
+    arms = [arm(c) for c in rng.sample(kinds, rng.choice([2, 3, 4, 5, 6, 8]))]
+    lo, hi = rng.choice([(0, None), (1, None), (1, None), (1, None), (2, None), (0, 1), (1, 3)])
+    x = Node("rep", Node("grp", Node("alt", arms), "non"), lo, hi, rng.random() < 0.25)
+    parts = [x]
+    if rng.random() < 0.15:
+        parts.insert(0, cap(Node("rep", Node("set", rng.choice(["\\w", "[a-c]", "\\s"])), 0, None, False)))
+    r = rng.random()
+    if r < 0.4:
+        parts.append(Node("anc", rng.choice(["\\b", "\\B", "$", "\\b"])))
+    if 0.3 < r < 0.7:
+        tail = Node("set", rng.choice(["[a-c]", "\\d", "[^a]", "\\w", "[;.]", "z"]))
+        parts.append(Node("rep", tail, 0, 1, False) if rng.random() < 0.3 else cap(tail))
+    return Node("cat", parts)
+
+
 def t_ends(ctx):
     """Patterns tied to the end of the input or of a line: what a search
     from there must refuse or answer as the forward engines do."""
@@ -2091,6 +2137,7 @@ TEMPLATES = {
     "lists": t_lists,
     "fields": t_fields,
     "ahead": t_ahead,
+    "arms": t_arms,
     "misc": t_raw_from(MISC),
     "edge": t_raw_from(EDGE),
     "bytes": t_raw_from(BYTES),
@@ -2135,6 +2182,7 @@ PROFILES = {
     "lists": dict(tw=dict(lists=1), p_i=0.3, p_s=0.0, p_m=0.0, maxlen=400),
     "fields": dict(tw=dict(fields=1), p_i=0.1, p_s=0.0, p_m=0.05, maxlen=400),
     "ahead": dict(tw=dict(ahead=1), p_i=0.1, p_s=0.1, p_m=0.0, maxlen=400),
+    "arms": dict(tw=dict(arms=1), p_i=0.05, p_s=0.05, p_m=0.1, maxlen=200),
     "scan": dict(tw=dict(scan=1), p_i=0.12, p_s=0.1, p_m=0.12, maxlen=300),
     "parts": dict(tw=dict(parts=1)),
     "misc": dict(tw=dict(misc=1), p_i=0.0, p_s=0.0, p_m=0.0, raw=True),
