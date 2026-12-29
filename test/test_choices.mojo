@@ -20,13 +20,26 @@ from emberregex.choices import (
     match_lengths,
     shortest_nonempty,
     sbt_choices,
+    walk_is_free,
 )
-from emberregex.backtrack import sbt_depth_plan
+from emberregex.backtrack import (
+    _SP_STRIDE,
+    sbt_depth_plan,
+    sbt_info_at,
+    sbt_state_plan,
+)
 from emberregex.executor import heapbt_match
-from emberregex.nfa import NFA, NFAStateKind, build_nfa, split_cycle_flags
+from emberregex.fallback import SbtFallback
+from emberregex.nfa import (
+    NFA,
+    NFAStateKind,
+    build_nfa,
+    sbt_fallback,
+    split_cycle_flags,
+)
 from emberregex.parser import parse
 from std.collections import Array
-from std.testing import assert_equal, assert_true, TestSuite
+from std.testing import assert_equal, assert_false, assert_true, TestSuite
 
 
 def _nfa(pattern: String) raises -> NFA:
@@ -327,6 +340,112 @@ def test_line_needs() raises:
                 assert_equal(
                     _has(got[i], b), i < len(want) and want[i] == b, c[0]
                 )
+
+
+def test_which_walks_need_no_budget() raises:
+    # (pattern, a search's attempt, a walk pinned to an end, the slots that
+    # every match writes once)
+    for c in [
+        ("(0?[1-9]|1[0-2]):(\\d\\d) ?([ap]m)", True, True, 0b111111),
+        ("<(.+?)>", True, True, 0b11),
+        ("(\\w+)=(\\S+)", True, True, 0b1111),
+        # One pass, whatever its loops do.
+        ("(\\w+)(?:-(\\w+))*", True, True, 0b11),
+        ("(?:([a-z])|(\\d))+", True, True, 0),
+        # Every byte of one loop times every byte of the next.
+        (".*a.*b", False, False, 0),
+        ("(.*),(.*)", False, False, 0b1111),
+        # As far as a search goes the last loop has nothing to give back.
+        ("[a-z]+\\.?[a-z]*", True, False, 0),
+        # What a pin makes of it.
+        ("(\\d+)\\w*", True, False, 0b11),
+        # It calls itself; too many ways; the slots of one arm.
+        ("(?:ab|a)*c", False, False, 0),
+        ("(?:a?b?c?d?){6}x", False, False, 0),
+        ("(a)|(b)c", True, True, 0),
+        ("(?:(a)|b)(?:c|cd)e(f)", True, True, 0b1100),
+        # A copy per count writes it more than once.
+        ("(a){2}(b)", True, True, 0b1100),
+        # Somebody reads them, or puts them back in one go.
+        ("(a)(?=b)", True, True, 0),
+        ("(a)\\1", False, False, 0),
+        ("(?>(a)b*)", False, False, 0),
+    ]:
+        var nfa = _nfa(c[0])
+        var cyclic = split_cycle_flags(nfa)
+        var ch = sbt_choices(nfa, cyclic)
+        var needs = sbt_depth_plan(nfa, cyclic).needs_guard
+        var plan = sbt_state_plan(nfa, cyclic, needs)
+        var fresh = 0
+        for s in range(len(nfa.states)):
+            var info = sbt_info_at(
+                plan.unsafe_ptr().unsafe_offset(s * _SP_STRIDE)
+            )
+            if info.fresh:
+                fresh |= 1 << info.save_slot
+        assert_equal(fresh, c[3], c[0])
+        if sbt_fallback(nfa) != SbtFallback.pike:
+            # (Its walk is not to be asked about.)
+            assert_false(c[1] or c[2], c[0])
+            continue
+        assert_equal(walk_is_free(nfa, cyclic, ch, pin=False), c[1], c[0])
+        assert_equal(walk_is_free(nfa, cyclic, ch, pin=True), c[2], c[0])
+
+
+def test_a_straight_chain_asks_once() raises:
+    # (pattern, the bytes each state that takes one asks for)
+    for c in [
+        ("ab(c)d", "4000"),
+        ("^ab(c)d", "4000"),
+        ("(\\d\\d):(\\d\\d)", "50000"),
+        # Every arm, and what is behind the place where they meet.
+        ("a(?:bc|de)fg", "1202020"),
+        # A loop's body is come to from two places.
+        ("a(?:bc)+d", "1201"),
+        ("ab+c", "111"),
+        ("abc*", "201"),
+        # Nothing steps over an assertion, or into one.
+        ("ab\\bcd(?=ef)g", "2020201"),
+        ("(?<=ab)cd", "2020"),
+        # The copies of a counted loop are nobody's.
+        ("ab[xy]{2,5}cd", "201111120"),
+        # Nor is a long run stepped into: the walk goes on behind it.
+        ("abcdefghijklmnopqrst(u)vw", "111111500000000000000300"),
+    ]:
+        var nfa = _nfa(c[0])
+        var cyclic = split_cycle_flags(nfa)
+        var needs = sbt_depth_plan(nfa, cyclic).needs_guard
+        var plan = sbt_state_plan(nfa, cyclic, needs)
+        var rooms = String()
+        for s in range(len(nfa.states)):
+            var info = sbt_info_at(
+                plan.unsafe_ptr().unsafe_offset(s * _SP_STRIDE)
+            )
+            if info.kind.is_consuming():
+                rooms += String(info.asks(pinned=True))
+            # What a whole chain is charged is one step for every state.
+            if not (info.kind.is_consuming() and info.room > 1):
+                continue
+            # A search asks behind the first byte, unless it has one attempt.
+            var late = not c[0].startswith("^")
+            assert_equal(info.asks(pinned=False), 1 if late else info.room)
+            var steps = info.due
+            var states = 1
+            var x = info.out1
+            var left = info.room - 1
+            while left > 0:
+                var at = sbt_info_at(
+                    plan.unsafe_ptr().unsafe_offset(x * _SP_STRIDE)
+                )
+                steps += at.due
+                states += 1
+                if at.kind.is_consuming():
+                    assert_equal(at.asks(pinned=False), left if late else 0)
+                    late = False
+                    left -= 1
+                x = at.out1
+            assert_equal(steps, states, c[0])
+        assert_equal(rooms, c[1], c[0])
 
 
 def main() raises:

@@ -211,14 +211,13 @@ def _end_from_state_outside_plan[p: String](input: String) -> Int:
         ](input.as_bytes(), 0, slots, budget, 0)
 
 
-def test_walker_asks_directly_at_a_state_outside_the_plan() raises:
+def test_walker_takes_the_chain_at_a_state_outside_the_plan() raises:
     """The plan computes a counted shape only for the states the walker
     can reach (and where a run needs to know); anywhere else the record
-    says "unknown" and the walker asks `_sbt_counted_shape` on the light
-    copy, loop filter included. Nothing instantiates the walker at such a
-    state on its own, so this does: the second required copy of each
-    chain, from which the rest is still a counted loop — `[a-z]{2,6}\\d`
-    and the lazy `a{1,4}?b`."""
+    says "unknown", and the walker goes from state to state. Nothing
+    instantiates the walker at such a state on its own, so this does: the
+    second required copy of each chain, from which the rest would be a
+    counted loop, `[a-z]{2,6}\\d` and the lazy `a{1,4}?b`."""
     assert_equal(_end_from_state_outside_plan["([a-z]{3,7})\\d"]("abc5"), 4)
     assert_equal(_end_from_state_outside_plan["([a-z]{3,7})\\d"]("abcdef5"), 7)
     assert_equal(_end_from_state_outside_plan["([a-z]{3,7})\\d"]("a5"), -1)

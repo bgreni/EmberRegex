@@ -150,7 +150,6 @@ from .fingerprint import (
     build_fingerprint,
     fingerprint_find,
 )
-from std.sys.intrinsics import assume
 from std.sys import simd_width_of
 from .charset import BITMAP_WIDTH
 from .choices import (
@@ -397,7 +396,10 @@ def _sbt_run[
         stack_floor=sbt_stack_floor[plan.needs_guard](stack_lo, stack_hi),
         end_at=end_at,
     )
-    if budget < 0:
+    comptime FREE = _SbtSt[pattern, state_idx].info.free(anchored_end)
+    comptime guard not FREE or plan.general_loop else:
+        return result
+    if not FREE and budget < 0:
         comptime if fallback == SbtFallback.heap_memo:
             comptime NST = len(nfa.states)
             var words = hbt_memo_words(NST, len(input))
@@ -7433,7 +7435,6 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             # Exact: a -1 would mean that the tables and the walk disagree
             # about the span.
             var budget = Int.max
-            assume(len(input) < 1 << 48)  # (`_match_short`)
             var got = _sbt_try_match[
                 pattern=Self._pat,
                 state_idx=Self._start,
@@ -7639,16 +7640,18 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             and Self._lengths[1] >= 0
             and _SbtSt[Self._pat, Self._start].info.one_way
         ):
-            var budget = Int.max
-            return self._match_short(input, start, budget)
+            return self._walk_result[anchored_end=True](input, start)
         elif Self._strategy.use_dfa:
             comptime if Self._short_walk:
                 if len(input) - start <= SHORT_WALK_BYTES:
                     var budget = SHORT_WALK_BUDGET
-                    comptime if _SbtSt[Self._pat, Self._start].info.one_way:
-                        budget = Int.max
-                    var r = self._match_short(input, start, budget)
-                    if budget >= 0:
+                    var r = self._walk_result[anchored_end=True](
+                        input, start, budget
+                    )
+                    if (
+                        _SbtSt[Self._pat, Self._start].info.free_pinned
+                        or budget >= 0
+                    ):
                         return r^
             try:
                 var full: Bool
@@ -7805,30 +7808,46 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                     return self._pike_match(input, start)
 
     @always_inline
-    def _match_short[
-        origin: Origin, //
+    def _walk_result[
+        origin: Origin, //, anchored_end: Bool
+    ](
+        self,
+        input: Span[Byte, origin],
+        start: Int,
+    ) -> MatchResult[
+        Self._num_slots
+    ]:
+        """What one walk from `start` comes to, for a pattern whose walks need
+        no budget (`SbtInfo.free`, `_one_walk`)."""
+        var budget = Int.max
+        return self._walk_result[anchored_end](input, start, budget)
+
+    @always_inline
+    def _walk_result[
+        origin: Origin, //, anchored_end: Bool
     ](
         self, input: Span[Byte, origin], start: Int, mut budget: Int
     ) -> MatchResult[Self._num_slots]:
-        """`_match_in` for a `_short_walk` or `_one_walk` pattern: one walk
-        that needs no stack guard. A miss with `budget` below 0 says nothing.
-        """
-        # So that a budget of Int.max costs no test per byte.
-        assume(len(input) < 1 << 48)
+        """The same with a budget, if the pattern asks for it: a miss with
+        `budget` below 0 says nothing then. No stack guard, and no memo."""
         var slots = Array[Int, Self._num_slots](fill=-1)
         var end = _sbt_try_match[
             pattern=Self._pat,
             state_idx=Self._start,
             num_slots=Self._num_slots,
-            anchored_end=True,
+            anchored_end=anchored_end,
         ](input, start, slots, budget, 0, 0, -1)
         comptime if Self._num_slots == 0:
-            # The end is known before the walk: a select over the two results
-            # has a date wait for the walk's last load (11 ns, not 8).
+            # A select over the two results has a date wait for the walk's
+            # last load (11 ns, not 8).
             if end < 0:
                 return MatchResult[Self._num_slots].no_match()
             return MatchResult[Self._num_slots](
-                matched=True, start=start, end=len(input), slots=slots^
+                matched=True,
+                start=start,
+                # (Known before the walk.)
+                end=len(input) if anchored_end else end,
+                slots=slots^,
             )
         else:
             # One result either way, as in `_match_in`.

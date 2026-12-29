@@ -426,6 +426,21 @@ walk, so a pattern whose confirm always gives up (`(a*)*b`) pays one
 budget per call, not one per match. `match()` with captures stays on the
 backtracker.
 
+**Free walks** (`walk_is_free`, choices.mojo; `SbtInfo.free`): a walk without
+recursion whose steps the pattern alone bounds (`FREE_STEPS`), or that goes over
+the input once, a loop that hands its bytes back to an exit of a few steps
+included (`<(.+)>`, `(\d+)\.(\d+)`), needs no budget. Pinned to an end (`match()`, the span
+confirm) it has no test of one in it, and nobody behind it for when that is
+spent. In a search only its loops ask, because an attempt that goes over a long run
+is one of many, or has a table behind it that takes less time. The steps are
+counted all the same: the lanes charge a failed attempt for them. A straight
+chain of states that take a byte each (`\d\d:\d\d`, captures between them or not)
+asks once, at its head, whether the input is long enough, and is charged in two
+sums (`sbt_chains`). A slot that every match writes exactly once
+(`SbtInfo.fresh`) is written straight away: who comes later overwrites it, and
+`_sbt_try_match` clears what a failed attempt has left. A loop whose exit may
+fail keeps the slots that its passes write (`SbtChoices.kept`), not all.
+
 **One walk** (`Regex._one_walk`): where the next byte leaves one way on at
 every decision of a walk to a known end (`SbtChoices.single`) and every
 general loop is walked as a loop (`CH_LOOP`), the walk is linear whatever the
