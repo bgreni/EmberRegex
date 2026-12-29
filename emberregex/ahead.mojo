@@ -1,96 +1,106 @@
-"""`count()` where a walk reads far beyond its match.
+"""The list verbs where a walk reads far beyond its match.
 
 `.*;|\\w+` finds the words of a line without a semicolon, but the walk that finds
 the first one has read the line to its end: the statement was still open. The
 next word's walk reads the same bytes again, and so does every one behind that,
-so counting the matches is quadratic in the length of the line.
+so listing the matches is quadratic in the length of the line.
 
-But the walks agree: a DFA that is in the same state at the same place goes on
-in the same way. So a walk writes its states down (the trace), and the next one
-stops at the first place where it is in the state that is written there: what
-the last walk found behind it, which is no match, is what this one would find.
-Bytes are walked again only as long as the two differ.
+But what such a walk finds out is a fact about places: from this state at this
+position no match end is to come. So a walk writes down every (state, position)
+it has been through, one bit each, and a later one stops where it comes to a
+pair that is marked. No pair is walked from twice.
 
-The automaton of counting.mojo has no answer to such a pattern: whether a match
-was one is only known when the walk has gone on. Like that automaton this is one
-walker for all patterns, takes over from the lane where matches lie close
-together, and gives back what is not for it.
+This is one walker for all patterns, and it costs a match some 15 ns that the
+lane does not need. So the verbs' loop lets it find a match now and then, which
+costs a counter, and it stays only where those walks read far behind their
+matches.
 """
 
 from std.math import max, min
+from std.sys.intrinsics import unlikely
 
+from .constants import CHAR_NEWLINE, is_word_byte
 from .raw import Raw
-from .static_dfa import EagerDFA
+from .static_dfa import (
+    EDFA_EOL_AT_END,
+    EDFA_EOL_AT_NEWLINE,
+    EDFA_MATCH_IF_NONWORD,
+    EDFA_MATCH_IF_WORD,
+    EagerDFA,
+)
 
-# How many bytes behind their matches all walks may read together, less those
-# that they earn, when `count()` comes here for the first time.
-comptime AHEAD_ALLOW = 1024
-# What a match earns and costs, in bytes read by the lane: it spends some 20 ns
-# on one with something behind it, and reads that many times as fast as a table
-# is walked. Where there is nothing behind it a match of one or two bytes is still
-# found faster here, a longer one is not. (AHEAD_SCAN is a shift.)
+# The walk that is asked now and then stays when those that it made have read
+# AHEAD_FAR bytes behind their matches together, less AHEAD_NEAR for each.
+# It is asked first after AHEAD_FIRST matches, and then less and less often.
+comptime AHEAD_FIRST = 32
+comptime AHEAD_SELDOM = 512
+comptime AHEAD_NEAR = 192
+comptime AHEAD_FAR = 1024
+# What a match earns and costs, in bytes: it spends some 20 ns on one, and the
+# lane reads that many times as fast as a table is walked. (AHEAD_SCAN is a
+# shift.)
 comptime AHEAD_MATCH = 8
 comptime AHEAD_SCAN = 4
-comptime AHEAD_FAR = 8
-comptime AHEAD_CREDIT = 96
-# A trace has room for the 16th part of the text, at least for so many bytes: a
-# text needs no more than 16 long walks then.
-comptime AHEAD_ROOM = 8192
-# Walks that agree with none before them would read the text again and again. So
-# many walks have to agree for each that does not, and three in a row are enough.
-comptime AHEAD_AGREE = 16
+comptime AHEAD_CREDIT = 256
+# So many bytes are marked at least, at most the 16th part of the text: a text
+# needs no more than 16 long walks for each state then.
+comptime AHEAD_ROOM = 4096
+
+
+def ahead_cell(num_states: Int) -> DType:
+    """Comptime: the element that holds a bit per state."""
+    if num_states <= 8:
+        return DType.uint8
+    if num_states <= 32:
+        return DType.uint32
+    return DType.uint128
 
 
 def looks_ahead(d: EagerDFA) -> Bool:
-    """Comptime: can a walk go any distance beyond the end of its match, on a
-    table without anchors whose matches are never empty?"""
-    if (
-        not d.valid
-        or d.num_states > 64
-        or d.num_cond_states > 0
-        or d.any_eol_nl
-        or d.any_eol_end
-        or d.any_wb
-        or d.start_at_0 != d.start_other
-        or d.start_after_nl != d.start_other
-        or d.start_other_word != d.start_other
-        or d.start_other < d.num_match_states
-    ):
+    """Comptime: can a walk go any distance beyond the end of its match?"""
+    if not d.valid or d.num_states > 128:
         return False
-    # The states behind a match state that are none themselves...
+    # The states behind one in which a match may have ended that are none
+    # themselves...
+    var n = d.num_states
     var table = Raw(d.table.unsafe_ptr())
-    var here = UInt64(0)
-    var next = SIMD[DType.uint64, 64](0)
-    var todo = List[Int](unsafe_uninit_length=64 + d.num_match_states)
+    var here = UInt128(0)
+    var next_l = List[UInt128](unsafe_uninit_length=n)
+    var next = Raw(next_l.unsafe_ptr())
+    var todo = List[Int](unsafe_uninit_length=n + 4)
     var tp = Raw(todo.unsafe_ptr())
     var top = 0
-    for s in range(d.num_match_states):
-        tp[unsafe_offset=top] = s
-        top += 1
+    for s in range(n):
+        if s < d.num_match_states or d.flags.unsafe_get(s) & ~1 != 0:
+            tp[unsafe_offset=top] = s
+            top += 1
+    var seen = UInt128(0)
     while top > 0:
         top -= 1
         var s = tp[unsafe_offset=top]
-        var to = UInt64(0)
+        var to = UInt128(0)
         var before = -1
         for b in range(256):
             var t = table[unsafe_offset=s * 256 + b]
             if t != before and t >= d.num_match_states:
-                to |= UInt64(1) << UInt64(t)
+                to |= UInt128(1) << UInt128(t)
             before = t
-        next[s] = to
-        for t in range(d.num_match_states, d.num_states):
-            var bit = UInt64(1) << UInt64(t)
+        next[unsafe_offset=s] = to
+        seen |= UInt128(1) << UInt128(s)
+        for t in range(d.num_match_states, n):
+            var bit = UInt128(1) << UInt128(t)
             if to & bit != 0 and here & bit == 0:
                 here |= bit
-                tp[unsafe_offset=top] = t
-                top += 1
+                if seen & bit == 0 and d.flags.unsafe_get(t) & ~1 == 0:
+                    tp[unsafe_offset=top] = t
+                    top += 1
     # ...and whether some of them go round in a circle: what leads nowhere is
     # taken out, until nothing is left or no more goes.
     while here != 0:
         var left = here
-        for t in range(d.num_match_states, d.num_states):
-            var bit = UInt64(1) << UInt64(t)
-            if left & bit != 0 and next[t] & left == 0:
+        for t in range(d.num_match_states, n):
+            var bit = UInt128(1) << UInt128(t)
+            if left & bit != 0 and next[unsafe_offset=t] & left == 0:
                 left &= ~bit
         if left == here:
             return True
@@ -98,90 +108,174 @@ def looks_ahead(d: EagerDFA) -> Bool:
     return False
 
 
-@no_inline
-def ahead_count(
-    input: Span[Byte, _],
-    start_at: Int,
-    table: Pointer[UInt8, _],
-    start: Int,
-    matches: Int,
-    allow: Int,
-) -> Tuple[Int, Int]:
-    """The matches from `start_at` on, and where the last one ended, or the end
-    of the input where none is behind them. It gives up where the lane is
-    faster, or where it has to read more than `allow` bytes behind the matches.
-    `table` has a byte per state and input byte, 128 or more for none; `start`
-    is where a walk begins, and below `matches` a match ends."""
-    var n = len(input)
-    var ip = input.unsafe_ptr()
-    # The state behind each byte from `base` to `upto`: of the last walk, and
-    # further on of those before that it agreed with. None from `pos` on is one
-    # where a match ends.
-    var trace = List[UInt8]()
-    var tp = trace.unsafe_ptr()
-    var base = 0
-    var room = 0
-    var upto = 0
-    # Where the walk of the trace came to its end.
-    var stop = 0
-    var count = 0
-    var credit = AHEAD_CREDIT
-    var left = allow
-    var alone = 0
-    var pos = start_at
-    while pos < n:
-        # (Close to the end of the trace the next one: a walk that agrees with
-        # the last one only behind it reads the text to the end.)
-        if pos + (AHEAD_ROOM >> 4) > room and room < n:
-            base = pos
-            upto = pos
-            room = pos + min(n - pos, max(AHEAD_ROOM, (n - pos) >> 4))
-            trace.resize(unsafe_uninit_length=room - pos)
-            tp = trace.unsafe_ptr()
-        var cur = start
-        var end = -1
-        var p = pos
-        var agreed = False
-        var limit = min(n, pos + left)
-        while True:
-            if p == limit:
-                if p < n:
-                    return (count, pos)
-                break
-            var t = Int(
-                table[unsafe_offset=cur * 256 + Int(ip[unsafe_offset=p])]
-            )
-            if t >= 128:
-                break
-            cur = t
-            if p < room:
-                var cell = tp.unsafe_offset(p - base)
-                if p < upto and Int(cell[]) == cur:
-                    agreed = True
+struct AheadTable(TrivialRegisterPassable):
+    """What the walker has to know of a leftmost-first table."""
+
+    var starts: SIMD[DType.uint8, 4]
+    """Where a walk begins: at 0, behind a newline, behind another byte that
+    is none of a word, behind one that is."""
+    var matches: Int
+    """Below it a state is one where a match ends."""
+    var flagged: Bool
+    """Some state is one only in front of some bytes, or of the end."""
+
+    def __init__(out self, d: EagerDFA):
+        self.starts = SIMD[DType.uint8, 4](
+            UInt8(d.start_at_0),
+            UInt8(d.start_after_nl),
+            UInt8(d.start_other),
+            UInt8(d.start_other_word),
+        )
+        self.matches = d.num_match_states
+        self.flagged = d.any_eol_nl or d.any_eol_end or d.any_wb
+
+
+struct Ahead[cell: DType](Movable):
+    """One list verb's walk over one input."""
+
+    var wait: Int
+    """So many matches the lane finds before this one is asked."""
+    var every: Int
+    """And so many the next time."""
+    var read: Int
+    """What the walks have read behind their matches, until they stay."""
+    var credit: Int
+    var stop: Int
+    """The furthest place that a walk has come to."""
+    var seen: List[Scalar[Self.cell]]
+    """The states behind each byte from `base` to `room` from which no match
+    ends any more. Empty while the lane finds the matches."""
+    var base: Int
+    var room: Int
+
+    @always_inline
+    def __init__(out self):
+        self.wait = AHEAD_FIRST
+        self.every = AHEAD_FIRST
+        self.read = 0
+        self.credit = 0
+        self.stop = 0
+        self.seen = List[Scalar[Self.cell]]()
+        self.base = 0
+        self.room = 0
+
+    @always_inline
+    def asked(mut self) -> Bool:
+        """Is the next match for this walk to find?"""
+        self.wait -= 1
+        return unlikely(self.wait < 0)
+
+    def _mark(mut self, pos: Int, n: Int, far: Int, least: Int = 0):
+        """Room for the marks from `pos` on, for walks that read `far`, if that
+        is `least` or more."""
+        var rest = n - pos
+        var room = min(rest, max(AHEAD_ROOM, min(2 * far, rest >> 4)))
+        if room < least:
+            return
+        self.base = pos
+        self.room = pos + room
+        self.seen = List[Scalar[Self.cell]](fill=0, length=room)
+
+    @no_inline
+    def walk[
+        all: Bool
+    ](
+        mut self,
+        input: Span[Byte, _],
+        start_at: Int,
+        table: Pointer[UInt8, _],
+        flags: Pointer[UInt8, _],
+        d: AheadTable,
+    ) -> Tuple[Int, Int]:
+        """The next match at or after `start_at`: (1, its end), or (0, -1)
+        where there is none. With `all` the matches from there on, for a
+        pattern without an empty one: how many, and where the last one ended,
+        or -1 where none is behind them; it gives up where the lane is faster.
+        `table` has a byte per state and input byte, 128 or more for none."""
+        var n = len(input)
+        var ip = input.unsafe_ptr()
+        var count = 0
+        var pos = start_at
+        while pos <= n:
+            # (Close to the end of the marks the next ones: a walk that comes
+            # to a marked pair only behind them reads on.)
+            if (
+                self.room != 0
+                and self.room < n
+                and pos + (AHEAD_ROOM >> 4) > self.room
+            ):
+                self._mark(pos, n, self.room - self.base)
+            var at = 0
+            if pos > 0:
+                var b = ip[unsafe_offset=pos - 1]
+                at = 1 if b == CHAR_NEWLINE else 2 + Int(is_word_byte(b))
+            var cur = Int(d.starts[at])
+            var end = pos if cur < d.matches else -1
+            var p = pos
+            var seen = self.seen.unsafe_ptr()
+            var known = False
+            while p < n:
+                var b = ip[unsafe_offset=p]
+                if d.flagged:
+                    var f = flags[unsafe_offset=cur]
+                    if f & EDFA_EOL_AT_NEWLINE != 0 and b == CHAR_NEWLINE:
+                        end = p
+                    if f & (EDFA_MATCH_IF_WORD | EDFA_MATCH_IF_NONWORD) != 0:
+                        if (f & EDFA_MATCH_IF_WORD != 0) == is_word_byte(b):
+                            end = p
+                var t = Int(table[unsafe_offset=cur * 256 + Int(b)])
+                if t >= 128:
                     break
-                cell[] = UInt8(cur)
-            p += 1
-            if cur < matches:
-                end = p
-                limit = min(n, p + left)
-        if agreed:
-            alone = max(alone - 1, 0)
-        else:
-            if upto - pos > AHEAD_ROOM >> 5:
-                alone += AHEAD_AGREE
-            stop = p
-            upto = min(p, room)
-        if end < 0:
-            return (count, n)
-        count += 1
-        var far = stop - end
-        var earned = AHEAD_MATCH
-        if far >= AHEAD_FAR:
-            earned += AHEAD_MATCH + (far >> AHEAD_SCAN)
-        left = min(allow, left - (p - end) + earned)
-        credit += earned - 3 * (end - pos)
-        credit = min(credit, 2 * AHEAD_CREDIT)
-        pos = end
-        if credit < 0 or alone > 2 * AHEAD_AGREE:
-            return (count, pos)
-    return (count, n)
+                cur = t
+                if p < self.room:
+                    var bit = Scalar[Self.cell](1) << Scalar[Self.cell](cur)
+                    var marks = seen.unsafe_offset(p - self.base)
+                    if marks[] & bit != 0:
+                        known = True
+                        break
+                    marks[] |= bit
+                p += 1
+                if cur < d.matches:
+                    end = p
+            if p == n and d.flagged:
+                if flags[unsafe_offset=cur] & EDFA_EOL_AT_END != 0:
+                    end = n
+            if end < 0:
+                return (count, -1)
+            count += 1
+            # (The walk that made the mark went on, to the furthest place yet
+            # for all that is known.)
+            self.stop = max(self.stop, p)
+            var far = (self.stop if known else p) - end
+            if self.room == 0:
+                self.read = max(self.read + far - AHEAD_NEAR, 0)
+                if self.read < AHEAD_FAR:
+                    # (No fixed number: the far walks may be every other one.)
+                    self.wait = pos & 3
+                    if self.read == 0:
+                        self.every = min(2 * self.every, AHEAD_SELDOM)
+                        self.wait = self.every + (pos & 15)
+                    return (count, end)
+                self.credit = AHEAD_CREDIT
+                self._mark(end, n, far)
+            else:
+                self.credit = min(
+                    self.credit
+                    + AHEAD_MATCH
+                    + (far >> AHEAD_SCAN)
+                    - 3 * (end - pos),
+                    2 * n,
+                )
+                if self.credit < 0:
+                    self.wait = self.every
+                    self.read = 0
+                    self.room = 0
+                    self.seen = List[Scalar[Self.cell]]()
+                    return (count, end)
+                if p > self.room:
+                    # Further than there is room for: is there more by now?
+                    self._mark(end, n, p - end, 2 * (self.room - self.base))
+            comptime if not all:
+                return (count, end)
+            pos = end
+        return (count, -1)

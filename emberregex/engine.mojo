@@ -236,7 +236,8 @@ from .static_rdfa import (
     rdfa_find_start,
     rdfa_find_start_lim,
 )
-from .ahead import AHEAD_ALLOW, ahead_count, looks_ahead
+from std.builtin.globals import global_constant
+from .ahead import Ahead, AheadTable, ahead_cell, looks_ahead
 from .static_bytes import int_arr, list_arr, static_bytes, table_bytes
 from .sheng import (
     sheng_cap_for,
@@ -3229,7 +3230,10 @@ def _lane_bits_on[pattern: String, flags: RegexFlags]() -> Bool:
 
 def _lane_ahead[pattern: String, flags: RegexFlags]() -> Bool:
     comptime R = Regex[pattern, flags]
-    comptime if _lane_counts[pattern, flags]() and not R._can_be_empty:
+    # (Not where the lane refuses an empty match inside a character.)
+    comptime if _lane_counts[pattern, flags]() and not (
+        R._can_be_empty and R._is_unicode and R.nfa.has_word_boundary
+    ):
         return comptime (looks_ahead(R._lfdfa))
     return False
 
@@ -3618,6 +3622,8 @@ struct MatchIter[
     var _tok: TokWindow
     # Up to here every match is an empty one (`_lane_empty_run`).
     var _quiet: Int
+    # Walks that read far behind their matches (ahead.mojo).
+    var _far: Self._R._Ahead if Self._R._ahead else NoneType
 
     def __init__(
         out self,
@@ -3651,6 +3657,10 @@ struct MatchIter[
         self._first = pos
         self._tok = TokWindow()
         self._quiet = -1
+        comptime if Self._R._ahead:
+            self._far = Self._R._Ahead()
+        else:
+            self._far = None
         comptime if Self._R._use_runs:
             self._run = RunCursor()
             Self._R._run_start(input, pos, self._run)
@@ -3711,6 +3721,19 @@ struct MatchIter[
         """One turn of `_each_match`'s loop on the pattern's lane."""
         ref re = self._re[]
         var input = self._input
+        comptime if Self._R._ahead:
+            if self._far.asked():
+                var slots = materialize[ALL_NEG_ONES[Self._R._num_slots]]()
+                var rng = re._ahead_next(
+                    input,
+                    self._pos,
+                    self._far,
+                    slots,
+                    Pointer(to=self._pike),
+                )
+                return Self.Element(
+                    matched=rng[0] >= 0, start=rng[0], end=rng[1], slots=slots^
+                )
         comptime if Self._R._TOK.ok:
             if Self._R._tok_turn(len(input) - self._pos, self._near):
                 var slots = materialize[ALL_NEG_ONES[Self._R._num_slots]]()
@@ -4488,8 +4511,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     comptime _Loops = SbtLoopMemo[Self._loop_rows]
     comptime _match_rows = _lane_match_rows[Self.pattern, Self.flags]()
     # A walk may read any number of bytes behind the end of its match: what
-    # `count()` does about that is in ahead.mojo. Nothing else reads it.
+    # the list verbs do about that is in ahead.mojo. Nothing else reads it.
     comptime _ahead = _lane_ahead[Self.pattern, Self.flags]()
+    comptime _Ahead = Ahead[ahead_cell(Self._lfdfa.num_states)]
     comptime _Pike = _SpanPike[
         Self._num_slots, Self._span_lane, Self._loop_rows
     ]
@@ -7355,6 +7379,53 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 self._span_fill_slots(input, start, end, slots, pike)
         return (start, end)
 
+    @always_inline
+    def _ahead_walk[
+        all: Bool
+    ](self, input: Span[Byte, _], pos: Int, mut far: Self._Ahead) -> Tuple[
+        Int, Int
+    ]:
+        """`Ahead.walk` over this pattern's table."""
+        comptime TABLE = Self._LFDFA_TABLE
+        ref bits = global_constant[Self._LFDFA_FLAGS]()
+        return far.walk[all](
+            input,
+            pos,
+            TABLE.ptr(),
+            bits.unsafe_ptr(),
+            comptime (AheadTable(Self._lfdfa)),
+        )
+
+    @no_inline
+    def _ahead_next[
+        origin: Origin, wo: MutOrigin, //
+    ](
+        self,
+        input: Span[Byte, origin],
+        pos: Int,
+        mut far: Self._Ahead,
+        mut slots: Array[Int, Self._num_slots],
+        pike: Pointer[
+            _SpanPike[Self._num_slots, Self._span_lane, Self._loop_rows], wo
+        ],
+        fill: Bool = True,
+    ) -> Tuple[Int, Int]:
+        """`_lf_next_match` where the walks read far behind their matches
+        (ahead.mojo)."""
+        var end = self._ahead_walk[False](input, pos, far)[1]
+        if end < 0:
+            return (-1, -1)
+        var start = rdfa_find_start[
+            d=Self._rdfa,
+            table=Self._RDFA_TABLE,
+            flags=Self._RDFA_FLAGS,
+        ](input, end, pos)
+        assert start >= 0, "reverse DFA lost the match start"
+        comptime if Self._use_dfa_span:
+            if fill:
+                self._span_fill_slots(input, start, end, slots, pike)
+        return (start, end)
+
     @no_inline
     def _lazy_fill_slots[
         origin: Origin, wo: MutOrigin, //
@@ -8513,6 +8584,11 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             var near = Self._near_gate(input_len - pos, at - pos)
             var tok = TokWindow()
             at = Self._hint(at)
+            var far: Self._Ahead if Self._ahead else NoneType
+            comptime if Self._ahead:
+                far = Self._Ahead()
+            else:
+                far = None
             while input_len - pos >= LEAST:
                 var slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
                 var rng = (-1, -1)
@@ -8521,6 +8597,24 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                     # line that the first has in line.)
                     if pos < quiet:
                         rng = (pos, pos)
+                comptime if Self._ahead:
+                    if rng[0] < 0 and far.asked():
+                        at = -1
+                        comptime if ends_only and not Self._can_be_empty:
+                            var r = self._ahead_walk[True](input, pos, far)
+                            var go = r[1] >= 0
+                            for _ in range(r[0]):
+                                go = f(pos, r[1], slots.copy()) and go
+                            if not go:
+                                return
+                            pos = r[1]
+                            continue
+                        # (Not `walk`, which would then live in memory.)
+                        rng = self._ahead_next(
+                            input, pos, far, slots, Pointer(to=pike), fill
+                        )
+                        if rng[0] < 0:
+                            return
                 comptime if Self._TOK.ok:
                     if rng[0] < 0 and Self._tok_turn(input_len - pos, near):
                         var since = pos
@@ -9278,7 +9372,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         # The slots are asked for although nobody reads them: they are
         # what lets the capture lane try its anchored attempt, without
         # which short dense matches take twice the time of finditer().
-        comptime if Self._count_plan.valid or Self._ahead:
+        comptime if Self._count_plan.valid:
             var w = _window(len(input), pos, endpos)
             var text = input[: w[1]]
             # Where the matches began that are looked at together, how many had
@@ -9288,22 +9382,17 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             var since = 0
             var look = COUNT_ASK
             var dense = -1
-            # (Only for `ahead_count`.)
-            var ask = COUNT_ASK
-            var allow = AHEAD_ALLOW
 
             @always_inline
             def tell(
                 start: Int, end: Int, var slots: Array[Int, Self._num_slots]
-            ) {
-                mut n, mut since, mut look, mut mark, mut dense, imm ask
-            } -> Bool:
+            ) {mut n, mut since, mut look, mut mark, mut dense} -> Bool:
                 n += 1
                 if n != look:
                     return True
                 var near = (n - since) * Self._count_near
                 since = n
-                look = n + ask
+                look = n + COUNT_ASK
                 if end - mark <= near:
                     dense = end
                     return False
@@ -9314,31 +9403,6 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 self._each_match[ends_only=True](text, mark, True, tell)
                 if dense < 0:
                     return n
-                comptime if Self._ahead:
-                    comptime TABLE = Self._LFDFA_TABLE
-                    var r = ahead_count(
-                        text,
-                        dense,
-                        TABLE.ptr(),
-                        Self._lfdfa.start_other,
-                        Self._lfdfa.num_match_states,
-                        allow,
-                    )
-                    n += r[0]
-                    mark = r[1]
-                    dense = -1
-                    if mark >= len(text):
-                        return n
-                    # What was too far for this one may be worth a longer one,
-                    # until that is several times the text.
-                    ask *= 2
-                    if r[0] < ask:
-                        allow *= 4
-                        if allow > 4 * len(text):
-                            ask = Int.max >> 1
-                    since = n
-                    look = n + ask
-                    continue
                 var r = count_walk(
                     text,
                     dense,
