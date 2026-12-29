@@ -1,12 +1,13 @@
-"""The word lists of words.mojo: what is one, the search over masks and the
-hash table, and the verbs on it."""
+"""The lists of whole words of literal_list.mojo: what is one, the search over
+masks and the hash table, and the verbs on it."""
 
 from emberregex import Regex
 from emberregex.executor import heapbt_match
+from emberregex.gap import GapAt
+from emberregex.literal_list import LiteralList, list_find
 from emberregex.nfa import _build_static_nfa
 from emberregex.simd_kernels import HAS_FAST_BYTE_SHUFFLE
 from emberregex.static_bytes import static_bytes
-from emberregex.words import Words, words_find
 from std.testing import assert_equal, assert_false, assert_true, TestSuite
 
 comptime KEYWORDS = (
@@ -29,10 +30,10 @@ def _next(mut seed: UInt64) -> Int:
 def _sweep[pattern: String, entries: Int](pieces: List[String]) raises:
     """Every length 0..200 on a heap block of its own, from a few starts,
     against the heap walk at every position."""
-    comptime words = Words(_build_static_nfa(pattern))
+    comptime words = LiteralList(_build_static_nfa(pattern))
     comptime P = words.plan
     comptime TABLES = static_bytes[words.tables]()
-    assert_true(P.valid)
+    assert_true(P.valid and P.words)
     assert_equal(P.n, entries)
     var nfa = materialize[_build_static_nfa(pattern)]()
     var seed = UInt64(20261227)
@@ -46,8 +47,9 @@ def _sweep[pattern: String, entries: Int](pieces: List[String]) raises:
                         text.append(b)
             var input = Span(text)
             var start = 0 if n == 0 else _next(seed) % min(n, 7)
+            var at = GapAt(True, True)
             while start <= n:
-                var r = words_find[P](input, TABLES.ptr(), start, n)
+                var r = list_find[P](input, TABLES.ptr(), start, at)
                 var stop = r[0] if r[0] >= 0 else n
                 var slots = Array[Int, 2](fill=-1)
                 var what = String(pattern, ", ", n, " from ", start)
@@ -101,7 +103,6 @@ def test_what_is_a_list() raises:
         ("\\b(?:" + EIGHT + "|" + "x" * 70 + ")\\b", False),
         # A word's edge is missing, or somewhere else.
         ("\\B(?:" + EIGHT + ")\\b", False),
-        ("(?:" + EIGHT + ")", False),
         ("\\b(?:" + EIGHT + ")", False),
         ("(?:" + EIGHT + ")\\b", False),
         ("\\b(?:" + EIGHT + "|-x)\\b", False),
@@ -114,6 +115,9 @@ def test_what_is_a_list() raises:
         # A set of too many letters, and one behind too many bytes.
         ("\\b(?:" + EIGHT + "|x[aceg])\\b", True),
         ("\\b(?:" + EIGHT + "|x[acegi])\\b", False),
+        # One SPLIT is enough, none is not.
+        ("\\b(?:foo|bar)[1-4]\\b", True),
+        ("\\b[a-d][1-4]\\b", False),
         ("\\b(?:" + EIGHT + "|" + "x" * 64 + "[ab])\\b", False),
         # A group that is not the whole match.
         ("\\b(?:" + EIGHT + "|(xx))\\b", False),
@@ -122,16 +126,18 @@ def test_what_is_a_list() raises:
         ("\\b()(?:" + EIGHT + ")\\b", False),
         ("\\b(?:" + EIGHT + ")\\b()", False),
     ]:
-        assert_equal(Words(_build_static_nfa(c[0])).plan.valid, c[1], c[0])
+        comptime if HAS_FAST_BYTE_SHUFFLE:
+            assert_equal(
+                LiteralList(_build_static_nfa(c[0])).plan.valid, c[1], c[0]
+            )
 
 
 def test_verbs() raises:
-    """The lane, dense and sparse text one after the other: the scan for the
-    literal prefixes is left and taken up again."""
+    """The lane, dense and sparse text one after the other."""
     comptime R = Regex[KEYWORDS]
     comptime S = Regex[MIXED]
     comptime if HAS_FAST_BYTE_SHUFFLE:
-        assert_true(R._use_words and S._use_words and S._words_scan)
+        assert_true(R._use_words and S._use_words)
         assert_false(R._use_lf_dfa or R._use_dfa_span)
     var re = R()
     var se = S()

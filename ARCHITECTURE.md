@@ -122,8 +122,8 @@ Selected fastest-first at compile time:
 | Condition | Engine | File |
 | --- | --- | --- |
 | pattern is one repeated class, alone or between `\b` / `(?m)` line anchors, such a class and a literal of its bytes (`\w+ing`), or a class between two bytes (`<[^>]*>`, `<.*?>`, with escapes `"(?:[^"\\]\|\\.)*"`), search-family verbs | class runs (`_use_runs`) | `class_runs.mojo` |
-| `\b(?:...)\b` over a list of at least 8 strings (options, small sets and `(?i)` included), alone or in groups that hold the whole match, search-family verbs | word list (`_use_words`) | `words.mojo` |
-| a bare list of 9 to 8192 strings (options, small sets and `(?i)` included), alone or in groups that hold the whole match, search-family verbs | literal list (`_use_list`) | `literal_list.mojo` |
+| `\b(?:...)\b` over a list of at least 8 strings (options, small sets and `(?i)` included), alone or in groups that hold the whole match, search-family verbs | word list (`_use_words`, `_LIST_PLAN.words`) | `literal_list.mojo` |
+| a bare list of 9 to 8192 strings (options, small sets and `(?i)` included), alone or in groups that hold the whole match, search-family verbs | literal list (`_use_words`) | `literal_list.mojo` |
 | pattern is a literal string, its length a power of two up to twice the SIMD width | SIMD literal scan | `simd_scan.mojo` |
 | `prefix + .* + suffix` under `(?s)`, `match()` | sandwich (startswith/endswith) | `optimize.mojo` |
 | alternation of literals | Teddy nibble shuffles | `teddy.mojo` |
@@ -792,29 +792,12 @@ that leaves open (`\p{L}` inside U+2000..2FFF) goes through a bitmap, one
 character at a time. Not used without a fast byte shuffle. `match()` is not
 affected.
 
-### Word lists (`words.mojo`)
-
-`\b(?:break|case|colou?r|order by|...)\b` needs no automaton either: a match is
-a whole word of the text that is on the list. `Words` (comptime) enumerates the
-strings, 8 to 1024 of up to 64 bytes, and writes one string literal: a hash
-table over the first word's first eight bytes (folded with 0x20), and a row per
-entry with those bytes, the bits that may be of either case, and the lengths.
-`words_find` turns 64 bytes into a mask of word bytes and takes each word's
-start and length from it; a set of the lengths on the list, one load, one
-multiply and one compare decide it. An entry of several words is found by its
-first one, `word_at` compares the rest, and entries that share a first word
-stand in the pattern's order. Where the words of the list are rare, the scan
-for the literal prefixes or a fingerprint goes ahead, on `GapAt.credit`
-(`Regex._words_next`), and is asked again after `GAP_WAIT` bytes. No search
-table is built for such a pattern; `match()` is not affected. Not used without
-a fast byte shuffle, nor for the Unicode word edges.
-
-### Literal lists (`literal_list.mojo`)
+### Lists of strings (`literal_list.mojo`)
 
 A list of 9 to 8192 strings with nothing around it (`there|which|about|...`,
 `(?i)` or not, options and small sets included) builds no search table either.
-`LiteralList` (comptime) enumerates the strings as the word lists do and writes
-one string literal. Its filter is the cheaper of two by an estimate from byte
+`LiteralList` (comptime) enumerates the strings (`_expand`) and writes one
+string literal. Its filter is the cheaper of two by an estimate from byte
 frequencies: *masks*, the bytes at the two to four rarest offsets in eight
 buckets (Teddy's test), or, for long lists of long strings,
 *grams*, the hash of four to eight bytes at every `step`-th position. Both name
@@ -827,6 +810,14 @@ a kilobyte without a place is left to the scan for that byte (`_skip_far`,
 beside it (`é|è|ê`) is left to the start plans, and a list whose filter would
 let more than an estimated 0.9 ns per byte through stays on the automata.
 `match()` is not affected.
+
+A list of 8 or more whole words, `\b(?:break|case|colou?r|order by|...)\b`, is
+the same lane with three differences (`ListPlan.words`): the filter keeps only
+the places where a word begins, what is hashed is the text's word there (its
+first eight bytes at most), so that nearly every word that is not on the list
+ends at an empty slice, and a string counts only where a word ends behind it. An
+entry of several words is found by its first one. Such a list never stays on the
+automata for the filter's sake. Not for the Unicode word edges.
 
 ### Tokens (`tokens.mojo`)
 

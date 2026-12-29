@@ -1422,7 +1422,7 @@ At compile time, EmberRegex selects the fastest engine for the pattern:
 | pattern is one repeated class (`\w+`, `[^,]{2,}`, `(\S+)`, `\b\d{4}\b`, `(?u)\p{L}`, `(?m)[ \t]+$`), a class and a literal inside it (`\w+ing`, `\b[a-z]+ed\b`), or a class between two bytes it lacks (`<[^>]*>`, `"([^"]*)"`, `<.*?>`, with escapes `"(?:[^"\\]\|\\.)*"`) | class runs: 64 bytes at a time become a bit mask, and the matches are read out of it (search verbs) |
 | pattern is a literal string whose length is a power of two, up to twice the SIMD width | SIMD literal scan |
 | `prefix + .* + suffix` under `(?s)`, `match()` | sandwich (startswith/endswith) |
-| `\b(?:if\|else\|while\|...)\b`: whole words from a list of 8 or more, `(?i)` or not (search verbs) | a mask of the word bytes, and one hash per word of the text |
+| `\b(?:if\|else\|while\|...)\b`: whole words from a list of 8 or more, `(?i)` or not (search verbs) | byte masks at the rarest offsets, where a word begins, then one hash of the word |
 | `there\|which\|about\|...`: a list of 9 to 8192 strings, `(?i)` or not (search verbs) | byte masks at the rarest offsets, or hashed grams, then one hash per place where a string may begin |
 | alternation of literals | Teddy nibble shuffles |
 | DFA fits a shuffle tier (16/32/64 states on NEON, 16 on x86) | Sheng |

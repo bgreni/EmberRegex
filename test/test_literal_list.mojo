@@ -188,7 +188,7 @@ def test_verbs() raises:
     behind another among them."""
     comptime R = Regex["(" + MASKS + ")"]
     comptime if HAS_FAST_BYTE_SHUFFLE:
-        assert_true(R._use_list and R._LIST_PLAN.k > 0)
+        assert_true(R._use_words and R._LIST_PLAN.k > 0)
         assert_false(R._use_lf_lane or R._strategy.use_teddy)
     var re = R()
     var pieces: List[String] = [

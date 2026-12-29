@@ -1,9 +1,12 @@
-"""A list of strings: the search verbs of `there|which|about|...`, `(?i)` or
-not, options and small sets included, a group around it or none.
+"""A list of strings: the search verbs of `there|which|about|...` and of
+`\\b(?:break|case|continue|...)\\b`, `(?i)` or not, options and small sets
+included, a group around it or none.
 
-`words.mojo` has the lists that stand between two `\\b`. Without them a match
-may begin at every byte, and one string may begin another, so what is asked at
-a place is: which is the first of the pattern's strings that stands here?
+The list is what the pattern can match (`_expand`): `colou?r` and `[Gg]rey` are
+two entries each. A match may begin at every byte, or between two `\\b` at every
+word, and one string may begin another, so what is asked at a place is: which is
+the first of the pattern's strings that stands here? No automaton is stepped
+for it, and what it costs does not depend on how many strings there are.
 
 **The filter** says where that is worth asking, a vector of positions at once,
 or a few at a step. Which of the two is an estimate from byte frequencies
@@ -23,20 +26,33 @@ is the leftmost match.
 as the shortest string has, name a slice of the list, in the pattern's order,
 and eight of its strings are compared at a time.
 
+A list of words hashes the text's word instead, or its first eight bytes, and
+its filter leaves only the places where a word begins; the string has to end
+where a word does.
+
 Everything is data in one string literal; the walkers know its numbers
 (`ListPlan`) and none of the strings.
 """
 
 from std.bit import count_trailing_zeros, pop_count
 
-from .fingerprint import Fingerprint, fingerprint_find
+from .fingerprint import (
+    Fingerprint,
+    NOT_IN_WORD,
+    _state_set,
+    fingerprint_find,
+)
 from .gap import GAP_NOT_BEGUN, GapAt
+from .constants import is_word_byte
 from .nfa import NFA, NFAStateKind
 from .raw import Raw, filled
 from .set_index import BYTE_FREQ, _cell_freq
 from .simd_kernels import (
     HAS_FAST_BYTE_SHUFFLE,
     HAS_TABLE_64,
+    WORD_BITS,
+    _class_hit,
+    class_masks,
     nibble_lookup,
     table_lookup_64,
 )
@@ -52,21 +68,25 @@ from .simd_scan import (
     short_bits,
 )
 from .static_bytes import filled_string
-from .words import WORDS_MAX_LEN, _expand, _load8
 
 from std.math import iota, max, min
+from std.memory import bitcast
 from std.sys import simd_width_of
 
 # Fewer strings than this are left to the lanes that know them one by one.
 comptime LIST_MIN = 9
+comptime LIST_MIN_WORDS = 8
 comptime LIST_MAX = 8192
 comptime LIST_SPLITS = 4
-comptime LIST_KINDS = NFAStateKind.save.code()
+comptime LIST_KINDS = NFAStateKind.anchor.code()
+# Bytes of one string, and how many a set of bytes in it may stand for.
+comptime LIST_MAX_LEN = 64
+comptime LIST_SET_MAX = 4
 # Strings that share their first bytes, at most: all are compared at once.
 comptime LIST_CHAIN = 64
 # Offsets looked at for the masks, and the most strings they are asked for.
 comptime _OFFSETS = 16
-comptime _MASKS_MAX = 512
+comptime _MASKS_MAX = 1024
 # The most positions a step takes, one bit each.
 comptime _STEP_MAX = 8
 # Estimated ns: a byte for each of the mask offsets, a gram looked up, and a
@@ -77,6 +97,8 @@ comptime _NS_GRAM = 0.55
 comptime _NS_ASK = 8.0
 comptime _NS_MOST = 0.9
 comptime _MUL = UInt64(0x9E3779B97F4A7C15)
+# A cell of the list: a byte, and this if it is a letter of either case.
+comptime _EITHER = 256
 comptime _FOLD8 = UInt64(0x2020202020202020)
 
 # Bytes of the table of an offset: a bit for the low six bits of a byte, or two
@@ -108,8 +130,11 @@ struct ListPlan(Copyable, Movable, TrivialRegisterPassable):
     """Bytes of the shortest string."""
     var most: Int
     """And of the longest."""
+    var words: Bool
+    """Between two `\\b`."""
     var key: Int
-    """How many first bytes are hashed."""
+    """How many first bytes are hashed; of a list of words as many as the first
+    one of a string has, 8 at most."""
     var fold: Bool
     """Some letter may be of either case."""
     var k: Int
@@ -137,6 +162,7 @@ struct ListPlan(Copyable, Movable, TrivialRegisterPassable):
         self.n = 0
         self.least = 0
         self.most = 0
+        self.words = False
         self.key = 0
         self.fold = False
         self.k = 0
@@ -169,18 +195,18 @@ struct LiteralList(Movable):
         self.plan = ListPlan()
         self.tables = String()
         var has = splits_and_last_kind(nfa)
-        if has[0] < LIST_SPLITS or has[1] > LIST_KINDS:
+        if has[0] < least_splits(nfa) or has[1] > LIST_KINDS:
             return
-        var e = _expand(nfa, bare=True, limit=LIST_MAX)
-        if not e.ok or e.n < LIST_MIN:
-            return
+        var e = _expand(nfa)
         var n = e.n
+        if not e.ok or n < (LIST_MIN_WORDS if e.words else LIST_MIN):
+            return
         ref plan = self.plan
         plan.n = n
-        var bp = Raw(e.bytes.unsafe_ptr())
-        var fp = Raw(e.fold.unsafe_ptr())
+        plan.words = e.words
+        var cp = Raw(e.cells.unsafe_ptr())
         var at = Raw(e.at.unsafe_ptr())
-        plan.least = WORDS_MAX_LEN
+        plan.least = LIST_MAX_LEN
         var tails = 0
         for i in range(n):
             var size = at[unsafe_offset=i + 1] - at[unsafe_offset=i]
@@ -188,12 +214,12 @@ struct LiteralList(Movable):
             plan.most = max(plan.most, size)
             tails += max(0, (size - 9) // 8)
         for i in range(at[unsafe_offset=n]):
-            if fp[unsafe_offset=i] != 0:
+            if cp[unsafe_offset=i] >= _EITHER:
                 plan.fold = True
                 break
-        if _one_class(bp, at, n, plan.least, plan.most):
+        if not e.words and _one_class(cp, at, n, plan.least, plan.most):
             return
-        plan.key = min(plan.least, 8)
+        plan.key = 8 if e.words else min(plan.least, 8)
 
         # --- The slices of the list, by hash ---
         var sb = 5
@@ -205,11 +231,16 @@ struct LiteralList(Movable):
         var count_l = List[Int](fill=0, length=(1 << sb) + 1)
         var count = Raw(count_l.unsafe_ptr())
         for i in range(n):
+            var from_ = at[unsafe_offset=i]
+            var size = plan.key
+            if e.words:
+                size = 1
+                while size < min(
+                    8, at[unsafe_offset=i + 1] - from_
+                ) and is_word_byte(UInt8(cp[unsafe_offset=from_ + size] & 255)):
+                    size += 1
             var h = Int(
-                (
-                    _cells_key(bp, at[unsafe_offset=i], plan.key, plan.fold)
-                    * _MUL
-                )
+                (_cells_key(cp, from_, size, plan.fold) * _MUL)
                 >> UInt64(plan.shift)
             )
             hash[unsafe_offset=i] = h
@@ -224,9 +255,13 @@ struct LiteralList(Movable):
         # --- The filter ---
         var most = _NS_MOST
         var rows = List[UInt8]()
-        if n <= _MASKS_MAX and masks and plan.least > 1:
-            _plan_masks(bp, fp, at, n, plan, rows, most)
-        _plan_grams(bp, fp, at, n, plan, most)
+        if e.words:
+            # What it would be left to steps through as many states as the
+            # words have prefixes.
+            most = 1.0e9
+        if n <= _MASKS_MAX and masks and (plan.least > 1 or e.words):
+            _plan_masks(cp, at, n, plan, rows, most)
+        _plan_grams(cp, at, n, plan, most)
         if plan.k == 0 and plan.step == 0:
             return
         plan.slots = _ROW * plan.k if plan.k > 0 else 1 << plan.bits
@@ -245,7 +280,7 @@ struct LiteralList(Movable):
                     var h = Int(
                         (
                             _cells_key(
-                                bp,
+                                cp,
                                 at[unsafe_offset=i] + j,
                                 plan.gram,
                                 plan.fold,
@@ -273,32 +308,182 @@ struct LiteralList(Movable):
             var from_ = at[unsafe_offset=i]
             var size = at[unsafe_offset=i + 1] - from_
             var m = UInt64(0)
-            want[unsafe_offset=r] = _eight(bp, fp, from_, min(size, 8), m)
+            want[unsafe_offset=r] = _eight(cp, from_, min(size, 8), m)
             mask[unsafe_offset=r] = m
             info[unsafe_offset=4 * r] = UInt64(size)
             info[unsafe_offset=4 * r + 3] = UInt64(t) << 8
             if size > 8:
                 var second = min(8, size - 8)
-                info[unsafe_offset=4 * r + 1] = _eight(
-                    bp, fp, from_ + second, 8, m
-                )
+                info[unsafe_offset=4 * r + 1] = _eight(cp, from_ + second, 8, m)
                 info[unsafe_offset=4 * r + 2] = m
                 info[unsafe_offset=4 * r + 3] |= UInt64(second)
             var done = 16
             while done < size:
                 var from8 = from_ + min(done, size - 8)
-                pool[unsafe_offset=2 * t] = _eight(bp, fp, from8, 8, m)
+                pool[unsafe_offset=2 * t] = _eight(cp, from8, 8, m)
                 pool[unsafe_offset=2 * t + 1] = m
                 t += 1
                 done += 8
         plan.valid = True
 
 
+struct _Entries(Movable):
+    """The strings a pattern matches, in order."""
+
+    var ok: Bool
+    var words: Bool
+    """They stand between two `\\b`, and begin and end with a word byte."""
+    var n: Int
+    var at: List[Int]
+    """Where each begins in `cells`, and where the last ends."""
+    var cells: List[Int]
+    """A byte each; the small letter and `_EITHER` for one that may be of
+    either case."""
+
+    def __init__(out self):
+        self.ok = False
+        self.words = False
+        self.n = 0
+        self.at = [0]
+        self.cells = List[Int](unsafe_uninit_length=1024)
+
+
+def _past_saves(nfa: NFA, frm: Int, side: Int) -> Int:
+    """Comptime: the first state from `frm` on that is not a SAVE where a group
+    begins (`side` 0) or ends (1). A group that begins and ends on the same
+    side of the list holds nothing, not the match."""
+    var sp = Raw(nfa.states.unsafe_ptr())
+    var s = frm
+    while True:
+        ref st = sp[unsafe_offset=s]
+        match st.kind:
+            case .save if st.save_slot & 1 == side:
+                pass
+            case .split if st.out2 < 0:
+                pass
+            case _:
+                return s
+        s = st.out1
+
+
+def _expand(nfa: NFA) -> _Entries:
+    """Comptime. Refuses whatever is not a list of strings, none of them empty,
+    or a word's edge, a list of strings that begin and end with a word byte, and
+    a word's edge; and one that is long (LIST_MAX) or has long strings
+    (LIST_MAX_LEN), a loop's too."""
+    var res = _Entries()
+    var n = len(nfa.states)
+    var sp = Raw(nfa.states.unsafe_ptr())
+    var s = _past_saves(nfa, nfa.start, 0)
+    if sp[unsafe_offset=s].kind == NFAStateKind.anchor:
+        match sp[unsafe_offset=s].anchor_type:
+            case .word_boundary | .word_start | .word_start_half:
+                res.words = True
+                s = _past_saves(nfa, sp[unsafe_offset=s].out1, 0)
+            case _:
+                return res^
+    # Depth first, a string at a time: the states still to try, each with the
+    # length of the string that leads to it and the cell in front of it.
+    var room = 6 * n + 64
+    var todo_l = List[Int](unsafe_uninit_length=room)
+    var todo = Raw(todo_l.unsafe_ptr())
+    var top = 3
+    todo[unsafe_offset=0] = s
+    todo[unsafe_offset=1] = 0
+    var text = Array[Int, LIST_MAX_LEN + 1](fill=0)
+    var steps = 16 * n + 1024
+    var used = 0
+    while top > 0:
+        top -= 3
+        steps -= 1
+        if steps < 0 or top + 3 * (2 * LIST_SET_MAX + 1) > room:
+            return res^
+        s = todo[unsafe_offset=top]
+        var got = todo[unsafe_offset=top + 1]
+        text.unsafe_get(got) = todo[unsafe_offset=top + 2]
+        ref st = sp[unsafe_offset=s]
+        match st.kind:
+            case .split:
+                if st.out2 >= 0:
+                    todo[unsafe_offset=top] = st.out2
+                    todo[unsafe_offset=top + 1] = got
+                    todo[unsafe_offset=top + 2] = text.unsafe_get(got)
+                    top += 3
+                todo[unsafe_offset=top] = st.out1
+                todo[unsafe_offset=top + 1] = got
+                todo[unsafe_offset=top + 2] = text.unsafe_get(got)
+                top += 3
+            case .char | .charset:
+                var set = _state_set(nfa, s)
+                var ways = 0
+                for j in range(4):
+                    var w = set[j]
+                    while w != 0:
+                        var b = 64 * j + Int(count_trailing_zeros(w))
+                        w &= w - 1
+                        if j == 1:
+                            # A letter in both cases is one way, the small one.
+                            if b >= 97 and b <= 122:
+                                if (set[1] >> UInt64(b - 96)) & 1 != 0:
+                                    continue
+                            elif b >= 65 and b <= 90:
+                                if (set[1] >> UInt64(b - 32)) & 1 != 0:
+                                    b += 32 + _EITHER
+                        ways += 1
+                        if ways > LIST_SET_MAX or got >= LIST_MAX_LEN:
+                            return res^
+                        todo[unsafe_offset=top] = st.out1
+                        todo[unsafe_offset=top + 1] = got + 1
+                        todo[unsafe_offset=top + 2] = b
+                        top += 3
+            case _:
+                # The end of the list: a word's edge, a group that holds the
+                # whole match, and nothing else.
+                s = _past_saves(nfa, s, 1)
+                if res.words:
+                    ref edge = sp[unsafe_offset=s]
+                    if edge.kind != NFAStateKind.anchor:
+                        return res^
+                    match edge.anchor_type:
+                        case .word_boundary | .word_end | .word_end_half:
+                            pass
+                        case _:
+                            return res^
+                    if not (
+                        is_word_byte(UInt8(text.unsafe_get(1) & 255))
+                        and is_word_byte(UInt8(text.unsafe_get(got) & 255))
+                    ):
+                        return res^
+                    s = _past_saves(nfa, edge.out1, 1)
+                if (
+                    sp[unsafe_offset=s].kind != NFAStateKind.`match`
+                    or got == 0
+                    or res.n == LIST_MAX
+                ):
+                    return res^
+                if used + got > len(res.cells):
+                    res.cells.resize(unsafe_uninit_length=4 * len(res.cells))
+                var out = Raw(res.cells.unsafe_ptr()).unsafe_offset(used)
+                for k in range(got):
+                    out[unsafe_offset=k] = text.unsafe_get(k + 1)
+                used += got
+                res.at.append(used)
+                res.n += 1
+    res.ok = True
+    return res^
+
+
+def least_splits(nfa: NFA) -> Int:
+    """Comptime: `(?:foo|bar)[123x]` between two `\\b` is a list of words with
+    one SPLIT."""
+    return 1 if nfa.has_word_boundary else LIST_SPLITS
+
+
 def splits_and_last_kind(nfa: NFA) -> SIMD[DType.int, 2]:
     """Comptime: how many SPLITs the pattern has, and the highest
     `NFAStateKind.code()`. What a list of LIST_MIN strings has at least and at
-    most is LIST_SPLITS and LIST_KINDS: asked in front of `LiteralList`, which
-    a program pays for as soon as it is named."""
+    most is `least_splits` and LIST_KINDS: asked in front of `LiteralList`,
+    which a program pays for as soon as it is named."""
     var st = Raw(nfa.states.unsafe_ptr())
     var res = SIMD[DType.int, 2](0)
     for i in range(len(nfa.states)):
@@ -309,7 +494,7 @@ def splits_and_last_kind(nfa: NFA) -> SIMD[DType.int, 2]:
 
 
 def _one_class(
-    bytes: Raw[Int, _], at: Raw[Int, _], n: Int, least: Int, most: Int
+    cells: Raw[Int, _], at: Raw[Int, _], n: Int, least: Int, most: Int
 ) -> Bool:
     """Comptime: the strings differ at one place only, a class with literals
     beside it (`é|è|ê`). The start plans find that with fewer tests, and its
@@ -319,17 +504,17 @@ def _one_class(
     var places = 0
     for j in range(least):
         for i in range(1, n):
-            if bytes[unsafe_offset=i * least + j] != bytes[unsafe_offset=j]:
+            if cells[unsafe_offset=i * least + j] != cells[unsafe_offset=j]:
                 places += 1
                 break
     return places < 2
 
 
-def _cells_key(bytes: Raw[Int, _], at: Int, size: Int, fold: Bool) -> UInt64:
+def _cells_key(cells: Raw[Int, _], at: Int, size: Int, fold: Bool) -> UInt64:
     """Comptime: `_key` of the text from `at` on."""
     var v = UInt64(0)
     for j in range(size):
-        v |= UInt64(bytes[unsafe_offset=at + j]) << UInt64(8 * j)
+        v |= UInt64(cells[unsafe_offset=at + j] & 255) << UInt64(8 * j)
     return _key(v, size, fold)
 
 
@@ -344,22 +529,20 @@ def _key(raw: UInt64, size: Int, fold: Bool) -> UInt64:
     return v ^ (v >> 32)
 
 
-def _eight(
-    bytes: Raw[Int, _], fold: Raw[Int, _], at: Int, size: Int, mut mask: UInt64
-) -> UInt64:
+def _eight(cells: Raw[Int, _], at: Int, size: Int, mut mask: UInt64) -> UInt64:
     """Comptime: `size` bytes as a word, and the bits that count."""
     var want = UInt64(0)
     mask = 0
     for j in range(size):
-        var m = 0xFF & ~fold[unsafe_offset=at + j]
-        want |= UInt64(bytes[unsafe_offset=at + j] & m) << UInt64(8 * j)
+        var c = cells[unsafe_offset=at + j]
+        var m = 0xDF if c >= _EITHER else 0xFF
+        want |= UInt64(c & m) << UInt64(8 * j)
         mask |= UInt64(m) << UInt64(8 * j)
     return want
 
 
 def _plan_masks(
-    bytes: Raw[Int, _],
-    fold: Raw[Int, _],
+    cells: Raw[Int, _],
     at: Raw[Int, _],
     n: Int,
     mut plan: ListPlan,
@@ -379,10 +562,7 @@ def _plan_masks(
     for j in range(offsets):
         var w = 0.0
         for i in range(n):
-            var c = at[unsafe_offset=i] + j
-            var cell = bytes[unsafe_offset=c]
-            if fold[unsafe_offset=c] != 0:
-                cell += 256
+            var cell = cells[unsafe_offset=at[unsafe_offset=i] + j]
             if seen[unsafe_offset=512 * j + cell] == 0:
                 seen[unsafe_offset=512 * j + cell] = 1
                 w += _cell_freq(fp, cell)
@@ -400,7 +580,7 @@ def _plan_masks(
             order[r] = order[r - 1]
             r -= 1
         order[r] = Int32(best)
-        if k == 1:
+        if k == 1 and offsets > 1:
             continue
         # The strings are dealt out one after the other, each into the bucket
         # where it adds the least to what is let through, and then again, each
@@ -420,10 +600,9 @@ def _plan_masks(
                 free[bucket.unsafe_get(i)] = 1.0
             for put in range(2):
                 for j in range(k):
-                    var c = at[unsafe_offset=i] + Int(order[j])
-                    var cell = bytes[unsafe_offset=c]
-                    if fold[unsafe_offset=c] != 0:
-                        cell += 256
+                    var cell = cells[
+                        unsafe_offset=at[unsafe_offset=i] + Int(order[j])
+                    ]
                     var f = _F8(_cell_freq(fp, cell))
                     var h = count.unsafe_offset(8 * (512 * j + cell))
                     var has = h.unsafe_load[width=8]()
@@ -454,9 +633,11 @@ def _plan_masks(
         for i in range(n):
             var bit = UInt8(1) << UInt8(bucket.unsafe_get(i))
             for j in range(k):
-                var c = at[unsafe_offset=i] + Int(order[j])
-                for both in range(2 if fold[unsafe_offset=c] != 0 else 1):
-                    var v = bytes[unsafe_offset=c] - 32 * both
+                var cell = cells[
+                    unsafe_offset=at[unsafe_offset=i] + Int(order[j])
+                ]
+                for both in range(1 + cell // _EITHER):
+                    var v = (cell & 255) - 32 * both
                     comptime if _ROW == 64:
                         out[unsafe_offset=64 * j + (v & 63)] |= bit
                     else:
@@ -482,6 +663,8 @@ def _plan_masks(
                     )
             passes *= sums
         var rate = passes.reduce_add() * _NS_ASK
+        if plan.words:
+            rate *= NOT_IN_WORD
         var cost = _NS_MASK * Float64(k) + rate
         if cost < most:
             most = cost
@@ -493,8 +676,7 @@ def _plan_masks(
 
 
 def _plan_grams(
-    bytes: Raw[Int, _],
-    fold: Raw[Int, _],
+    cells: Raw[Int, _],
     at: Raw[Int, _],
     n: Int,
     mut plan: ListPlan,
@@ -516,10 +698,7 @@ def _plan_grams(
             for x in range(
                 at[unsafe_offset=i] + j, at[unsafe_offset=i] + j + gram
             ):
-                var c = bytes[unsafe_offset=x]
-                if fold[unsafe_offset=x] != 0:
-                    c += 256
-                p *= _cell_freq(fp, c)
+                p *= _cell_freq(fp, cells[unsafe_offset=x])
             rate += p
     # What stands in a text is no accident: a gram of four letters is seen
     # some ten times as often as its letters say.
@@ -541,13 +720,51 @@ def _plan_grams(
 
 
 @always_inline
+def _load8(input: Span[Byte, _], at: Int) -> UInt64:
+    """The eight bytes from `at` < len(input) on, 0 for those behind the
+    end."""
+    var n = len(input)
+    var p = Pointer(input.unsafe_ptr())
+    if at + 8 <= n:
+        return (
+            p.unsafe_offset(at).unsafe_bitcast[UInt64]().unsafe_load[width=1]()
+        )
+    if n >= 8:
+        return p.unsafe_offset(n - 8).unsafe_bitcast[UInt64]().unsafe_load[
+            width=1
+        ]() >> UInt64(8 * (at + 8 - n))
+    var v = UInt64(0)
+    for k in range(at, n):
+        v |= UInt64(input.unsafe_get(k)) << UInt64(8 * (k - at))
+    return v
+
+
+@always_inline
+def _word_size(raw: UInt64) -> Int:
+    """How many of the eight bytes, from the first on, are in one word."""
+    comptime wm = class_masks(WORD_BITS)
+    var hit = _class_hit[W=8, kind=wm[0], t0=wm[1], t1=wm[2]](
+        bitcast[DType.uint8, 8](raw)
+    )
+    var out = hit.select(SIMD[DType.uint8, 8](0), SIMD[DType.uint8, 8](0xFF))
+    return Int(count_trailing_zeros(bitcast[DType.uint64, 1](out))) >> 3
+
+
+@always_inline
 def list_at[
     P: ListPlan
 ](input: Span[Byte, _], tables: Pointer[UInt8, _], at: Int) -> Int:
     """The end of the match at `at` < len(input), or -1: the first string of
     the list that stands there."""
     var raw = _load8(input, at)
-    var h = Int((_key(raw, P.key, P.fold) * _MUL) >> UInt64(P.shift))
+    var size0 = P.key
+    comptime if P.words:
+        if at > 0 and is_word_byte(input.unsafe_get(at - 1)):
+            return -1
+        size0 = _word_size(raw)
+        if size0 == 0:
+            return -1
+    var h = Int((_key(raw, size0, P.fold) * _MUL) >> UInt64(P.shift))
     var r = Int(
         tables.unsafe_offset(P.slots).unsafe_bitcast[UInt16]()[unsafe_offset=h]
     )
@@ -578,7 +795,12 @@ def list_at[
             UInt64
         ]()
         var size = Int(info[unsafe_offset=0])
-        if size <= left:
+        var fits = size <= left
+        comptime if P.words:
+            fits = fits and (
+                size == left or not is_word_byte(input.unsafe_get(at + size))
+            )
+        if fits:
             comptime if P.most <= 8:
                 return at + size
             elif P.most > 16:
@@ -676,14 +898,22 @@ def _bucket_at[j: Int](tables: Pointer[UInt8, _], v: _V) -> _V:
 
 @always_inline
 def _places_at[
-    P: ListPlan
-](p: Pointer[UInt8, _], tables: Pointer[UInt8, _]) -> _V:
-    """The buckets whose strings may begin at a lane."""
+    P: ListPlan, edge: Bool = P.words
+](ptr: Pointer[UInt8, _], tables: Pointer[UInt8, _], base: Int) -> _V:
+    """The buckets whose strings may begin at a lane of the chunk at `base`."""
+    var p = ptr.unsafe_offset(base)
     var c = _V(255)
     comptime for j in range(P.k):
         c &= _bucket_at[j](
             tables, p.unsafe_offset(Int(P.offs[j])).unsafe_load[width=_W]()
         )
+    comptime if edge:
+        # (Of the first byte of a text `list_at` asks this.)
+        if base > 0:
+            comptime wm = class_masks(~WORD_BITS)
+            c = _class_hit[kind=wm[0], t0=wm[1], t1=wm[2]](
+                p.unsafe_offset(-1).unsafe_load[width=_W]()
+            ).select(c, 0)
     return c
 
 
@@ -734,7 +964,7 @@ def _by_masks[
             idle = 0
         var c: _V
         if base + _W <= stop:
-            c = _places_at[P](ptr.unsafe_offset(base), tables)
+            c = _places_at[P](ptr, tables, base)
         elif base >= stop:
             return (-1, -1)
         else:
@@ -744,7 +974,7 @@ def _by_masks[
             c = (
                 iota[DType.uint8, _W]()
                 .lt(seen)
-                .select(_V(0), _places_at[P](ptr.unsafe_offset(base), tables))
+                .select(_V(0), _places_at[P](ptr, tables, base))
             )
         bits = lane_bits[W=_W](c.ne(0))
         idle = idle + 1 if bits == 0 else 0
@@ -763,9 +993,16 @@ def _skip_chunks[
     while base + 4 * _W <= stop:
         var c = _V(0)
         comptime for i in range(4):
-            c |= _places_at[P](ptr.unsafe_offset(base + i * _W), tables)
+            c |= _places_at[P, edge=False](ptr, tables, base + i * _W)
         if any_nonzero_lane[W=_W](c):
-            break
+            comptime if not P.words:
+                break
+            # Whether a word begins there costs as much as the strings did.
+            c = 0
+            comptime for i in range(4):
+                c |= _places_at[P](ptr, tables, base + i * _W)
+            if any_nonzero_lane[W=_W](c):
+                break
         base += 4 * _W
     return base
 

@@ -1847,7 +1847,7 @@ def t_heads(ctx):
 
 
 def t_words(ctx):
-    """A list of whole words (words.mojo): letters in either case, options,
+    """A list of whole words (literal_list.mojo): letters in either case, options,
     small sets, entries that begin with another one, and of two words."""
     rng = ctx.rng
 
