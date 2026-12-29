@@ -48,7 +48,7 @@ from std.memory import bitcast
 from std.memory.alloc import unsafe_alloc
 
 from .ast import AnchorKind
-from .charset import BITMAP_WIDTH, CharSet
+from .charset import CharSet
 from .constants import is_word_byte
 from .nfa import NFA, NFAStateKind
 from .fallback import EngineGaveUp
@@ -81,15 +81,11 @@ comptime LLF_DEAD: Int32 = -2
 # computed ahead from the input alone — the state chain is a bare load,
 # not a load after an add. The reverse cache's values are encoded the
 # same way, with ACCEPT in the MATCH bit.
-#
-# FRESH is set only for a cache that tracks it (`LazyLF.track_fresh`): the
-# byte ended every thread that was inside a multi-byte character and only
-# threads STARTED on this byte live on (see `f_step`). The largest row
-# offset is LLF_STATE_CAP * 256 classes * 4 = 2^24, well under the tags.
+# The largest row offset is LLF_STATE_CAP * 256 classes * 4 = 2^24, well under
+# the tags.
 comptime LLF_MATCH_TAG = 1 << 29
 comptime LLF_START_TAG = 1 << 28
-comptime LLF_FRESH_TAG = 1 << 27
-comptime LLF_ID_MASK = LLF_FRESH_TAG - 1
+comptime LLF_ID_MASK = LLF_START_TAG - 1
 # Bytes per transition entry: the forward values' row scale.
 comptime LLF_ROW_BYTES = 4
 
@@ -135,24 +131,6 @@ def _consumes(nfa: NFA, s: Int, b: UInt8) -> Bool:
         case _:
             pass
     return False
-
-
-def _only_continuation_bytes(cs: CharSet) -> Bool:
-    """The set takes at least one UTF-8 continuation byte (0x80-0xBF) and
-    no other byte value."""
-    assert cs.bitmap_valid, "a consuming state's set has no bitmap"
-    var cont = False
-    # Bit `b` of the 256-bit bitmap is byte `b >> 3`, so the continuation
-    # range is bytes 16..23.
-    for i in range(BITMAP_WIDTH):
-        var v = cs.bitmap[i]
-        if cs.negated:
-            v = ~v
-        if v != 0:
-            if i < 16 or i >= 24:
-                return False
-            cont = True
-    return cont
 
 
 def _bit(b: Int) -> SIMD[DType.uint64, 4]:
@@ -671,18 +649,9 @@ struct LazyLF(Copyable, Movable):
     var run_start: Int
     var jumps: StartJumps
     var rests: Rests
-    # `Regex._llf_start_from_walk` in UTF-8 mode: tag the transitions on
-    # which a thread born on that very byte replaces every older one
-    # (LLF_FRESH_TAG). `mid_char[s]`: consuming state `s` takes only
-    # continuation bytes, i.e. a thread sitting in it is inside a
-    # multi-byte character.
-    var track_fresh: Bool
-    var mid_char: List[Bool]
 
-    def __init__(out self, track_fresh: Bool = False, whole: Bool = False):
+    def __init__(out self, whole: Bool = False):
         self.whole = whole
-        self.track_fresh = track_fresh
-        self.mid_char = List[Bool]()
         self.ready = False
         self.sides = False
         self.jumps = StartJumps()
@@ -740,25 +709,6 @@ struct LazyLF(Copyable, Movable):
                         self.con_next[s] = self.con_head[st.out1]
                         self.con_head[st.out1] = Int32(s)
         self.ncls = byte_classes(nfa, self.cls, self.sides) + 1
-        if self.track_fresh:
-            # Once per distinct charset, from its bitmap: a UTF-8 property
-            # class is a trie of ~1000 consuming states.
-            self.mid_char = List[Bool](fill=False, length=n)
-            var cs_mid = List[Int8](fill=-1, length=len(nfa.charsets))
-            for s in range(n):
-                ref st = nfa.states.unsafe_get(s)
-                match st.kind:
-                    case .charset:
-                        var ci = st.charset_index
-                        if cs_mid[ci] < 0:
-                            cs_mid[ci] = Int8(1) if _only_continuation_bytes(
-                                nfa.charsets.unsafe_get(ci)
-                            ) else Int8(0)
-                        self.mid_char[s] = cs_mid[ci] == 1
-                    case _:
-                        # CHAR and ANY take ASCII (the bytes of a longer
-                        # character are sets); the rest consume nothing.
-                        pass
 
     # --- forward ---------------------------------------------------------
 
@@ -877,21 +827,6 @@ struct LazyLF(Copyable, Movable):
             if last < 0:
                 left = -1 - last
                 cnt -= 1
-        # A byte that is not a continuation byte, read while some thread
-        # is inside a multi-byte character: that thread dies (valid UTF-8
-        # never gets here), and so does every other older thread — they
-        # run the same class automaton in step — so whatever survives was
-        # started on this byte, from the restart closure. Only a
-        # truncated sequence directly followed by a character the class
-        # takes produces it.
-        var fresh = False
-        if self.track_fresh and (b & 0xC0) != 0x80:
-            for i in range(cnt):
-                if self.mid_char.unsafe_get(
-                    Int(self.fwd.pool.unsafe_get(o + i))
-                ):
-                    fresh = True
-                    break
         var right = _ctx_of(b)
         var before = False
         var matched = False
@@ -944,8 +879,6 @@ struct LazyLF(Copyable, Movable):
                 kept = False
             var id = self._f_intern(nfa, right, restart, matched)
             t = id * self.ncls * LLF_ROW_BYTES
-            if fresh and len(self.members) > 0:
-                t |= LLF_FRESH_TAG
             if matched:
                 t |= LLF_MATCH_TAG
             if before:

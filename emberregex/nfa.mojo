@@ -537,8 +537,6 @@ struct NFA(Copyable):
     """The pattern as one repeated class (`_class_run_shape`)."""
     var box: BoxShape
     """The pattern as a class between two bytes (`_box_shape`)."""
-    var class_repeat: Bool
-    """The pattern is one class, repeated greedily (`_single_class_repeat`)."""
     var folds: List[Int]
     """While the NFA is built, five cells per class that the pattern may use
     again: the class (an index into `charsets`, or `-1 - c` for the letter
@@ -564,7 +562,6 @@ struct NFA(Copyable):
         self.pattern_unicode = List[Bool]()
         self.run = ClassRunShape.none()
         self.box = BoxShape.none()
-        self.class_repeat = False
         self.folds = List[Int]()
 
     def add_state(mut self, var state: NFAState) -> Int:
@@ -610,7 +607,6 @@ def build_nfa(
     nfa.run = _class_run_shape(ast, flags)
     if not nfa.run.valid:
         nfa.box = _box_shape(ast, flags)
-    nfa.class_repeat = _single_class_repeat(ast)
     # Growing moves every state: room for the usual one or two per node.
     nfa.states.reserve(2 * len(ast.nodes) + 2)
 
@@ -3473,71 +3469,6 @@ def apply_flags(pattern: String, flag_bits: Int) -> String:
     )
 
 
-def _single_class_repeat(ast: AST) -> Bool:
-    """Is the whole pattern one greedy repetition, at least
-    once, of a single character class, `.` or character (through
-    non-capturing groups)? `(?u)\\p{L}{8,13}` is. Then every thread of a
-    leftmost-first walk runs the same class automaton in step from a
-    codepoint boundary, so a byte that kills the oldest live thread kills
-    them all, and the oldest one's match truncates the rest: the match
-    starts where the walk last left its bare restart state
-    (`Regex._llf_start_from_walk`). One case leaves no such state behind:
-    on invalid UTF-8 a truncated sequence can be cut short by the first
-    byte of a character the class takes, which kills the old threads and
-    starts a new one on the same transition. The lazy cache tags that
-    transition (`LLF_FRESH_TAG`) and the walk moves the start to it."""
-    if ast.root < 0:
-        return False
-    var nodes = Raw(ast.nodes.unsafe_ptr())
-
-    @always_inline
-    def unwrap(ast: AST, var n: Int) -> Int:
-        # Non-capturing groups, and concatenations whose other parts are
-        # empty (a leading `(?u)` parses to one).
-        var nodes = Raw(ast.nodes.unsafe_ptr())
-        while True:
-            ref nd = nodes[unsafe_offset=n]
-            var parts = len(nd.children)
-            var kids = Raw(nd.children.unsafe_ptr())
-            if (
-                nd.kind == ASTNodeKind.group
-                and nd.group_index < 0
-                and parts == 1
-            ):
-                n = kids[unsafe_offset=0]
-                continue
-            if nd.kind != ASTNodeKind.concat:
-                return n
-            var only = -1
-            for i in range(parts):
-                var c = kids[unsafe_offset=i]
-                ref cn = nodes[unsafe_offset=c]
-                if cn.kind == ASTNodeKind.concat and len(cn.children) == 0:
-                    continue
-                if only >= 0:
-                    return n
-                only = c
-            if only < 0:
-                return n
-            n = only
-
-    var n = unwrap(ast, ast.root)
-    ref q = nodes[unsafe_offset=n]
-    if (
-        q.kind != ASTNodeKind.quantifier
-        or not q.greedy
-        or q.quantifier_min < 1
-        or len(q.children) != 1
-    ):
-        return False
-    var k = nodes[unsafe_offset=unwrap(ast, q.children[0])].kind
-    return (
-        k == ASTNodeKind.char_class
-        or k == ASTNodeKind.dot
-        or k == ASTNodeKind.literal
-    )
-
-
 def group_name_table(pattern: String, flags: Int = 0) -> String:
     """Comptime: the pattern's named groups — `(?P<name>...)`,
     `(?<name>...)`, `(?'name'...)` — as one packed byte table, for
@@ -3752,8 +3683,8 @@ def nfa_pack(nfa: NFA) -> String:
 @no_inline
 def nfa_unpack(bytes: Pointer[Byte, ImmStaticOrigin], out nfa: NFA):
     """The NFA behind the literal of `nfa_pack`, without what only the
-    analyses at compile time read (`run`, `box`, `class_repeat`, the spans
-    of shorthand classes)."""
+    analyses at compile time read (`run`, `box`, the spans of shorthand
+    classes)."""
     var p = Raw(bytes.unsafe_bitcast[Int32]())
     nfa = NFA()
     var n = Int(p[unsafe_offset=0])

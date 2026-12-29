@@ -12,7 +12,6 @@ from emberregex.executor import PikeVM, _VMBuffers
 from emberregex.lazy_lf import (
     FarLF,
     LazyLF,
-    LLF_FRESH_TAG,
     LLF_ID_MASK,
     LLF_JUMP_PROBATION,
     LLF_MATCH_TAG,
@@ -219,19 +218,13 @@ def test_dense_prefilter_jumps_stop_being_taken() raises:
     assert_equal(lf.jumps.bytes, 7 * 19)
 
 
-def test_single_class_repeat_takes_its_start_from_the_walk() raises:
-    # `[a-z]{2,150}` overflows the eager tables and repeats one class:
-    # every thread steps the same class in unison, so the match starts
-    # where the forward walk last left its bare restart state
-    # (`NFA.class_repeat`) and no reverse walk runs. PRIO, an
-    # alternation, keeps the reverse walk. Python spans below; the
+def test_a_counted_class_without_tables() raises:
+    # `[a-z]{2,150}` overflows the eager tables. Python spans below; the
     # 160-byte run splits at 150. With a fast byte shuffle the class-run
     # lane has the search verbs, and there is no lazy search DFA to ask.
     comptime R = Regex["[a-z]{2,150}"]
     assert_true(R._use_lazy_dfa)
     assert_equal(R._use_lazy_lf, not R._use_runs)
-    assert_equal(R._llf_start_from_walk, not R._use_runs)
-    assert_false(Regex[PRIO]._llf_start_from_walk)
     var re = R()
     var s = String("a bc ") + String("x") * 160 + " d efg1hij"
     var sp = re.spans(s)
@@ -261,57 +254,6 @@ def test_single_class_repeat_takes_its_start_from_the_walk() raises:
         var one = R()
         assert_true(one.is_match(s, 5))
         assert_equal(rebind[LazyLF](one._llf).fwd.bytes, 2)
-
-
-def test_start_from_the_walk_skips_a_truncated_sequence() raises:
-    # The start-from-the-walk shortcut assumes the oldest thread's death
-    # empties the state. On invalid UTF-8 it does not: a lead byte cut
-    # short by the first byte of a character the class takes kills the
-    # old thread and starts a new one on the SAME transition, so the walk
-    # never passes through its bare restart state. The start used to stay
-    # at the truncated bytes — a `(?u)` match that began mid-garbage.
-    # Bytes: "β", a lone 0xCE, "γδ".
-    comptime G = Regex["(?u)[α-ω]{2,150}"]
-    assert_true(G._use_lazy_dfa)
-    assert_equal(G._llf_start_from_walk, not G._use_runs)
-    var re = G()
-    var raw: List[Byte] = [0xCE, 0xB2, 0xCE, 0xCE, 0xB3, 0xCE, 0xB4]
-    var input = String(StringSpan(unsafe_from_utf8=Span(raw)))
-    var m = re.search(input)
-    assert_true(m.matched)
-    assert_equal(m.start, 3)
-    assert_equal(m.end, 7)
-    var oracle = re._pike_search(input)
-    assert_equal(oracle.start, 3)
-    assert_equal(oracle.end, 7)
-    # Valid input is untouched: "αβ γδε" is two words.
-    var sp = re.spans("αβ γδε")
-    assert_equal(len(sp), 2)
-    assert_equal(sp[0][0], 0)
-    assert_equal(sp[0][1], 4)
-    assert_equal(sp[1][0], 5)
-    assert_equal(sp[1][1], 11)
-    # The cache says at which byte that was, when it is asked to: where a
-    # character is cut short with no match behind it, and the byte that does
-    # so begins one.
-    var nfa = _build_static_nfa("(?u)[а-яa-c]{2,3}|x")
-    raw = [0xD0, 0xB4, 0xD0, 0xD0, 0xB5, 0x61, 0xD0, 0x62, 0xD0, 0x78, 0xD0]
-    raw.append(0x2E)
-    raw.append(0x63)
-    for track in [False, True]:
-        var lf = LazyLF(track_fresh=track)
-        lf.ensure_init(nfa)
-        var cur = lf.f_start(nfa, 0)
-        var fresh = List[Int]()
-        for i in range(len(raw)):
-            var t = lf.f_step(nfa, cur, Int(raw[i]), i)
-            if t < 0:
-                cur = lf.f_start(nfa, 0)
-                continue
-            if t & LLF_FRESH_TAG != 0:
-                fresh.append(i)
-            cur = (t & LLF_ID_MASK) // (lf.ncls * LLF_ROW_BYTES)
-        assert_equal(fresh, [3, 9] if track else List[Int]())
 
 
 def _walk(

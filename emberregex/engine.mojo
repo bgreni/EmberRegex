@@ -201,7 +201,6 @@ from .backtrack import (
     sbt_memo_rows,
 )
 from .lazy_lf import (
-    LLF_FRESH_TAG,
     LLF_ID_MASK,
     LLF_MATCH_TAG,
     LLF_ROW_BYTES,
@@ -2430,13 +2429,6 @@ def _lane_use_bt_far[pattern: String, flags: RegexFlags]() -> Bool:
     return False
 
 
-def _lane_llf_start_from_walk[pattern: String, flags: RegexFlags]() -> Bool:
-    comptime R = Regex[pattern, flags]
-    comptime if R._use_lazy_lf and R.nfa.class_repeat:
-        return True
-    return False
-
-
 def _lf_start_states[
     pattern: String, flags: RegexFlags
 ]() -> SIMD[DType.int32, 4]:
@@ -4153,18 +4145,11 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     # has no backtracker for its captures (lazy_look.mojo).
     comptime _use_look = _lane_use_look[Self.pattern, Self.flags]()
     comptime _use_lazy_slots = _lane_use_lazy_slots[Self.pattern, Self.flags]()
-    # ...and for a single-class repeat (`NFA.class_repeat`) the forward
-    # walk reports the start too, so no reverse walk runs: on
-    # `(?u)\\p{L}{8,13}` over Russian prose that walk was a fifth of the
-    # search, its 600-state cache spilling out of L1.
     # A start plan's candidates are tried on the backtracker first
     # (`_llf_try`), when that is little code: every state that this automaton
     # builds costs as much as a walk over hundreds of bytes, and one with a
     # counted gap (`(?s:.){0,100}`) builds them all along the text.
     comptime _llf_tries = _lane_llf_tries[Self.pattern, Self.flags]()
-    comptime _llf_start_from_walk = _lane_llf_start_from_walk[
-        Self.pattern, Self.flags
-    ]()
     # The leftmost-first table's bare restart states — one per start
     # context — when a candidate scanner exists (see `_lf_find_end`): a
     # literal filter, or a first-byte class rare enough that stopping to
@@ -4702,9 +4687,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 self._dfa_nfa = rebind_var[type_of(self._dfa_nfa)](None)
             self._dfa = rebind_var[type_of(self._dfa)](None)
         comptime if Self._use_lazy_lf:
-            var llf = LazyLF(
-                track_fresh=Self._llf_start_from_walk and Self._is_unicode
-            )
+            var llf = LazyLF()
             self._llf = rebind_var[type_of(self._llf)](llf^)
         else:
             self._llf = rebind_var[type_of(self._llf)](None)
@@ -7085,8 +7068,6 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                             p = fe[1]
                             continue
                     return (-1, -1)
-                comptime if Self._llf_start_from_walk:
-                    return (fe[1], end)
                 if earliest or not starts:
                     return (min(p, end), end)
                 ref nfa = rebind[NFA](self._dfa_nfa)
@@ -7223,9 +7204,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         (a candidate), or -1: one unanchored walk of the forward lazy
         DFA. In the bare restart state nothing is live, so the walk jumps
         to the next candidate instead of stepping the bytes between.
-        Second: where the walk last left that state (from `p`) — the
-        match start under `_llf_start_from_walk`, whose walks keep the
-        start tag for it. `earliest` ends the walk at the first match it
+        `earliest` ends the walk at the first match it
         meets: is_match()'s question. `tries`: (-2, q) when nothing is alive
         at `q` and the start plan is on, for `_llf_try` to go on there.
         `anchored`: of the match that starts at `p`."""
@@ -7242,10 +7221,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         )
         var cur = id * row
         var last = p if llf.fwd.flag.unsafe_get(id) else -1
-        var tstart = p
         comptime if earliest:
             if last >= 0:
-                return (last, tstart)
+                return (last, q)
         # Raw table pointers carry the lists' interior origins, so every
         # `mut` call on `llf` below invalidates them: both are re-read
         # after each one (all of them are off the per-byte path).
@@ -7322,15 +7300,6 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                     last = q
                     comptime if earliest:
                         break
-                comptime if Self._llf_start_from_walk:
-                    if (t & LLF_START_TAG) != 0:
-                        tstart = q
-                    elif (t & LLF_FRESH_TAG) != 0:
-                        # Invalid UTF-8 only: the byte just read cut a
-                        # multi-byte character short and began the one
-                        # that is now live. The match starts on it, not
-                        # at the truncated bytes before it.
-                        tstart = q - 1
                 comptime if not anchored and (
                     Self._use_scan_filter
                     or Self._use_plan
@@ -7351,20 +7320,18 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                         var c = self._llf_next(input, input_len, q, gap)
                         if c < 0 or (c >= input_len and not Self._use_look):
                             break
-                        comptime if not Self._llf_start_from_walk:
-                            if c < input_len:
-                                llf.jumps.record(llf.fwd, c - q)
+                        if c < input_len:
+                            llf.jumps.record(llf.fwd, c - q)
                         if c > q:
                             llf.fwd.bytes += q - llf.run_start
                             llf.run_start = c
                             q = c
-                            tstart = c
                             comptime if Self._use_look:
                                 cur = row * llf.f_start(nfa, left_ctx(input, q))
                         tb = llf.fwd.trans.unsafe_ptr().unsafe_bitcast[UInt8]()
                         cls = llf.cls.unsafe_ptr()
         llf.fwd.bytes += max(q - llf.run_start, 0)
-        return (last, tstart)
+        return (last, q)
 
     @no_inline
     def _lf_unrefused[

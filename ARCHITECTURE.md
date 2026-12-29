@@ -522,13 +522,8 @@ bytes in a row have not moved the walk (`foo(?:\s*.+){0,9}bar` inside a line),
 it asks `Rests` for the next byte that leaves the state, a bitmap scan over the
 classes that do; a scan costs `REST_COST` bytes of a credit that the skipped
 bytes earn, and without credit the walk goes on alone for a while. (An automaton
-with anchors in it does not ask: none was found that gains by it.) A
-single-class repeat (`(?u)\p{L}{8,13}`, `NFA.class_repeat`) skips the
-reverse walk entirely: every thread steps the same class in unison, so a
-byte that kills the oldest live thread kills them all and the oldest one's
-match truncates the rest — the match starts where the walk last left the
-bare restart state. A cache that stops paying raises, and the call re-runs
-on the Pike VM.
+with anchors in it does not ask: none was found that gains by it.) A cache that
+stops paying raises, and the call re-runs on the Pike VM.
 
 A capture pattern of that size stays on the backtracker, which fills the slots
 in the pass that finds the match, and is ahead where attempts succeed or fail
