@@ -16,6 +16,7 @@ costs a counter, and it stays only where those walks read far behind their
 matches.
 """
 
+from std.bit import count_trailing_zeros
 from std.math import max, min
 from std.sys.intrinsics import unlikely
 
@@ -45,6 +46,13 @@ comptime AHEAD_CREDIT = 256
 # So many bytes are marked at least, at most the 16th part of the text: a text
 # needs no more than 16 long walks for each state then.
 comptime AHEAD_ROOM = 4096
+# What makes a state one where a match ends in front of some bytes only.
+comptime AHEAD_IF = Int(
+    EDFA_EOL_AT_END
+    | EDFA_EOL_AT_NEWLINE
+    | EDFA_MATCH_IF_WORD
+    | EDFA_MATCH_IF_NONWORD
+)
 
 
 def ahead_cell(num_states: Int) -> DType:
@@ -60,40 +68,51 @@ def looks_ahead(d: EagerDFA) -> Bool:
     """Comptime: can a walk go any distance beyond the end of its match?"""
     if not d.valid or d.num_states > 128:
         return False
-    # The states behind one in which a match may have ended that are none
-    # themselves...
+    # The states behind one in which a match has ended that are none
+    # themselves. A state that is one only in front of some bytes ends it with
+    # these: no letter is behind a match of `\\bERROR\\b`.
     var n = d.num_states
     var table = Raw(d.table.unsafe_ptr())
     var here = UInt128(0)
     var next_l = List[UInt128](unsafe_uninit_length=n)
     var next = Raw(next_l.unsafe_ptr())
-    var todo = List[Int](unsafe_uninit_length=n + 4)
+    var todo = List[Int](unsafe_uninit_length=2 * n)
     var tp = Raw(todo.unsafe_ptr())
     var top = 0
     for s in range(n):
-        if s < d.num_match_states or d.flags.unsafe_get(s) & ~1 != 0:
+        if s < d.num_match_states or Int(d.flags.unsafe_get(s)) & AHEAD_IF != 0:
             tp[unsafe_offset=top] = s
             top += 1
-    var seen = UInt128(0)
     while top > 0:
         top -= 1
         var s = tp[unsafe_offset=top]
+        var inside = here >> UInt128(s) & 1 != 0
+        var fl = AHEAD_IF
+        if s >= d.num_match_states and not inside:
+            fl = Int(d.flags.unsafe_get(s))
         var to = UInt128(0)
         var before = -1
         for b in range(256):
             var t = table[unsafe_offset=s * 256 + b]
             if t != before and t >= d.num_match_states:
+                # (Where this byte ends none, the next one may.)
+                var need = Int(EDFA_MATCH_IF_NONWORD)
+                if is_word_byte(UInt8(b)):
+                    need = Int(EDFA_MATCH_IF_WORD)
+                elif Byte(b) == CHAR_NEWLINE:
+                    need |= Int(EDFA_EOL_AT_NEWLINE)
+                if fl & need == 0:
+                    continue
                 to |= UInt128(1) << UInt128(t)
             before = t
         next[unsafe_offset=s] = to
-        seen |= UInt128(1) << UInt128(s)
-        for t in range(d.num_match_states, n):
-            var bit = UInt128(1) << UInt128(t)
-            if to & bit != 0 and here & bit == 0:
-                here |= bit
-                if seen & bit == 0 and d.flags.unsafe_get(t) & ~1 == 0:
-                    tp[unsafe_offset=top] = t
-                    top += 1
+        to &= ~here
+        here |= to
+        while to != 0:
+            var t = Int(count_trailing_zeros(to))
+            to &= to - 1
+            tp[unsafe_offset=top] = t
+            top += 1
     # ...and whether some of them go round in a circle: what leads nowhere is
     # taken out, until nothing is left or no more goes.
     while here != 0:

@@ -143,7 +143,13 @@ def test_ahead() raises:
             if k == 60:
                 assert_true(far.room != 0, pattern)
                 assert_true(matches >= 9000, pattern)
-    for pattern in ["[a-z]+", "\\d+(?:\\.\\d+)?", "ab?c?d?e?|x", "a*"]:
+    for pattern in [
+        "[a-z]+",
+        "\\d+(?:\\.\\d+)?",
+        "ab?c?d?e?|x",
+        "a*",
+        "\\bab\\b|\\bc\\b",
+    ]:
         var nfa = _build_static_nfa(String(pattern))
         assert_false(looks_ahead(build_lf_dfa(nfa, True)), pattern)
 
