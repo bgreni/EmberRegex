@@ -22,6 +22,7 @@ from emberregex.simd_kernels import (
     HAS_WIDE_BYTE_SHUFFLE,
     NIBBLE_TABLE_SIZE,
     _class_contains,
+    bits_of,
     build_class_masks,
     find_in_class,
     find_repeated_byte,
@@ -802,6 +803,7 @@ def test_backtracker_run_scans() raises:
     with no stop byte in range and with stops on both sides of it (the
     last vector overlaps bytes that do not count)."""
     comptime m = build_class_masks(_digit_dot_stops())
+    comptime WIDTH = simd_width_of[DType.uint8]()
     for n in [7, 31, 63, 64, 65, 97, 140]:
         for gap in [1000, 41, 9, 1]:
             var buf = List[UInt8](length=n, fill=UInt8(ord("a")))
@@ -831,6 +833,20 @@ def test_backtracker_run_scans() raises:
                         ),
                         last,
                     )
+                    # With an `a` behind it, which of `hi` and in an input
+                    # shorter than a vector need not be asked.
+                    var two = _sbt_exit_before[
+                        kind=m[0], t0=m[1], t1=m[2], then=bits_of([ord("a")])
+                    ](input, hi, lo)
+                    if two == last and (last == hi or n < WIDTH):
+                        continue
+                    while last >= lo and not (
+                        buf[last] != UInt8(ord("a"))
+                        and last + 1 < n
+                        and buf[last + 1] == UInt8(ord("a"))
+                    ):
+                        last -= 1
+                    assert_equal(two, last)
 
 
 def main() raises:

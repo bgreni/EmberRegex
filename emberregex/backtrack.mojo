@@ -115,6 +115,7 @@ from .simd_kernels import (
     _class_contains,
     _class_hit,
     _NibbleTable,
+    ByteBits,
 )
 
 
@@ -1586,6 +1587,9 @@ def _sbt_slots_alive[n: Int](a: Array[Int, n]):
 comptime SBT_LOOP_NEAR = 16
 # The same for a lazy loop, which stops at its first exit: `<(.+?)>`.
 comptime SBT_LAZY_NEAR = 4
+# Two bytes of a loop's exit are looked for at once where at most so many can
+# be the second (`_sbt_second`).
+comptime SBT_SECOND_MAX = 16
 # A loop with at most this many bytes to give back hands them back one at a
 # time to the end.
 comptime SBT_LOOP_SCAN = 32
@@ -1746,17 +1750,40 @@ def _sbt_lazy_known(row_addr: Int, pos: Int) -> Int:
 
 @no_inline
 def _sbt_exit_before[
-    origin: Origin, //, kind: AccelKind, t0: _NibbleTable, t1: _NibbleTable
+    origin: Origin,
+    //,
+    kind: AccelKind,
+    t0: _NibbleTable,
+    t1: _NibbleTable,
+    then: ByteBits = ~ByteBits(0),
 ](input: Span[Byte, origin], pos: Int, low: Int) -> Int:
     """The last position in `[low, pos]` whose byte is in the class (a
-    byte that can start a loop's exit), or `low - 1`. `rfind_in_class` in
-    one loop, out of line for the reason `_sbt_eat_run` is."""
+    byte that can start a loop's exit) and whose next byte is in `then`, or
+    `low - 1`. `rfind_in_class` in one loop, out of line for the reason
+    `_sbt_eat_run` is. The byte behind a vector's last one is one of the
+    vector before; for `pos` it may not be looked at, nor for any position
+    where the input is shorter than a vector."""
     comptime W = simd_width_of[DType.uint8]()
+    comptime TWO = Bool((~then).ne(0).reduce_or())
+    comptime m2 = class_masks(then) if TWO else (kind, t0, t1)
+    comptime LANE = UInt64(1 << LANE_BIT_SHIFT)
+    comptime TOP = UInt64(W << LANE_BIT_SHIFT) - LANE
+    # The lane of the byte behind the vector.
+    var behind = ((UInt64(1) << LANE) - 1) << TOP
+
+    @always_inline
+    def hits(v: SIMD[DType.uint8, W]) {mut behind} -> UInt64:
+        var bits = lane_bits(_class_hit[kind=kind, t0=t0, t1=t1](v))
+        comptime if TWO:
+            var next = lane_bits(_class_hit[kind=m2[0], t0=m2[1], t1=m2[2]](v))
+            bits &= (next >> LANE) | behind
+            behind = next << TOP
+        return bits
+
     var ptr = input.unsafe_ptr()
     var p = pos
     while p - W + 1 >= low:
-        var v = ptr.unsafe_offset(p - W + 1).unsafe_load[width=W]()
-        var bits = lane_bits(_class_hit[kind=kind, t0=t0, t1=t1](v))
+        var bits = hits(ptr.unsafe_offset(p - W + 1).unsafe_load[width=W]())
         if bits != 0:
             return p - W + 1 + last_lane_index(bits)
         p -= W
@@ -1767,10 +1794,9 @@ def _sbt_exit_before[
         # has room for it, with the lane of `p` shifted to the top. No lane
         # set counts as 64 bits, which is in front of `low` too.
         var base = max(p + 1 - W, 0)
-        var v = ptr.unsafe_offset(base).unsafe_load[width=W]()
-        var bits = lane_bits(_class_hit[kind=kind, t0=t0, t1=t1](v)) << UInt64(
-            64 - ((p + 1 - base) << LANE_BIT_SHIFT)
-        )
+        var bits = hits(
+            ptr.unsafe_offset(base).unsafe_load[width=W]()
+        ) << UInt64(64 - ((p + 1 - base) << LANE_BIT_SHIFT))
         var back = Int(count_leading_zeros(bits)) >> LANE_BIT_SHIFT
         return max(p - back, low - 1)
     while p >= low and not _class_contains[kind=kind, t0=t0, t1=t1](
@@ -3224,6 +3250,33 @@ def sbt_look_skip[row: Int, ahead: Int](memo_addr: Int, pos: Int) -> Int:
     return pos
 
 
+def _sbt_second[pattern: String, idx: Int, anchored_end: Bool]() -> ByteBits:
+    """Comptime: the bytes that can follow the first one of a match from `idx`
+    on, where few can (`.*(?:number|picture)`: `i` and `u`); else all."""
+    comptime st = _SbtSt[pattern, idx].info
+    comptime if not st.valid or st.counted.ok:
+        return ~ByteBits(0)
+    elif st.kind.is_consuming():
+        comptime next = _SbtSt[pattern, st.out1].info
+        comptime SET = bitcast[DType.uint64, 4](next.admits(anchored_end))
+        comptime n = Int(pop_count(SET).reduce_add())
+        # (What may end where the walk is pinned to ends in front of any byte.)
+        comptime few = n <= SBT_SECOND_MAX and not (
+            anchored_end and next.has(CH_AT_END)
+        )
+        return SET if few else ~ByteBits(0)
+    elif st.kind == NFAStateKind.save:
+        return _sbt_second[pattern, st.out1, anchored_end]()
+    elif st.kind == NFAStateKind.split and not (st.simple_loop or st.on_cycle):
+        comptime both = (
+            _sbt_second[pattern, st.out1, anchored_end]()
+            | _sbt_second[pattern, st.out2, anchored_end]()
+        )
+        return both
+    else:
+        return ~ByteBits(0)
+
+
 @always_inline
 def _sbt_greedy_loop[
     origin: Origin,
@@ -3530,7 +3583,12 @@ def _sbt_greedy_loop[
                                         bitcast[DType.uint64, 4](exit_bits)
                                     )
                                     p = _sbt_exit_before[
-                                        kind=xm[0], t0=xm[1], t1=xm[2]
+                                        kind=xm[0],
+                                        t0=xm[1],
+                                        t1=xm[2],
+                                        then=_sbt_second[
+                                            pattern, exit_idx, anchored_end
+                                        ](),
                                     ](input, p, lo_pos)
                                     floor = max(lo_pos, p - SBT_LOOP_NEAR)
                                     continue

@@ -636,9 +636,10 @@ def _loop_memo_steps[p: String](text: String, shared: Bool) raises -> Int:
 def test_loop_memo_answers_once_per_run() raises:
     # A loop entered again inside a run it has been through starts from what
     # it learned there: one attempt per position is linear together.
-    comptime LOOK = "(?=(\\w*1)x)a"
+    # (The exit's second byte is one of many: `1x` would be looked for whole.)
+    comptime LOOK = "(?=(\\w*1)[^a])a"
     comptime NEST = "(a.*)b.*cd"
-    var text = String("a1") * 400 + " a1x" + String("a1") * 20 + "x"
+    var text = String("a1") * 400 + "a a1x" + String("a1") * 20 + "x"
     assert_true(_loop_memo_steps[LOOK](text, shared=False) > 100_000)
     var words = String("abcz") * 200 + "\nabcd" + String("bcad") * 9
     assert_true(_loop_memo_steps[NEST](words, shared=False) > 100_000)
