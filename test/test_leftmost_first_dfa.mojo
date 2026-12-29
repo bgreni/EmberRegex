@@ -370,39 +370,9 @@ def test_anchored_first_attempt_on_classic_table() raises:
 
 
 def test_short_token_attempts() raises:
-    # Past its first match a walk over a class-led pattern aims its
-    # attempts at the bytes that can start one, until they stop paying.
     comptime S = Regex["[a-z]+x[0-9]"]
-    assert_true(S._classic_class_scan)
-
-    def still_trying(input: String) raises -> Bool:
-        """All matches of one walk against finditer on the Pike VM;
-        returns whether the walk still speculates at its end."""
-        var re = S()
-        var want = re._pike_finditer(input)
-        var pike = S._Pike()
-        var walk = _LFWalk(Pointer(to=pike))
-        var slots = Array[Int, S._num_slots](fill=-1)
-        var pos = 0
-        for i in range(len(want)):
-            var rng = re._lf_next_match(
-                input.as_bytes(), pos, walk, slots, fill=False
-            )
-            assert_equal(rng[0], want[i].start, String(input, " start ", i))
-            assert_equal(rng[1], want[i].end, String(input, " end ", i))
-            pos = rng[1]
-        return walk.speculate
-
-    assert_true(still_trying("ax1 bx2, q cxx3 (d) ex4"))
-    # Failures that add up: the scan finds the rest.
-    assert_false(still_trying("ax1 the quick brown dog jumped bx2 cx3"))
-    # A token the window does not hold, matching or not.
-    var long = String("a") * LF_CLASSIC_WINDOW
-    assert_false(still_trying(String("ax1 ", long, "x2 cx3")))
-    assert_false(still_trying(String("ax1 ", long, " cx3")))
     # More states than one shuffle holds on x86: the attempts step a table.
     comptime T = Regex["(?:[a-z][0-9]){1,9}"]
-    assert_true(T._classic_class_scan)
     _assert_pike_agreement["(?:[a-z][0-9]){1,9}"](
         "a1b2, c3 d ee4 " + String("f5") * 12 + " g66 (h7)", "pairs"
     )

@@ -1566,16 +1566,8 @@ comptime NEAR_LINES = 16
 # one where this share of a text's bytes can start a match.
 comptime NEAR_ASK_FIRST = 64
 comptime NEAR_COMMON = 0.25
-# The capture-free lane's attempts at short tokens (see
-# Regex._lf_classic_attempts): the longest one, in bytes, and the bytes the
-# failed ones of one call may walk, each counted with
-# LF_CLASSIC_WASTE_BASE more for the hop to the next candidate.
+# The longest token of an attempt on the classic table, in bytes.
 comptime LF_CLASSIC_WINDOW = 32
-# Inputs with fewer bytes than this left go to the scan: there is no run of
-# tokens to win on, and entering the attempts costs 5-10 ns.
-comptime LF_CLASSIC_MIN_REST = 16
-comptime LF_CLASSIC_WASTE = 64
-comptime LF_CLASSIC_WASTE_BASE = 16
 # Attempts of that length one call makes behind the pivot prefilter
 # (Regex._pivot_next_match) before the unanchored scan takes over.
 comptime LF_PIVOT_ATTEMPTS = 2
@@ -2639,18 +2631,6 @@ def _lane_bt_by_line[pattern: String, flags: RegexFlags]() -> Bool:
     comptime if R._strategy.start_anchor.is_bol_kind() or (
         R._strategy.start_anchor == AnchorKind.bol_crlf
         and not R._use_scan_filter
-    ):
-        return True
-    return False
-
-
-def _lane_classic_class_scan[pattern: String, flags: RegexFlags]() -> Bool:
-    comptime R = Regex[pattern, flags]
-    comptime if (
-        R._lf_anchored_classic
-        and R._strategy.first_byte_useful
-        and not R._use_scan_filter
-        and R._lf_pivot[0] < 0
     ):
         return True
     return False
@@ -4468,11 +4448,6 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     comptime _lf_anchored_classic = _lane_lf_anchored_classic[
         Self.pattern, Self.flags
     ]()
-    # A first-byte class to aim those attempts with, where no better source
-    # of candidates exists (`_lf_classic_attempts`).
-    comptime _classic_class_scan = _lane_classic_class_scan[
-        Self.pattern, Self.flags
-    ]()
     # ...and on the backtracker for lazy patterns whose every loop is a
     # simple (iterative, SIMD-skipping) loop — `<.*?>`, `"[^"]*?"`: the
     # attempt is a literal check plus one class scan, cheaper than the
@@ -5928,31 +5903,48 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             comptime if Self._lf_anchored_classic:
                 # Capture-free only (`_lf_anchored_classic` is off on
                 # the capture lane), so no slots to fill here.
-                comptime if Self._classic_class_scan:
-                    if pos > 0 and s0 >= input_len:
-                        return (-1, -1)
-                    if (
-                        pos > 0
-                        and walk.speculate
-                        and input_len - s0 >= LF_CLASSIC_MIN_REST
-                    ):
-                        return self._lf_classic_attempts(input, s0, walk, slots)
-                var aend = self._edfa_match_at(input, s0)
-                if aend >= 0:
-                    return (s0, aend)
-                if s0 >= input_len:
-                    return (-1, -1)
-                # The next CHARACTER in UTF-8 mode: a scan that began
-                # inside one would take an empty `\B` match there as its
-                # own first position (see `_lf_scan_match`).
-                s0 = _scan_bump[Self._scan_step](input, s0)
-                comptime if (
+                #
+                # Right behind a match nothing starts as a rule. One more
+                # attempt, a short one, at the next byte that can start a
+                # match: else the scan and the reverse walk do every token
+                # (`\d{1,2}(?:st|nd|rd|th)?`, 1.2x). On credit, and without it
+                # the scan has this text to itself.
+                comptime TWICE = (
                     Self._strategy.start_anchor != AnchorKind.bol_multiline
-                ):
-                    # (The scan finds the next line start by itself.)
-                    s0 = self._lf_candidate(input, input_len, s0)
-                    if s0 < 0:
+                    and Self._strategy.first_byte_useful
+                    and not Self._use_scan_filter
+                    and Self._lf_pivot[0] < 0
+                    and not Self._lf_sbt_first
+                )
+                if not TWICE or pos == 0 or walk.credit > 0:
+                    var aend = self._edfa_match_at(input, s0)
+                    if aend >= 0:
+                        return (s0, aend)
+                    if s0 >= input_len:
                         return (-1, -1)
+                    # The next CHARACTER in UTF-8 mode: a scan that began
+                    # inside one would take an empty `\B` match there as its
+                    # own first position (see `_lf_scan_match`).
+                    s0 = _scan_bump[Self._scan_step](input, s0)
+                    comptime if TWICE:
+                        if pos > 0 and input_len - s0 >= LF_CLASSIC_WINDOW // 2:
+                            s0 = self._next_candidate_pos(input, input_len, s0)
+                            aend = self._lf_window_attempt(input, s0)
+                            if aend >= 0:
+                                walk.credit = min(
+                                    walk.credit + LF_TRY_PAY, LF_TRY_CREDIT_MAX
+                                )
+                                return (s0, aend)
+                            if s0 >= input_len:
+                                return (-1, -1)
+                            walk.credit -= LF_TRY_PAY // 2
+                    elif (
+                        Self._strategy.start_anchor != AnchorKind.bol_multiline
+                    ):
+                        # (The scan finds the next line start by itself.)
+                        s0 = self._lf_candidate(input, input_len, s0)
+                        if s0 < 0:
+                            return (-1, -1)
             elif Self._lf_anchored_sbt:
                 # Capture lane without `fill` (spans, split, replace
                 # without group references): no slots to save, so the
@@ -6157,8 +6149,11 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         credit: a match, (-1, -1) when there is none, or (s, -1) when the
         credit ran out and nothing starts before `s`. `once`: a start plan
         is next, so only one attempt, at a candidate close by."""
-        comptime BY_CLASS = Self._classic_class_scan and (
-            Self._strategy.start_anchor != AnchorKind.bol_multiline
+        comptime BY_CLASS = (
+            Self._strategy.first_byte_useful
+            and not Self._use_scan_filter
+            and Self._lf_pivot[0] < 0
+            and Self._strategy.start_anchor != AnchorKind.bol_multiline
         )
         var input_len = len(input)
         var s0 = pos
@@ -6196,56 +6191,6 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                     return (-1, -1)
             if walk.credit <= 0:
                 return (s0, -1)
-
-    @no_inline
-    def _lf_classic_attempts[
-        origin: Origin, wo: MutOrigin, //
-    ](
-        self,
-        input: Span[Byte, origin],
-        pos: Int,
-        mut walk: _LFWalk[
-            Self._num_slots, Self._span_lane, Self._loop_rows, wo
-        ],
-        mut slots: Array[Int, Self._num_slots],
-    ) -> Tuple[Int, Int]:
-        """`_lf_next_match` past the walk's first match, for a
-        `_classic_class_scan` pattern: a verb's loop is a tokenizer there,
-        and one attempt at `pos` — the end of the match before, where no
-        match starts as a rule — left every short token to the scan and
-        the reverse walk (findall of `(?:\\d\\d)+` over text with short
-        numbers 1.6x the backtracker's time). So the attempts go to the
-        bytes that can start a match, and are repeated while they fail
-        cheaply.
-
-        Once a call's failures add up to LF_CLASSIC_WASTE (`[a-z]+ing`
-        over prose), or a token does not fit LF_CLASSIC_WINDOW, the text
-        is not like that: the scan decides, and `speculate` is cleared,
-        so the rest of the walk takes the caller's own path."""
-        var input_len = len(input)
-        var s0 = pos
-        var waste = 0
-        while waste < LF_CLASSIC_WASTE:
-            s0 = self._next_candidate_pos(input, input_len, s0)
-            var aend = self._lf_window_attempt(input, s0)
-            if aend >= 0:
-                return (s0, aend)
-            if s0 >= input_len:
-                return (-1, -1)
-            if aend == EDFA_UNDECIDED:
-                break
-            waste += -2 - aend - s0 + LF_CLASSIC_WASTE_BASE
-            s0 = self._bt_fail_next(input, s0)
-        walk.speculate = False
-        return self._lf_scan_match(
-            input,
-            s0,
-            walk.pike,
-            slots,
-            False,
-            walk.accel,
-            s0 if walk.starts else -1,
-        )
 
     @no_inline
     def _end_next[

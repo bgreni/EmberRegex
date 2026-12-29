@@ -884,6 +884,13 @@ lookahead's body and references to a group are walked too. A body of one class
 `(?:\\.|(?!\1).)*` over plain bytes come out of one mask. A pattern with more
 than `TOK_SETS` (6) sets or `TOK_CODE` states on its ways has no plan.
 
+What every match begins with is asked in the mask of the starts, so that a
+place where it does not hold costs no attempt: the first byte's set, the start
+of a line or of a word, a one-byte lookbehind (`TokPlan.prior`: the mask of its
+set shifted by one), and a lookahead for whole passes over one class in front of
+the match or behind its first byte (`TokPlan.whole`: `(?=(?:\d{3})+(?!\d))` is
+the run's last places, spread leftwards 3, 6, 12, ... bytes at a time).
+
 A walk that comes to byte 63 knows nothing: it asks again with a window that
 begins at the candidate, and a match longer than that is left to the pattern's
 own search lane, as is the text after `TOK_FAILS` failed attempts.

@@ -20,7 +20,7 @@ It is the lane for matches close by and no longer than a window. Whatever
 else there is, a longer one, a text without candidates, or one full of false
 ones, `tok_next` leaves to the pattern's own search lane."""
 
-from std.bit import count_trailing_zeros
+from std.bit import count_leading_zeros, count_trailing_zeros
 from std.collections import Array
 from std.memory import bitcast
 from std.sys.intrinsics import likely, unlikely
@@ -102,6 +102,18 @@ struct TokPlan(Copyable, Movable, TrivialRegisterPassable):
     var lead: Int
     """The set of the loop every match begins with, or -1: one attempt that
     fails in a run of it fails for the rest of the run."""
+    var prior: Int
+    """The set of the lookbehind that every match begins with, or -1..."""
+    var prior_at: Int
+    """...and its state: a candidate has passed it."""
+    var prior_not: Bool
+    var whole: Int
+    """The set of `(?=(?:\\d{3})+(?!\\d))`, which every match begins with or
+    has behind its first byte, or -1..."""
+    var whole_n: Int
+    """...how many bytes a pass takes..."""
+    var whole_at: Int
+    """...and which of the two."""
     var scan: ByteBits
     """The bytes of the text that a candidate is at or right behind."""
     var joined: SIMD[DType.uint64, 2]
@@ -130,6 +142,12 @@ struct TokPlan(Copyable, Movable, TrivialRegisterPassable):
             by_word=False,
             at_end=False,
             lead=-1,
+            prior=-1,
+            prior_at=-1,
+            prior_not=False,
+            whole=-1,
+            whole_n=0,
+            whole_at=0,
             scan=0,
             joined=0,
             loops=0,
@@ -566,6 +584,53 @@ struct _TokScan[o: Origin]:
                     _ = self.add(_takes(st))
                 s = st.out1
 
+    def whole_passes(mut self, start: Int):
+        """Sets `whole` of the plan."""
+        var s = start
+        var at = 0
+        while True:
+            var st = self.info(s)
+            if st.kind.is_consuming() and at == 0 and not st.counted.ok:
+                at = 1
+            elif not (
+                _passes(st)
+                or st.kind == NFAStateKind.lookbehind
+                or st.kind == NFAStateKind.anchor
+            ):
+                break
+            s = st.out1
+        var look = self.info(s)
+        if look.kind != NFAStateKind.lookahead or look.negated:
+            return
+        var head = self.behind_saves(look.sub_start)
+        var body = head
+        var set = _takes(self.info(body))
+        var n = 0
+        while True:
+            var st = self.info(head)
+            if (
+                not st.kind.is_consuming()
+                or st.counted.ok
+                or _takes(st).ne(set).reduce_or()
+            ):
+                break
+            n += 1
+            head = self.behind_saves(st.out1)
+        if (
+            n < 2
+            or not _holds(self.plan.loops, head)
+            or _holds(self.plan.doubt, head)
+            or self.behind_saves(self.info(head).out1) != body
+            # What is behind the loop cannot begin with such a byte: then only
+            # a run of whole passes will do.
+            or self.info(self.info(head).out2).has(CH_SURE)
+            or (set & bits_of([Int(CHAR_NEWLINE)])).reduce_or() != 0
+        ):
+            return
+        self.plan.whole = self.plan.find(set)
+        self.plan.whole_n = n
+        self.plan.whole_at = at
+
     def starts(
         mut self,
         start: Int,
@@ -635,6 +700,16 @@ def tok_plan(
     if word_start:
         w.plan.word = w.add(WORD_BITS)
         w.plan.by_word = True
+    var s = w.behind_saves(start)
+    var look = w.info(s)
+    if look.kind == NFAStateKind.lookbehind:
+        # (One set too many would clear `ok`.)
+        var set = _takes(w.info(look.sub_start))
+        if w.plan.n < TOK_SETS or w.plan.find(set) >= 0:
+            w.plan.prior = w.add(set)
+            w.plan.prior_at = s
+            w.plan.prior_not = look.negated
+    w.whole_passes(start)
     if lead[0]:
         w.plan.lead = w.plan.find(bitcast[DType.uint64, 4](lead[1]))
     # The bytes of single characters are compared with one by one where there
@@ -753,6 +828,8 @@ struct TokWindow(ImplicitlyCopyable, Movable, TrivialRegisterPassable):
             comptime for k in range(P.n):
                 self.put[k](0)
             self.starts = UInt64(comptime (P.at_end))
+            comptime if P.prior >= 0:
+                self.starts &= _prior[P](0, input, at)
             comptime if P.word >= 0:
                 self.behind = UInt64(
                     at > 0 and is_word_byte(input.unsafe_get(at - 1))
@@ -794,7 +871,46 @@ struct TokWindow(ImplicitlyCopyable, Movable, TrivialRegisterPassable):
                 c &= ~self.behind
         comptime if P.at_end:
             c |= UInt64(rest <= 63) << UInt64(self.room)
+        comptime if P.prior >= 0:
+            c &= _prior[P](self.get[P.prior](), input, at)
+        comptime if P.whole >= 0:
+            c &= _whole[P](self.get[P.whole](), self.room == 63)
         self.starts = c
+
+
+def _prior[P: TokPlan](m: UInt64, input: Span[Byte, _], at: Int) -> UInt64:
+    """The places of the window at `at` that the lookbehind in front of every
+    match lets through; `m`: the window's mask of its set. (A function of its
+    own without `@always_inline`, so that it is not written out for a pattern
+    without one; and not of the window, which would travel by value.)"""
+    comptime SET = bitcast[DType.uint8, 32](P.bits(P.prior))
+    var there = m << 1
+    if at > 0:
+        there |= UInt64(
+            _sbt_first_byte_test[SET, _sbt_single_byte(SET)](
+                input.unsafe_get(at - 1)
+            )
+        )
+    return ~there if P.prior_not else there
+
+
+def _whole[P: TokPlan](m: UInt64, open: Bool) -> UInt64:
+    """The places from which the run of the set `P.whole` has whole passes and
+    no byte more, or (`open`) goes on behind the window; `m`: its mask."""
+    # From the ends of the runs back, 1, 2, 4, ... passes at a time.
+    comptime N = P.whole_n
+    var good = ~m & (m << 1)
+    var some = m
+    comptime for k in range(1, N):
+        some &= m >> UInt64(k)
+    comptime for k in range(6):
+        comptime if N << k < 63:
+            good |= (good >> UInt64(N << k)) & some
+            some &= some >> UInt64(N << k)
+    good &= m
+    if open:
+        good |= ~UInt64(0) << UInt64(64 - count_leading_zeros(~m << 1 >> 1))
+    return good >> UInt64(P.whole_at)
 
 
 @always_inline
@@ -959,6 +1075,11 @@ def _tok_walk[
                 return _miss(i)
         return _tok_walk[pattern, P, st.out1, stop, num_slots](
             input, w, i + n, slots
+        )
+    elif first and idx == P.prior_at:
+        # (Only here: a loop's second pass comes to the same state.)
+        return _tok_walk[pattern, P, st.out1, stop, num_slots, first](
+            input, w, i, slots
         )
     elif st.kind == NFAStateKind.lookbehind:
         comptime STOPS = _sbt_body_stops(_SbtSt[pattern, st.sub_start].info)

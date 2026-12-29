@@ -113,7 +113,28 @@ def test_loops_and_references() raises:
     """General loops, `(?!\\1).` read out of a mask, whole passes of a counted
     body in a lookahead."""
     _sweep["([\"'])(?:(?!\\1).)*\\1", True](["ab", '"', '\\"', "\n", "c"])
-    _sweep["\\d(?=(?:\\d{3})+(?!\\d))"](["2", "134", " ", "5678", "x"])
+    comptime BIG = "\\d(?=(?:\\d{3})+(?!\\d))"
+    assert_equal(Regex[BIG]._TOK.whole_n, 3)
+    assert_equal(Regex[BIG]._TOK.whole_at, 1)
+    _sweep[BIG](["2", "134", " ", "5678", "x"])
+
+
+def test_what_the_mask_of_starts_knows() raises:
+    """The lookbehind in front of a match, and a lookahead for whole passes
+    of a counted body: no attempt where they do not hold."""
+    comptime P = "(?<![a-c])(?=(\\d{2})+(?!\\d))"
+    assert_true(Regex[P]._TOK.prior >= 0)
+    assert_equal(Regex[P]._TOK.whole_n, 2)
+    assert_equal(Regex[P]._TOK.whole_at, 0)
+    _sweep[P](["1", "a", "27", " ", "345", "é"])
+    # The mask answers for the first pass of a loop only.
+    comptime LOOP = "((?<=a)\\w)+,"
+    assert_true(Regex[LOOP]._TOK.prior >= 0)
+    _sweep[LOOP](["ab", "a", "aa,", ",", "aaaa", " "])
+    # A body that is not whole passes of one class, or that need not end
+    # where the run does.
+    assert_equal(Regex["(?=(?:\\d{2})+)x*"]._TOK.whole, -1)
+    assert_equal(Regex["(?=(?:\\d\\w)+(?!\\w))x*"]._TOK.whole, -1)
 
 
 def _empty_sweep[p: String](pieces: List[String]) raises:
