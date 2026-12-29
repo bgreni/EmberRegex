@@ -147,7 +147,7 @@ def test_spurious_self_loops_are_not_accelerated() raises:
     # accelerated here.
     comptime A = Regex[
         "cat|cow|dog|doe|bat|bit|fig|fin|gum|gas|hen|hex|jam|jab|kit|keg"
-        "|lap|lab|mop|mob|net|nap|owl|oak|pin|pit|rat|rib|sun|sit|tap|[0-9]{3}"
+        "|lap|lab|mop|mob|net|nap|owl|oak|pin|pit|rat|rib|sun|sit|tap|[0-9A-F]{3}"
     ]
     assert_true(A._use_lf_dfa)
     comptime a_accel = len(A._lfdfa.accel.states) + len(

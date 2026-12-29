@@ -10,35 +10,30 @@ loop tests those offsets of W starts at a time (`fingerprint_find`). It
 needs no literal: `[A-Z][0-9][A-Z]`, `\\d{4}-\\d\\d-` and
 `agg[act]taaa|ttta[agt]cct` all have one.
 
-Two encodings of the test:
-
-- `exact`: one set per chosen offset, each tested exactly by the cheapest
-  compare that decides it (`_set_hit`), the results AND-ed.
-- buckets, when the branches of a leading alternation are far apart
-  (`select|insert|...`, whose first letters say little on their own): up
-  to eight groups of branches, one bit each, and per offset two nibble
-  tables that hold the groups' sets (Teddy's masks, over classes instead
-  of literal bytes). A lane whose bits survive the AND over the offsets
-  is a candidate.
+Everything is data: a `Fingerprint` holds the sets as two nibble tables, in
+which a set is up to eight products of low and high nibbles (`\\w` is four of
+them, a digit one) and an offset asks for the bits of its own, and one walker
+serves every pattern of a program. The rarest offset alone decides whether a
+stretch of text is looked at, by the cheapest compare that knows its set.
 
 What passes is then checked against the sets of ALL of the first
-offsets, up to 32, in one compare (`_fp_verify`): text made of near
+offsets, up to 32, in one compare (`_fp_check`): text made of near
 misses (`2025-10-31 12:00` for a pattern with a `T`) stays in the scan.
 A candidate is a position where the pattern may match; the engine that
 asked decides.
 """
 
 from std.bit import pop_count
+from std.builtin.globals import global_constant
 from std.math import iota
 from std.memory import bitcast
 from std.sys import simd_width_of
 
-from .raw import Raw, ordinal, span_cut
+from .raw import Raw, span_cut
 from .constants import is_word_byte
 from .nfa import NFA, NFAStateKind
 from .optimize import LiteralAlt, RANK_SHARES
 from .simd_kernels import (
-    AccelKind,
     HAS_FAST_BYTE_SHUFFLE,
     _NibbleTable,
     _class_hit,
@@ -53,11 +48,14 @@ from .simd_kernels import (
 )
 from .teddy import _alt_rare_plan
 from .simd_scan import (
+    SHORT_MIN,
+    SHORT_PAIR,
     simd_find_byte,
-    any_zero_lane,
     clear_first_lane,
     first_lane_index,
     lane_bits,
+    load_short,
+    short_bits,
 )
 
 # Leading branches followed one by one; more are taken as one branch.
@@ -73,7 +71,6 @@ comptime FP_VISITS = 6000
 # fingerprint.
 comptime FP_ENOUGH = 0.0005
 comptime FP_MAX_DENSITY = 0.01
-comptime FP_MAX_BUCKETS = 0.02
 # One of few offsets that says enough with the check of all the others behind
 # it, at a fifth of what an attempt costs (`(?:[A-Z][a-z]+\s*){10}`).
 comptime FP_MAX_CHECKED = 0.025
@@ -84,10 +81,8 @@ comptime FP_CHECK_COST = 0.2
 # still names the starts worth an attempt (`Regex._gap_candidate`).
 comptime FP_WEAK_DENSITY = 0.3
 comptime FP_MAX_OFFSETS = 4
-# Offsets an `exact` scan adds when its candidates keep failing the check.
+# Offsets the scan adds when its candidates keep failing the check.
 comptime FP_MORE_OFFSETS = 2
-comptime _FP_CELLS = FP_MAX_OFFSETS + FP_MORE_OFFSETS
-comptime FP_BUCKETS = 8
 # `alt_fingerprint`: a candidate that fails, in the vector operations of 64
 # bytes (some 10 ns, at 0.12 ns for one), and the share of Teddy's cost from
 # which on the fingerprint is worth it.
@@ -98,8 +93,7 @@ comptime FP_ALT_GAIN = 0.75
 # `Huck[a-z]+|Saw[a-z]+` at 0.35 won a half.
 comptime FP_ALT_GAIN_RARE = 0.4
 # Blocks that are not asked for the first tested offset alone, behind one that
-# had it. (For one byte the question is free: its compares are the first ones
-# of the whole test.)
+# had it.
 comptime FP_LEAD_REST = 7
 # How far ahead `_fp_far` looks for a byte before it takes it to be rare.
 comptime FP_FAR = 1024
@@ -109,21 +103,12 @@ comptime FP_VERIFY = 32
 # made of the branches' bytes (`agg[act]taaa|ttta[agt]cct` in a genome) passes
 # the sets of all of them together.
 comptime FP_VERIFY_BRANCHES = 4
-# Vector widths below the native one (halves of it, down to 16 lanes) for an
-# input without a native chunk of starts (`_fp_find_narrow`). On a target of 16
-# lanes there are none.
-comptime NARROW_STEPS = 2 if simd_width_of[DType.uint8]() == 64 else (
-    1 if simd_width_of[DType.uint8]() == 32 else 0
-)
 # Failed candidates before the scan asks whether they come too often.
 comptime FP_PROBATION = 8
 # ...and with nothing left to add, before it asks whether it is a scan at
 # all: more than one of FP_CONCEDE bytes is not.
 comptime FP_CONCEDE_AFTER = 64
 comptime FP_CONCEDE = 4
-
-# A set of bytes.
-
 
 # The share of each byte in text: `RANK_SHARES` over its sum for the bytes of
 # ASCII text.
@@ -170,7 +155,7 @@ struct Fingerprint(Copyable, Movable, TrivialRegisterPassable):
     var density: Float64
     """Estimated candidates per byte of text."""
     var checked: Float64
-    """And how many of them pass the check of an `exact` one."""
+    """And how many of them pass the check."""
     var full: Float64
     """...with the `more` offsets too."""
     var min_len: Int
@@ -181,27 +166,29 @@ struct Fingerprint(Copyable, Movable, TrivialRegisterPassable):
     """...and behind them those tested as well on text full of near
     misses."""
     var off: SIMD[DType.int32, 8]
-    var exact: Bool
-    var sets: SIMD[DType.uint64, 32]
-    """`exact`: the byte set of each of these offsets."""
-    var lo: SIMD[DType.uint8, 16 * FP_MAX_OFFSETS]
-    """Buckets: per tested offset, the buckets by low nibble..."""
-    var hi: SIMD[DType.uint8, 16 * FP_MAX_OFFSETS]
-    """...and by high nibble."""
-    var v_lo: _NibbleTable
-    """The candidate check: `v_lo[low] & v_hi[high]` is the byte's
-    membership in up to eight sets, of which the byte at offset j must be
-    in one that `v_need[j]` names; `v_free[j]` where it need not."""
-    var v_hi: _NibbleTable
-    var v_need: SIMD[DType.uint8, 2 * FP_VERIFY]
-    """One block for the first offsets, one for the last (`tail_block`)."""
-    var v_free: SIMD[DType.uint8, 2 * FP_VERIFY]
-    var branches: Int
-    """0, or how many branches `v_each` has a block of `v_need` for, with 0
-    where the byte need not be in a set; the other two are not used then."""
-    var v_each: SIMD[DType.uint8, FP_VERIFY_BRANCHES * FP_VERIFY]
     var word_start: Bool
     """A match also begins where a word does: the caller's analysis."""
+    var lo: _NibbleTable
+    """`lo[low] & hi[high]` is the byte's membership in up to eight products..."""
+    var hi: _NibbleTable
+    var need: SIMD[DType.uint8, 8]
+    """...of which the byte at `off[k]` must be in one that this names."""
+    var plain: Int
+    """A bit per tested offset whose set is `(byte | mask) - low <= width`: a
+    byte, a letter in either case, digits. The others go through the tables."""
+    var few: Int
+    """A bit per one that has two or three other bytes: `low`, `width` and
+    `mask`."""
+    var mask: SIMD[DType.uint8, 8]
+    var low: SIMD[DType.uint8, 8]
+    var width: SIMD[DType.uint8, 8]
+    var only: SIMD[DType.int16, 8]
+    """The byte of a tested offset that has but one, or -1."""
+    var branches: Int
+    var check: SIMD[DType.uint8, 8 * FP_VERIFY]
+    """The candidate check: a block like `need` per branch, 0 where the byte
+    may be any; behind FP_VERIFY_BRANCHES of them one for the last offsets of a
+    match that is longer than a block."""
 
     def __init__(out self):
         self = Self(
@@ -213,30 +200,30 @@ struct Fingerprint(Copyable, Movable, TrivialRegisterPassable):
             n=0,
             more=0,
             off=0,
-            exact=False,
-            sets=0,
+            word_start=False,
             lo=0,
             hi=0,
-            v_lo=0,
-            v_hi=0,
-            v_need=0,
-            v_free=0xFF,
-            branches=0,
-            v_each=0,
-            word_start=False,
+            need=0,
+            plain=0,
+            few=0,
+            mask=0,
+            low=0,
+            width=0,
+            only=-1,
+            branches=1,
+            check=0,
         )
 
-    def last(self, count: Int) -> Int:
-        """The largest of the first `count` tested offsets."""
+    def last(self) -> Int:
+        """The largest of the offsets tested at first."""
         var m = 0
-        for k in range(count):
+        for k in range(self.n):
             m = max(m, Int(self.off[k]))
         return m
 
-    def tail_block(self) -> Int:
-        """Where the check's second block begins, or -1 without one: it
-        ends with the offsets."""
-        return -1 if self.min_len <= FP_VERIFY else self.min_len - FP_VERIFY
+
+comptime _W = simd_width_of[DType.uint8]()
+comptime _V = SIMD[DType.uint8, _W]
 
 
 def _state_set(nfa: NFA, s: Int) -> ByteBits:
@@ -273,7 +260,6 @@ struct _Offsets(Movable):
     """Offsets every branch has a set for."""
     var span: Int
     var sets: List[ByteBits]  # [branch * span + offset]
-    var probs: List[Float64]
 
     def __init__(out self):
         self.ok = False
@@ -281,7 +267,6 @@ struct _Offsets(Movable):
         self.length = 0
         self.span = 0
         self.sets = List[ByteBits]()
-        self.probs = List[Float64]()
 
 
 def _consuming_from[
@@ -365,13 +350,7 @@ def _collect_offsets(
     res.span = min(FP_SPAN_SINGLE if single else FP_SPAN, max_span)
     res.length = res.span
     res.sets = List[ByteBits](unsafe_uninit_length=res.branches * res.span + 1)
-    res.probs = List[Float64](unsafe_uninit_length=res.branches * res.span + 1)
     var sets = Raw(res.sets.unsafe_ptr())
-    var probs = Raw(res.probs.unsafe_ptr())
-    # A charset's estimate is wanted at every offset it stands at.
-    var last_set = ByteBits(0)
-    var last_prob = 0.0
-    var ahead_prob = bits_prob(before) if ahead else 0.0
     var visits = 0
     for b in range(res.branches):
         var cur = 0
@@ -387,17 +366,12 @@ def _collect_offsets(
         var j = 0
         if ahead:
             sets[unsafe_offset=b * res.span] = before
-            probs[unsafe_offset=b * res.span] = ahead_prob
             j = 1
         while j < res.length:
             var v = ByteBits(0)
             for i in range(count):
                 v |= _state_set(nfa, both[unsafe_offset=cur + i])
-            if v.ne(last_set).reduce_or():
-                last_set = v
-                last_prob = bits_prob(v)
             sets[unsafe_offset=b * res.span + j] = v
-            probs[unsafe_offset=b * res.span + j] = last_prob
             j += 1
             if j == res.length:
                 break
@@ -425,264 +399,140 @@ def _collect_offsets(
     res.ok = True
 
 
-def _pick_offsets(
-    probs: List[Float64],
-    branches: Int,
-    span: Int,
-    length: Int,
-    cap: Int,
-    share: Float64,
-) -> Tuple[Int, SIMD[DType.int32, 8], Float64]:
-    """Comptime: up to `cap` offsets that together let the
-    fewest positions through, taken greedily, and their estimated density:
-    over the branches, the sum of the products of the sets' shares, times
-    the `share` of the positions that are looked at."""
-    var p = Raw(probs.unsafe_ptr())
-    var so_far_l = List[Float64](fill=share, length=branches)
-    var so_far = Raw(so_far_l.unsafe_ptr())
-    var taken = SIMD[DType.int32, 8](-1)
-    var n = 0
-    var density = 1.0
-    while n < min(cap, length):
-        var best = -1
-        var best_d = 1e30
-        for j in range(length):
-            if taken.eq(Int32(j)).reduce_or():
-                continue
-            var d = 0.0
-            for b in range(branches):
-                d += so_far[unsafe_offset=b] * p[unsafe_offset=b * span + j]
-            if d < best_d:
-                best_d = d
-                best = j
-        # An offset costs every vector a load and a test.
-        if n > 0 and best_d > 0.7 * density:
-            break
-        taken[n] = Int32(best)
-        n += 1
-        density = best_d
-        for b in range(branches):
-            so_far[unsafe_offset=b] = (
-                so_far[unsafe_offset=b] * p[unsafe_offset=b * span + best]
-            )
-        if density < FP_ENOUGH:
-            break
-    return (n, taken, density)
-
-
-def _nibbles_prob(lo: Int, hi: Int) -> Float64:
-    """Comptime: the share of the bytes whose low nibble is in the bit set
-    `lo` and whose high nibble is in `hi`: what a bucket lets through."""
-    var probs = BYTE_PROBS
-    var t = 0.0
-    var h = hi
-    var row = 0
-    while h != 0:
-        if h & 1 != 0:
-            var l = lo
-            var b = row
-            while l != 0:
-                if l & 1 != 0:
-                    t += probs[b]
-                l >>= 1
-                b += 1
-        h >>= 1
-        row += 16
-    return min(t, 1.0)
-
-
-def _nibble_sets(set: ByteBits) -> Tuple[Int, Int]:
-    """Comptime: the low and the high nibbles that occur in `set`."""
-    var lo = 0
-    var hi = 0
-    for j in range(4):
-        var w = set[j]
-        if w == 0:
-            continue
-        for k in range(4):
-            var row = Int((w >> UInt64(16 * k)) & 0xFFFF)
-            if row != 0:
-                lo |= row
-                hi |= 1 << (4 * j + k)
-    return (lo, hi)
-
-
-def _fill_buckets(mut fp: Fingerprint, offs: _Offsets):
-    """Comptime: the branches in at most FP_BUCKETS groups. Sorted by the
-    nibbles at the tested offsets, neighbours are merged while there are
-    too many, those first whose merger lets the fewest bytes through."""
-    var B = offs.branches
-    var sets = Raw(offs.sets.unsafe_ptr())
-    # Per group and tested offset: low nibbles | high nibbles << 16.
-    var g_l = List[Int](unsafe_uninit_length=B * FP_MAX_OFFSETS + 1)
-    var g = Raw(g_l.unsafe_ptr())
-    var order_l = List[Int](unsafe_uninit_length=B + 1)
-    var order = Raw(order_l.unsafe_ptr())
-    var raw_l = List[Int](unsafe_uninit_length=B * FP_MAX_OFFSETS + 1)
-    var raw = Raw(raw_l.unsafe_ptr())
-    var key_l = List[Int](unsafe_uninit_length=B + 1)
-    var key = Raw(key_l.unsafe_ptr())
-    for b in range(B):
-        var k = 0
-        for j in range(fp.n):
-            var s = _nibble_sets(
-                sets[unsafe_offset=b * offs.span + Int(fp.off[j])]
-            )
-            raw[unsafe_offset=b * FP_MAX_OFFSETS + j] = s[0] | (s[1] << 16)
-            if j < 2:
-                k = (k << 31) | (s[1] << 15) | (s[0] >> 1)
-        key[unsafe_offset=b] = k
-        # Insertion sort.
-        var i = b
-        while i > 0 and key[unsafe_offset=order[unsafe_offset=i - 1]] > k:
-            order[unsafe_offset=i] = order[unsafe_offset=i - 1]
-            i -= 1
-        order[unsafe_offset=i] = b
-    for i in range(B):
-        for j in range(fp.n):
-            g[unsafe_offset=i * FP_MAX_OFFSETS + j] = raw[
-                unsafe_offset=order[unsafe_offset=i] * FP_MAX_OFFSETS + j
-            ]
-
-    var cost_l = List[Float64](unsafe_uninit_length=B + 1)
-    var cost = Raw(cost_l.unsafe_ptr())
-    var joint_l = List[Float64](unsafe_uninit_length=B + 1)
-    var joint = Raw(joint_l.unsafe_ptr())
-
-    def of(a: Int, b: Int) {imm g, imm fp} -> Float64:
-        """The density of groups `a` and `b` as one."""
-        var d = 1.0
-        for j in range(fp.n):
-            var m = (
-                g[unsafe_offset=a * FP_MAX_OFFSETS + j]
-                | g[unsafe_offset=b * FP_MAX_OFFSETS + j]
-            )
-            d *= _nibbles_prob(m & 0xFFFF, m >> 16)
-        return d
-
-    for i in range(B):
-        cost[unsafe_offset=i] = of(i, i)
-    for i in range(B - 1):
-        joint[unsafe_offset=i] = of(i, i + 1)
-    var m = B
-    while m > FP_BUCKETS:
-        var best = 0
-        var best_d = 1e30
-        for i in range(m - 1):
-            var d = (
-                joint[unsafe_offset=i]
-                - cost[unsafe_offset=i]
-                - cost[unsafe_offset=i + 1]
-            )
-            if d < best_d:
-                best_d = d
-                best = i
-        for j in range(fp.n):
-            g[unsafe_offset=best * FP_MAX_OFFSETS + j] = (
-                g[unsafe_offset=best * FP_MAX_OFFSETS + j]
-                | g[unsafe_offset=(best + 1) * FP_MAX_OFFSETS + j]
-            )
-        cost[unsafe_offset=best] = joint[unsafe_offset=best]
-        m -= 1
-        for i in range(best + 1, m):
-            for j in range(fp.n):
-                g[unsafe_offset=i * FP_MAX_OFFSETS + j] = g[
-                    unsafe_offset=(i + 1) * FP_MAX_OFFSETS + j
-                ]
-            cost[unsafe_offset=i] = cost[unsafe_offset=i + 1]
-            joint[unsafe_offset=i] = joint[unsafe_offset=i + 1]
-        if best > 0:
-            joint[unsafe_offset=best - 1] = of(best - 1, best)
-        if best < m - 1:
-            joint[unsafe_offset=best] = of(best, best + 1)
-
-    fp.density = 0.0
-    for i in range(m):
-        fp.density += cost[unsafe_offset=i]
-        var bit = UInt8(1) << UInt8(i)
-        for j in range(fp.n):
-            var v = g[unsafe_offset=i * FP_MAX_OFFSETS + j]
-            for k in range(16):
-                if (v >> k) & 1 != 0:
-                    fp.lo[16 * j + k] |= bit
-                if (v >> (16 + k)) & 1 != 0:
-                    fp.hi[16 * j + k] |= bit
-
-
-def _fill_verify(
-    mut fp: Fingerprint, offs: _Offsets, joined: List[ByteBits], each: Bool
-):
-    """Comptime: the tables of the candidate check from the set of each
-    offset, or of each branch and offset. A set is split into products of low
-    and high nibbles (`\\w` is four of them, a digit one); equal products share
-    one of the eight bits, and an offset that finds none left is not
-    checked. With one of those the branches are not asked apart (`each`)."""
+def _fill_classes(mut fp: Fingerprint, offs: _Offsets, joined: List[ByteBits]):
+    """Comptime: the tables from the set of each offset. Equal products share
+    one of the eight bits. The tested offsets that no compare knows come first;
+    one that finds no room is taken for the least product that holds it, or is
+    not tested. The check leaves out what does not fit. The other tested offsets
+    have bits for `_fp_short`, if there are any left."""
     var p = Raw(joined.unsafe_ptr())
-    if each:
-        fp.branches = offs.branches
     var lows = SIMD[DType.int32, 8](0)
     var highs = SIMD[DType.int32, 8](0)
     var used = 0
-    var tail = fp.tail_block()
-    var cells = 2 * FP_VERIFY if tail >= 0 else fp.min_len
-    for at in range(cells * offs.branches if each else cells):
-        var set: ByteBits
-        if each:
-            set = Raw(offs.sets.unsafe_ptr())[
-                unsafe_offset=at // cells * offs.span + at % cells
-            ]
-        else:
-            set = p[
-                unsafe_offset=at if at < FP_VERIFY else tail + at - FP_VERIFY
-            ]
-        if not set.ne(~UInt64(0)).reduce_or():
-            continue
-        var before = used
-        var need = UInt8(0)
-        var done = 0  # high nibbles already in a product
-        var fits = True
-        for h in range(16):
-            var row = Int((set[h >> 2] >> UInt64(16 * (h & 3))) & 0xFFFF)
-            if row == 0 or (done >> h) & 1 != 0:
-                continue
-            var his = 0
-            for k in range(h, 16):
-                if Int((set[k >> 2] >> UInt64(16 * (k & 3))) & 0xFFFF) == row:
-                    his |= 1 << k
-            done |= his
-            var bit = -1
-            for i in range(used):
-                if Int(lows[i]) == row and Int(highs[i]) == his:
-                    bit = i
-            if bit < 0:
-                if used == 8:
-                    fits = False
+
+    def bits_of(
+        set: ByteBits, must: Bool
+    ) {mut lows, mut highs, mut used} -> UInt8:
+        """The bits of a set, or 0."""
+        if set.eq(~UInt64(0)).reduce_and():
+            return 0
+        var words = bitcast[DType.uint16, 16](set)
+        for whole in range(2):
+            var before = used
+            var need = UInt8(0)
+            var done = 0  # high nibbles already in a product
+            for h in range(16):
+                var row = Int(words[h])
+                if row == 0 or (done >> h) & 1 != 0:
+                    continue
+                var his = 0
+                if whole == 0:
+                    for k in range(h, 16):
+                        his |= Int(Int(words[k]) == row) << k
+                else:
+                    for k in range(h, 16):
+                        his |= Int(words[k] != 0) << k
+                        row |= Int(words[k])
+                done |= his
+                var bit = 0
+                while bit < used and (
+                    Int(lows[bit]) != row or Int(highs[bit]) != his
+                ):
+                    bit += 1
+                if bit == 8:
+                    need = 0
+                    used = before
                     break
-                bit = used
-                lows[bit] = Int32(row)
-                highs[bit] = Int32(his)
-                used += 1
-            need |= UInt8(1) << UInt8(bit)
-        if not fits:
-            if each:
-                fp.branches = 0
-                fp.v_each = 0
-                _fill_verify(fp, offs, joined, False)
-                return
-            used = before
-            continue
-        if each:
-            fp.v_each[at // cells * FP_VERIFY + at % cells] = need
-            continue
-        fp.v_need[at] = need
-        fp.v_free[at] = 0
+                if bit == used:
+                    lows[bit] = Int32(row)
+                    highs[bit] = Int32(his)
+                    used += 1
+                need |= UInt8(1) << UInt8(bit)
+            if need != 0 or not must:
+                return need
+        return 0
+
+    var kept = 0
+    var tested = fp.n
+    for k in range(fp.n + fp.more):
+        var set = p[unsafe_offset=Int(fp.off[k])]
+        fp.off[kept] = fp.off[k]
+        if not _pick_test(fp, kept, set):
+            fp.need[kept] = bits_of(set, True)
+            if fp.need[kept] == 0:
+                if k < tested:
+                    fp.n -= 1
+                else:
+                    fp.more -= 1
+                continue
+        fp.only[kept] = Int16(few_bytes(set)[0]) if bits_count(set) == 1 else -1
+        kept += 1
+    var L = fp.min_len
+    if offs.branches <= FP_VERIFY_BRANCHES and L <= FP_VERIFY:
+        fp.branches = offs.branches
+    for b in range(fp.branches):
+        for j in range(min(L, FP_VERIFY)):
+            fp.check[b * FP_VERIFY + j] = bits_of(
+                p[unsafe_offset=j] if fp.branches
+                == 1 else Raw(offs.sets.unsafe_ptr())[
+                    unsafe_offset=b * offs.span + j
+                ],
+                False,
+            )
+    for j in range(fp.branches * FP_VERIFY, FP_VERIFY_BRANCHES * FP_VERIFY):
+        fp.check[j] = fp.check[j & (FP_VERIFY - 1)]
+    if L > FP_VERIFY:
+        for j in range(FP_VERIFY):
+            fp.check[FP_VERIFY_BRANCHES * FP_VERIFY + j] = bits_of(
+                p[unsafe_offset=L - FP_VERIFY + j], False
+            )
+    for k in range(fp.n):
+        if fp.need[k] == 0:
+            fp.need[k] = bits_of(p[unsafe_offset=Int(fp.off[k])], True)
     for i in range(used):
         var bit = UInt8(1) << UInt8(i)
         for k in range(16):
             if (Int(lows[i]) >> k) & 1 != 0:
-                fp.v_lo[k] |= bit
+                fp.lo[k] |= bit
             if (Int(highs[i]) >> k) & 1 != 0:
-                fp.v_hi[k] |= bit
+                fp.hi[k] |= bit
+
+
+def _pick_test(mut fp: Fingerprint, k: Int, set: ByteBits) -> Bool:
+    """Comptime: the compare that knows the `k`-th tested offset's set, if one
+    does: with one bit of the byte set at most, a range, or up to three bytes.
+    """
+    var n = bits_count(set)
+    var low = Int(few_bytes(set)[0])
+    for i in range(8, -1, -1):
+        var mask = (1 << i) & 0xFF
+        # The values as they are behind the mask: all of them have its bit, and
+        # both of a pair are in the set.
+        var width = (n >> Int(mask != 0)) - 1
+        var first = low | mask
+        if width < 0 or first + width > 255:
+            continue
+        var span = bits_between(first, first + width)
+        if mask != 0:
+            var all_have = True
+            for x in range(first, first + width + 1):
+                all_have = all_have and x & mask != 0
+            if not all_have:
+                continue
+            span |= bits_between(first - mask, first + width - mask)
+        if set.eq(span).reduce_and():
+            fp.plain |= 1 << k
+            fp.mask[k] = UInt8(mask)
+            fp.low[k] = UInt8(first)
+            fp.width[k] = UInt8(width)
+            return True
+    if n == 2 or n == 3:
+        fp.few |= 1 << k
+        fp.low[k] = few_bytes(set)[0]
+        fp.width[k] = few_bytes(set)[1]
+        fp.mask[k] = few_bytes(set)[n - 1]
+        return True
+    return False
 
 
 def build_fingerprint(
@@ -711,89 +561,57 @@ def _fingerprint_of(
     if not offs.ok or offs.length < min_len:
         return fp
     var length = offs.length
-    # The branches as one: the union of their sets.
-    var joined = List[ByteBits](unsafe_uninit_length=length)
-    var joined_p = List[Float64](unsafe_uninit_length=length)
-    if offs.branches == 1:
-        for j in range(length):
-            Raw(joined.unsafe_ptr())[unsafe_offset=j] = Raw(
-                offs.sets.unsafe_ptr()
-            )[unsafe_offset=j]
-            Raw(joined_p.unsafe_ptr())[unsafe_offset=j] = Raw(
-                offs.probs.unsafe_ptr()
-            )[unsafe_offset=j]
-    else:
-        for j in range(length):
-            var v = ByteBits(0)
-            for b in range(offs.branches):
-                v |= Raw(offs.sets.unsafe_ptr())[
-                    unsafe_offset=b * offs.span + j
-                ]
-            Raw(joined.unsafe_ptr())[unsafe_offset=j] = v
-            Raw(joined_p.unsafe_ptr())[unsafe_offset=j] = bits_prob(v)
-    # Where no word goes on: `_fp_rest` looks at the byte before.
-    var share = NOT_IN_WORD if word_start else 1.0
-    var as_one = _pick_offsets(
-        joined_p, 1, length, length, FP_MAX_OFFSETS, share
-    )
+    # The branches as one: the union of their sets. (A charset's estimate is
+    # wanted at every offset it stands at.)
+    var joined_l = List[ByteBits](unsafe_uninit_length=length)
+    var joined = Raw(joined_l.unsafe_ptr())
+    var prob = SIMD[DType.float64, 128](1.0)
+    fp.checked = NOT_IN_WORD if word_start else 1.0
+    var last_set = ByteBits(0)
+    var last_prob = 0.0
+    for j in range(length):
+        var v = ByteBits(0)
+        for b in range(offs.branches):
+            v |= Raw(offs.sets.unsafe_ptr())[unsafe_offset=b * offs.span + j]
+        if v.ne(last_set).reduce_or():
+            last_set = v
+            last_prob = bits_prob(v)
+        joined[unsafe_offset=j] = v
+        prob[j] = last_prob
+        if j < FP_VERIFY:
+            fp.checked *= last_prob
     fp.min_len = length
     fp.word_start = word_start
-    fp.exact = True
-    fp.n = as_one[0]
-    fp.off = as_one[1]
-    fp.density = as_one[2]
-    if offs.branches > 1 and as_one[2] > FP_ENOUGH:
-        var apart = _pick_offsets(
-            offs.probs, offs.branches, offs.span, length, 3, share
-        )
-        if apart[2] < 0.5 * as_one[2]:
-            var many = fp.copy()
-            many.exact = False
-            many.n = apart[0]
-            many.off = apart[1]
-            _fill_buckets(many, offs)
-            many.density *= share
-            if many.density < 0.5 * fp.density:
-                fp = many
+    fp.off = -1
+    # The offsets that say most, as long as each says enough: one costs every
+    # vector a load and a test. (Where no word goes on: `_fp_run` looks at the
+    # byte before.) Behind them the `more` ones.
+    fp.density = NOT_IN_WORD if word_start else 1.0
+    fp.full = 1.0
+    while fp.n + fp.more < length and fp.more < FP_MORE_OFFSETS:
+        var best = 0
+        for j in range(1, length):
+            if prob[j] < prob[best]:
+                best = j
+        var p = prob[best]
+        if (
+            fp.n < FP_MAX_OFFSETS
+            and fp.more == 0
+            and (fp.n == 0 or (p <= 0.7 and fp.density >= FP_ENOUGH))
+        ):
+            fp.n += 1
+            fp.density *= p
+            fp.full = fp.density
+        elif fp.more > 0 and p > 0.5:
+            break
+        else:
+            fp.more += 1
+            fp.full *= p
+        fp.off[fp.n + fp.more - 1] = Int32(best)
+        prob[best] = 2.0
     if fp.density > max_density:
         return Fingerprint()
-    fp.full = fp.density
-    fp.checked = share
-    for j in range(min(length, FP_VERIFY)):
-        fp.checked *= Raw(joined_p.unsafe_ptr())[unsafe_offset=j]
-    if fp.exact:
-        # The next most telling offsets.
-        while fp.more < FP_MORE_OFFSETS and fp.n + fp.more < length:
-            var best = -1
-            for j in range(length):
-                if fp.off.eq(Int32(j)).reduce_or():
-                    continue
-                if (
-                    best < 0
-                    or Raw(joined_p.unsafe_ptr())[unsafe_offset=j]
-                    < Raw(joined_p.unsafe_ptr())[unsafe_offset=best]
-                ):
-                    best = j
-            if (
-                fp.more > 0
-                and Raw(joined_p.unsafe_ptr())[unsafe_offset=best] > 0.5
-            ):
-                break
-            fp.full *= Raw(joined_p.unsafe_ptr())[unsafe_offset=best]
-            fp.off[fp.n + fp.more] = Int32(best)
-            fp.more += 1
-        for k in range(fp.n + fp.more):
-            var v = Raw(joined.unsafe_ptr())[unsafe_offset=Int(fp.off[k])]
-            for i in range(4):
-                fp.sets[4 * k + i] = v[i]
-    _fill_verify(
-        fp,
-        offs,
-        joined,
-        offs.branches > 1
-        and offs.branches <= FP_VERIFY_BRANCHES
-        and length <= FP_VERIFY,
-    )
+    _fill_classes(fp, offs, joined_l)
     fp.valid = True
     return fp
 
@@ -803,26 +621,15 @@ def fingerprint_cost(fp: Fingerprint) -> Float64:
     is no plan."""
     if not fp.valid:
         return 1.0
-    if fp.density <= (FP_MAX_DENSITY if fp.exact else FP_MAX_BUCKETS):
+    if fp.density <= FP_MAX_DENSITY:
         return fp.density
     if (
-        fp.exact
-        and fp.min_len >= FP_CHECK_LEN
+        fp.min_len >= FP_CHECK_LEN
         and fp.density <= FP_CHECK_DENSITY
         and fp.checked <= FP_MAX_CHECKED
     ):
         return FP_CHECK_COST * fp.density + fp.checked
     return 1.0
-
-
-def _test_cost(set: ByteBits) -> Float64:
-    """Comptime: what the test of one offset costs a vector, in operations:
-    the load, and the compares, or the two shuffles and what goes with
-    them."""
-    var p = _set_plan(set)
-    if p.test == _SetTest.shuffle:
-        return 5.0
-    return Float64(1 + p.n)
 
 
 def alt_fingerprint(
@@ -836,12 +643,12 @@ def alt_fingerprint(
     if not enabled:
         return Fingerprint()
     var fp = build_fingerprint(nfa)
-    if not fp.valid or not fp.exact:
+    if not fp.valid:
         return Fingerprint()
     var plan = _alt_rare_plan(alt)
     var teddy = 5.0 * Float64(min(3, alt.min_len)) + 2.0
     if plan.valid:
-        if _test_cost(_slice4(fp.sets, 0)) > 3.0:
+        if (fp.plain | fp.few) & 1 == 0:
             # Its first test alone costs more than that scan does.
             return Fingerprint()
         teddy = Float64(1 + plan.n)
@@ -852,9 +659,14 @@ def alt_fingerprint(
                 # the second place of a two-byte character.
                 prob = max(prob, 1.0 / 256)
             teddy += FP_FALSE_COST * prob
+    # In operations: a load and a compare or two, or two shuffles and what goes
+    # with them.
     var mine = FP_FALSE_COST * fp.density
     for k in range(fp.n):
-        mine += _test_cost(_slice4(fp.sets, k))
+        if (fp.plain >> k) & 1 != 0:
+            mine += 2.0
+        else:
+            mine += 3.5 if (fp.few >> k) & 1 != 0 else 5.0
     var most = (FP_ALT_GAIN_RARE if plan.valid else FP_ALT_GAIN) * teddy
     return fp if mine < most else Fingerprint()
 
@@ -862,357 +674,9 @@ def alt_fingerprint(
 # --- The scan ---------------------------------------------------------------
 
 
-enum _SetTest:
-    """The compare that decides membership in a byte set."""
-
-    case bytes
-    """Equality with one to three bytes."""
-    case folded
-    """Equality with a letter, bit 0x20 set in the input."""
-    case range
-    """One contiguous run of values."""
-    case folded_range
-    """A run of letters in both cases."""
-    case shuffle
-    """Nibble tables."""
-
-    def __eq__(self, other: Self) -> Bool:
-        return ordinal(self) == ordinal(other)
-
-
-@fieldwise_init
-struct _SetPlan(Copyable, Movable, TrivialRegisterPassable):
-    var test: _SetTest
-    var n: Int
-    var b: SIMD[DType.uint8, 4]
-    """The bytes; for a range its first value and its length - 1."""
-
-
-def _set_plan(set: ByteBits) -> _SetPlan:
-    """Comptime: the cheapest test for `set`."""
-    var n = bits_count(set)
-    var few = few_bytes(set)
-    var first = Int(few[0])
-    var b = SIMD[DType.uint8, 4](0)
-    if n == 0:
-        return _SetPlan(_SetTest.shuffle, 0, b)
-    if n == 2 and few[1] - few[0] == 32 and first >= 65 and few[1] <= 122:
-        b[0] = few[1]
-        return _SetPlan(_SetTest.folded, 1, b)
-    if n > 1 and bits_are_span(set, n):
-        b[0] = few[0]
-        b[1] = UInt8(n - 1)
-        return _SetPlan(_SetTest.range, 1, b)
-    if n <= 3:
-        return _SetPlan(_SetTest.bytes, n, few)
-    # The same letters in both cases.
-    var last = first + n // 2 - 1
-    if (
-        n & 1 == 0
-        and first >= 65
-        and last <= 90
-        and set.eq(
-            bits_between(first, last) | bits_between(first + 32, last + 32)
-        ).reduce_and()
-    ):
-        b[0] = few[0] + 32
-        b[1] = UInt8(n // 2 - 1)
-        return _SetPlan(_SetTest.folded_range, 1, b)
-    return _SetPlan(_SetTest.shuffle, n, b)
-
-
-@always_inline
-def _set_hit[
-    W: Int, //, set: ByteBits
-](v: SIMD[DType.uint8, W]) -> SIMD[DType.bool, W]:
-    """The lanes of `v` in `set`."""
-    comptime p = _set_plan(set)
-    comptime V = SIMD[DType.uint8, W]
-    comptime match p.test:
-        case .bytes:
-            var m = v.eq(V(p.b[0]))
-            comptime for k in range(1, p.n):
-                m = m | v.eq(V(p.b[k]))
-            return m
-        case .folded:
-            return (v | 0x20).eq(V(p.b[0]))
-        case .range:
-            return (v - V(p.b[0])).le(V(p.b[1]))
-        case .folded_range:
-            return ((v | 0x20) - V(p.b[0])).le(V(p.b[1]))
-        case .shuffle:
-            comptime km = class_masks(set)
-            return _class_hit[kind=km[0], t0=km[1], t1=km[2]](v)
-
-
-@always_inline
-def _set_rank[
-    W: Int, //, set: ByteBits
-](v: SIMD[DType.uint8, W]) -> SIMD[DType.uint8, W]:
-    """For every plan but `shuffle`: a number per lane that is at most
-    `_set_bound` in the lanes of `set` and larger elsewhere, so that the
-    least of several vectors answers for all of them with one compare."""
-    comptime p = _set_plan(set)
-    comptime V = SIMD[DType.uint8, W]
-    comptime match p.test:
-        case .bytes:
-            var m = v ^ V(p.b[0])
-            comptime for k in range(1, p.n):
-                m = min(m, v ^ V(p.b[k]))
-            return m
-        case .folded:
-            return (v | 0x20) ^ V(p.b[0])
-        case .range:
-            return v - V(p.b[0])
-        case .folded_range:
-            return (v | 0x20) - V(p.b[0])
-        case .shuffle:
-            return V(0)
-
-
-def _set_bound(set: ByteBits) -> UInt8:
-    var p = _set_plan(set)
-    if p.test == _SetTest.range or p.test == _SetTest.folded_range:
-        return p.b[1]
-    return 0
-
-
-def _slice4(sets: SIMD[DType.uint64, 32], k: Int) -> ByteBits:
-    return ByteBits(
-        sets[4 * k], sets[4 * k + 1], sets[4 * k + 2], sets[4 * k + 3]
-    )
-
-
-def _nibbles_at(
-    t: SIMD[DType.uint8, 16 * FP_MAX_OFFSETS], k: Int
-) -> _NibbleTable:
-    var out = _NibbleTable(0)
-    for i in range(16):
-        out[i] = t[16 * k + i]
-    return out
-
-
-@always_inline
-def _fp_hits[
-    origin: Origin, //, W: Int, fp: Fingerprint, count: Int
-](input: Span[Byte, origin], at: Int) -> SIMD[DType.bool, W]:
-    """Which of the W starts from `at` on pass the first `count` tested
-    offsets."""
-    return _fp_rest[fp=fp, count=count](
-        input, at, _fp_lead[W=W, fp=fp](input, at)
-    )
-
-
-@always_inline
-def _fp_lead[
-    origin: Origin, //, W: Int, fp: Fingerprint
-](input: Span[Byte, origin], at: Int) -> SIMD[DType.bool, W]:
-    """Which of the W starts from `at` on pass the first tested offset, the
-    rarest."""
-    comptime o0 = Int(fp.off[0])
-    var v = (
-        Pointer(input.unsafe_ptr())
-        .unsafe_offset(at + o0)
-        .unsafe_load[width=W]()
-    )
-    comptime if fp.exact:
-        comptime s0 = _slice4(fp.sets, 0)
-        return _set_hit[set=s0](v)
-    else:
-        comptime l0 = _nibbles_at(fp.lo, 0)
-        comptime h0 = _nibbles_at(fp.hi, 0)
-        return (nibble_lookup(l0, v & 0x0F) & nibble_lookup(h0, v >> 4)).ne(0)
-
-
-@always_inline
-def _fp_lead_any[
-    origin: Origin, //, W: Int, fp: Fingerprint
-](input: Span[Byte, origin], at: Int) -> Bool:
-    """Does any of the 4 * W starts from `at` on pass the first tested
-    offset?"""
-    comptime s0 = _slice4(fp.sets, 0)
-    comptime if fp.exact and _set_plan(s0).test != _SetTest.shuffle:
-        comptime o0 = Int(fp.off[0])
-        var ptr = Pointer(input.unsafe_ptr()).unsafe_offset(at + o0)
-        var r0 = _set_rank[set=s0](ptr.unsafe_load[width=W]())
-        var r1 = _set_rank[set=s0](ptr.unsafe_offset(W).unsafe_load[width=W]())
-        var r2 = _set_rank[set=s0](
-            ptr.unsafe_offset(2 * W).unsafe_load[width=W]()
-        )
-        var r3 = _set_rank[set=s0](
-            ptr.unsafe_offset(3 * W).unsafe_load[width=W]()
-        )
-        var r = min(min(r0, r1), min(r2, r3))
-        comptime bound = _set_bound(s0)
-        comptime if bound == 0:
-            return any_zero_lane(r)
-        else:
-            return r.le(bound).reduce_or()
-    else:
-        return (
-            (
-                _fp_lead[W=W, fp=fp](input, at)
-                | _fp_lead[W=W, fp=fp](input, at + W)
-            )
-            | (
-                _fp_lead[W=W, fp=fp](input, at + 2 * W)
-                | _fp_lead[W=W, fp=fp](input, at + 3 * W)
-            )
-        ).reduce_or()
-
-
-@always_inline
-def _fp_rest[
-    origin: Origin, W: Int, //, fp: Fingerprint, count: Int
-](input: Span[Byte, origin], at: Int, lead: SIMD[DType.bool, W]) -> SIMD[
-    DType.bool, W
-]:
-    """`_fp_lead`'s answer narrowed to the starts that pass the other
-    offsets too, and the look at the byte before (`word_start`, for which
-    `at` is not 0)."""
-    var ptr = Pointer(input.unsafe_ptr())
-    var first = lead
-    comptime if fp.word_start:
-        comptime word = WORD_BITS
-        first = first & ~_set_hit[set=word](
-            ptr.unsafe_offset(at - 1).unsafe_load[width=W]()
-        )
-    comptime if fp.exact:
-        var m = first
-        comptime for k in range(1, count):
-            comptime ok = Int(fp.off[k])
-            comptime sk = _slice4(fp.sets, k)
-            m = m & _set_hit[set=sk](
-                ptr.unsafe_offset(at + ok).unsafe_load[width=W]()
-            )
-        return m
-    else:
-        var acc = SIMD[DType.uint8, W](0xFF)
-        comptime for k in range(fp.n):
-            comptime ok = Int(fp.off[k])
-            comptime lk = _nibbles_at(fp.lo, k)
-            comptime hk = _nibbles_at(fp.hi, k)
-            var v = ptr.unsafe_offset(at + ok).unsafe_load[width=W]()
-            acc = acc & nibble_lookup(lk, v & 0x0F) & nibble_lookup(hk, v >> 4)
-        return first & acc.ne(0)
-
-
-@always_inline
-def _fp_verify[
-    origin: Origin, //, fp: Fingerprint
-](input: Span[Byte, origin], at: Int) -> Bool:
-    """The candidate check, over the first offsets of a match. Close to the
-    input's end it is left to the engine."""
-    comptime if fp.word_start:
-        if at > 0 and is_word_byte(input.unsafe_get(at - 1)):
-            return False
-    comptime tail = fp.tail_block()
-    comptime V = 16 if fp.min_len <= 16 else 32
-    if at + max(V, fp.min_len) > len(input):
-        return at + fp.min_len <= len(input)
-    comptime n0 = fp.v_need.slice[V, offset=0]()
-    comptime f0 = fp.v_free.slice[V, offset=0]()
-    var ptr = Pointer(input.unsafe_ptr()).unsafe_offset(at)
-    comptime if fp.branches > 0:
-        var v = ptr.unsafe_load[width=V]()
-        var has = nibble_lookup(fp.v_lo, v & 0x0F) & nibble_lookup(
-            fp.v_hi, v >> 4
-        )
-        comptime for b in range(fp.branches):
-            comptime need = fp.v_each.slice[V, offset=b * FP_VERIFY]()
-            comptime free = _free_lanes(need)
-            if not ((has & need) | free).eq(0).reduce_or():
-                return True
-        return False
-    if not _fp_block[need=n0, free=f0, lo=fp.v_lo, hi=fp.v_hi](
-        ptr.unsafe_load[width=V]()
-    ):
-        return False
-    comptime if tail >= 0:
-        comptime n1 = fp.v_need.slice[V, offset=FP_VERIFY]()
-        comptime f1 = fp.v_free.slice[V, offset=FP_VERIFY]()
-        return _fp_block[need=n1, free=f1, lo=fp.v_lo, hi=fp.v_hi](
-            ptr.unsafe_offset(tail).unsafe_load[width=V]()
-        )
-    else:
-        return True
-
-
-def _free_lanes[V: Int, //](need: SIMD[DType.uint8, V]) -> SIMD[DType.uint8, V]:
-    """Comptime: 0xFF where nothing is needed."""
-    return need.eq(0).select(SIMD[DType.uint8, V](0xFF), 0)
-
-
-@always_inline
-def _fp_block[
-    V: Int,
-    //,
-    need: SIMD[DType.uint8, V],
-    free: SIMD[DType.uint8, V],
-    lo: _NibbleTable,
-    hi: _NibbleTable,
-](v: SIMD[DType.uint8, V]) -> Bool:
-    """Is every byte of the block in a set its offset allows?"""
-    var has = nibble_lookup(lo, v & 0x0F) & nibble_lookup(hi, v >> 4)
-    return not ((has & need) | free).eq(0).reduce_or()
-
-
-@always_inline
-def _fp_first[
-    origin: Origin, W: Int, //, fp: Fingerprint
-](
-    input: Span[Byte, origin],
-    base: Int,
-    m: SIMD[DType.bool, W],
-    mut failed: Int,
-) -> Int:
-    """The first start of a chunk's mask that passes the check, or -1;
-    `failed` counts those that do not."""
-    var bits = lane_bits(m)
-    while bits != 0:
-        var at = base + first_lane_index(bits)
-        if _fp_verify[fp=fp](input, at):
-            return at
-        failed += 1
-        bits = clear_first_lane(bits)
-    return -1
-
-
-@always_inline
-def _fp_passes[
-    origin: Origin, //, fp: Fingerprint
-](input: Span[Byte, origin], pos: Int) -> Bool:
-    """The test at one position, a byte at a time: the scan of an input
-    too short for a vector."""
-    comptime if fp.exact:
-        comptime for k in range(fp.n):
-            comptime set = _slice4(fp.sets, k)
-            var b = Int(input.unsafe_get(pos + Int(fp.off[k])))
-            var w = set[0]
-            comptime for j in range(1, 4):
-                comptime wj = set[j]
-                if b >> 6 == j:
-                    w = wj
-            if (w >> UInt64(b & 63)) & 1 == 0:
-                return False
-        return True
-    else:
-        var acc = UInt8(0xFF)
-        comptime for k in range(fp.n):
-            comptime lo = fp.lo.slice[16, offset=16 * k]()
-            comptime hi = fp.hi.slice[16, offset=16 * k]()
-            var b = Int(input.unsafe_get(pos + Int(fp.off[k])))
-            acc &= lo[b & 15] & hi[b >> 4]
-        return acc != 0
-
-
 @always_inline
 def fingerprint_find[
-    origin: Origin,
-    //,
-    fp: Fingerprint,
-    concede: Bool = False,
-    least: Int = 0,
+    origin: Origin, //, fp: Fingerprint, concede: Bool = False
 ](input: Span[Byte, origin], start: Int) -> Int:
     """The first position >= `start` where a match may begin, or -1 when
     there is none.
@@ -1222,218 +686,307 @@ def fingerprint_find[
     are tested along with them: `2025-10-31 12:00:59` has every `:` and `-`
     of `\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d`, and no `T` (`_fp_far`). `concede`: `-2 - pos` when
     they still fail as often as that, with everything before `pos` ruled
-    out. `least`: the input has at least so many bytes, so that a scan of
-    long texts does without the code for short ones."""
-    comptime adapt = fp.exact and fp.more > 0
-    var r = _fp_scan[
-        fp=fp, count=fp.n, adapt=adapt, concede=concede, least=least
-    ](input, start)
-    comptime if adapt:
-        if r < -1:
-            var pos = _fp_far[fp=fp](input, -2 - r)
-            if pos < 0:
-                return -1
-            return _fp_scan[
-                fp=fp,
-                count=fp.n + fp.more,
-                adapt=False,
-                concede=concede,
-                least=least,
-            ](input, pos)
-    return r
+    out."""
+    ref data = global_constant[fp]()
+    # Behind this no match has room.
+    var stop = len(input) - fp.min_len + 1
+    var pos = start
+    comptime if fp.word_start:
+        if pos == 0:
+            # No byte before it to look at.
+            if stop > 0 and fingerprint_holds[fp](input, 0):
+                return 0
+            pos = 1
+    if stop - pos < _W:
+        return _fp_short(input, pos, stop, Pointer(to=data))
+    # One chunk here: the next match is often close.
+    var one = Array[_Hits, 1](fill=_Hits(fill=True))
+    var at = Pointer(input.unsafe_ptr()).unsafe_offset(pos)
+    _fp_test[1, fp, 0](at, one)
+    _fp_rest[1, fp](at, False, one)
+    var bits = lane_bits(one.unsafe_get(0))
+    while bits != 0:
+        var c = pos + first_lane_index(bits)
+        if fingerprint_holds[fp](input, c):
+            return c
+        bits = clear_first_lane(bits)
+    return _fp_run[fp, concede](input, pos + _W)
+
+
+@always_inline
+def fingerprint_holds[fp: Fingerprint](input: Span[Byte, _], at: Int) -> Bool:
+    """The candidate check at `at` alone."""
+    ref f = global_constant[fp]()
+    return _fp_check[fp.branches](input, at, Pointer(to=f))
+
+
+@always_inline
+def _in_class[
+    W: Int, //
+](v: SIMD[DType.uint8, W], lo: _NibbleTable, hi: _NibbleTable) -> SIMD[
+    DType.uint8, W
+]:
+    """The products that a lane's byte is in."""
+    return nibble_lookup(lo, v & 0x0F) & nibble_lookup(hi, v >> 4)
+
+
+comptime _Hits = SIMD[DType.bool, _W]
+
+
+@always_inline
+def _fp_test[
+    C: Int, fp: Fingerprint, k: Int
+](at: Pointer[UInt8, _], mut hits: Array[_Hits, C]):
+    """Leaves in `hits`, a lane per start in the C chunks from `at` on, those
+    that the `k`-th tested offset allows."""
+    comptime mask = fp.mask[k]
+    comptime low = fp.low[k]
+    comptime width = fp.width[k]
+    comptime need = fp.need[k]
+    var p = at.unsafe_offset(Int(fp.off[k]))
+    comptime for i in range(C):
+        var v = p.unsafe_offset(i * _W).unsafe_load[width=_W]()
+        ref h = hits.unsafe_get(i)
+        comptime if (fp.few >> k) & 1 != 0:
+            h &= (v.eq(low) | v.eq(width)) | v.eq(mask)
+        elif (fp.plain >> k) & 1 == 0:
+            h &= (_in_class[W=_W](v, fp.lo, fp.hi) & need).ne(0)
+        elif width == 0:
+            h &= (v | mask).eq(low)
+        else:
+            h &= ((v | mask) - low).le(width)
+
+
+@always_inline
+def _fp_rest[
+    C: Int, fp: Fingerprint
+](at: Pointer[UInt8, _], further: Bool, mut hits: Array[_Hits, C]):
+    """All tested offsets but the first; `further`: the additional ones too."""
+    comptime for k in range(1, fp.n):
+        _fp_test[C, fp, k](at, hits)
+    comptime if fp.more > 0:
+        if further:
+            comptime for k in range(fp.n, fp.n + fp.more):
+                _fp_test[C, fp, k](at, hits)
+    comptime if fp.word_start:
+        comptime wm = class_masks(~WORD_BITS)
+        comptime for i in range(C):
+            hits.unsafe_get(i) &= _class_hit[
+                W=_W, kind=wm[0], t0=wm[1], t1=wm[2]
+            ](at.unsafe_offset(i * _W - 1).unsafe_load[width=_W]())
+
+
+@always_inline
+def _any_hit(hits: Array[_Hits, 4]) -> Bool:
+    return (
+        (hits.unsafe_get(0) | hits.unsafe_get(1))
+        | (hits.unsafe_get(2) | hits.unsafe_get(3))
+    ).reduce_or()
 
 
 @no_inline
-def _fp_far[
-    origin: Origin, //, fp: Fingerprint
-](input: Span[Byte, origin], pos: Int) -> Int:
+def _fp_run[
+    f: Fingerprint, concede: Bool
+](input: Span[Byte, _], start: Int) -> Int:
+    """`fingerprint_find` behind a chunk of starts that hold no candidate."""
+    ref data = global_constant[f]()
+    var fp = Pointer(to=data)
+    var p = Pointer(input.unsafe_ptr())
+    var stop = len(input) - f.min_len + 1
+    var pos = start
+    var further = False
+    var failed = 0
+    var begin = pos
+
+    @always_inline
+    def first_of(hits: _Hits, at: Int) {imm input, imm fp, mut failed} -> Int:
+        """The first start of a chunk that passes the check, or -1."""
+        var bits = lane_bits(hits)
+        while bits != 0:
+            var c = at + first_lane_index(bits)
+            if _fp_check[f.branches](input, c, fp):
+                return c
+            failed += 1
+            bits = clear_first_lane(bits)
+        return -1
+
+    if stop - pos >= 8 * _W:
+        # A long scan reads whole cache lines. (The bytes it goes back over
+        # hold no candidate.)
+        pos -= Int(p.unsafe_offset(pos + Int(f.off[0]))) & (_W - 1)
+    var unasked = 0
+    while pos + 4 * _W <= stop:
+        var at = p.unsafe_offset(pos)
+        var four = Array[_Hits, 4](fill=_Hits(fill=True))
+        _fp_test[4, f, 0](at, four)
+        # The rarest offset alone, and the others only in a block that has it.
+        # Where one has, the next ones are not asked: a set like `[bf]` is in
+        # every block of prose and in none of some logs. (Asking for one byte
+        # is free: its compare is the first of the test.)
+        if unasked > 0:
+            unasked -= 1
+        elif not _any_hit(four):
+            pos += 4 * _W
+            continue
+        elif f.plain & 1 == 0:
+            unasked = FP_LEAD_REST
+        _fp_rest[4, f](at, further, four)
+        if not _any_hit(four):
+            pos += 4 * _W
+            continue
+        comptime for i in range(4):
+            var c = first_of(four.unsafe_get(i), pos + i * _W)
+            if c >= 0:
+                return c
+        pos += 4 * _W
+        if failed < FP_PROBATION:
+            continue
+        if not further and f.more > 0:
+            if failed * 4 * _W > pos - begin:
+                pos = _fp_far(input, pos, fp)
+                if pos < 0:
+                    return -1
+                further = True
+                failed = 0
+                begin = pos
+        elif concede and failed >= FP_CONCEDE_AFTER:
+            if failed * FP_CONCEDE > pos - begin:
+                return -2 - pos
+    var one = Array[_Hits, 1](fill=_Hits(fill=True))
+    while pos < stop:
+        one.unsafe_get(0) = _Hits(fill=True)
+        if pos + _W > stop:
+            # The tail as one chunk overlapping the last, its starts before
+            # `pos` left out.
+            one.unsafe_get(0) = iota[DType.uint8, _W]().ge(
+                UInt8(pos - (stop - _W))
+            )
+            pos = stop - _W
+        _fp_test[1, f, 0](p.unsafe_offset(pos), one)
+        _fp_rest[1, f](p.unsafe_offset(pos), further, one)
+        var c = first_of(one.unsafe_get(0), pos)
+        if c >= 0:
+            return c
+        pos += _W
+    return -1
+
+
+@always_inline
+def _fp_lacks[
+    V: Int, ways: Int
+](p: Pointer[UInt8, _], block: Int, fp: Pointer[Fingerprint, _]) -> Bool:
+    """Does each of `ways` blocks of `Fingerprint.check` from `block` on ask
+    for a product that the byte in its place, of the V at `p`, is not in?"""
+    var has = _in_class[W=V](p.unsafe_load[width=V](), fp[].lo, fp[].hi)
+    var needs = (
+        Pointer(to=fp[].check)
+        .unsafe_bitcast[UInt8]()
+        .unsafe_offset(block * FP_VERIFY)
+    )
+    var all = True
+    comptime for b in range(ways):
+        var need = needs.unsafe_offset(b * FP_VERIFY).unsafe_load[width=V]()
+        all &= ((has & need).eq(0) & need.ne(0)).reduce_or()
+    return all
+
+
+@always_inline
+def _fp_check[
+    ways: Int = FP_VERIFY_BRANCHES
+](input: Span[Byte, _], at: Int, fp: Pointer[Fingerprint, _]) -> Bool:
+    """The candidate check, over the first offsets of a match. Close to the
+    input's end it is left to the engine. `ways`: the branches, if their number
+    is known; the blocks behind the last one are copies."""
+    ref f = fp[]
+    if f.word_start and at > 0 and is_word_byte(input.unsafe_get(at - 1)):
+        return False
+    var p = Pointer(input.unsafe_ptr()).unsafe_offset(at)
+    if at + max(FP_VERIFY, f.min_len) > len(input):
+        return _fp_check_end(input, at, fp)
+    if _fp_lacks[FP_VERIFY, ways](p, 0, fp):
+        return False
+    return f.min_len <= FP_VERIFY or not _fp_lacks[FP_VERIFY, 1](
+        p.unsafe_offset(f.min_len - FP_VERIFY), FP_VERIFY_BRANCHES, fp
+    )
+
+
+@no_inline
+def _fp_check_end(
+    input: Span[Byte, _], at: Int, fp: Pointer[Fingerprint, _]
+) -> Bool:
+    """`_fp_check` with less than a block left."""
+    ref f = fp[]
+    if f.min_len <= 16 and at + 16 <= len(input):
+        return not _fp_lacks[16, FP_VERIFY_BRANCHES](
+            Pointer(input.unsafe_ptr()).unsafe_offset(at), 0, fp
+        )
+    return at + f.min_len <= len(input)
+
+
+@no_inline
+def _fp_short(
+    input: Span[Byte, _], start: Int, stop: Int, fp: Pointer[Fingerprint, _]
+) -> Int:
+    """`_fp_run` over less than a chunk of starts."""
+    ref f = fp[]
+    var p = Pointer(input.unsafe_ptr())
+    var left = stop - start
+    if left <= 0:
+        return -1
+    var bits = UInt64.max
+    comptime if SHORT_PAIR:
+        if left >= SHORT_MIN:
+            var half = 0
+            for k in range(f.n):
+                var x = load_short(p.unsafe_offset(start + Int(f.off[k])), left)
+                half = x[1]
+                if f.need[k] != 0:
+                    bits &= lane_bits(
+                        (_in_class[W=_W](x[0], f.lo, f.hi) & f.need[k]).ne(0)
+                    )
+            bits = short_bits(bits, left, half)
+            while bits != 0:
+                var c = start + first_lane_index(bits)
+                if _fp_check(input, c, fp):
+                    return c
+                bits = clear_first_lane(bits)
+            return -1
+    for c in range(start, stop):
+        var passes = True
+        for k in range(f.n):
+            var b = Int(p[unsafe_offset=c + Int(f.off[k])])
+            var has = (
+                Pointer(to=f.lo).unsafe_bitcast[UInt8]()[unsafe_offset=b & 15]
+                & Pointer(to=f.hi).unsafe_bitcast[UInt8]()[unsafe_offset=b >> 4]
+            )
+            passes = passes and (f.need[k] == 0 or has & f.need[k] != 0)
+        if passes and _fp_check(input, c, fp):
+            return c
+    return -1
+
+
+@no_inline
+def _fp_far(input: Span[Byte, _], pos: Int, fp: Pointer[Fingerprint, _]) -> Int:
     """The first start >= `pos` that every tested offset with a single byte
     leaves open, one after the other, or -1. The text decides which of them is
     rare; each is looked for near by, and the one that is not there in the
     rest of the input."""
+    ref f = fp[]
     var n = len(input)
     var near = min(n, pos + FP_FAR)
     var best = pos
-    comptime for k in range(fp.n + fp.more):
-        comptime p = _set_plan(_slice4(fp.sets, k))
-        comptime if p.test == _SetTest.bytes and p.n == 1:
-            comptime off = Int(fp.off[k])
-            if best + off < near:
-                var at = simd_find_byte(
-                    span_cut(input, 0, near), p.b[0], best + off
-                )
+    for k in range(f.n + f.more):
+        if f.only[k] < 0:
+            continue
+        var c = UInt8(f.only[k])
+        var off = Int(f.off[k])
+        if best + off < near:
+            var at = simd_find_byte(span_cut(input, 0, near), c, best + off)
+            if at < 0:
+                at = simd_find_byte(input, c, near)
                 if at < 0:
-                    at = simd_find_byte(input, p.b[0], near)
-                    if at < 0:
-                        return -1
-                best = max(best, at - off)
-            elif best + off >= n:
-                return -1
+                    return -1
+            best = max(best, at - off)
+        elif best + off >= n:
+            return -1
     return best
-
-
-@always_inline
-def _fp_scan[
-    origin: Origin,
-    //,
-    fp: Fingerprint,
-    count: Int,
-    adapt: Bool,
-    concede: Bool,
-    least: Int,
-](input: Span[Byte, origin], start: Int) -> Int:
-    """`fingerprint_find`'s scan on the first `count` offsets. With `adapt`,
-    `-2 - pos` when its candidates kept failing: everything before `pos` is
-    ruled out. Without it, `concede` (`fingerprint_find`)."""
-    comptime W = simd_width_of[DType.uint8]()
-    comptime last = fp.last(count)
-    var n = len(input)
-    var pos = start
-    var failed = 0
-    var unasked = 0
-    comptime if fp.word_start:
-        # No byte before it to look at.
-        if pos == 0:
-            if n >= fp.min_len and _fp_verify[fp=fp](input, 0):
-                return 0
-            pos = 1
-    # (`word_start` also reads the byte ahead of a chunk of starts, and the
-    # tail's chunk begins `n - last - W` in.)
-    comptime if least < W + last + Int(fp.word_start):
-        if n < W + last + Int(fp.word_start):
-            return _fp_find_narrow[fp=fp, count=count](input, pos)
-    # One chunk first: the next match is often close. Then four per test.
-    if pos + W + last <= n:
-        var m = _fp_hits[W=W, fp=fp, count=count](input, pos)
-        if m.reduce_or():
-            var r = _fp_first[fp=fp](input, pos, m, failed)
-            if r >= 0:
-                return r
-        pos += W
-        # A long scan reads whole cache lines. (The bytes it goes back over
-        # hold no candidate, or one that failed.)
-        if n - pos >= 8 * W:
-            comptime o0 = Int(fp.off[0])
-            pos -= Int(input.unsafe_ptr().unsafe_offset(pos + o0)) & (W - 1)
-    while True:
-        var m0 = SIMD[DType.bool, W](fill=False)
-        var m1 = m0
-        var m2 = m0
-        var m3 = m0
-        while pos + 4 * W + last <= n:
-            # The rarest offset alone, and the others only in a block that
-            # has it. Where one has, the next ones are not asked: a set like
-            # `[bf]` is in every block of prose and in none of some logs.
-            var led = unasked > 0
-            if led:
-                unasked -= 1
-            elif _fp_lead_any[W=W, fp=fp](input, pos):
-                led = True
-                comptime if fp.n > 1 and not (
-                    fp.exact and _set_plan(_slice4(fp.sets, 0)).n == 1
-                ):
-                    unasked = FP_LEAD_REST
-            if led:
-                m0 = _fp_hits[W=W, fp=fp, count=count](input, pos)
-                m1 = _fp_hits[W=W, fp=fp, count=count](input, pos + W)
-                m2 = _fp_hits[W=W, fp=fp, count=count](input, pos + 2 * W)
-                m3 = _fp_hits[W=W, fp=fp, count=count](input, pos + 3 * W)
-                comptime if fp.n == 1 and not fp.word_start:
-                    break
-                if ((m0 | m1) | (m2 | m3)).reduce_or():
-                    break
-            pos += 4 * W
-        if pos + 4 * W + last > n:
-            break
-        comptime for k in range(4):
-            var mk = m0
-            comptime if k == 1:
-                mk = m1
-            elif k == 2:
-                mk = m2
-            elif k == 3:
-                mk = m3
-            var r = _fp_first[fp=fp](input, pos + k * W, mk, failed)
-            if r >= 0:
-                return r
-        pos += 4 * W
-        comptime if adapt:
-            if failed >= FP_PROBATION and failed * 4 * W > pos - start:
-                return -2 - pos
-        elif concede:
-            if failed >= FP_CONCEDE_AFTER and failed * FP_CONCEDE > pos - start:
-                return -2 - pos
-    return _fp_tail[fp=fp, least=least](input, pos)
-
-
-@no_inline
-def _fp_tail[
-    origin: Origin, //, fp: Fingerprint, least: Int
-](input: Span[Byte, origin], start: Int) -> Int:
-    """The end of `_fp_scan`, less than four vectors of starts from `start`
-    on. Once per scan, and with every offset there is, so that one copy
-    serves both."""
-    comptime W = simd_width_of[DType.uint8]()
-    comptime count = fp.n + fp.more
-    comptime last = fp.last(count)
-    var n = len(input)
-    var pos = start
-    var failed = 0
-    comptime if least < W + last + Int(fp.word_start):
-        if n < W + last + Int(fp.word_start):
-            return _fp_find_narrow[fp=fp, count=count](input, pos)
-    while pos + W + last <= n:
-        var m = _fp_hits[W=W, fp=fp, count=count](input, pos)
-        if m.reduce_or():
-            var r = _fp_first[fp=fp](input, pos, m, failed)
-            if r >= 0:
-                return r
-        pos += W
-    if pos + last >= n:
-        return -1
-    # The tail as one chunk overlapping the last, starts before `pos`
-    # masked off.
-    var base = n - last - W
-    var m = _fp_hits[W=W, fp=fp, count=count](input, base) & iota[
-        DType.uint8, W
-    ]().ge(UInt8(pos - base))
-    return _fp_first[fp=fp](input, base, m, failed)
-
-
-@always_inline
-def _fp_find_narrow[
-    origin: Origin, //, fp: Fingerprint, count: Int
-](input: Span[Byte, origin], start: Int) -> Int:
-    """`_fp_scan` for an input without a native chunk of starts:
-    the widest narrower vector that fits (NARROW_STEPS), or a byte at a
-    time."""
-    comptime W = simd_width_of[DType.uint8]()
-    comptime last = fp.last(count)
-    var n = len(input)
-    var pos = start
-    var failed = 0
-    comptime for s in range(NARROW_STEPS):
-        comptime V = W >> (s + 1)
-        if n >= V + last + Int(fp.word_start):
-            while pos + V + last <= n:
-                var r = _fp_first[fp=fp](
-                    input,
-                    pos,
-                    _fp_hits[W=V, fp=fp, count=count](input, pos),
-                    failed,
-                )
-                if r >= 0:
-                    return r
-                pos += V
-            if pos + last >= n:
-                return -1
-            var base = n - last - V
-            var m = _fp_hits[W=V, fp=fp, count=count](input, base) & iota[
-                DType.uint8, V
-            ]().ge(UInt8(pos - base))
-            return _fp_first[fp=fp](input, base, m, failed)
-    while pos + fp.min_len <= n:
-        if _fp_passes[fp=fp](input, pos) and _fp_verify[fp=fp](input, pos):
-            return pos
-        pos += 1
-    return -1

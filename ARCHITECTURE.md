@@ -647,6 +647,13 @@ Byte sets that are common in themselves are a plan, too, where the check of the
 offsets behind them leaves few starts (`fingerprint_cost`:
 `(?:[A-Z][a-z]+\s*){10,100}`). A scan whose candidates keep failing goes on from
 the next occurrence of a byte that they lack (`_fp_far`, `_learned_scan`).
+A `Fingerprint` is data without pointers: one pair of nibble tables holds the
+sets of all offsets as products (eight bits, of which an offset asks for its
+own), and one bit per offset says whether a range compare or up to three equal
+compares know the set. The check, the scan of less than a vector (`_fp_short`)
+and `_fp_far` read it at run time and exist once in a program; the block loop
+(`_fp_run`) is compiled per plan, because a shared one that asks the data for
+the kind of each compare took 1.2 to 2 times as long on text without a match.
 
 Where the offsets say little, because the parts have no fixed place
 (`[a-z]+://`, `\d{1,3}(?:\.\d{1,3}){3}` in a log full of numbers), the plan may

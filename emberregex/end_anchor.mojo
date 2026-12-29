@@ -125,8 +125,6 @@ def build_end_plan(nfa: NFA, enabled: Bool) -> EndPlan:
         offs.span = 2
         offs.sets.append(last)
         offs.sets.append(ByteBits(UInt64(1) << UInt64(CHAR_NEWLINE), 0, 0, 0))
-        offs.probs.append(bits_prob(last))
-        offs.probs.append(bits_prob(offs.sets[1]))
         plan.fp = _fingerprint_of(offs, False, 2, 1.0)
         if not plan.fp.valid:
             return plan

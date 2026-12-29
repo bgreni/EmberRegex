@@ -81,12 +81,12 @@ comptime LIST_SPLITS = 4
 comptime LIST_KINDS = NFAStateKind.anchor.code()
 # Bytes of one string, and how many a set of bytes in it may stand for.
 comptime LIST_MAX_LEN = 64
-comptime LIST_SET_MAX = 4
+comptime LIST_SET_MAX = 10
 # Strings that share their first bytes, at most: all are compared at once.
 comptime LIST_CHAIN = 64
 # Offsets looked at for the masks, and the most strings they are asked for.
 comptime _OFFSETS = 16
-comptime _MASKS_MAX = 1024
+comptime _MASKS_MAX = 2048
 # The most positions a step takes, one bit each.
 comptime _STEP_MAX = 8
 # Estimated ns: a byte for each of the mask offsets, a gram looked up, and a

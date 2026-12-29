@@ -113,8 +113,8 @@ def test_what_is_a_list() raises:
         ("\\b(?:" + EIGHT + ")\\<", False),
         ("\\b(?:" + EIGHT + "|(?=x)xy)\\b", False),
         # A set of too many letters, and one behind too many bytes.
-        ("\\b(?:" + EIGHT + "|x[aceg])\\b", True),
-        ("\\b(?:" + EIGHT + "|x[acegi])\\b", False),
+        ("\\b(?:" + EIGHT + "|x[a-j])\\b", True),
+        ("\\b(?:" + EIGHT + "|x[a-k])\\b", False),
         # One SPLIT is enough, none is not.
         ("\\b(?:foo|bar)[1-4]\\b", True),
         ("\\b[a-d][1-4]\\b", False),

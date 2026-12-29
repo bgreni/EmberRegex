@@ -492,7 +492,7 @@ def build_gap_plan(
                 cost *= GAP_SPLIT_COST
         full[j] = fp.full
         costs[j] = cost
-        lengths[j] = fp.last(fp.n) + 1
+        lengths[j] = fp.last() + 1
     # The cheapest that is a filter: `(\\w)\\w* \\1\\w*mes` has a blank, too.
     var chosen = -1
     var v = -1
@@ -878,14 +878,14 @@ struct GapAt(TrivialRegisterPassable):
 
 @always_inline
 def gap_seek[
-    origin: Origin, //, plan: GapPlan, least: Int = 0
+    origin: Origin, //, plan: GapPlan
 ](input: Span[Byte, origin], pos: Int, mut at: GapAt) -> Int:
     """The first position >= `pos` where the gap plan lets a match begin,
     or -1; -2, with the credit spent, when the anchors fail their own check
     too often to be a filter. `at` belongs to the scan, whose positions only
     grow."""
     if at.anchor < pos + plan.min_off:
-        var h = fingerprint_find[fp=plan.fp, concede=True, least=least](
+        var h = fingerprint_find[fp=plan.fp, concede=True](
             input, pos + plan.min_off - plan.lead
         )
         if h < -1:
@@ -925,7 +925,7 @@ def gap_seek[
 
 @always_inline
 def gap_part_absent[
-    origin: Origin, //, plan: GapPlan, least: Int = 0
+    origin: Origin, //, plan: GapPlan
 ](input: Span[Byte, origin], pos: Int, mut at: GapAt) -> Bool:
     """For a pattern whose candidates come from another scan: True when the
     anchor that every match beginning at or after `pos` contains is not in
@@ -935,7 +935,7 @@ def gap_part_absent[
     together read the input once. Each answer that the part is there moves
     `at.lo` twice as far on as the one before, from GAP_ASK bytes: where
     every candidate matches, asking costs next to nothing."""
-    var h = fingerprint_find[fp=plan.fp, concede=True, least=least](
+    var h = fingerprint_find[fp=plan.fp, concede=True](
         input, pos + plan.min_off - 1
     )
     if h < -1:

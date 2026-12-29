@@ -141,10 +141,9 @@ from .fingerprint import (
     NOT_IN_WORD,
     _state_set,
     bits_prob,
-    FP_MAX_BUCKETS,
     alt_fingerprint,
     fingerprint_cost,
-    _fp_verify,
+    fingerprint_holds,
     build_fingerprint,
     fingerprint_find,
 )
@@ -3369,8 +3368,7 @@ def _start_plans[pattern: String, flags: RegexFlags]() -> StartPlans:
             # One that says little without its check is asked for less often
             # only if that says more than the anchor does.
             or (
-                R._fp.density > FP_MAX_BUCKETS
-                and R._gap.fp.density < 0.7 * R._fp.checked
+                R._fp.density > 0.02 and R._gap.fp.density < 0.7 * R._fp.checked
             )
         )
     )
@@ -6170,12 +6168,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             var p = pos
             var ahead = pos
             while p < n:
-                var e = (
-                    fingerprint_find[fp=Self._end.fp, least=Self._end_min_rest](
-                        input, ahead
-                    )
-                    + 1
-                )
+                var e = fingerprint_find[fp=Self._end.fp](input, ahead) + 1
                 ahead = e
                 if e == 0:
                     e = n
@@ -6698,9 +6691,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             while True:
                 comptime if Self._use_fp:
                     if not gap.masks:
-                        p = fingerprint_find[
-                            fp=Self._fp, concede=True, least=Self._plan_min_rest
-                        ](input, q)
+                        p = fingerprint_find[fp=Self._fp, concede=True](
+                            input, q
+                        )
                         if p == -1:
                             return -1
                         # (A failed attempt says what a candidate costs, and
@@ -6725,9 +6718,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                     break
                 q = -2 - p
         elif Self._use_fp:
-            p = fingerprint_find[
-                fp=Self._fp, concede=True, least=Self._plan_min_rest
-            ](input, pos)
+            p = fingerprint_find[fp=Self._fp, concede=True](input, pos)
             if p == -1:
                 return -1
             if p < -1:
@@ -6801,9 +6792,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         search for its end."""
         var p = pos
         while True:
-            p = gap_seek[plan=Self._gap, least=Self._plan_min_rest](
-                input, p, gap
-            )
+            p = gap_seek[plan=Self._gap](input, p, gap)
             if p < 0:
                 return p
             comptime if Self._strategy.start_anchor == AnchorKind.bol_multiline:
@@ -6870,9 +6859,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         pos: Int,
         gap_at: Pointer[GapAt, go],
     ) -> Bool:
-        return gap_part_absent[plan=Self._part, least=GAP_ASK_REST](
-            input, pos, gap_at[]
-        )
+        return gap_part_absent[plan=Self._part](input, pos, gap_at[])
 
     @no_inline
     def _lf_retry_candidate[
@@ -10533,13 +10520,11 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                     comptime MOST = _alt_longest(Self._alt_prefix)
                     if c < 0:
                         c = max(pos, near - MOST + 1)
-                    elif _fp_verify[fp=Self._prefix_fp](input, c):
+                    elif fingerprint_holds[fp=Self._prefix_fp](input, c):
                         return c
                     else:
                         c += 1
-                    return fingerprint_find[
-                        fp=Self._prefix_fp, least=PREFIX_NEAR
-                    ](input, c)
+                    return fingerprint_find[fp=Self._prefix_fp](input, c)
             return c
 
     @always_inline

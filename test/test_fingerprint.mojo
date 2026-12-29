@@ -7,15 +7,12 @@ from emberregex.engine import _has_wide_loop, PREFIX_NEAR
 from emberregex.end_anchor import build_end_plan
 from emberregex.executor import heapbt_match
 from emberregex.fingerprint import (
+    _fp_check,
     _fp_far,
+    _fp_short,
+    _pick_test,
     FP_MAX_DENSITY,
-    FP_VERIFY,
     Fingerprint,
-    _set_bound,
-    _set_hit,
-    _set_plan,
-    _set_rank,
-    _SetTest,
     alt_fingerprint,
     build_fingerprint,
     fingerprint_cost,
@@ -48,7 +45,6 @@ def _sweep[
     pattern: String,
     gap: Bool,
     word_start: Bool,
-    exact: Bool,
 ](alphabet: StaticString, planted: List[String]) raises:
     """Every length 0..190 and some of several blocks, starts across it,
     against the heap walk at each position the scan passed over."""
@@ -57,7 +53,6 @@ def _sweep[
     comptime plan = build_gap_plan(nfa_c, split_cycle_flags(nfa_c), gap)
     comptime if HAS_FAST_BYTE_SHUFFLE:
         assert_true(plan.valid if gap else fp.valid, pattern)
-        assert_true(gap or fp.exact == exact, pattern)
         var nfa = materialize[nfa_c]()
         var ab = alphabet.as_bytes()
         var seed = UInt64(20261225)
@@ -106,15 +101,15 @@ def _sweep[
 
 
 def test_exact_offsets() raises:
-    _sweep["[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}", False, False, True](
+    _sweep["[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}", False, False](
         "0a-9f-3 g", ["01234567-89ab-cdef", "0123456-789ab-cdef"]
     )
     # Near misses: the scan falls back to more offsets.
-    _sweep["\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d", False, False, True](
+    _sweep["\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d", False, False](
         "0123456789", ["2025-12-17T22:00", "2025-12-17 22:00", "2025-12-17"]
     )
     # The rarest set is 40 offsets in; the check has two blocks.
-    _sweep["[a-q][^u-z]{40}#[0-9]", False, False, True](
+    _sweep["[a-q][^u-z]{40}#[0-9]", False, False](
         "abcuqz", ["a", "abcabcabcabcabcabcabcabcabcabcabcabcabcabc#1", "#1"]
     )
 
@@ -147,9 +142,11 @@ def test_far_byte() raises:
         comptime late = build_fingerprint(
             _build_static_nfa("\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\d")
         )
+        var late_v = materialize[late]()
+        var late_p = Pointer(to=late_v)
         for n in range(1, 260, 3):
             var text = "2025-12-17 22:00:11 " * (n // 2)
-            assert_equal(_fp_far[fp=late](text.as_bytes(), 0), -1)
+            assert_equal(_fp_far(text.as_bytes(), 0, late_p), -1)
             var want = List[Int]()
             for _ in range(1 + _next(seed) % 3):
                 want.append(text.byte_length())
@@ -158,9 +155,9 @@ def test_far_byte() raises:
                 )
             var at = -1
             for w in want:
-                at = _fp_far[fp=late](text.as_bytes(), at + 1)
+                at = _fp_far(text.as_bytes(), at + 1, late_p)
                 assert_equal(at, w)
-            assert_equal(_fp_far[fp=late](text.as_bytes(), at + 1), -1)
+            assert_equal(_fp_far(text.as_bytes(), at + 1, late_p), -1)
 
 
 def test_checked_plan() raises:
@@ -210,7 +207,7 @@ def test_branches() raises:
             ),
             -1,
         )
-    _sweep[P, False, False, True](
+    _sweep[P, False, False](
         "acgt", ["aggataaa", "tttagcct", "aggagcct", "tttataaa"]
     )
 
@@ -262,68 +259,76 @@ def test_wide_loops() raises:
 
 
 def test_word_start() raises:
-    _sweep["\\b[A-Z][0-9][A-Z]\\b", False, True, True](
+    _sweep["\\b[A-Z][0-9][A-Z]\\b", False, True](
         "A1B x", ["A1B", " A1B ", "xA1B"]
     )
-
-
-def test_buckets() raises:
-    _sweep[
-        "(?:select|insert|update|delete|from|where|join|order|[0-9]{3}x)",
-        False,
-        False,
-        False,
-    ]("selctfromwhi 12x", ["select", "from", "join", "123x", "order", "upd"])
 
 
 def test_gaps() raises:
     # The word before a literal, a line before one, a bounded gap, and a
     # class instead of a literal.
-    _sweep["[a-c]+xyz", True, False, False]("abcx .", ["abxyz", "xyz", "cxyz"])
-    _sweep["(?m)^[ ]*#.*?kod[:=]", True, False, False](
+    _sweep["[a-c]+xyz", True, False]("abcx .", ["abxyz", "xyz", "cxyz"])
+    _sweep["(?m)^[ ]*#.*?kod[:=]", True, False](
         "# k\n:", ["#kod:", "\n # x kod=", "kod:"]
     )
-    _sweep["[a-d ]{2,9}Q[0-9]", True, False, False](
-        "abcd Q", ["Q1", "ab Q7", "aQ3"]
-    )
-    _sweep["\\b[a-z]+[0-9]\\b", True, False, False](
+    _sweep["[a-d ]{2,9}Q[0-9]", True, False]("abcd Q", ["Q1", "ab Q7", "aQ3"])
+    _sweep["\\b[a-z]+[0-9]\\b", True, False](
         "abcdefghij .-", ["a1", "7", "zz9", "a1b"]
     )
     # Two ways to the anchor, of 1 and of 4 bytes, one of them a loop's.
-    _sweep["(?:[ab]+|c...)~(?:x|yy)", True, False, False](
+    _sweep["(?:[ab]+|c...)~(?:x|yy)", True, False](
         "abc.~", ["ab~x", "c...~yy", "~x"]
     )
 
 
-def _check_set[set: ByteBits](test: _SetTest) raises:
-    comptime p = _set_plan(set)
-    assert_true(p.test == test)
-    for b in range(0, 256, 16):
-        var v = SIMD[DType.uint8, 16](0)
-        for i in range(16):
-            v[i] = UInt8(b + i)
-        var hit = _set_hit[W=16, set=set](v)
-        var near = _set_rank[W=16, set=set](v).le(
-            SIMD[DType.uint8, 16](_set_bound(set))
-        )
-        for i in range(16):
-            var c = b + i
-            var want = (set[c >> 6] >> UInt64(c & 63)) & 1 != 0
-            assert_equal(hit[i], want, String(c))
-            assert_equal(near[i], want or test == _SetTest.shuffle)
+def _holds(fp: Fingerprint, k: Int, b: UInt8) -> Bool:
+    """The compare of the `k`-th tested offset."""
+    if (fp.few >> k) & 1 != 0:
+        return b == fp.low[k] or b == fp.width[k] or b == fp.mask[k]
+    if (fp.plain >> k) & 1 != 0:
+        return (b | fp.mask[k]) - fp.low[k] <= fp.width[k]
+    return True
 
 
 def test_set_tests() raises:
-    """Every way to test a vector for a byte set, on all 256 bytes."""
-    comptime if HAS_FAST_BYTE_SHUFFLE:
-        _check_set[bits_of([45, 120, 200])](.bytes)
-        _check_set[bits_of([75, 107])](.folded)
-        _check_set[bits_between(ord("0"), ord("9"))](.range)
-        _check_set[
-            bits_between(ord("A"), ord("Z")) | bits_between(ord("a"), ord("z"))
-        ](.folded_range)
+    """The compares that know a set, on all 256 bytes, and the sets that have
+    none."""
+    comptime letters = bits_between(65, 90) | bits_between(97, 122)
+    var sets: List[Tuple[ByteBits, Bool]] = [
+        (bits_of([45]), True),
+        (bits_of([45, 120, 200]), True),
+        (bits_of([98, 103]), True),
+        (bits_of([75, 107]), True),
+        (bits_between(48, 57), True),
+        (bits_between(250, 255), True),
+        (bits_between(0, 255), True),
+        (letters, True),
         # Not letters, although 32 apart.
-        _check_set[bits_between(60, 70) | bits_between(92, 102)](.shuffle)
+        (bits_between(60, 70) | bits_between(92, 102), False),
+        (letters | bits_of([95]), False),
+        (bits_of([0, 32, 64, 96, 97]), False),
+    ]
+    var seed = UInt64(5)
+    for _ in range(300):
+        var a = _next(seed) % 256
+        var b = _next(seed) % 256
+        sets.append((bits_of([a, b, _next(seed) % 256]), True))
+        var mask = 1 << (_next(seed) % 8)
+        var last = min(255, a + b % 9)
+        sets.append(
+            (
+                bits_between(a, last) | bits_between(a ^ mask, last ^ mask),
+                False,
+            ) if a
+            ^ mask
+            <= last ^ mask else (bits_between(min(a, b), max(a, b)), True)
+        )
+    for set, want in sets:
+        var fp = Fingerprint()
+        var got = _pick_test(fp, 1, set)
+        assert_true(got or not want)
+        for b in range(256 if got else 0):
+            assert_equal(_holds(fp, 1, UInt8(b)), _in(set, UInt8(b)))
 
 
 def test_what_a_plan_starts_from() raises:
@@ -391,10 +396,10 @@ def test_gap_in_stretches() raises:
         assert_equal((one.ahead, one.behind), (3, 2))
         for p in ["(?s)(?:.{1,3}\\s+|.{40})foo", "(?s).{1,3}(?:.\\s*)?.foo"]:
             assert_true(_plan(p).valid and _plan(p).behind < 0, p)
-    _sweep["(?<!-)[a-c]+ +[0-9]?xyz", True, False, False](
+    _sweep["(?<!-)[a-c]+ +[0-9]?xyz", True, False](
         "abc- x", ["abc xyz", "-a  1xyz", "xyz", " xyz"]
     )
-    _sweep["(?:[a-c]+ +)+xyz", True, False, False](
+    _sweep["(?:[a-c]+ +)+xyz", True, False](
         "abc x", ["abc xyz", "a  xyz", "xyz", " xyz"]
     )
 
@@ -549,35 +554,14 @@ def test_near() raises:
 
 
 def _hit(fp: Fingerprint, text: List[Byte], at: Int) -> Bool:
-    """Whether the plan lets a candidate at `at` through: the scan's test and
-    then the check's, byte by byte."""
+    """Whether the plan lets a candidate at `at` through: the compares, and then
+    the tables and the check."""
     if at < 0 or at + fp.min_len > len(text):
         return False
-    var bucket = UInt8(0xFF)
     for k in range(fp.n + fp.more):
-        var b = Int(text[at + Int(fp.off[k])])
-        if fp.exact:
-            if (fp.sets[4 * k + (b >> 6)] >> UInt64(b & 63)) & 1 == 0:
-                return False
-        else:
-            bucket &= fp.lo[16 * k + (b & 15)] & fp.hi[16 * k + (b >> 4)]
-    for b in range(fp.branches):
-        var all = True
-        for j in range(fp.min_len):
-            var c = Int(text[at + j])
-            var need = fp.v_each[b * FP_VERIFY + j]
-            all &= need == 0 or fp.v_lo[c & 15] & fp.v_hi[c >> 4] & need != 0
-        if all:
-            return bucket != 0
-    if fp.branches > 0:
-        return False
-    var tail = fp.tail_block()
-    for j in range(2 * FP_VERIFY if tail >= 0 else fp.min_len):
-        var b = Int(text[at + (j if j < FP_VERIFY else tail + j - FP_VERIFY)])
-        var ok = fp.v_lo[b & 15] & fp.v_hi[b >> 4] & fp.v_need[j]
-        if (ok | fp.v_free[j]) == 0:
+        if not _holds(fp, k, text[at + Int(fp.off[k])]):
             return False
-    return bucket != 0
+    return _fp_short(Span(text), at, at + 1, Pointer(to=fp)) == at
 
 
 def test_plans_hold_for_every_match() raises:
@@ -585,7 +569,7 @@ def test_plans_hold_for_every_match() raises:
     # fingerprint at its start, and the gap plan's part as far on as the plan
     # says, with none but the plan's bytes on the way.
     var cases = [
-        # More branches than buckets, of several lengths and shapes.
+        # More branches than are asked apart, of several lengths and shapes.
         (
             "(?:alpha|bravo|carbon|delta9|echo|fox|golf|hotel|indigo|jul1et)",
             "alpha bravo carbon delta9 echo fox golf hotel indigo jul1et",
@@ -618,6 +602,14 @@ def test_plans_hold_for_every_match() raises:
         # A lazy one; a loop of two bytes, and two loops, which bound nothing.
         ("[A-Z][a-z]+?[0-9]{0,3}@@x", "Ab12@@x Cd@@x Qe1@@x"),
         ("(?:ab)+.{0,5}@@x", "ababz@@x ab@@x aab-@@x"),
+        # Longer than the block that the check reads: it asks for the last
+        # bytes too.
+        ("#[ab]{33}[x-z]=", "#" + "ab" * 16 + "ay= #" + "b" * 33 + "z= "),
+        # More sets than the nibble tables have room for.
+        (
+            "[a2Z~][bx3!][c=4Q][dR5-][eS6,][f<U7]",
+            "abcdef 2x=RSU ~!Q-,< Z345e7",
+        ),
         ("[a-z]+[0-9]+.{0,3}@@x", "ab12-@@x c3@@x d44==@@x"),
     ]
     comptime if HAS_FAST_BYTE_SHUFFLE:
@@ -628,15 +620,15 @@ def test_plans_hold_for_every_match() raises:
             var nfa = _build_static_nfa(pattern)
             var fp = build_fingerprint(nfa)
             var gap = build_gap_plan(nfa, split_cycle_flags(nfa), True)
-            assert_true(fp.valid or gap.valid, pattern)
+            assert_true(fp.valid or gap.valid or "alpha" in pattern, pattern)
             var pool = words.as_bytes()
             var matches = 0
             for _ in range(150):
                 # Pieces of the words, some with a byte replaced.
                 var text = List[Byte]()
-                while len(text) < 60:
+                while len(text) < 100:
                     var from_ = _next(seed) % len(pool)
-                    for i in range(from_, min(len(pool), from_ + 24)):
+                    for i in range(from_, min(len(pool), from_ + 80)):
                         text.append(pool[i])
                     if _next(seed) % 3 == 0:
                         text[len(text) - 1] = pool[_next(seed) % len(pool)]
@@ -647,6 +639,10 @@ def test_plans_hold_for_every_match() raises:
                     matches += 1
                     var at = String(pattern, " at ", q)
                     assert_true(not fp.valid or _hit(fp, text, q), at)
+                    var plan = Pointer(to=fp)
+                    assert_true(
+                        not fp.valid or _fp_check(Span(text), q, plan), at
+                    )
                     if not gap.valid:
                         continue
                     var ok = False
