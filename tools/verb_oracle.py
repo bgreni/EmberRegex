@@ -220,11 +220,13 @@ def expected(rx, data, i, j):
         return ro.fold(["[" + ro.fnv(x) + "]" for x in res])
 
     out["L"] = out["I"]
+    out["D"] = out["N"]
     out["F"] = ro.fnv(sub(its[:3], lambda m: b"\\1%d,%d" % m.spans[ng]))
     out["R"] = ro.fnv(sub(its, lambda m: b"<#>"))
     out["T"] = ro.fnv(sub(its, lambda m: b"<" + m.text(data, 0) + b"|" + m.text(data, ng) + b"|\\" + (m.text(data, ng) if ng else b"\\1") + b">"))
     out["X"] = ro.fnv(sub(its[:1], lambda m: b"\\<" + m.text(data) + b">"))
-    out["P"] = split(its, False)
+    out["P"] = out["Y"] = split(its, False)
+    out["Z"] = split(its[:1], False)
     out["U"] = "%d:%s" % (len(its[:2]), ro.fnv(sub(its[:2], lambda m: b"-")))
     out["V"] = split(its[:1], True)
     out["W"] = split(its, True)
@@ -296,6 +298,19 @@ def run[p: StaticString](pid: Int, inputs: List[Inp], lo: Int):
             for m in re.iter(inp, i, j):
                 steps.append(m.copy())
             line += " L" + _all(steps)
+            items.clear()
+            for m in re.iter[captures=False](inp, i, j):
+                items.append("[" + String(m.start) + "," + String(m.end) + "]")
+            line += " D" + _fold(items)
+            # (`split_iter` gives views of what it was given.)
+            items.clear()
+            for piece in re.split_iter(inp, pos=i, endpos=j):
+                items.append("[" + _ck(piece) + "]")
+            line += " Y" + _fold(items)
+            items.clear()
+            for piece in re.split_iter(inp, 1, pos=i, endpos=j):
+                items.append("[" + _ck(piece) + "]")
+            line += " Z" + _fold(items)
 
             def f(m: Regex[p].Match) -> String:
                 var sp = m.group_span(ng)
