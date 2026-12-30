@@ -3,7 +3,13 @@ heap walk's, and `count()` going over to it and back. And the count of
 ahead.mojo, whose walks stop where the last one has been."""
 
 from emberregex import Regex
-from emberregex.ahead import AHEAD_FIRST, Ahead, AheadTable, looks_ahead
+from emberregex.ahead import (
+    AHEAD_FIRST,
+    AHEAD_LATER,
+    Ahead,
+    AheadTable,
+    looks_ahead,
+)
 from emberregex.counting import COUNT_STRETCH, build_count_plan, count_walk
 from emberregex.executor import heapbt_match
 from emberregex.nfa import _build_static_nfa
@@ -143,6 +149,32 @@ def test_ahead() raises:
             if k == 60:
                 assert_true(far.room != 0, pattern)
                 assert_true(matches >= 9000, pattern)
+    # The first walks go no further for a match than what they have waited for
+    # pays; each that comes to nothing lets the next one go twice as far.
+    var d = build_lf_dfa(_build_static_nfa("a.*!|a"), True)
+    var table = table_bytes[DType.int8](d.table, len(d.table))
+    var flags = List[UInt8](length=d.num_states, fill=0)
+    var text = List[Byte](length=700, fill=Byte(ord(" ")))
+    text.append(Byte(ord("a")))
+    text.resize(20701, Byte(ord(" ")))
+    var far = Ahead[DType.uint8](AHEAD_FIRST)
+    var later = 0
+    while True:
+        var r = far.walk[False](
+            Span(text),
+            0,
+            table.unsafe_ptr(),
+            flags.unsafe_ptr(),
+            AheadTable(d),
+        )
+        if r[1] != AHEAD_LATER:
+            assert_equal(r[1], 701)
+            break
+        later += 1
+    assert_equal(later, 4)
+    # That one read to the end, and so do the next ones no more: a byte per
+    # place is little enough for all that is left.
+    assert_equal(far.room, 20701)
     for pattern in [
         "[a-z]+",
         "\\d+(?:\\.\\d+)?",

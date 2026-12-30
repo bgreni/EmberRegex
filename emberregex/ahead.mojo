@@ -18,6 +18,7 @@ matches.
 
 from std.bit import count_trailing_zeros
 from std.math import max, min
+from std.sys import size_of
 from std.sys.intrinsics import unlikely
 
 from .constants import CHAR_NEWLINE, is_word_byte
@@ -37,6 +38,13 @@ comptime AHEAD_FIRST = 32
 comptime AHEAD_SELDOM = 512
 comptime AHEAD_NEAR = 192
 comptime AHEAD_FAR = 1024
+# Until then it steps a table through what the lane may cross with one scan for a
+# byte (`ERROR.*took \\d+` in a log), so it goes no further for a match than this
+# many bytes for each that it has waited: 2 or 3 ns a match. Behind a distance
+# that is too long for it the next one may be twice as long.
+comptime AHEAD_REACH = 2
+# `Ahead.walk`: no match so near.
+comptime AHEAD_LATER = -2
 # count() has the matches of this walk in bulk, for half the lane's price where
 # they lie side by side (`.*[^A-Z]|[A-Z]` over a hundred capitals): it is asked
 # after the 8th match, and one walk that read AHEAD_COUNT_NEAR bytes is enough.
@@ -48,8 +56,9 @@ comptime AHEAD_COUNT_NEAR = 48
 comptime AHEAD_MATCH = 8
 comptime AHEAD_SCAN = 4
 comptime AHEAD_CREDIT = 256
-# So many bytes are marked at least, at most the 16th part of the text: a text
-# needs no more than 16 long walks for each state then.
+# So many bytes are marked at least, at most what takes as many bytes of memory
+# as the text has: with 128 states a text needs no more than 16 long walks for
+# each then, with 8 it needs one.
 comptime AHEAD_ROOM = 4096
 # What makes a state one where a match ends in front of some bytes only.
 comptime AHEAD_IF = Int(
@@ -193,7 +202,9 @@ struct Ahead[cell: DType](Movable):
         """Room for the marks from `pos` on, for walks that read `far`, if that
         is `least` or more."""
         var rest = n - pos
-        var room = min(rest, max(AHEAD_ROOM, min(2 * far, rest >> 4)))
+        var room = min(
+            rest, max(AHEAD_ROOM, min(2 * far, rest // size_of[Self.cell]()))
+        )
         if room < least:
             return
         self.base = pos
@@ -215,6 +226,7 @@ struct Ahead[cell: DType](Movable):
         where there is none. With `all` the matches from there on, for a
         pattern without an empty one: how many, and where the last one ended,
         or -1 where none is behind them; it gives up where the lane is faster.
+        AHEAD_LATER for an end: the lane is to look for this match.
         `table` has a byte per state and input byte, 128 or more for none."""
         comptime NEAR = AHEAD_COUNT_NEAR if all else AHEAD_NEAR
         comptime FAR = 1 if all else AHEAD_FAR
@@ -242,7 +254,14 @@ struct Ahead[cell: DType](Movable):
             var room = self.room
             var seen = self.seen.unsafe_ptr().unsafe_offset(-self.base)
             var known = False
+            var reach = -1
+            if room == 0:
+                reach = pos + AHEAD_REACH * self.every
             while p < n:
+                if p == reach and end < 0:
+                    self.every *= 2
+                    self.wait = self.every
+                    return (0, AHEAD_LATER)
                 var b = ip[unsafe_offset=p]
                 if d.flagged:
                     var f = flags[unsafe_offset=cur]

@@ -250,6 +250,7 @@ from std.builtin.globals import global_constant
 from .ahead import (
     AHEAD_COUNT_FIRST,
     AHEAD_FIRST,
+    AHEAD_LATER,
     Ahead,
     AheadTable,
     ahead_cell,
@@ -3717,6 +3718,10 @@ struct MatchIter[
                     Pointer(to=self._pike),
                     fill=Self.captures,
                 )
+                if rng[0] == AHEAD_LATER:
+                    # (Out of line: another way back into the lane below
+                    # costs every match there.)
+                    return self._step_again()
                 return Self._found(rng, slots)
         comptime if Self._R._TOK.ok:
             if Self._R._tok_turn(len(input) - self._pos, self._near):
@@ -7431,10 +7436,10 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         fill: Bool = True,
     ) -> Tuple[Int, Int]:
         """`_lf_next_match` where the walks read far behind their matches
-        (ahead.mojo)."""
+        (ahead.mojo); AHEAD_LATER: that one is to look for it."""
         var end = self._ahead_walk[False](input, pos, far)[1]
         if end < 0:
-            return (-1, -1)
+            return (end, end)
         var start = rdfa_find_start[
             d=Self._rdfa,
             table=Self._RDFA_TABLE,
@@ -8837,6 +8842,8 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                         at = -1
                         comptime if ends_only and not Self._can_be_empty:
                             var r = self._ahead_walk[True](input, pos, far)
+                            if r[1] == AHEAD_LATER:
+                                continue
                             var go = r[1] >= 0
                             for _ in range(r[0]):
                                 go = f(pos, r[1], slots.copy()) and go
@@ -8849,6 +8856,8 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                             input, pos, far, slots, Pointer(to=pike), fill
                         )
                         if rng[0] < 0:
+                            if rng[0] == AHEAD_LATER:
+                                continue
                             return
                 comptime if Self._TOK.ok:
                     if rng[0] < 0 and Self._tok_turn(input_len - pos, near):
