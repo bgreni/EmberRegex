@@ -687,6 +687,11 @@ Byte sets that are common in themselves are a plan, too, where the check of the
 offsets behind them leaves few starts (`fingerprint_cost`:
 `(?:[A-Z][a-z]+\s*){10,100}`). A scan whose candidates keep failing goes on from
 the next occurrence of a byte that they lack (`_fp_far`, `_learned_scan`).
+Where the pattern begins with branches whose sets taken together say little
+(`\bint\b|\bfloat\b|\bstr\b|\bbool\b`), up to three offsets are tested branch by
+branch, in at most eight groups, a bit each, as Teddy tests its literals
+(`_fill_buckets`); where one set for all is rarer than `FP_APART`, that test is
+the cheaper one.
 A `Fingerprint` is data without pointers: one pair of nibble tables holds the
 sets of all offsets as products (eight bits, of which an offset asks for its
 own), and one bit per offset says whether a range compare or up to three equal

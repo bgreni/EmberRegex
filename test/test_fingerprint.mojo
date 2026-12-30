@@ -210,6 +210,21 @@ def test_branches() raises:
     _sweep[P, False, False](
         "acgt", ["aggataaa", "tttagcct", "aggagcct", "tttataaa"]
     )
+    # More of them, and each of a few letters: `one of otfsen, then one of
+    # nwhoie` is every tenth byte of a text. The scan tests them apart, nine
+    # in eight groups; there the plan is one, and with a single test for all it
+    # is not.
+    comptime N = "\\B(?:one|two|three|four|five|six|seven|eight|nine)\\B"
+    comptime many = build_fingerprint(_build_static_nfa(N))
+    comptime if HAS_FAST_BYTE_SHUFFLE:
+        assert_true(many.buckets > 1 and many.density < 0.002)
+        assert_true(Regex[N]._use_fp)
+        assert_true(Regex["\\bfor\\b|\\bif\\b|\\breturn\\b"]._use_fp)
+        # What says enough as one keeps the cheaper test.
+        assert_equal(Regex["\\bcat\\b|\\bdog\\b"]._fp.buckets, 0)
+    _sweep[N, False, False](
+        "onetwhrfuivsxg ", ["xonex", "sixty", "atwos", "xseveni", "enines"]
+    )
 
 
 def test_in_place_of_teddy() raises:
@@ -561,6 +576,12 @@ def _hit(fp: Fingerprint, text: List[Byte], at: Int) -> Bool:
     for k in range(fp.n + fp.more):
         if not _holds(fp, k, text[at + Int(fp.off[k])]):
             return False
+    var groups = UInt8(0xFF)
+    for k in range(fp.buckets):
+        var b = Int(text[at + Int(fp.b_off[k])])
+        groups &= fp.b_lo[16 * k + (b & 15)] & fp.b_hi[16 * k + (b >> 4)]
+    if groups == 0:
+        return False
     return _fp_short(Span(text), at, at + 1, Pointer(to=fp)) == at
 
 
@@ -569,7 +590,8 @@ def test_plans_hold_for_every_match() raises:
     # fingerprint at its start, and the gap plan's part as far on as the plan
     # says, with none but the plan's bytes on the way.
     var cases = [
-        # More branches than are asked apart, of several lengths and shapes.
+        # More branches than the check asks apart, of several lengths and
+        # shapes.
         (
             "(?:alpha|bravo|carbon|delta9|echo|fox|golf|hotel|indigo|jul1et)",
             "alpha bravo carbon delta9 echo fox golf hotel indigo jul1et",
@@ -620,7 +642,8 @@ def test_plans_hold_for_every_match() raises:
             var nfa = _build_static_nfa(pattern)
             var fp = build_fingerprint(nfa)
             var gap = build_gap_plan(nfa, split_cycle_flags(nfa), True)
-            assert_true(fp.valid or gap.valid or "alpha" in pattern, pattern)
+            assert_true(fp.valid or gap.valid, pattern)
+            assert_true(fp.buckets > 0 or "alpha" not in pattern, pattern)
             var pool = words.as_bytes()
             var matches = 0
             for _ in range(150):

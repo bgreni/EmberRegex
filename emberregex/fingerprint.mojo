@@ -15,6 +15,9 @@ which a set is up to eight products of low and high nibbles (`\\w` is four of
 them, a digit one) and an offset asks for the bits of its own, and one walker
 serves every pattern of a program. The rarest offset alone decides whether a
 stretch of text is looked at, by the cheapest compare that knows its set.
+Where the pattern begins with branches that together say little (`int`, `float`,
+`str`, `bool`: one of `ifsb` and then one of `nlto`), the others are tested
+branch by branch, up to eight groups of them, a bit each (`_fill_buckets`).
 
 What passes is then checked against the sets of ALL of the first
 offsets, up to 32, in one compare (`_fp_check`): text made of near
@@ -71,6 +74,13 @@ comptime FP_VISITS = 6000
 # fingerprint.
 comptime FP_ENOUGH = 0.0005
 comptime FP_MAX_DENSITY = 0.01
+# ...where the branches are tested apart, which is asked for only if one test
+# for all of them lets more than FP_APART through (`\\bcat\\b|\\bdog\\b`, 0.0007,
+# took 1.8 times as long apart). Their groups, and the offsets.
+comptime FP_MAX_BUCKETS = 0.02
+comptime FP_APART = 0.005
+comptime FP_BUCKETS = 8
+comptime FP_BUCKET_OFFSETS = 3
 # One of few offsets that says enough with the check of all the others behind
 # it, at a fifth of what an attempt costs (`(?:[A-Z][a-z]+\s*){10}`).
 comptime FP_MAX_CHECKED = 0.025
@@ -184,6 +194,14 @@ struct Fingerprint(Copyable, Movable, TrivialRegisterPassable):
     var width: SIMD[DType.uint8, 8]
     var only: SIMD[DType.int16, 8]
     """The byte of a tested offset that has but one, or -1."""
+    var buckets: Int
+    """0, or how many offsets are tested for each group of branches by itself,
+    in place of `off[0 .. n)`: a bit per group."""
+    var b_off: SIMD[DType.int32, 4]
+    var b_lo: SIMD[DType.uint8, 64]
+    """Per such offset, the groups by low nibble..."""
+    var b_hi: SIMD[DType.uint8, 64]
+    """...and by high nibble."""
     var branches: Int
     var check: SIMD[DType.uint8, 8 * FP_VERIFY]
     """The candidate check: a block like `need` per branch, 0 where the byte
@@ -210,6 +228,10 @@ struct Fingerprint(Copyable, Movable, TrivialRegisterPassable):
             low=0,
             width=0,
             only=-1,
+            buckets=0,
+            b_off=0,
+            b_lo=0,
+            b_hi=0,
             branches=1,
             check=0,
         )
@@ -219,6 +241,8 @@ struct Fingerprint(Copyable, Movable, TrivialRegisterPassable):
         var m = 0
         for k in range(self.n):
             m = max(m, Int(self.off[k]))
+        for k in range(self.buckets):
+            m = max(m, Int(self.b_off[k]))
         return m
 
 
@@ -378,6 +402,163 @@ def _collect_offsets(
             swap(cur, nxt)
         res.length = min(res.length, j)
     res.ok = True
+
+
+def _nibbles_prob(nibbles: Int) -> Float64:
+    """Comptime: the share of the bytes whose low nibble is in the lower 16
+    bits of the set `nibbles` and whose high nibble is in the upper ones."""
+    var probs = BYTE_PROBS
+    var t = 0.0
+    for h in range(16):
+        if (nibbles >> (16 + h)) & 1 != 0:
+            for l in range(16):
+                if (nibbles >> l) & 1 != 0:
+                    t += probs[16 * h + l]
+    return min(t, 1.0)
+
+
+def _fill_buckets(mut fp: Fingerprint, offs: _Offsets, share: Float64):
+    """Comptime: the test that keeps the branches apart, in at most
+    FP_BUCKETS groups, where it lets less than half of what `fp` does through.
+    Sorted by their nibbles, neighbours are merged while there are too many,
+    those first whose merger adds the fewest bytes. `share`: of the positions
+    that are looked at."""
+    comptime S = FP_BUCKET_OFFSETS
+    var B = offs.branches
+    var sets = Raw(offs.sets.unsafe_ptr())
+    # The offsets, taken greedily: over the branches, the sum of the products
+    # of the sets' shares.
+    var probs_l = List[Float64](unsafe_uninit_length=B * offs.length)
+    var probs = Raw(probs_l.unsafe_ptr())
+    var so_far_l = List[Float64](fill=share, length=B)
+    var so_far = Raw(so_far_l.unsafe_ptr())
+    for b in range(B):
+        for j in range(offs.length):
+            probs[unsafe_offset=b * offs.length + j] = bits_prob(
+                sets[unsafe_offset=b * offs.span + j]
+            )
+    var n = 0
+    var taken = SIMD[DType.int32, 4](-1)
+    var density = 1.0
+    while n < min(S, offs.length) and density >= FP_ENOUGH:
+        var best = -1
+        var least = 1e30
+        for j in range(offs.length):
+            if taken.eq(Int32(j)).reduce_or():
+                continue
+            var d = 0.0
+            for b in range(B):
+                d += (
+                    so_far[unsafe_offset=b]
+                    * probs[unsafe_offset=b * offs.length + j]
+                )
+            if d < least:
+                least = d
+                best = j
+        # An offset costs every vector a load and a test.
+        if n > 0 and least > 0.7 * density:
+            break
+        taken[n] = Int32(best)
+        n += 1
+        density = least
+        for b in range(B):
+            so_far[unsafe_offset=b] = (
+                so_far[unsafe_offset=b]
+                * probs[unsafe_offset=b * offs.length + best]
+            )
+    if density >= 0.5 * fp.density:
+        return
+
+    # Per group and offset: low nibbles | high nibbles << 16.
+    var g_l = List[Int](unsafe_uninit_length=B * S)
+    var g = Raw(g_l.unsafe_ptr())
+    var keys_l = List[Int](unsafe_uninit_length=B)
+    var keys = Raw(keys_l.unsafe_ptr())
+    for b in range(B):
+        var now = SIMD[DType.int64, 4](0)
+        for k in range(n):
+            var rows = bitcast[DType.uint16, 16](
+                sets[unsafe_offset=b * offs.span + Int(taken[k])]
+            )
+            var v = 0
+            for h in range(16):
+                if rows[h] != 0:
+                    v |= Int(rows[h]) | (1 << (16 + h))
+            now[k] = Int64(v)
+        var key = (Int(now[0]) << 31) | (Int(now[1]) >> 1)
+        # Insertion sort.
+        var i = b
+        while i > 0 and keys[unsafe_offset=i - 1] > key:
+            keys[unsafe_offset=i] = keys[unsafe_offset=i - 1]
+            for k in range(n):
+                g[unsafe_offset=i * S + k] = g[unsafe_offset=(i - 1) * S + k]
+            i -= 1
+        keys[unsafe_offset=i] = key
+        for k in range(n):
+            g[unsafe_offset=i * S + k] = Int(now[k])
+
+    def of(a: Int, b: Int) {imm g, imm n} -> Float64:
+        """The density of groups `a` and `b` as one."""
+        var d = 1.0
+        for k in range(n):
+            d *= _nibbles_prob(
+                g[unsafe_offset=a * S + k] | g[unsafe_offset=b * S + k]
+            )
+        return d
+
+    # Of each group, and of each with the next one.
+    var cost_l = List[Float64](unsafe_uninit_length=B)
+    var cost = Raw(cost_l.unsafe_ptr())
+    var joint_l = List[Float64](unsafe_uninit_length=B)
+    var joint = Raw(joint_l.unsafe_ptr())
+    for i in range(B):
+        cost[unsafe_offset=i] = of(i, i)
+        if B > FP_BUCKETS and i + 1 < B:
+            joint[unsafe_offset=i] = of(i, i + 1)
+    var m = B
+    while m > FP_BUCKETS:
+        var best = 0
+        var least = 1e30
+        for i in range(m - 1):
+            var d = (
+                joint[unsafe_offset=i]
+                - cost[unsafe_offset=i]
+                - cost[unsafe_offset=i + 1]
+            )
+            if d < least:
+                least = d
+                best = i
+        cost[unsafe_offset=best] = joint[unsafe_offset=best]
+        for k in range(n):
+            g[unsafe_offset=best * S + k] = (
+                g[unsafe_offset=best * S + k]
+                | g[unsafe_offset=(best + 1) * S + k]
+            )
+        m -= 1
+        for i in range(best + 1, m):
+            for k in range(n):
+                g[unsafe_offset=i * S + k] = g[unsafe_offset=(i + 1) * S + k]
+            cost[unsafe_offset=i] = cost[unsafe_offset=i + 1]
+            joint[unsafe_offset=i] = joint[unsafe_offset=i + 1]
+        for i in range(max(0, best - 1), min(best + 1, m - 1)):
+            joint[unsafe_offset=i] = of(i, i + 1)
+
+    density = 0.0
+    for i in range(m):
+        density += share * cost[unsafe_offset=i]
+    if density >= 0.5 * fp.density:
+        return
+    fp.density = density
+    fp.full = density
+    fp.more = 0
+    fp.buckets = n
+    fp.b_off = taken
+    for i in range(m):
+        for k in range(n):
+            var v = g[unsafe_offset=i * S + k]
+            for x in range(16):
+                fp.b_lo[16 * k + x] |= UInt8((v >> x) & 1) << UInt8(i)
+                fp.b_hi[16 * k + x] |= UInt8((v >> (16 + x)) & 1) << UInt8(i)
 
 
 def _fill_classes(mut fp: Fingerprint, offs: _Offsets, joined: List[ByteBits]):
@@ -590,6 +771,8 @@ def _fingerprint_of(
             fp.full *= p
         fp.off[fp.n + fp.more - 1] = Int32(best)
         prob[best] = 2.0
+    if fp.density > FP_APART and offs.branches > 1:
+        _fill_buckets(fp, offs, NOT_IN_WORD if word_start else 1.0)
     if fp.density > max_density:
         return Fingerprint()
     _fill_classes(fp, offs, joined_l)
@@ -602,7 +785,7 @@ def fingerprint_cost(fp: Fingerprint) -> Float64:
     is no plan."""
     if not fp.valid:
         return 1.0
-    if fp.density <= FP_MAX_DENSITY:
+    if fp.density <= (FP_MAX_BUCKETS if fp.buckets > 0 else FP_MAX_DENSITY):
         return fp.density
     if (
         fp.min_len >= FP_CHECK_LEN
@@ -624,7 +807,8 @@ def alt_fingerprint(
     if not enabled:
         return Fingerprint()
     var fp = build_fingerprint(nfa)
-    if not fp.valid:
+    if not fp.valid or fp.buckets > 0:
+        # (Branches tested apart are what Teddy does.)
         return Fingerprint()
     var plan = _alt_rare_plan(alt)
     var teddy = 5.0 * Float64(min(3, alt.min_len)) + 2.0
@@ -711,6 +895,14 @@ def _in_class[
     return nibble_lookup(lo, v & 0x0F) & nibble_lookup(hi, v >> 4)
 
 
+def _table_of(all: SIMD[DType.uint8, 64], k: Int) -> _NibbleTable:
+    """Comptime: the `k`-th table."""
+    var out = _NibbleTable(0)
+    for i in range(16):
+        out[i] = all[16 * k + i]
+    return out
+
+
 comptime _Hits = SIMD[DType.bool, _W]
 
 
@@ -719,7 +911,10 @@ def _fp_test[
     C: Int, fp: Fingerprint, k: Int
 ](at: Pointer[UInt8, _], mut hits: Array[_Hits, C]):
     """Leaves in `hits`, a lane per start in the C chunks from `at` on, those
-    that the `k`-th tested offset allows."""
+    that the `k`-th tested offset allows. (No offset by itself is worth a look
+    where the branches are tested apart: `_fp_rest`.)"""
+    comptime guard fp.buckets == 0 or k > 0 else:
+        return
     comptime mask = fp.mask[k]
     comptime low = fp.low[k]
     comptime width = fp.width[k]
@@ -743,8 +938,23 @@ def _fp_rest[
     C: Int, fp: Fingerprint
 ](at: Pointer[UInt8, _], further: Bool, mut hits: Array[_Hits, C]):
     """All tested offsets but the first; `further`: the additional ones too."""
-    comptime for k in range(1, fp.n):
-        _fp_test[C, fp, k](at, hits)
+    comptime if fp.buckets > 0:
+        comptime for i in range(C):
+            var groups = SIMD[DType.uint8, _W](0xFF)
+            comptime for k in range(fp.buckets):
+                comptime lo = _table_of(fp.b_lo, k)
+                comptime hi = _table_of(fp.b_hi, k)
+                groups &= _in_class[W=_W](
+                    at.unsafe_offset(i * _W + Int(fp.b_off[k])).unsafe_load[
+                        width=_W
+                    ](),
+                    lo,
+                    hi,
+                )
+            hits.unsafe_get(i) &= groups.ne(0)
+    else:
+        comptime for k in range(1, fp.n):
+            _fp_test[C, fp, k](at, hits)
     comptime if fp.more > 0:
         if further:
             comptime for k in range(fp.n, fp.n + fp.more):

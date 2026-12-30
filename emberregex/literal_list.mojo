@@ -113,7 +113,7 @@ comptime _BIT = SIMD[DType.uint8, 8](1, 2, 4, 8, 16, 32, 64, 128)
 comptime _IDLE = 4
 # So many bytes without a place are left to the scan for the bytes that every
 # string begins with (fingerprint.mojo), where at most so many of a text's bytes
-# pass it: one or two compares a byte, and no table.
+# pass it: one or two compares a byte, and no table (`Fingerprint.buckets`).
 comptime _FAR = 1024
 comptime LIST_FP_BAR = 0.0001
 
@@ -957,7 +957,7 @@ def _by_masks[
                 return (p, end)
         base += _W
         if idle >= _IDLE:
-            comptime if fp.valid and fp.density <= LIST_FP_BAR:
+            comptime if fp.buckets == 0 and fp.density <= LIST_FP_BAR:
                 base = _skip_far[P, fp](input, tables, base, stop)
             else:
                 base = _skip_chunks[P](ptr, tables, base, stop)
