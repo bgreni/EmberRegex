@@ -5954,8 +5954,14 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 # a failed one costs its runs once). A quadratic shape
                 # (`.*(?:.*=.*)`) would spend its whole budget on every
                 # call.
+                # Behind a literal prefix it is one too: candidates are rare,
+                # and a loop up to a byte or two is a scan there and a step
+                # per byte in the table (`BEGIN (\\w+)-.*?-END (\\w+)-`: 2.8x).
                 if walk.speculate and (
-                    fill or Self._attempts_linear or not Self._use_dfa_span
+                    fill
+                    or Self._attempts_linear
+                    or not Self._use_dfa_span
+                    or Self._use_scan_filter
                 ):
                     # The attempt IS the backtracker's first success from
                     # s0, so its slots are the answer — no confirm.
