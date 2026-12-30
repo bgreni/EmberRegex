@@ -10946,7 +10946,26 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 if at < 0:
                     return (-1 if none < 0 else from_, far)
                 comptime if Self._must_back >= 0:
-                    from_ = max(from_, at - Self._must_back)
+                    # (`at` may be the byte alone, or a part of the literal
+                    # that begins behind the literal's first byte.)
+                    comptime lits = extract_required_literals(
+                        Self.nfa, Self._strategy.required_byte
+                    )
+                    comptime WHOLE = not (
+                        Self._use_rev_literal
+                        or Self._use_runs
+                        or (
+                            lits.valid
+                            and len(lits.lits) >= 2
+                            and HAS_FAST_BYTE_SHUFFLE
+                        )
+                    )
+                    from_ = max(
+                        from_,
+                        at
+                        - Self._must_back
+                        - (0 if WHOLE else Self._MUST_N - 1),
+                    )
         return (from_, at)
 
     @no_inline

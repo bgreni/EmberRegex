@@ -160,6 +160,16 @@ def test_one_question() raises:
     assert_equal(tail.count(long), 0)
 
 
+def test_a_part_of_the_literal_moves_no_start() raises:
+    # `xy` is found before `zxy` would be: the match begins 9 bytes and that
+    # one in front of it.
+    comptime R = Regex["(?:abc){2,3}?z(?:xy)+(?=(?:xz)*(?!\\d))"]
+    comptime assert R._must_back == 9
+    var re = R()
+    assert_equal(re.search(" abcabcabczxy").span(), (1, 13))
+    assert_equal(re.count("abcabczxy abcabcabczxyxz"), 2)
+
+
 def test_the_part_is_not_the_literal_again() raises:
     # The search lane has looked for all of `://` when it would ask.
     comptime Url = Regex["[a-z]+://\\w+"]
