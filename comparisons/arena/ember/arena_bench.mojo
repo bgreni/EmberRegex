@@ -14,10 +14,10 @@ picked them):
     fullmatch       re.match(span)
     captures        re.search(span), then m.group_span(1..n)
     count           re.count(span)
-    spans           for m in re.iter(span)
+    spans           for m in re.iter[captures=False](span)
     count_captures  for m in re.iter(span), then m.group_matched(1..n)
     replace         re.replace["<>"](span)
-    split           for piece in re.split(span)
+    split           for piece in re.split_iter(span)
     set_ids         db.matched_ids(span)
     set_count       db.scan(span)
 """
@@ -121,7 +121,7 @@ def _op[
         return acc
     elif verb == SPANS:
         var acc = 0
-        for m in re.iter(hay):
+        for m in re.iter[captures=False](hay):
             acc += m.end - m.start
         return acc
     elif verb == COUNT_CAPTURES:
@@ -145,7 +145,7 @@ def _op[
     else:
         comptime assert verb == SPLIT
         var n = 0
-        for piece in re.split(hay):
+        for piece in re.split_iter(hay):
             keep(Int(piece.unsafe_ptr()) + piece.byte_length())
             n += 1
         return n

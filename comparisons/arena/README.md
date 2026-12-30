@@ -155,10 +155,10 @@ an `emberregex.mojoc`.
 | `fullmatch` | `re.match(s).matched` | |
 | `captures` | `re.search(s)`, `m.group_span(1..n)` | |
 | `count` | `re.count(s)` | |
-| `spans` | `for m in re.iter(s)` | no list is built: against `re.spans(s)`, 116 for 460 ns on 44 bytes, 0.73 for 2.42 ms on 256 KB with groups, and 0.9x on 600 KB |
+| `spans` | `for m in re.iter[captures=False](s)` | no list is built: against `re.spans(s)`, 116 for 460 ns on 44 bytes, 0.73 for 2.42 ms on 256 KB with groups, and 0.9x on 600 KB. The verb asks for no groups, so none are filled |
 | `count_captures` | `for m in re.iter(s)`, `m.group_matched(1..n)` | `finditer` builds a list: 0.71 for 0.90 ms |
 | `replace` | `re.replace["<>"](s)` | `re.replace(s, "<>")` is equal: 135 and 135 ns on 44 bytes, 0.99 and 1.04 ms on 256 KB, and the other way round in the second run |
-| `split` | `for piece in re.split(s)` | the only form; it builds a list |
+| `split` | `for piece in re.split_iter(s)` | no list is built: against `re.split(s)`, 80 for 153 ns on 60 bytes, 0.21 for 0.41 ms on 256 KB |
 | `set_ids` | `db.matched_ids(s)` | |
 | `set_count` | `len(db.scan(s))` | the only form; it builds the list of reports |
 
