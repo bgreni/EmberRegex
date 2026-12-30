@@ -914,7 +914,8 @@ first such place, so no pair of a place and a state is walked from twice. Every
 list verb and `iter()` has one, but the lane goes on finding the matches: the
 walk is asked for one after 32 matches, then after 64, up to 512
 (`AHEAD_SELDOM`), which costs a counter, and it stays only where it read some
-hundred bytes behind its matches. It hands back where the lane is faster
+hundred bytes behind its matches. (`count()` has its matches in bulk, for half
+the price: from the 8th on, and after one walk that read 48 bytes.) It hands back where the lane is faster
 (`credit`). A verb that takes a position and returns one match cannot remember
 anything: a loop of `search(text, m.end)` over such a text is quadratic. So is a
 list verb of a pattern whose tables overflowed.

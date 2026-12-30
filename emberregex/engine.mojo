@@ -243,7 +243,14 @@ from .static_rdfa import (
     rdfa_find_start_lim,
 )
 from std.builtin.globals import global_constant
-from .ahead import Ahead, AheadTable, ahead_cell, looks_ahead
+from .ahead import (
+    AHEAD_COUNT_FIRST,
+    AHEAD_FIRST,
+    Ahead,
+    AheadTable,
+    ahead_cell,
+    looks_ahead,
+)
 from .static_bytes import int_arr, list_arr, static_bytes, table_bytes
 from .sheng import (
     sheng_cap_for,
@@ -3668,7 +3675,7 @@ struct MatchIter[
         self._tok = TokWindow()
         self._quiet = -1
         comptime if Self._R._ahead:
-            self._far = Self._R._Ahead()
+            self._far = Self._R._Ahead(AHEAD_FIRST)
         else:
             self._far = None
         comptime if Self._R._use_runs:
@@ -8627,7 +8634,8 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             at = Self._hint(at)
             var far: Self._Ahead if Self._ahead else NoneType
             comptime if Self._ahead:
-                far = Self._Ahead()
+                comptime COUNTS = ends_only and not Self._can_be_empty
+                far = Self._Ahead(AHEAD_COUNT_FIRST if COUNTS else AHEAD_FIRST)
             else:
                 far = None
             while input_len - pos >= LEAST:

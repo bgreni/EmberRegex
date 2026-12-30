@@ -37,6 +37,11 @@ comptime AHEAD_FIRST = 32
 comptime AHEAD_SELDOM = 512
 comptime AHEAD_NEAR = 192
 comptime AHEAD_FAR = 1024
+# count() has the matches of this walk in bulk, for half the lane's price where
+# they lie side by side (`.*[^A-Z]|[A-Z]` over a hundred capitals): it is asked
+# after the 8th match, and one walk that read AHEAD_COUNT_NEAR bytes is enough.
+comptime AHEAD_COUNT_FIRST = 8
+comptime AHEAD_COUNT_NEAR = 48
 # What a match earns and costs, in bytes: it spends some 20 ns on one, and the
 # lane reads that many times as fast as a table is walked. (AHEAD_SCAN is a
 # shift.)
@@ -168,9 +173,9 @@ struct Ahead[cell: DType](Movable):
     var room: Int
 
     @always_inline
-    def __init__(out self):
-        self.wait = AHEAD_FIRST
-        self.every = AHEAD_FIRST
+    def __init__(out self, first: Int):
+        self.wait = first
+        self.every = first
         self.read = 0
         self.credit = 0
         self.stop = 0
@@ -211,6 +216,8 @@ struct Ahead[cell: DType](Movable):
         pattern without an empty one: how many, and where the last one ended,
         or -1 where none is behind them; it gives up where the lane is faster.
         `table` has a byte per state and input byte, 128 or more for none."""
+        comptime NEAR = AHEAD_COUNT_NEAR if all else AHEAD_NEAR
+        comptime FAR = 1 if all else AHEAD_FAR
         var n = len(input)
         var ip = input.unsafe_ptr()
         var count = 0
@@ -231,7 +238,9 @@ struct Ahead[cell: DType](Movable):
             var cur = Int(d.starts[at])
             var end = pos if cur < d.matches else -1
             var p = pos
-            var seen = self.seen.unsafe_ptr()
+            # (Locals: a store through `seen` may be one to `self`.)
+            var room = self.room
+            var seen = self.seen.unsafe_ptr().unsafe_offset(-self.base)
             var known = False
             while p < n:
                 var b = ip[unsafe_offset=p]
@@ -246,13 +255,13 @@ struct Ahead[cell: DType](Movable):
                 if t >= 128:
                     break
                 cur = t
-                if p < self.room:
+                if p < room:
                     var bit = Scalar[Self.cell](1) << Scalar[Self.cell](cur)
-                    var marks = seen.unsafe_offset(p - self.base)
-                    if marks[] & bit != 0:
+                    var marks = seen[unsafe_offset=p]
+                    if marks & bit != 0:
                         known = True
                         break
-                    marks[] |= bit
+                    seen[unsafe_offset=p] = marks | bit
                 p += 1
                 if cur < d.matches:
                     end = p
@@ -267,8 +276,8 @@ struct Ahead[cell: DType](Movable):
             self.stop = max(self.stop, p)
             var far = (self.stop if known else p) - end
             if self.room == 0:
-                self.read = max(self.read + far - AHEAD_NEAR, 0)
-                if self.read < AHEAD_FAR:
+                self.read = max(self.read + far - NEAR, 0)
+                if self.read < FAR:
                     # (No fixed number: the far walks may be every other one.)
                     self.wait = pos & 3
                     if self.read == 0:

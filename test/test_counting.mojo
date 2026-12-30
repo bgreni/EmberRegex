@@ -3,7 +3,7 @@ heap walk's, and `count()` going over to it and back. And the count of
 ahead.mojo, whose walks stop where the last one has been."""
 
 from emberregex import Regex
-from emberregex.ahead import Ahead, AheadTable, looks_ahead
+from emberregex.ahead import AHEAD_FIRST, Ahead, AheadTable, looks_ahead
 from emberregex.counting import COUNT_STRETCH, build_count_plan, count_walk
 from emberregex.executor import heapbt_match
 from emberregex.nfa import _build_static_nfa
@@ -110,7 +110,7 @@ def test_ahead() raises:
                 elif "\\S" in pattern or "\\b" in pattern:
                     for i in range(30000):
                         text[i] = Byte(ord("a" if i % 2 else " "))
-            var far = Ahead[DType.uint128]()
+            var far = Ahead[DType.uint128](AHEAD_FIRST)
             if 0 < k % 4:
                 # Marks from the first match on.
                 far.read = 1 << 20
