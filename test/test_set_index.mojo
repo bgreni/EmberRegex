@@ -7,6 +7,13 @@ filler, so that one binary covers literal sets of every size and shape; the
 """
 
 from emberregex.set_index import (
+    _CASELESS,
+    _SET_FREQ,
+    _cell_set,
+    _set_share,
+    _share_of,
+    _shares_by_eight,
+    BYTE_FREQ,
     FEW_HITS,
     HitList,
     HitSink,
@@ -25,8 +32,14 @@ from emberregex.set_pike import (
     order_reports,
     sort_reports,
 )
-from emberregex.simd_kernels import HAS_FAST_BYTE_SHUFFLE
-from std.testing import assert_equal, assert_false, assert_true, TestSuite
+from emberregex.simd_kernels import HAS_FAST_BYTE_SHUFFLE, HAS_TABLE_64
+from std.testing import (
+    assert_almost_equal,
+    assert_equal,
+    assert_false,
+    assert_true,
+    TestSuite,
+)
 
 
 struct _Rng(Movable):
@@ -369,6 +382,50 @@ def test_teddy_length() raises:
         assert_equal(len(many.shapes), 1)
         assert_true(many.shapes[0].teddy)
         assert_equal(many.shapes[0].gram, 4)
+
+
+def test_share_of_a_set() raises:
+    """What share of the text a mask lets by, for masks of both kinds whichever
+    the target has: as the masks see the bytes, and with the sums that the
+    grouping looks up instead."""
+    var r = _Rng(23)
+    var low_six = materialize[_SET_FREQ]()
+    var bytes = materialize[BYTE_FREQ]()
+    var shares = _shares_by_eight()
+    for by_64 in [False, True]:
+        var freq = Pointer(to=low_six if by_64 else bytes).unsafe_bitcast[
+            Float64
+        ]()
+        for n in range(1, 60):
+            var set = 0
+            var has = List[Bool](fill=False, length=256)
+            for _ in range(n % 12 + 1):
+                var b = 97 + r.below(26)
+                var folded = r.below(2) == 1
+                set |= _cell_set(b + (_CASELESS if folded else 0), by_64)
+                has[b] = True
+                if folded:
+                    has[b - 32] = True
+            var want = 0.0
+            for v in range(64 if by_64 else 256):
+                var lets = False
+                if by_64:
+                    for b in range(v, 256, 64):
+                        lets = lets or has[b]
+                else:
+                    # Its low nibble is that of one byte, its high one that of
+                    # another.
+                    var lo = False
+                    var hi = False
+                    for b in range(256):
+                        lo = lo or (has[b] and b & 15 == v & 15)
+                        hi = hi or (has[b] and b >> 4 == v >> 4)
+                    lets = lo and hi
+                if lets:
+                    want += freq[unsafe_offset=v]
+            assert_almost_equal(_set_share(freq, set, by_64), want)
+            if by_64 == HAS_TABLE_64:
+                assert_almost_equal(_share_of(shares.unsafe_ptr(), set), want)
 
 
 def test_text_full_of_literals() raises:
