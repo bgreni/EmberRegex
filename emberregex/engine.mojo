@@ -174,7 +174,9 @@ from .backtrack import (
     sbt_stack_floor,
     SBT_BUDGET,
     SBT_HEAP_RETRY_BUDGET,
+    sbt_backref_bounded,
     sbt_backref_budget,
+    sbt_note_give_up,
     SBT_MEMO_BITS,
     SBT_WALK_STEPS,
     SBT_WALK_STEPS_PIKE,
@@ -351,7 +353,7 @@ def _sbt_run[
     # The Pike VM cannot execute BACKREF states. Behind the walk of such a
     # pattern is the heap walk, which writes down what failed with which
     # captures (`_HbtFails`); it is many times slower, so the budget is a
-    # large one, and the first give-up leaves one word in `memo`.
+    # large one until the first give-up.
     # An atomic group rules the Pike VM out too, but such a pattern reads no
     # capture: its walk has a budget, and the heap walk behind it a failure
     # memo (`SbtFallback.heap_memo`). The memo lives in the caller's `memo`
@@ -362,7 +364,10 @@ def _sbt_run[
     comptime if fallback == SbtFallback.heap_memo:
         budget = SBT_BUDGET if len(memo) == 0 else SBT_HEAP_RETRY_BUDGET
     elif unbudgeted:
-        budget = sbt_backref_budget(len(input) - pos, len(memo) == 0)
+        comptime if sbt_backref_bounded(nfa, plan.general_loop):
+            budget = Int.max
+        else:
+            budget = sbt_backref_budget(len(input), memo)
     else:
         budget = SBT_BUDGET
     var result = _sbt_try_match[
@@ -405,8 +410,7 @@ def _sbt_run[
             # memory rather than by the thread's stack. Every SAVE on
             # the unwind restored its slot, so `slots` are as this
             # attempt found them and the restart is exact.
-            if len(memo) == 0:
-                memo = List[UInt64](fill=0, length=1)
+            sbt_note_give_up(memo)
             return _sbt_stack_continue[pattern=pattern, num_slots=num_slots](
                 input, state_idx, pos, slots, anchored_end, end_at
             )

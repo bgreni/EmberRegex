@@ -57,7 +57,9 @@ from .charset import CharSet
 from .backtrack import (
     SBT_BUDGET,
     SBT_HEAP_RETRY_BUDGET,
+    sbt_backref_bounded,
     sbt_backref_budget,
+    sbt_note_give_up,
     SBT_WALK_STEPS,
     SbtLoopMemo,
     _SbtSt,
@@ -872,7 +874,10 @@ def confirm_span[
         comptime if fallback == SbtFallback.heap_memo:
             budget = SBT_BUDGET if len(memo) == 0 else SBT_HEAP_RETRY_BUDGET
         elif unbudgeted:
-            budget = sbt_backref_budget(len(input) - s, len(memo) == 0)
+            comptime if sbt_backref_bounded(nfa, plan.general_loop):
+                budget = Int.max
+            else:
+                budget = sbt_backref_budget(len(input), memo)
         else:
             budget = SBT_BUDGET
         # Full input, not a slice: `end_at` pins the match end while
@@ -913,7 +918,7 @@ def confirm_span[
                 # The budget or the stack ran out: finish this start on the
                 # heap-stack backtracker, same end pin. Every SAVE on the unwind restored its slot,
                 # so `slots` are as this attempt found them.
-                memo = _new_memo(1)
+                sbt_note_give_up(memo)
                 r = _confirm_stack_continue[pattern=pattern, NS=NS](
                     input, s, slots, end
                 )

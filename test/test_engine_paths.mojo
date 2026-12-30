@@ -15,7 +15,11 @@ Two kinds of test live here, grouped by cost:
 
 from emberregex import Regex
 from emberregex.ast import AnchorKind
-from emberregex.backtrack import sbt_memo_rows_of
+from emberregex.backtrack import (
+    sbt_backref_bounded,
+    sbt_depth_plan,
+    sbt_memo_rows_of,
+)
 from emberregex.engine import (
     _build_static_nfa,
     _lead_loop_class,
@@ -251,6 +255,23 @@ def test_heap_backtracker_remembers_with_the_captures() raises:
     var t = Array[Int, 4](fill=-1)
     assert_equal(_hbt[4, True](p, text, t, anchored_end=True), 60)
     assert_equal(t[3], 16)
+
+
+def test_which_backreference_walk_needs_a_budget() raises:
+    """Any with a loop around a choice, in a lookahead too, or with many
+    choices in a row. The others pay for none."""
+    var bounded: List[String] = ["(\\w)\\1", "\\b(\\w+)\\s+\\1\\b"]
+    var explode: List[String] = [
+        "([\"'])(?:\\\\.|(?!\\1).)*\\1",
+        "(a)(?=(?:a|aa)*b)\\1",
+        "(a)\\1(?:a|aa){25}b",
+    ]
+    for p in bounded.copy() + explode.copy():
+        var nfa = _build_static_nfa(p)
+        var plan = sbt_depth_plan(nfa, split_cycle_flags(nfa))
+        assert_equal(
+            sbt_backref_bounded(nfa, plan.general_loop), p in bounded, p
+        )
 
 
 # --- Pike VM, driven directly -----------------------------------------------

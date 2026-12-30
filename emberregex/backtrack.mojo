@@ -876,14 +876,37 @@ comptime SBT_BUDGET = 200_000
 comptime SBT_HEAP_RETRY_BUDGET = 2_000
 
 
+def sbt_backref_bounded(nfa: NFA, general_loop: Bool) -> Bool:
+    """Comptime: is a walk that reads captures short without a budget? Without
+    a loop around a choice the ways through a pattern are a small power of the
+    input's length, unless it has many choices in a row (`(?:a|aa){30}`). A
+    budget is a test at each SPLIT, a tenth of `\\b(\\w+)\\s+\\1\\b`."""
+    if general_loop:
+        return False
+    var splits = 0
+    for i in range(len(nfa.states)):
+        if nfa.states.unsafe_ptr()[unsafe_offset=i].kind == .split:
+            splits += 1
+    return splits <= 8
+
+
 @always_inline
-def sbt_backref_budget(rest: Int, first: Bool) -> Int:
-    """The budget of a walk that reads captures, with `rest` bytes in front of
-    it: what stays linear, or is a few milliseconds of work, never leaves it.
-    An attempt after the `first` that gave up gets less."""
-    if first:
-        return (1 << 21) + 256 * rest
-    return SBT_HEAP_RETRY_BUDGET + 32 * rest
+def sbt_backref_budget(input_len: Int, memo: List[UInt64]) -> Int:
+    """The budget of a walk that reads captures: what stays linear, or is a few
+    milliseconds of work, never leaves it. An attempt after one that gave up
+    (`sbt_note_give_up`) gets less. Both are the same for every attempt of a
+    search, and their bits show the compiler that they are far above zero, so
+    that the first tests of an attempt fold: 1 to 4 ns each."""
+    if likely(len(memo) == 0):
+        return (1 << 21) | ((input_len << 8) & (Int.max >> 1))
+    return SBT_HEAP_RETRY_BUDGET | ((input_len << 5) & (Int.max >> 1))
+
+
+@always_inline
+def sbt_note_give_up(mut memo: List[UInt64]):
+    """The length of a memo that holds nothing. It must not allocate: a List
+    that may have to be freed cost every search of such a pattern 8 ns."""
+    memo._len = 1
 
 
 # What the failed attempts of one walk may spend together, per byte of input
