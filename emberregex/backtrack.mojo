@@ -4313,6 +4313,8 @@ def _sbt_walk[
             comptime if anchored_end:
                 if end_at >= 0:
                     end = end_at
+                    if pos > end_at:
+                        return -1
             var limit = end
             comptime if chi >= 0:
                 if pos + chi < limit:
@@ -4753,6 +4755,11 @@ def _sbt_walk[
                 comptime if anchored_end:
                     if end_at >= 0:
                         input_len = end_at
+                        # What came before may have gone past the pin (a
+                        # reference, a longer arm). The skip below ends at
+                        # it, and would take the walk back to it.
+                        if pos > end_at:
+                            return -1
                 var cur = pos
                 comptime ROW = state.loop_row if (
                     not memo_on and (state.loop_again or not anchored_end)

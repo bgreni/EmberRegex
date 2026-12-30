@@ -249,6 +249,19 @@ def test_lookaround_confirm_is_exact_past_the_budget() raises:
     assert_true(som[0] == SetSpan(1, 2, 31), "start found past the budget")
 
 
+def test_a_walk_past_its_pinned_end_stays_failed() raises:
+    # The confirm of an end at 4 or 5 takes "aob" and `\\1`, which ends at 6.
+    # The lazy loop behind it set such a walk back to the pin and accepted.
+    comptime S = RegexSet[["(a\\w*)\\1c*?", "(a\\w*)\\1c{0,3}?"]]
+    comptime n_confirm = len(S._confirm_ids)
+    assert_equal(n_confirm, 2)
+    var want = List[SetMatch]()
+    for end in range(6, 9):
+        want.append(SetMatch(0, end))
+        want.append(SetMatch(1, end))
+    assert_reports(S().scan("aobaobcc"), want, "ends past the reference")
+
+
 def test_backref_multi_byte_group() raises:
     var db = RegexSet[["(ab)\\1", "xy"]]()
     assert_reports(
