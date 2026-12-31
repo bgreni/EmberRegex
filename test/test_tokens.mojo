@@ -245,6 +245,16 @@ def test_matches_far_apart() raises:
         assert_equal(rng[0], -1)
         assert_equal(gate.skip, 1 - m[1])
     assert_equal(C._near_gate(62, 0).skip, 1)
+    # Windows full of places that begin no match are no success either.
+    comptime AT = R["@\\w\\d*"]
+    var none = "@ " * 200
+    var strict = _NearGate()
+    var v = TokWindow(none.byte_length())
+    var free = Array[Int, AT._num_slots](fill=-1)
+    var since = 0
+    for backoff in [1, 1, 3]:
+        _ = AT()._tok_next(none.as_bytes(), since, v, strict, free)
+        assert_equal(strict.backoff, backoff)
     # Two loops behind one byte take their time in the walk: a window with one
     # match is no failure there (tags 36 bytes apart: 1.6 times as long).
     comptime LEAST = _lane_tok_least[",\\s*", RegexFlags()]()

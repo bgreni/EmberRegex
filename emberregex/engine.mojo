@@ -3237,11 +3237,14 @@ def _lane_tok_asks[pattern: String, flags: RegexFlags]() -> Bool:
 
 def _lane_iter_late[pattern: String, flags: RegexFlags]() -> Bool:
     """Is the state of the pattern's own lane kept apart from a `MatchIter`
-    (`_LateRest`)? Where that is the second lane to be asked, unless it is a
-    scan for one byte: that one is asked most."""
+    (`_LateRest`)? Where that is the second lane to be asked, unless it is asked
+    most: it is a scan for one byte, or a match is most of a line."""
     comptime R = Regex[pattern, flags]
     comptime if R._TOK.ok:
-        return comptime (not R._tok_scans)
+        return comptime (
+            not R._tok_scans
+            and R._strategy.start_anchor != AnchorKind.bol_multiline
+        )
     return False
 
 

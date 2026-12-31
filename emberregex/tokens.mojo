@@ -1680,7 +1680,7 @@ def tok_next[
                         comptime (scanned) and pos - since > TOK_FAR
                     ):
                         near.answer(False)
-                    elif not few and (comptime (strict) or hit):
+                    elif hit and not few:
                         comptime if allowed == TOK_FAILS and not strict:
                             near.backoff = 0
                         else:
