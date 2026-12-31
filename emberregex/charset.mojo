@@ -13,7 +13,7 @@ from .constants import (
     CHAR_Z_LOWER,
     CHAR_Z_UPPER,
 )
-from .raw import Raw
+from .raw import Raw, max, range
 
 # 32 bytes = 256 bits: one bit per possible byte value (0–255).
 # This is a semantic constant (the size of the lookup table), not a hardware SIMD width.

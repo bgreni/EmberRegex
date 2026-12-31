@@ -12,6 +12,7 @@ bytes at comptime (`table_bytes`), turned into a `StringLiteral` once per
 `Regex` (`static_bytes`), and read through `ptr()` in the walkers.
 """
 
+from .raw import min, range
 from std.collections import Array, List
 from std.collections.string.string_span import _get_kgen_string
 from std.sys import size_of

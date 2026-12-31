@@ -39,7 +39,7 @@ from std.sys import simd_width_of
 from std.sys.info import CompilationTarget
 from std.sys.intrinsics import likely, llvm_intrinsic, unlikely
 
-from .raw import Raw, ordinal
+from .raw import Raw, max, min, ordinal, range
 from .charset import BITMAP_WIDTH
 from .constants import CHAR_NEWLINE, is_word_byte
 from .fingerprint import bits_prob

@@ -41,10 +41,9 @@ Patterns without a usable literal are the caller's business (`residual`).
 """
 
 from std.bit import count_leading_zeros, count_trailing_zeros, pop_count
-from std.math import max, min
 from std.sys.intrinsics import unlikely
 
-from .raw import filled, span_cut
+from .raw import filled, max, min, range, span_cut
 from .ast import AnchorKind
 from .nfa import NFA, NFAStateKind
 from .set_index import (

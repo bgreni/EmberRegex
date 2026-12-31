@@ -17,12 +17,11 @@ matches.
 """
 
 from std.bit import count_trailing_zeros
-from std.math import max, min
 from std.sys import size_of
 from std.sys.intrinsics import unlikely
 
 from .constants import CHAR_NEWLINE, is_word_byte
-from .raw import Raw
+from .raw import Raw, max, min, range
 from .static_dfa import (
     EDFA_EOL_AT_END,
     EDFA_EOL_AT_NEWLINE,

@@ -45,7 +45,7 @@ from .fingerprint import (
 from .gap import GAP_NOT_BEGUN, GapAt
 from .constants import is_word_byte
 from .nfa import NFA, NFAStateKind
-from .raw import Raw, filled
+from .raw import Raw, filled, max, min, range
 from .set_index import BYTE_FREQ, _cell_freq
 from .simd_kernels import (
     HAS_FAST_BYTE_SHUFFLE,
@@ -67,7 +67,7 @@ from .simd_scan import (
 )
 from .static_bytes import filled_string
 
-from std.math import iota, max, min
+from std.math import iota
 from std.memory import bitcast
 from std.sys import simd_width_of
 

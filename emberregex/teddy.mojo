@@ -26,6 +26,7 @@ requires HAS_FAST_BYTE_SHUFFLE (see simd_kernels.mojo).
 from std.sys import simd_width_of
 
 
+from .raw import max, min, range
 from .optimize import LiteralAlt, RANK_SHARES
 from .simd_kernels import _NibbleTable, nibble_lookup
 from .simd_scan import (

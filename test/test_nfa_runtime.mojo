@@ -13,6 +13,7 @@ node's SPLIT/SAVE states), so an assertion on `states[i]` pins the
 numbering every downstream table keys off, not just the language.
 """
 
+from emberregex import raw
 from emberregex.ast import AST, ASTNode, AnchorKind, _anchor_of_code
 from emberregex.choices import CH_TRIES, sbt_choices
 from emberregex.backtrack import (
@@ -2354,6 +2355,29 @@ def test_literals_that_a_branch_begins_with() raises:
             got += " "
         got = String(got.replace("  ", " ").strip())
         assert_equal(got, want, pattern)
+
+
+def test_the_range_max_and_min_of_the_library() raises:
+    for a in range(-3, 4):
+        for b in range(-3, 4):
+            assert_equal(raw.max(a, b), max(a, b))
+            assert_equal(raw.min(a, b), min(a, b))
+            var want = [i for i in range(a, b)]
+            var got = List[Int]()
+            for i in raw.range(a, b):
+                got.append(i)
+            assert_equal(got, want)
+            for step in [-7, -2, -1, 1, 2, 3, 256]:
+                want = [i for i in range(a, b, step)]
+                got.clear()
+                for i in raw.range(a, b, step):
+                    got.append(i)
+                assert_equal(got, want)
+    var n = 0
+    for i in raw.range(5):
+        assert_equal(i, n)
+        n += 1
+    assert_equal(n, 5)
 
 
 def main() raises:

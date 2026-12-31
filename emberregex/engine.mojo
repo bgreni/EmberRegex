@@ -13,7 +13,14 @@ backtrack.mojo for what that does and does not flatten.
 """
 
 
-from .raw import Raw, ordinal, span_cut
+from .raw import (
+    Raw,
+    max,
+    min,
+    ordinal,
+    range,
+    span_cut,
+)
 from .constants import (
     CHAR_BACKSLASH,
     CHAR_CR,

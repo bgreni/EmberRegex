@@ -24,8 +24,8 @@ patterns quiet so only the combination itself is reported.
 
 from std.builtin.globals import global_constant
 from std.collections import Array
-from std.math import min
 
+from .raw import range
 from .set_pike import SetMatch
 
 # RPN opcodes. Operands are the pattern ids themselves (>= 0), so the

@@ -41,7 +41,7 @@ from std.collections import Array
 from std.memory import pack_bits
 from std.sys import simd_width_of
 
-from .raw import Raw
+from .raw import Raw, range
 from .static_bytes import filled_string
 from .static_dfa import (
     EDFA_EOL_AT_END,

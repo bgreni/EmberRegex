@@ -42,6 +42,7 @@ from std.bit import count_trailing_zeros
 from std.builtin.globals import global_constant
 from std.collections import Array
 
+from .raw import range
 from .ast import AnchorKind
 from .constants import CHAR_NEWLINE
 from .nfa import NFA, NFAStateKind

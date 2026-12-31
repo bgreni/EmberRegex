@@ -17,7 +17,7 @@ hands back where they have become rare (`near`). The tables are data and
 there is one walker for all patterns.
 """
 
-from .raw import Raw
+from .raw import Raw, min, range
 from .simd_kernels import NIBBLE_TABLE_SIZE
 from .static_bytes import filled_string
 from .static_dfa import EagerDFA

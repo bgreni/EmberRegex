@@ -48,7 +48,7 @@ from std.collections import Array
 from std.math import iota
 from std.sys import simd_width_of
 
-from .raw import Raw
+from .raw import Raw, max, range
 from .ast import AnchorKind
 from .constants import CHAR_NEWLINE, is_word_byte
 from .nfa import NFA, NFAStateKind

@@ -44,10 +44,11 @@ segment after the other; the caller sorts.
 """
 
 from std.bit import count_trailing_zeros
-from std.math import iota, max, min
+from std.math import iota
 from std.sys import simd_width_of
 from std.sys.intrinsics import masked_load, unlikely
 
+from .raw import max, min, range
 from .nfa import NFA
 from .optimize import RANK_SHARES
 from .set_ac import AC_ENTRY_MAX, AC_MAX

@@ -6,7 +6,7 @@ parses while the program is built and `check_template` at run time, and
 both of those report it.
 """
 
-from .raw import span_cut
+from .raw import range, span_cut
 from .constants import (
     CHAR_A_LOWER,
     CHAR_A_UPPER,

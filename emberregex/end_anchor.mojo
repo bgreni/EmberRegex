@@ -15,7 +15,7 @@ line, and when the bytes a match ends with are not what most lines end
 with. The line ends are then looked for together with such a byte in front
 of them (a two-byte `Fingerprint`)."""
 
-from .raw import Raw
+from .raw import Raw, range
 from .ast import AnchorKind
 from .constants import CHAR_NEWLINE
 from .fingerprint import (

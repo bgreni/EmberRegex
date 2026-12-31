@@ -5,7 +5,7 @@ skip-ahead. A literal prefix is the sequence of bytes that every
 match must start with.
 """
 
-from .raw import Raw
+from .raw import Raw, max, min, range
 from .constants import CHAR_NEWLINE
 from .nfa import NFA, NFAStateKind, split_cycle_flags
 from .charset import BITMAP_WIDTH

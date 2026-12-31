@@ -45,10 +45,9 @@ mostly start with a character class.
 
 from std.bit import count_trailing_zeros, pop_count
 from std.builtin.globals import global_constant
-from std.math import max, min
 from std.os import abort
 
-from .raw import span_cut
+from .raw import max, min, range, span_cut
 from .constants import CHAR_NEWLINE
 from .fallback import MatchLimitExceeded
 from .nfa import NFA, NFAStateKind, nfa_pack, nfa_unpack

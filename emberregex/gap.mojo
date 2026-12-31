@@ -20,7 +20,7 @@ set gives a start that is only a lower bound, in one backward scan, is as
 good where the text has such bytes often enough, and works for engines
 without a reverse automaton."""
 
-from .raw import Raw
+from .raw import Raw, max, min, range
 from .nfa import NFA, NFAStateKind
 from .fingerprint import (
     ByteBits,

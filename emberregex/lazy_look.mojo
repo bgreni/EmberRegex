@@ -6,6 +6,7 @@ there is one the walk just goes on; a wide alternation is one table read, and
 not a visit to each arm.
 """
 
+from .raw import range
 from .fallback import EngineGaveUp
 from .lazy_lf import (
     LazyLF,

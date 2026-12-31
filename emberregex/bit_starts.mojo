@@ -18,13 +18,12 @@ taken to match: the answer is a filter. `build_bit_plan` is comptime; `bits_find
 """
 
 from std.bit import count_leading_zeros
-from std.math import max, min
 
 from .class_runs import ByteSet, _B64, _hit, _mask64
 from .constants import is_word_byte
 from .fingerprint import _state_set, bits_prob
 from .nfa import NFA, NFAStateKind
-from .raw import Raw
+from .raw import Raw, max, min, range
 from .simd_kernels import ByteBits, WORD_BITS, bits_count
 from std.bit import bit_reverse
 from std.sys.info import CompilationTarget
@@ -185,7 +184,7 @@ struct _Builder(Movable):
             min(a, b),
             max(a, b),
             self.prob[a] + self.prob[b],
-            Int(min(self.steps[a], self.steps[b])),
+            min(Int(self.steps[a]), Int(self.steps[b])),
         )
 
     def take(mut self, nfa: NFA, s: Int, then: Int, loop: Bool) -> Int:

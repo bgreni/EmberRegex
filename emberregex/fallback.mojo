@@ -5,7 +5,7 @@ from std.memory import unsafe_memset_zero
 from std.memory.alloc import unsafe_alloc
 from std.sys.intrinsics import likely, unlikely
 
-from .raw import ordinal
+from .raw import max, min, ordinal
 
 
 enum EngineGaveUp(Writable):

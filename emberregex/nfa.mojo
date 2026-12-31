@@ -5,9 +5,16 @@ Each AST node maps to a small NFA fragment with a start state and
 a list of dangling output arrows (patch list).
 """
 
-from std.math import max, min
 
-from .raw import Raw, of_ordinal, ordinal, span_cut
+from .raw import (
+    Raw,
+    max,
+    min,
+    of_ordinal,
+    ordinal,
+    range,
+    span_cut,
+)
 from .constants import (
     CHAR_A_LOWER,
     CHAR_A_UPPER,

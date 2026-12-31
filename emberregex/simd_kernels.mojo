@@ -31,7 +31,15 @@ from std.sys import simd_width_of
 from std.sys.info import CompilationTarget
 from std.sys.intrinsics import llvm_intrinsic
 
-from .raw import Raw, ordinal, ramp, span_cut
+from .raw import (
+    Raw,
+    max,
+    min,
+    ordinal,
+    ramp,
+    range,
+    span_cut,
+)
 from .charset import BITMAP_WIDTH
 from .simd_scan import (
     SHORT_MIN,

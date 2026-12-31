@@ -27,7 +27,7 @@ whole pattern. It reads through everything of zero width, MATCH included, which
 
 from std.memory import bitcast
 
-from .raw import Raw, filled
+from .raw import Raw, filled, max, min, range
 from .ast import AnchorKind
 from .charset import BITMAP_WIDTH
 from .constants import CHAR_CR, CHAR_NEWLINE

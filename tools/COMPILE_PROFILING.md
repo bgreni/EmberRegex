@@ -112,6 +112,14 @@ seconds per pass, and the IR in front of any pass. Rules found with it:
 - `p[unsafe_offset=i]` on a `Pointer` is 27 lines of IR, on a `Raw` (raw.mojo)
   one, and no slower in the interpreter. The passes behind it fold most of
   that, so it is worth 0.3 %, and 10-15 % of a determinizer's time.
+- **`range`, `max` and `min` are the library's own** (raw.mojo), imported by
+  name over the ones that need no import. Std's are generic over the type and
+  `@always_inline`: 50 lines of IR a loop, 11 for the larger of two `Int`s; ours
+  are 23 and 2. 620 loops and 760 `max` and `min` are 17,500 lines of 289,000:
+  -1.5 % of the executed blocks for one search, -1.7 % for one match, -1.1 % for
+  ten searches. The loop must end on `==`, like std's: with `<` its step is more
+  work for the interpreter, and ten patterns got nothing from it. An `a + b` of
+  two `Int`s is 11 lines too, an `a == b` 15; there is no such way round them.
 - **An engine that a pattern cannot need is worth a comptime flag even where a
   run-time test already keeps it out.** The Pike VM carried the heap walk, the
   lookahead table and a nested simulation into every program that has a
@@ -131,11 +139,9 @@ seconds per pass, and the IR in front of any pass. Rules found with it:
   a file is Mojo's own prelude (121,000 lines of IR), not the library.
 - What did NOT matter: the size of `Regex` as a type (fields made `NoneType`:
   -0.1 %), hiding an engine behind a type chosen at compile time (`Heavy if c
-  else Nothing`, a trait's method: both are compiled all the same), a loop
-  iterator of 20 lines of IR in place of std's `range` with 45 (over 550 loops:
-  -1.3 % for one search, +0.3 % for ten), the parser's `name == "alpha"` and
-  error strings (-0.03 % for 120 places), `--run-parameter-verifier=false`
-  (nothing).
+  else Nothing`, a trait's method: both are compiled all the same), the
+  parser's `name == "alpha"` and error strings (-0.03 % for 120 places),
+  `--run-parameter-verifier=false` (nothing).
 
 ## `mut` arguments go by value (Mojo 1.3.0, 2026-12)
 

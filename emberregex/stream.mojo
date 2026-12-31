@@ -37,7 +37,7 @@ behind, so all of them together read a constant multiple of the text.
 from std.memory import unsafe_memcpy
 from std.os import abort
 
-from .raw import span_cut
+from .raw import max, min, range, span_cut
 from .ast import AnchorKind
 from .constants import CHAR_NEWLINE, is_word_byte
 from .choices import _min_match_len

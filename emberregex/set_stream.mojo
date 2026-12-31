@@ -42,6 +42,7 @@ and 3-way split.
 
 from std.os import abort
 
+from .raw import range
 from .set_bitnfa import (
     BitStreamState,
     bitnfa_stream_chunk,

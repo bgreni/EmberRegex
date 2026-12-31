@@ -26,7 +26,7 @@ from std.memory import bitcast
 from std.sys import inlined_assembly
 from std.sys.intrinsics import likely, unlikely
 
-from .raw import Raw
+from .raw import Raw, max, min, range
 from .ast import AnchorKind
 from .backtrack import (
     SbtInfo,

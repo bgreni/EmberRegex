@@ -25,8 +25,8 @@ they cost nothing per byte.
 
 from std.builtin.globals import global_constant
 from std.collections import Array
-from std.math import max
 
+from .raw import max, range
 from .ast import AnchorKind
 from .nfa import NFA, NFAStateKind
 from .set_pike import SetMatch, SetSpan

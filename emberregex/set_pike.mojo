@@ -18,9 +18,10 @@ time, so this engine has no capability gaps against the pattern surface
 the union builder accepts.
 """
 
-from std.math import max
 from std.sys.intrinsics import unlikely
 
+from std.math import max
+from .raw import range
 from .constants import CHAR_NEWLINE
 from .executor import _bt_check_anchor
 from .utf8 import inside_char

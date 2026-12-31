@@ -38,12 +38,11 @@ guess, and it is the automata that walk side by side (`_walk_together`).
 
 from std.bit import count_trailing_zeros
 from std.collections import Array
-from std.math import max, min
 from std.memory import pack_bits
 from std.sys import simd_width_of
 from std.sys.intrinsics import unlikely
 
-from .raw import filled
+from .raw import filled, max, min, range
 from .ast import AnchorKind
 from .nfa import NFA, NFAStateKind
 from .set_index import BYTE_FREQ, _get, _put

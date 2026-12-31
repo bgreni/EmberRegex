@@ -78,3 +78,106 @@ def span_cut[
     return Span[Byte, o](
         unsafe_ptr=s.unsafe_ptr().unsafe_offset(start), length=end - start
     )
+
+
+struct Upto(Iterator, TrivialRegisterPassable):
+    """What `range` gives."""
+
+    comptime Element = Int
+
+    var at: Int
+    var end: Int
+
+    def __init__(out self, at: Int, end: Int):
+        self.at = at
+        # (So that one `==` ends the loop.)
+        self.end = max(at, end)
+
+    @always_inline
+    def __iter__(self) -> Self:
+        return self
+
+    @always_inline
+    def __next__(mut self) raises StopIteration -> Int:
+        var i = self.at
+        if i == self.end:
+            raise StopIteration()
+        self.at = i + 1
+        return i
+
+
+struct Strides(Iterator, TrivialRegisterPassable):
+    """What `range` gives with a step."""
+
+    comptime Element = Int
+
+    var at: Int
+    var left: Int
+    var step: Int
+
+    def __init__(out self, at: Int, end: Int, step: Int):
+        self.at = at
+        self.step = step
+        self.left = 0
+        if step > 0:
+            self.left = max(end - at + step - 1, 0) // step
+        else:
+            self.left = max(at - end - step - 1, 0) // -step
+
+    @always_inline
+    def __iter__(self) -> Self:
+        return self
+
+    @always_inline
+    def __next__(mut self) raises StopIteration -> Int:
+        if self.left == 0:
+            raise StopIteration()
+        self.left -= 1
+        var i = self.at
+        self.at = i + self.step
+        return i
+
+
+def range(end: Int) -> Upto:
+    """The library's own `range`, `max` and `min`, which take the place of the
+    ones that need no import. They do the same; but those of std are written out
+    at every use, for every type that there may be, and this many times in a
+    library that is compiled into every program: 50 lines of IR a loop where
+    this one has 23, 11 for the larger of two `Int`s and here 2."""
+    return Upto(0, end)
+
+
+def range(start: Int, end: Int) -> Upto:
+    return Upto(start, end)
+
+
+def range(start: Int, end: Int, step: Int) -> Strides:
+    return Strides(start, end, step)
+
+
+def max(a: Int, b: Int) -> Int:
+    return a if a > b else b
+
+
+def max(a: Float64, b: Float64) -> Float64:
+    return a if a > b else b
+
+
+def max(a: UInt32, b: UInt32) -> UInt32:
+    return a if a > b else b
+
+
+def min(a: Int, b: Int) -> Int:
+    return a if a < b else b
+
+
+def min(a: Float64, b: Float64) -> Float64:
+    return a if a < b else b
+
+
+def min(a: UInt32, b: UInt32) -> UInt32:
+    return a if a < b else b
+
+
+def min(a: UInt64, b: UInt64) -> UInt64:
+    return a if a < b else b

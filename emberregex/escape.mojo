@@ -1,6 +1,9 @@
 """`escape()`: quote a string so a pattern matches it literally."""
 
 
+from .raw import range
+
+
 @always_inline
 def _is_special(b: Byte) -> Bool:
     """The bytes Python 3.7+ `re.escape` puts a backslash in front of:

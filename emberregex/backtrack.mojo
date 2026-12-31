@@ -50,7 +50,15 @@ from std.sys import simd_width_of, size_of
 from std.sys.info import CompilationTarget
 from std.sys.intrinsics import likely, llvm_intrinsic, unlikely
 
-from .raw import Raw, filled, ordinal, span_cut
+from .raw import (
+    Raw,
+    filled,
+    max,
+    min,
+    ordinal,
+    range,
+    span_cut,
+)
 from .constants import (
     CHAR_NEWLINE,
     ascii_to_lower,
@@ -3857,7 +3865,7 @@ def _sbt_arm_table(arms: String) -> String:
     var out = filled_string(256, 255)
     var p = out.unsafe_ptr_mut()
     var a = arms.unsafe_ptr()
-    for i in reversed(range(arms.byte_length() // (1 + BITMAP_WIDTH))):
+    for i in range(arms.byte_length() // (1 + BITMAP_WIDTH) - 1, -1, -1):
         var at = i * (1 + BITMAP_WIDTH)
         for b in range(256):
             if a[unsafe_offset=at + 1 + (b >> 3)] >> UInt8(b & 7) & 1 == 0:

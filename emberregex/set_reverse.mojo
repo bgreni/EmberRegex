@@ -44,8 +44,8 @@ length, which is why SOM is a separate entry point rather than something
 from std.bit import count_trailing_zeros, pop_count
 from std.builtin.globals import global_constant
 from std.collections import Array
-from std.math import max
 
+from .raw import max, range
 from .ast import AnchorKind
 from .constants import CHAR_NEWLINE
 from .nfa import NFA, NFAStateKind

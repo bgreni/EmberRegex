@@ -47,6 +47,7 @@ from std.collections import Array
 from std.memory import bitcast
 from std.memory.alloc import unsafe_alloc
 
+from .raw import max, min, range
 from .ast import AnchorKind
 from .charset import CharSet
 from .constants import is_word_byte

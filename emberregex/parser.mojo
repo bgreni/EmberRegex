@@ -8,7 +8,7 @@ Grammar (Milestone 1):
     atom       = CHAR | '.' | '[' charset ']' | '(' regex ')' | '\\' ESCAPE
 """
 
-from .raw import Raw, span_cut
+from .raw import Raw, max, min, range, span_cut
 from .constants import (
     CHAR_A_LOWER,
     CHAR_A_UPPER,

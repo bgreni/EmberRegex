@@ -18,7 +18,15 @@ from std.collections import Array
 from std.math import iota
 from std.sys import simd_width_of
 
-from .raw import Raw, ordinal, ramp, span_cut
+from .raw import (
+    Raw,
+    max,
+    min,
+    ordinal,
+    ramp,
+    range,
+    span_cut,
+)
 from .ast import AnchorKind
 from .constants import CHAR_NEWLINE, is_word_byte
 from .nfa import NFA, NFAStateKind

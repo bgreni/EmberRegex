@@ -27,7 +27,7 @@ from std.memory import bitcast, pack_bits
 from std.sys import simd_width_of
 from std.sys.info import CompilationTarget
 
-from .raw import span_cut
+from .raw import range, span_cut
 
 comptime _NIBBLE_MASK = (
     CompilationTarget.has_neon() and simd_width_of[DType.uint8]() == 16

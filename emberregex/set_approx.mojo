@@ -35,6 +35,7 @@ and a hard cap (`APPROX_MAX_STATES`) because the state count grows like
 `k * states * 4`.
 """
 
+from .raw import range
 from .charset import CharSet
 from .nfa import NFA, NFAState, NFAStateKind
 

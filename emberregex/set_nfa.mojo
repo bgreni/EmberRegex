@@ -25,6 +25,7 @@ pattern with one goes into the union widened, and its reports are confirmed
 (set_prefilter.mojo).
 """
 
+from .raw import range
 from .ast import AST, ASTNodeKind, AnchorKind
 from .choices import _min_match_len
 from .set_approx import approx_nfa, splice_nfa

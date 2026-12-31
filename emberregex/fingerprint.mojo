@@ -32,7 +32,7 @@ from std.math import iota
 from std.memory import bitcast
 from std.sys import simd_width_of
 
-from .raw import Raw, span_cut
+from .raw import Raw, max, min, range, span_cut
 from .constants import is_word_byte
 from .nfa import NFA, NFAStateKind
 from .optimize import LiteralAlt, RANK_SHARES, loop_body_bitmap

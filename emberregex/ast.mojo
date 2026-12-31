@@ -8,7 +8,7 @@ Children are referenced by index into the AST's node pool.
 
 from .charset import CharSet, pool_charset
 from .flags import RegexFlags
-from .raw import Raw, of_ordinal, ordinal
+from .raw import Raw, of_ordinal, ordinal, range
 from std.os import abort
 from std.sys import size_of
 

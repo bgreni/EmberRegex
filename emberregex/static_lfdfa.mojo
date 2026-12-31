@@ -46,7 +46,7 @@ Continuation closures are memoized per target state in one flat pool.
 
 from std.bit import count_leading_zeros, count_trailing_zeros
 
-from .raw import Raw, filled, ramp
+from .raw import Raw, filled, max, min, ramp, range
 from .ast import AnchorKind
 from .nfa import NFA, NFAStateKind
 from .static_dfa import (

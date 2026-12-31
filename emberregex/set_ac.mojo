@@ -62,6 +62,7 @@ Caps (all comptime, all "decline the lane and fall through"):
 from std.builtin.globals import global_constant
 from std.collections import Array
 
+from .raw import range
 from .static_bytes import filled_string
 from .nfa import NFA
 from .set_literal import extract_literal_chains

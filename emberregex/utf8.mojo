@@ -19,7 +19,7 @@ lone continuation byte mid-character. With it, `(?u)`
 patterns are codepoint-correct while the engines stay byte-level.
 """
 
-from .raw import Raw, span_cut
+from .raw import Raw, max, range, span_cut
 from .case_tables import (
     CASE_CHAR0,
     CASE_CPS,

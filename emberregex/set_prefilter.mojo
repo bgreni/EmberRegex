@@ -49,9 +49,8 @@ superset match rather than to the input.
 """
 
 from std.collections import Array
-from std.math import max, min
 
-from .raw import span_cut
+from .raw import max, min, range, span_cut
 from .ast import AST, ASTNode, ASTNodeKind, AnchorKind, AstAnchor
 from .charset import CharSet
 from .backtrack import (

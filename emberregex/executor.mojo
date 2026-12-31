@@ -10,7 +10,7 @@ per-state heap allocations. SAVE states use in-place modification
 with restore-on-return to eliminate slot copying.
 """
 
-from .raw import Raw
+from .raw import Raw, max, range
 from .constants import (
     CHAR_NEWLINE,
     ascii_to_lower,
