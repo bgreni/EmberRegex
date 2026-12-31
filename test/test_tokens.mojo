@@ -86,7 +86,7 @@ def test_arms_of_no_width() raises:
     `$` a candidate at the end of the text, where there is no byte to take for
     granted."""
     _sweep["\\w+|$"](["ab", " ", "=", "\n", "é"])
-    _sweep["(?:^|,)(\\d+)[-+ ]?"](["1", ",2", ",", "+", ",3-", "x"])
+    _sweep["(?:(?:^)|,)(\\d+)[-+ ]?"](["1", ",2", ",", "+", ",3-", "x"])
 
 
 def test_no_choice_to_come_back_to() raises:

@@ -839,9 +839,29 @@ are the cheaper test (`alt_fingerprint`: `Huck\w+|Saw\w+`), a fingerprint takes
 over from Teddy after the first 512 bytes ahead; its candidate check asks up to
 four branches apart.
 
+`(?:^|/)x`, a group in front with `^` for one arm, has neither a prefix nor a
+class at its start. Its searches are one attempt at the start of the text, where
+the first byte allows the `^` arm (`_at_text_start`), and behind that the
+searches of the pattern without that arm (`Regex._mid`, made from the pattern's
+text by `without_bol_arm`), in whatever lane it has. Not for a pattern whose
+attempts may walk the text more than once, nor where the other pattern's `Regex`
+is dear to make; and the arm stays where it hides nothing: under an end plan,
+where the other pattern would start from a literal inside it
+(`(?:^|[^a-z])if(?:[^a-z]|$)`), and where this one has a start plan and the other
+only hops from one byte to the next (`(?:^|;)\s*(\w+)=`). In front of the attempt
+at the start stands the question for the required byte (`_at_text_start`: -2,
+nothing matches): with one load in a short text, by a scan in a longer one if the
+attempt has no bound.
+
 Where fewer bytes are left than any match takes that is not empty
 (`shortest_nonempty`: 20 for `(?:A+){20}|`), the match is the empty one at once
 (`_only_empty`): else each empty match ahead of the end is a walk to the end.
+
+A single-byte loop in front of a backreference has rows in the walk's
+`SbtLoopMemo` as well, one pair for each of a few texts of the group
+(`_sbt_text_row`): that no `</b>` follows is asked once for all the `<b>` of a
+text (`<(\w+)>.*?</\1>`). Only the last loop that takes most bytes has them, and
+only where one group is read behind it, which was captured in front of it.
 
 A lookahead that a pattern starts with, and that starts with a loop, says as
 much of the later starts (`(?=.*x)a`, `sbt_look_skip`): when no exit of the
@@ -851,12 +871,6 @@ to the next line that has a byte of every such lookahead that asks for a rare
 one (`(?m)^(?=.*[A-Z])(?=.*\d)`: a capital and a digit; `line_needs`,
 `_line_with`), with one class scan over all the lines between; where that scan
 gains nothing, the next `LINE_TRIES` lines are tried without one.
-A single-byte loop in front of a backreference has rows in the walk's
-`SbtLoopMemo` as well, one pair for each of a few texts of the group
-(`_sbt_text_row`): that no `</b>` follows is asked once for all the `<b>` of a
-text (`<(\w+)>.*?</\1>`). Only the last loop that takes most bytes has them, and
-only where one group is read behind it, which was captured in front of it.
-
 
 Two DFA-admission rules are worth knowing because they cut against the
 "no alternation, no suffix → backtracker" default. A word-boundary

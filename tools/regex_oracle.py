@@ -1846,6 +1846,25 @@ def t_heads(ctx):
     return body
 
 
+def t_start(ctx):
+    """A group that begins the pattern and has `^` for one arm
+    (`(?:^|/)[a-c]+`): the searches go on without it behind the start."""
+    rng = ctx.rng
+    arms = [lit_word(ctx, 1, 2) if rng.random() < 0.5 else Node("set", rng.choice(["[a-c]", "\\s", "[^a]", "[^\\]b]", "\\W", "[,;]"]))
+            for _ in range(rng.choice([1, 1, 1, 2]))]
+    arms.insert(rng.randint(0, len(arms)), Node("set", "^"))
+    group = Node("grp", Node("alt", arms), rng.choice(["non", "cap"]))
+    parts = [group]
+    for _ in range(rng.randint(0, 3)):
+        x = Node("set", rng.choice(["[a-c]", "\\w", "[^,]", ".", "\\d"])) if rng.random() < 0.6 else lit_word(ctx, 1, 3)
+        if rng.random() < 0.5:
+            x = Node("rep", x, rng.randint(0, 1), rng.choice([1, 3, None]), rng.random() < 0.2)
+        if rng.random() < 0.3:
+            x = Node("grp", x, "cap")
+        parts.append(x)
+    return Node("cat", parts)
+
+
 def t_words(ctx):
     """A list of whole words (literal_list.mojo): letters in either case, options,
     small sets, entries that begin with another one, and of two words."""
@@ -2134,6 +2153,7 @@ TEMPLATES = {
     "window": t_window,
     "heads": t_heads,
     "words": t_words,
+    "start": t_start,
     "lists": t_lists,
     "fields": t_fields,
     "ahead": t_ahead,
@@ -2178,6 +2198,7 @@ PROFILES = {
     "ends": dict(tw=dict(ends=1), p_i=0.05, p_s=0.15, p_m=0.6, maxlen=400),
     "window": dict(tw=dict(window=1), p_i=0.1, p_s=0.2, p_m=0.05, maxlen=400),
     "heads": dict(tw=dict(heads=1), p_i=0.1, p_s=0.1, p_m=0.05, maxlen=400),
+    "start": dict(tw=dict(start=1), p_i=0.1, p_s=0.1, p_m=0.05, maxlen=400),
     "words": dict(tw=dict(words=1), p_i=0.3, p_s=0.0, p_m=0.0, maxlen=400),
     "lists": dict(tw=dict(lists=1), p_i=0.3, p_s=0.0, p_m=0.0, maxlen=400),
     "fields": dict(tw=dict(fields=1), p_i=0.1, p_s=0.0, p_m=0.05, maxlen=400),

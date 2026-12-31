@@ -9,6 +9,7 @@ from .raw import Raw
 from .constants import CHAR_NEWLINE
 from .nfa import NFA, NFAStateKind, split_cycle_flags
 from .charset import BITMAP_WIDTH
+from .flags import RegexFlags
 from .static_bytes import pack_int_lists, table_bytes, unpack_int_lists
 from std.collections import Array
 from std.memory import bitcast
@@ -2068,3 +2069,109 @@ def loop_body_bitmap(
         case _:
             pass
     return out
+
+
+def without_bol_arm(
+    pattern: String, flags: RegexFlags, only: Bool = False
+) -> String:
+    """Comptime: a pattern that begins with a group of which one arm is `^`
+    (`(?:^|/)x`, `(,|^)x`), without that arm, or "". Behind the start of the
+    text the two match alike; without the arm there is a prefix or a class to
+    look for. With `only` it is the pattern without the other arms.
+
+    It reads the text of the pattern, and says "" to what it does not know:
+    flags that move `^` or change on the way, white space that is not one, and
+    a class with a `[` in it."""
+    if flags.multiline() or flags.verbose():
+        return ""
+    var p = pattern.as_bytes()
+    var n = len(p)
+    var i = 0
+    # `(?i)`, `(?su)`.
+    if n > 3 and p[0] == 0x28 and p[1] == 0x3F:
+        var j = 2
+        while j < n and (p[j] == 0x69 or p[j] == 0x73 or p[j] == 0x75):
+            j += 1
+        if j > 2 and j < n and p[j] == 0x29:
+            i = j + 1
+    if i >= n or p[i] != 0x28:
+        return ""
+    i += 1
+    if i + 1 < n and p[i] == 0x3F:
+        # `(?:` and `(?P<name>`.
+        if p[i + 1] == 0x3A:
+            i += 2
+        elif p[i + 1] == 0x50:
+            while i < n and p[i] != 0x3E:
+                i += 1
+            i += 1
+        else:
+            return ""
+    var arm = i
+    var depth = 0
+    var from_ = -1
+    var to = -1
+    var at = -1
+    var head = i
+    var bars = 0
+    while i < n:
+        var c = p[i]
+        if c == 0x5C:
+            if i + 1 < n and p[i + 1] == 0x51:  # `\\Q`
+                return ""
+            i += 2
+            continue
+        if c == 0x5B:
+            # A class: a `]` right behind its head is one of its bytes.
+            i += 1
+            if i < n and p[i] == 0x5E:
+                i += 1
+            if i < n and p[i] == 0x5D:
+                i += 1
+            while i < n and p[i] != 0x5D:
+                if p[i] == 0x5B or p[i : min(i + 2, n)] == "\\Q".as_bytes():
+                    return ""
+                i += 2 if p[i] == 0x5C else 1
+        elif c == 0x28:
+            depth += 1
+            if i + 2 < n and p[i + 1] == 0x3F:
+                var k = p[i + 2]
+                # Only `:`, `=`, `!`, `<`, `>` and `P`.
+                if not (
+                    k == 0x3A
+                    or k == 0x21
+                    or (k >= 0x3C and k <= 0x3E)
+                    or k == 0x50
+                ):
+                    return ""
+        elif depth == 0 and (c == 0x7C or c == 0x29):
+            var last = c == 0x29
+            if i == arm + 1 and p[arm] == 0x5E and from_ < 0:
+                # The arm and one bar: the one behind it, or in front of it.
+                from_ = arm - 1 if last else arm
+                at = arm
+                to = i if last else i + 1
+            if last:
+                break
+            bars += 1
+            arm = i + 1
+        elif c == 0x29:
+            depth -= 1
+        i += 1
+    if from_ < 0 or bars == 0 or i >= n:
+        return ""
+    if i + 1 < n:
+        # `*`, `+`, `?` and `{`: the group has more passes, or none.
+        var q = p[i + 1]
+        if q == 0x2A or q == 0x2B or q == 0x3F or q == 0x7B:
+            return ""
+    if only:
+        return String(
+            StringSpan(unsafe_from_utf8=p[0:head]),
+            StringSpan(unsafe_from_utf8=p[at : at + 1]),
+            StringSpan(unsafe_from_utf8=p[i:n]),
+        )
+    return String(
+        StringSpan(unsafe_from_utf8=p[0:from_]),
+        StringSpan(unsafe_from_utf8=p[to:n]),
+    )

@@ -81,6 +81,7 @@ from .optimize import (
     FilterPrefix,
     InnerLiteral,
     first_byte_bitmap_of,
+    without_bol_arm,
     LiteralAlt,
     extract_alt_prefix,
     extract_filter_prefix,
@@ -2152,6 +2153,44 @@ def _lane_wide[pattern: String, flags: RegexFlags]() -> Bool:
         and walk_size(R.nfa, WALK_MAX_STATES + 1) > WALK_MAX_STATES
     ):
         return True
+    return False
+
+
+def _lane_mid[pattern: String, flags: RegexFlags]() -> String:
+    comptime R = Regex[pattern, flags]
+    comptime MID = without_bol_arm(pattern, flags)
+    comptime if (
+        MID.byte_length() > 0
+        and not (R._has_backref or R._wide or R.nfa.byte_part)
+        and (R._attempts_linear or _SbtSt[R._pat, R._start].info.single)
+    ):
+        # (Not one whose `Regex` is dear to make: an automaton that is built
+        # at run time, the bounds of the stack. Nor where the arm hides
+        # nothing: a search that comes from the end of the text, or from a
+        # literal inside, `(?:^|[^a-z])if(?:[^a-z]|$)`, is as good with it; and
+        # a start plan is better than hops from `;` to `;` and an attempt at
+        # each, `(?:^|;)\s*(\w+)=` over code: 15 times.)
+        comptime M = Regex[MID, flags]
+        comptime if not (
+            M._use_lazy_lf
+            or M._use_lazy_dfa
+            or M._use_bt_far
+            or M._sbt_plan.needs_guard
+            or R._use_end
+            or M._use_rev_literal
+            or (
+                R._use_plan and not M._use_plan and M._strategy.fprefix_len == 1
+            )
+        ):
+            return comptime (MID)
+    return ""
+
+
+def _lane_each_mid[pattern: String, flags: RegexFlags]() -> Bool:
+    comptime R = Regex[pattern, flags]
+    comptime if R._mid.byte_length() > 0:
+        # (Where the last match ended is not handed on.)
+        return comptime (not Regex[R._mid, flags]._can_be_empty)
     return False
 
 
@@ -4452,8 +4491,12 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     # Too many states for a walk that is code (WALK_MAX_STATES): the
     # backtracker's attempts are made by the heap walk, over the NFA as data
     # (`_bt_wide`), and the searches run on the lazy DFA where it can.
+    comptime _each_mid = _lane_each_mid[Self.pattern, Self.flags]()
     comptime _wide = _lane_wide[Self.pattern, Self.flags]()
     comptime _sbt_plan = _depth_plan_of[Self.pattern, Self.flags]()
+    # `(?:^|/)x` behind the start of the text is `(?:/)x`, which the searches
+    # look for once an attempt at the start has failed. "": no such pattern.
+    comptime _mid = _lane_mid[Self.pattern, Self.flags]()
     comptime _is_unicode = Self.nfa.is_unicode
     # "The fallback is not the Pike VM": the walk is unbudgeted and never
     # raises (see `SbtFallback`).
@@ -8675,7 +8718,25 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             if start_pos > w[1]:
                 return MatchResult[Self._num_slots].no_match()
             input = span_cut(whole, 0, w[1])
-        comptime if Self._use_runs:
+        comptime if Self._mid.byte_length() > 0:
+            if start_pos == 0:
+                var slots = Array[Int, Self._num_slots](fill=-1)
+                var end = self._at_text_start(input, slots)
+                if end >= 0:
+                    return MatchResult[Self._num_slots](
+                        matched=True, start=0, end=end, slots=slots^
+                    )
+                if end == -2:
+                    return MatchResult[Self._num_slots].no_match()
+            var mid = Regex[Self._mid, Self.flags]()
+            var m = mid.search(input, start_pos)
+            return MatchResult[Self._num_slots](
+                matched=m.matched,
+                start=m.start,
+                end=m.end,
+                slots=rebind_var[Array[Int, Self._num_slots]](m.slots.copy()),
+            )
+        elif Self._use_runs:
             comptime if Self._lengths[0] > 1:
                 if len(input) - start_pos < Self._lengths[0]:
                     return MatchResult[Self._num_slots].no_match()
@@ -8738,6 +8799,61 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             if self._asked_absent(input, start_pos, at):
                 return MatchResult[Self._num_slots].no_match()
             return self._search_lane(input, start_pos, True, at)
+
+    @always_inline
+    def _at_text_start[
+        origin: Origin, //
+    ](
+        self,
+        input: Span[Byte, origin],
+        mut slots: Array[Int, Self._num_slots],
+    ) -> Int:
+        """The end of the match that takes the `^` arm of a pattern with a
+        `_mid`, or of one that comes before it there, or -1. (The others are
+        `_mid`'s own.) -2: a text that has no match at all, where the attempt
+        would have been made."""
+        comptime ARM = _build_static_nfa(
+            without_bol_arm(Self.pattern, Self.flags, only=True),
+            Self.flags.value,
+        )
+        comptime if _min_match_len(ARM, 1) > 0:
+            comptime FB = extract_first_byte_bitmap(ARM)
+            if len(input) == 0 or not _sbt_first_byte_test[
+                FB, _sbt_single_byte(FB)
+            ](input.unsafe_get(0)):
+                return -1
+            comptime if bits_prob(bitcast[DType.uint64, 4](FB)) >= NEAR_COMMON:
+                # (As `_near_eager`: most texts begin with such a byte.)
+                if self._short_absent_from(input, 0):
+                    return -2
+        comptime if Self._lengths[1] < 0:
+            # An attempt may walk far before it misses what is not there; and
+            # what is there lies in the match, if there is one here.
+            if len(input) > NEAR_ASK_FIRST and self._required_byte_absent(
+                input, 0
+            ):
+                return -2
+        var budget = SBT_BUDGET
+        var end = _sbt_try_match[
+            pattern=Self._pat, state_idx=Self._start, num_slots=Self._num_slots
+        ](
+            input,
+            0,
+            slots,
+            budget,
+            memo_addr=0,
+            stack_floor=sbt_stack_floor[Self._sbt_plan.needs_guard](
+                self._stack_lo, self._stack_hi
+            ),
+            end_at=-1,
+        )
+        if budget < 0:
+            var m = pike_run[Self._num_slots, Self._may_look](
+                nfa_bytes[Self._pat](), input, 0
+            )
+            slots = m.slots.copy()
+            return m.end
+        return end
 
     @always_inline
     def _first_match[
@@ -9536,7 +9652,31 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             return
         var behind = -1
         var quiet = -1
-        comptime if Self._use_runs:
+        comptime if Self._each_mid and not limited:
+            if start == 0:
+                var slots = Array[Int, Self._num_slots](fill=-1)
+                var end = self._at_text_start(input, slots)
+                if end >= 0:
+                    if not f(0, end, slots^):
+                        return
+                    pos = max(end, 1)
+                elif end == -2:
+                    return
+
+            comptime M = Regex[Self._mid, Self.flags]
+
+            @always_inline
+            def tell(
+                start: Int, end: Int, var slots: Array[Int, M._num_slots]
+            ) {imm f} -> Bool:
+                return f(
+                    start, end, rebind_var[Array[Int, Self._num_slots]](slots^)
+                )
+
+            var mid = M()
+            mid._each_match[ends_only=ends_only](input, pos, fill, tell)
+            return
+        elif Self._use_runs:
             var cur = RunCursor()
             Self._run_start(input, pos, cur)
             while True:
@@ -9983,7 +10123,15 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         comptime if Self._lengths[0] > 0:
             if len(input) - start < Self._lengths[0]:
                 return False
-        comptime if Self._use_runs:
+        comptime if Self._mid.byte_length() > 0 and not Self._can_be_empty:
+            if start == 0:
+                var slots = Array[Int, Self._num_slots](fill=-1)
+                var end = self._at_text_start(input, slots)
+                if end != -1:
+                    return end >= 0
+            var mid = Regex[Self._mid, Self.flags]()
+            return mid.is_match(input, start)
+        elif Self._use_runs:
             if run_at_once[Self._RUN_PLAN](
                 input, Self._RUN_TABLES.ptr(), start
             ):
@@ -12835,6 +12983,10 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             )
         out += "match engine: " + match_engine + "\n"
         out += "match fallback: " + match_fallback + "\n"
+
+        comptime if Self._mid.byte_length() > 0:
+            out += "searches behind the start as: " + materialize[Self._mid]()
+            out += "\n"
 
         # The search-family verbs: the chain of `search()`.
         var search_engine = String(walk)
