@@ -243,6 +243,17 @@ def test_matches_far_apart() raises:
         assert_equal(rng[0], -1)
         assert_equal(gate.skip, 1 - m[1])
     assert_equal(C._near_gate(62, 0).skip, 1)
+    # Side by side they stay this lane's from window to window.
+    var dense = "ab, " * 50
+    var gate = _NearGate()
+    var w = TokWindow(dense.byte_length())
+    var pos = 0
+    var slots = Array[Int, C._num_slots](fill=-1)
+    for i in range(50):
+        pos = re._tok_next(dense.as_bytes(), pos, w, gate, slots)[1]
+        assert_equal(pos, 4 * i + 4)
+    assert_equal(re._tok_next(dense.as_bytes(), pos, w, gate, slots)[1], -1)
+    assert_true(pos > dense.byte_length())
     # Another pattern's first match is this lane's in a text of two windows.
     comptime K = R["(\\w+)=([^&\\s]*)"]
     assert_equal(K._near_gate(128, 0).skip, 0)

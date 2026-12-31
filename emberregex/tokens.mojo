@@ -81,7 +81,7 @@ comptime TOK_BLOCKS = 2
 
 comptime TOK_NEAR = 3
 """Fewer candidates than that in a window: no text for this lane, where the
-search lane scans for one or two bytes and walks one loop."""
+search lane scans for one or two bytes, or has a plan for rare ones."""
 
 comptime TOK_NOWHERE = 1 << 62
 """`TokWindow.base` before the first window."""
@@ -1575,6 +1575,7 @@ def tok_next[
     allowed: Int,
     far: Bool,
     least: Int,
+    strict: Bool,
 ](
     input: Span[Byte, _],
     mut pos: Int,
@@ -1588,8 +1589,9 @@ def tok_next[
     over one text, and as long as it has `starts` nobody else may move `pos`.
     `far`: that lane has no scan for something rare.
     `allowed`: how many attempts may fail, 0 for any number: it has none at
-    all. `least`: it is quicker where a window has fewer candidates (runs
-    of them); 0 where it has nothing to go from one to the next.
+    all. `least`: a window with fewer candidates (runs of them) is no success,
+    because that lane goes from one to the next by itself; `strict`: it is a
+    failure. 0 where that lane has nothing to do so with.
 
     `near` is asked in front of a window, not of a match: a window with places
     left is worth its next one whatever has been before, and what the gate
@@ -1614,6 +1616,7 @@ def tok_next[
             # (`used` and `next` say in each round what the last one left. To
             # find that out from `w` again made the compiler prepare a load
             # in front of every match.)
+            var on = hit
             while True:
                 if used:
                     # Nothing begins in the rest of this window.
@@ -1628,19 +1631,23 @@ def tok_next[
                     # newlines stop `_tok_far` on every line, and `(?m)^\d+,`
                     # over prose was read to the end (30 scans for one byte
                     # instead of 3).
-                    fails -= 1
-                    if not comptime (far) or fails == 0:
-                        near.answer(False)
-                        pos = next
-                        w.leave()
-                        return (-1, -1)
-                    next = _tok_far[P](input, next)
-                    if next < 0:
-                        pos = -next
-                        w.leave()
-                        return (-1, -1)
+                    # (Where that lane has a scan for something rare, the
+                    # window behind one with a match is asked as it is, and no
+                    # other: `,\s*` over CSV.)
+                    if comptime (far) or not on:
+                        fails -= 1
+                        if not comptime (far) or fails == 0:
+                            near.answer(False)
+                            pos = next
+                            w.leave()
+                            return (-1, -1)
+                        next = _tok_far[P](input, next)
+                        if next < 0:
+                            pos = -next
+                            w.leave()
+                            return (-1, -1)
                 w.load[P](input, next)
-                comptime if P.then >= 0 and least > TOK_NEAR:
+                comptime if P.then >= 0 and strict:
                     # (Else behind the first failure, see below.)
                     if w.room == 63:
                         w.starts &= _whole[P](
@@ -1653,26 +1660,22 @@ def tok_next[
                     pos = len(input) + 1
                     return (-1, -1)
                 used = True
+                on = False
                 next += 63
             # (In the last window there is nothing left to decide.)
             if w.room == 63:
                 var few = False
                 comptime if least > 0:
                     few = Int(pop_count(w.starts & ~(w.starts << 1))) < least
-                comptime if least == TOK_NEAR:
-                    near.answer(not few)
-                elif allowed > 0:
-                    if pos - since > (
-                        64 if comptime (least > 0) else TOK_FAR
-                    ) or (comptime (least > TOK_NEAR) and few):
+                comptime if allowed > 0:
+                    comptime FAR = 64 if least > 0 else TOK_FAR
+                    if few if comptime (strict) else pos - since > FAR:
                         near.answer(False)
-                    elif hit and not few:
-                        near.backoff = (
-                            0 if comptime (
-                                allowed == TOK_FAILS
-                            ) else near.backoff
-                            >> 2
-                        )
+                    elif not few and (comptime (strict) or hit):
+                        comptime if allowed == TOK_FAILS and not strict:
+                            near.backoff = 0
+                        else:
+                            near.backoff >>= 1 if comptime (strict) else 2
         var at = _lowest(w.starts)
         var end = _tok_walk[pattern, P, start, -1, num_slots, True](
             input, w, at, slots

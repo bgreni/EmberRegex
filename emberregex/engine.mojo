@@ -3206,23 +3206,23 @@ def _lane_tok_scans[pattern: String, flags: RegexFlags]() -> Bool:
     return False
 
 
-def _lane_tok_least[pattern: String, flags: RegexFlags]() -> Int:
-    """`tok_next`'s `least`: one match in 63 bytes is the search lane's, if that
-    has a scan or a plan for the next place that can begin one. (A table that
-    is stepped over what lies between takes five times as long as the masks:
-    `(\\w+)\\s+(\\w+)`.)"""
+def _lane_tok_least[pattern: String, flags: RegexFlags]() -> Tuple[Int, Bool]:
+    """`tok_next`'s `least` and `strict`: one match in 63 bytes is the search
+    lane's, if that has a scan or a plan for the next place that can begin one.
+    (A table that is stepped over what lies between takes five times as long as
+    the masks: `(\\w+)\\s+(\\w+)`.)"""
     comptime R = Regex[pattern, flags]
     comptime if _byte_count(R._first_byte_bitmap) <= 2:
-        return TOK_NEAR
+        return (TOK_NEAR, True)
     comptime RARE = bits_prob(
         bitcast[DType.uint64, 4](R._first_byte_bitmap)
     ) < NEAR_COMMON / 3
-    comptime if (R._use_plan and RARE) or (R._tok_second and R._TOK.then >= 0):
-        return TOK_NEAR + 1
+    comptime if R._use_plan and RARE:
+        return (TOK_NEAR, True)
     elif R._tok_second or R._use_plan:
-        return 2
+        return (2, comptime (R._tok_second and R._TOK.then >= 0))
     else:
-        return comptime (2 if RARE else 0)
+        return (2 if comptime (RARE) else 0, False)
 
 
 def _lane_tok_asks[pattern: String, flags: RegexFlags]() -> Bool:
@@ -11863,7 +11863,8 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             Self._num_slots,
             allowed=Self._tok_allowed,
             far=not Self._tok_second,
-            least=_lane_tok_least[Self.pattern, Self.flags](),
+            least=_lane_tok_least[Self.pattern, Self.flags]()[0],
+            strict=_lane_tok_least[Self.pattern, Self.flags]()[1],
         ](input, pos, w, near, slots)
 
     @staticmethod
