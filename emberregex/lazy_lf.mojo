@@ -577,7 +577,9 @@ struct FarLF(Copyable, Movable):
     def build(mut self, var nfa: NFA):
         assert self.at == 0, "the lazy automaton is already built"
         var p = unsafe_alloc[FarLFStore](1)
-        p.unsafe_write(FarLFStore(nfa^, LazyLF()))
+        # (In place, field by field.)
+        Pointer(to=p[].nfa).unsafe_write(nfa^)
+        Pointer(to=p[].llf).unsafe_write(LazyLF())
         self.at = Int(p)
         self.free = _far_free
 
@@ -587,12 +589,17 @@ struct FarLF(Copyable, Movable):
         return Pointer[FarLFStore, MutAnyOrigin](unsafe_from_address=self.at)
 
 
-@fieldwise_init
-struct FarLFStore(Movable):
+struct FarLFStore:
     """What `FarLF` points at."""
 
     var nfa: NFA
     var llf: LazyLF
+
+    def __init__(out self, *, deinit move: Self):
+        """Nobody moves one. Mojo's own goes through the fields of the fields:
+        540 lines of IR in every program that searches."""
+        self.nfa = move.nfa^
+        self.llf = move.llf^
 
 
 def _far_none(at: Int):
@@ -674,6 +681,10 @@ struct LazyLF(Copyable, Movable):
         self.starts = Array[Int, 8](fill=-1)
         self.seeds = Array[Int, 4](fill=-1)
         self.run_start = 0
+
+    def __init__(out self, *, copy: Self):
+        """A copy has built nothing yet."""
+        self = Self(copy.whole)
 
     def _eps_edge(mut self, edge: Int, to: Int):
         if to >= 0 and to < len(self.eps_head):

@@ -183,11 +183,11 @@ struct _LatePike[num_slots: Int, looks: Bool = True](Movable):
         var bufs = _VMBuffers(len(nfa.states), Self.num_slots)
         bufs.look.keep = keep_look
         var p = unsafe_alloc[_PikeStore[Self.num_slots, Self.looks]](1)
-        p.unsafe_write(
-            _PikeStore[Self.num_slots, Self.looks](
-                PikeVM[Self.num_slots, Self.looks](nfa^), bufs^
-            )
+        # (In place, as `FarLF.build` does.)
+        Pointer(to=p[].vm).unsafe_write(
+            PikeVM[Self.num_slots, Self.looks](nfa^)
         )
+        Pointer(to=p[].bufs).unsafe_write(bufs^)
         self._at = Int(p)
 
     def run(
@@ -207,12 +207,16 @@ struct _LatePike[num_slots: Int, looks: Bool = True](Movable):
         )
 
 
-@fieldwise_init
-struct _PikeStore[num_slots: Int, looks: Bool](Movable):
+struct _PikeStore[num_slots: Int, looks: Bool]:
     """What `_LatePike` points at."""
 
     var vm: PikeVM[Self.num_slots, Self.looks]
     var bufs: _VMBuffers
+
+    def __init__(out self, *, deinit move: Self):
+        """See `FarLFStore`."""
+        self.vm = move.vm^
+        self.bufs = move.bufs^
 
 
 @no_inline

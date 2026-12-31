@@ -576,6 +576,49 @@ def _closure_pool(
     return clo^
 
 
+struct _SetTab(Movable):
+    """The state sets a determinizer has found, each with a mark (the word
+    class of the byte that led to it, where that matters); the interned ones
+    are found through `tab` (`_HTab`)."""
+
+    var sets: List[_StateBits]
+    var marks: List[Bool]
+    var tab: List[_HTab]
+
+    def __init__(out self):
+        self.sets = List[_StateBits]()
+        self.marks = List[Bool]()
+        self.tab = List[_HTab](fill=_HTab(0), length=1)
+
+    def intern(mut self, bits: _StateBits, mark: Bool, nw: Int) -> Int:
+        """The id of the set, whose members lie in its first `nw` words; -1
+        where it would be one more than EDFA_STATE_CAP."""
+        var h = _bs_hash_w(bits, nw)
+        if mark:
+            h ^= _WB_PREV_SALT
+        var tab = Raw(self.tab.unsafe_ptr().unsafe_bitcast[Int16]())
+        var marks = Raw(self.marks.unsafe_ptr())
+        var known = Raw(self.sets.unsafe_ptr())
+        var at = _ht_slot(h)
+        while True:
+            var e = Int(tab[unsafe_offset=at]) - 1
+            if e < 0:
+                break
+            if (
+                _bs_eq(known[unsafe_offset=e], bits)
+                and marks[unsafe_offset=e] == mark
+            ):
+                return e
+            at = (at + 1) & (_HT_CAP - 1)
+        var n = len(self.sets)
+        if n >= EDFA_STATE_CAP:
+            return -1
+        tab[unsafe_offset=at] = Int16(n + 1)
+        self.marks.append(mark)
+        self.sets.append(bits)
+        return n
+
+
 def _word_anchor_bits(
     kinds: List[NFAStateKind], anchors: List[AnchorKind]
 ) -> _StateBits:
@@ -627,51 +670,6 @@ def _wb_resolve(
                 next_word,
             )
     return out
-
-
-def _wb_anchor_flags(
-    kinds: List[NFAStateKind],
-    out1s: List[Int],
-    out2s: List[Int],
-    anchors: List[AnchorKind],
-    a: Int,
-    prev_word: Bool,
-    match_bits: _StateBits,
-    eol_end_ok: _StateBits,
-    eol_nl_ok: _StateBits,
-) -> Int:
-    """Comptime: flag bits a pending word anchor `a` contributes to a
-    state whose look-behind class is `prev_word`: EDFA_MATCH_IF_WORD /
-    _NONWORD when its continuation reaches MATCH under that next-byte
-    class, and the EOL flags of the continuation under a non-word next
-    byte ('\\n' and end of input are non-word). Combine with
-    `_wb_normalize`."""
-    var fl = 0
-    var at = anchors.unsafe_get(a)
-    for nwi in range(2):
-        var nw = nwi == 0
-        if not _wb_holds(at, prev_word, nw):
-            continue
-        var r = _flat_closure(
-            kinds,
-            out1s,
-            out2s,
-            anchors,
-            out1s.unsafe_get(a),
-            False,
-            False,
-            WbMode.resolve,
-            prev_word,
-            nw,
-        )
-        if _bs_any(r & match_bits):
-            fl |= Int(EDFA_MATCH_IF_WORD) if nw else Int(EDFA_MATCH_IF_NONWORD)
-        if not nw:
-            if _bs_any(r & eol_end_ok):
-                fl |= Int(EDFA_EOL_AT_END)
-            if _bs_any(r & eol_nl_ok):
-                fl |= Int(EDFA_EOL_AT_NEWLINE)
-    return fl
 
 
 def _wb_normalize(fl: Int) -> Int:
@@ -1655,28 +1653,19 @@ def build_eager_dfa(
     # PENDING members (a closure only knows the byte behind it), and
     # prev_word is the class of the byte that led here — recorded only
     # when the set has a pending anchor, so `\b`-free sets intern exactly
-    # as before. Creating a state resolves each pending anchor twice (next
+    # as before. Expanding a state resolves each pending anchor twice (next
     # byte word / non-word); the two resolved sets carry the flags and
     # feed the word / non-word byte classes of the transitions.
     var has_wb = _nfa_has_word_anchor(nfa)
     var wb_bits = _word_anchor_bits(kinds, anchors)
     var word_cls = _word_classes(rep_lo, nclasses)
 
-    # --- State-set bookkeeping: bitsets, hashes in SIMD lanes, flags. ---
-    # The interned sets are found through `htab` (see `_HTab`) and read,
-    # like every List in the loops below, through a raw pointer that is
+    # Every List in the loops below is read through a raw pointer that is
     # re-taken after each append: a pointer read is ~0.5 us in the comptime
     # interpreter, `unsafe_get` ~26.
     var nw = _bs_words(n)
-    var sets_bits = List[_StateBits]()
-    var sets_rw = List[_StateBits]()  # resolved, next byte word (has_wb)
-    var sets_rn = List[_StateBits]()  # resolved, next byte non-word
-    var prevv = SIMD[DType.int8, 256](0)
+    var found = _SetTab()
     var flags = List[Int]()
-    var hashv = SIMD[DType.uint64, 256](0)
-    var htab = _HTab(0)
-    var nsets = 0
-    var sets_p = Raw(sets_bits.unsafe_ptr())
 
     # Three position contexts, plus the
     # mid-line-after-a-word-byte context when a word anchor exists.
@@ -1694,50 +1683,9 @@ def build_eager_dfa(
             ctx >= 1,
             WbMode.pending,
         )
-        var prev = k == 3 and _bs_any(closed & wb_bits)
-        var h = _bs_hash_w(closed, nw)
-        if prev:
-            h ^= _WB_PREV_SALT
-        var found = -1
-        var hs = _ht_slot(h)
-        while True:
-            var e = Int(htab[hs])
-            if e == 0:
-                break
-            if (
-                hashv[e - 1] == h
-                and Int(prevv[e - 1]) == Int(prev)
-                and _bs_eq(sets_p[unsafe_offset=e - 1], closed)
-            ):
-                found = e - 1
-                break
-            hs = (hs + 1) & (_HT_CAP - 1)
-        if found < 0:
-            var r_w = closed
-            var r_n = closed
-            if has_wb and _bs_any(closed & wb_bits):
-                r_w = _wb_resolve(
-                    kinds, out1s, out2s, anchors, wb_bits, closed, prev, True
-                )
-                r_n = _wb_resolve(
-                    kinds, out1s, out2s, anchors, wb_bits, closed, prev, False
-                )
-                sets_rw.append(r_w)
-                sets_rn.append(r_n)
-            elif has_wb:
-                sets_rw.append(closed)
-                sets_rn.append(closed)
-            flags.append(
-                _classic_flags(r_w, r_n, match_bits, eol_end_ok, eol_nl_ok)
-            )
-            found = nsets
-            hashv[found] = h
-            prevv[found] = Int8(1) if prev else Int8(0)
-            htab[hs] = Int16(found + 1)
-            sets_bits.append(closed)
-            sets_p = Raw(sets_bits.unsafe_ptr())
-            nsets += 1
-        starts.append(found)
+        starts.append(
+            found.intern(closed, k == 3 and _bs_any(closed & wb_bits), nw)
+        )
 
     # --- Main loop: one member pass per DFA state feeds ALL classes. ---
     # Per-class accumulators are generation-stamped so they need no
@@ -1760,18 +1708,23 @@ def build_eager_dfa(
     var gen = 0
     var cur = 0
     var work = 0
-    while cur < nsets:
-        var r_w = _StateBits(0)
-        var r_n = _StateBits(0)
-        var cur_bits: _StateBits
+    while cur < len(found.sets):
+        var r_w = found.sets.unsafe_get(cur)
+        var r_n = r_w
         var split_wb = False
-        if has_wb:
-            r_w = sets_rw.unsafe_get(cur)
-            r_n = sets_rn.unsafe_get(cur)
+        if has_wb and _bs_any(r_w & wb_bits):
+            var prev = found.marks.unsafe_get(cur)
+            r_w = _wb_resolve(
+                kinds, out1s, out2s, anchors, wb_bits, r_n, prev, True
+            )
+            r_n = _wb_resolve(
+                kinds, out1s, out2s, anchors, wb_bits, r_n, prev, False
+            )
             split_wb = not _bs_eq(r_w, r_n)
-            cur_bits = (r_w | r_n) & consuming_bits
-        else:
-            cur_bits = sets_p[unsafe_offset=cur] & consuming_bits
+        flags.append(
+            _classic_flags(r_w, r_n, match_bits, eol_end_ok, eol_nl_ok)
+        )
+        var cur_bits = (r_w | r_n) & consuming_bits
         gen += 1
         for l in range(nw):
             var w = cur_bits[l]
@@ -1875,73 +1828,16 @@ def build_eager_dfa(
                 and _bs_any(closed & wb_bits)
                 and _is_word_byte(Int(rep_lo[ci]))
             )
-            var h = _bs_hash_w(closed, nw)
-            if prev:
-                h ^= _WB_PREV_SALT
-            var found = -1
-            var hs = _ht_slot(h)
-            while True:
-                var e = Int(htab[hs])
-                if e == 0:
-                    break
-                if (
-                    hashv[e - 1] == h
-                    and Int(prevv[e - 1]) == Int(prev)
-                    and _bs_eq(sets_p[unsafe_offset=e - 1], closed)
-                ):
-                    found = e - 1
-                    break
-                hs = (hs + 1) & (_HT_CAP - 1)
-            if found < 0:
-                var n_w = closed
-                var n_n = closed
-                if has_wb and _bs_any(closed & wb_bits):
-                    n_w = _wb_resolve(
-                        kinds,
-                        out1s,
-                        out2s,
-                        anchors,
-                        wb_bits,
-                        closed,
-                        prev,
-                        True,
-                    )
-                    n_n = _wb_resolve(
-                        kinds,
-                        out1s,
-                        out2s,
-                        anchors,
-                        wb_bits,
-                        closed,
-                        prev,
-                        False,
-                    )
-                    sets_rw.append(n_w)
-                    sets_rn.append(n_n)
-                elif has_wb:
-                    sets_rw.append(closed)
-                    sets_rn.append(closed)
-                flags.append(
-                    _classic_flags(n_w, n_n, match_bits, eol_end_ok, eol_nl_ok)
-                )
-                if nsets >= EDFA_STATE_CAP + 1:
-                    return  # state blowup: stay invalid, use lazy DFA
-                found = nsets
-                hashv[found] = h
-                prevv[found] = Int8(1) if prev else Int8(0)
-                htab[hs] = Int16(found + 1)
-                sets_bits.append(closed)
-                sets_p = Raw(sets_bits.unsafe_ptr())
-                nsets += 1
+            var to = found.intern(closed, prev, nw)
+            if to < 0:
+                return  # state blowup: stay invalid, use lazy DFA
             _cells_fill(
                 row,
                 reps_p[unsafe_offset=ci],
                 reps_p[unsafe_offset=ci + 1] - 1,
-                Int32(found),
+                Int32(to),
             )
         cur += 1
-        if nsets > EDFA_STATE_CAP:
-            return  # state blowup: stay invalid, use lazy DFA
 
     var pstarts = _edfa_finish(
         result,

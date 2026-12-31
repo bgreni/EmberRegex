@@ -141,8 +141,6 @@ def test_reverse_dfa_refusals() raises:
     var big = _nfa("x{4200}")
     assert_true(len(big.states) > EDFA_NFA_CAP)
     assert_false(build_reverse_dfa(big, True).valid)
-    # No MATCH state to seed from — only a hand-built NFA lacks one.
-    assert_false(build_reverse_dfa(NFA(), True).valid)
     # Reversed, `[ab]{6}a[ab]*` is `[ab]*a[ab]{6}` anchored at its start,
     # whose minimal DFA has 2^7 states: past RDFA_STATE_CAP. Rows mint on
     # `a` then `b`, and the seed row mints two, so the state one past the

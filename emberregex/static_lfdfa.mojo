@@ -44,15 +44,17 @@ is built once per distinct behaviour rather than once per class.
 Continuation closures are memoized per target state in one flat pool.
 """
 
-from std.bit import count_leading_zeros
+from std.bit import count_leading_zeros, count_trailing_zeros
 
-from .raw import Raw, ramp
+from .raw import Raw, filled, ramp
 from .ast import AnchorKind
 from .nfa import NFA, NFAStateKind
 from .static_dfa import (
     EDFA_EOL_AT_END,
     EDFA_EOL_AT_NEWLINE,
     EDFA_MATCH,
+    EDFA_MATCH_IF_NONWORD,
+    EDFA_MATCH_IF_WORD,
     EDFA_NO_ACCEL,
     EDFA_NFA_CAP,
     EDFA_STATE_CAP,
@@ -72,7 +74,6 @@ from .static_dfa import (
     _ht_slot,
     _row_cells,
     _nfa_has_word_anchor,
-    _wb_anchor_flags,
     _wb_holds,
     _wb_normalize,
     _word_anchor_bits,
@@ -109,10 +110,7 @@ comptime _LF_SIG_BITS = 56
 
 
 def _lf_closure(
-    kinds: List[NFAStateKind],
-    out1s: List[Int],
-    out2s: List[Int],
-    anchors: List[AnchorKind],
+    flat: _FlatNFA,
     seed: Int,
     at_start: Bool,
     after_newline: Bool,
@@ -133,13 +131,13 @@ def _lf_closure(
     continuation, expanded once both neighbouring classes are known):
     then they resolve against `prev_word` / `next_word` in place.
     """
-    var n = len(kinds)
+    var n = len(flat.kinds)
     var visited = _StateBits(0)
     # Pointer views and a List-as-buffer stack, as in `_flat_closure`.
-    var kinds_p = Raw(kinds.unsafe_ptr())
-    var out1_p = Raw(out1s.unsafe_ptr())
-    var out2_p = Raw(out2s.unsafe_ptr())
-    var anchors_p = Raw(anchors.unsafe_ptr())
+    var kinds_p = Raw(flat.kinds.unsafe_ptr())
+    var out1_p = Raw(flat.out1s.unsafe_ptr())
+    var out2_p = Raw(flat.out2s.unsafe_ptr())
+    var anchors_p = Raw(flat.anchors.unsafe_ptr())
     var stack = List[Int](fill=seed, length=4)
     var sp = Raw(stack.unsafe_ptr())
     var top = 1
@@ -233,48 +231,176 @@ def _lf_salt(pos: Int) -> UInt64:
 
 
 comptime _LF_RESTART_SALT: UInt64 = 0xC2B2AE3D27D4EB4F
-comptime _LF_TAIL_SALT_O: UInt64 = 0x165667B19E3779F9
-comptime _LF_TAIL_SALT_N: UInt64 = 0x27D4EB2F165667C5
+comptime _LF_TAIL_SALT: UInt64 = 0x165667B19E3779F9
 
 
 comptime _IOTA64 = ramp[DType.uint64, 64]()
 
 
-def _lf_memo_closure(
-    kinds: List[NFAStateKind],
-    out1s: List[Int],
-    out2s: List[Int],
-    anchors: List[AnchorKind],
-    t: Int,
-    after_newline: Bool,
-    mut pool: List[Int],
-    mut clo_vec: List[_LFClo],
-    mut clo_off: List[Int],
-) -> Int:
-    """Memoize the ordered closure of `t` (mid-line or after-'\\n'
-    context) as a chunk: elements in lanes when they fit, the count in
-    the last lane, the pool offset recorded for the long case. Returns
-    the slot index."""
-    var off = len(pool)
-    var cnt = _lf_closure(
-        kinds,
-        out1s,
-        out2s,
-        anchors,
-        t,
-        False,
-        after_newline,
-        pool,
-        WbMode.pending,
-    )
-    var cv = _LFClo(-1)
-    if cnt <= _LF_CLO_ELEMS:
-        for k in range(cnt):
-            cv[k] = Int16(pool[off + k])
-    cv[_LF_CLO_W - 1] = Int16(cnt)
-    clo_vec.append(cv)
-    clo_off.append(off)
-    return len(clo_vec) - 1
+# What a member adds to its state, looked up once per NFA state (`_member_flags`):
+# the EDFA_* bits, and behind them two of the builder's own.
+comptime _LF_WB = 1 << 8  # a pending word anchor
+comptime _LF_CONSUMES = 1 << 9
+
+
+def _member_flags(nfa: NFA, flat: _FlatNFA) -> List[Int]:
+    """Comptime: for each NFA state its EDFA_* and _LF_* bits. A pending EOL
+    has those of the ends at which it leads to MATCH (its continuation never
+    consumes on this lane, see `_eol_ml_continuation_consumes`)."""
+    var n = len(nfa.states)
+    var res = filled(n, 0)
+    var p = Raw(res.unsafe_ptr())
+    var at_end = _StateBits(0)
+    var at_nl = _StateBits(0)
+    _eol_ok_bits(nfa, flat, at_end, at_nl)
+    for k in range(5):
+        var sets = flat.consuming_bits
+        var add = _LF_CONSUMES
+        if k == 1:
+            sets = flat.match_bits
+            add = Int(EDFA_MATCH)
+        elif k == 2:
+            sets = at_end
+            add = Int(EDFA_EOL_AT_END)
+        elif k == 3:
+            sets = at_nl
+            add = Int(EDFA_EOL_AT_NEWLINE)
+        elif k == 4:
+            sets = _word_anchor_bits(flat.kinds, flat.anchors)
+            add = _LF_WB
+        for l in range((n + 63) >> 6):
+            var w = sets[l]
+            while w != 0:
+                p[unsafe_offset=64 * l + Int(count_trailing_zeros(w))] |= add
+                w &= w - 1
+    return res^
+
+
+struct _LfStates(Movable):
+    """The states found so far: the thread-derived list of each with the
+    markers in its last lanes, its flags, and the scalars that its expansion
+    needs again. An interned state is found through `tab` (`_HTab`)."""
+
+    var lists: List[_LFList]
+    var flags: List[Int]
+    var info: List[Int]
+    """Threads, the tail kind (<< 16) and the restart bit (<< 18)."""
+    var tab: List[_HTab]
+    var pool: List[Int]
+    """Closures, one behind the other."""
+    var start_at: SIMD[DType.int, 4]
+    """Where the start closures begin (mid-line, behind a line feed, at the
+    start of the input), how long they are, and the bits of their members."""
+    var start_len: SIMD[DType.int, 4]
+    var start_fl: SIMD[DType.int, 4]
+
+    def __init__(out self):
+        self.lists = List[_LFList]()
+        self.flags = List[Int]()
+        self.info = List[Int]()
+        self.tab = List[_HTab](fill=_HTab(0), length=1)
+        self.pool = List[Int]()
+        self.start_at = SIMD[DType.int, 4](0)
+        self.start_len = SIMD[DType.int, 4](0)
+        self.start_fl = SIMD[DType.int, 4](0)
+
+    def word_flags(
+        mut self, flat: _FlatNFA, mf: List[Int], a: Int, prev_word: Bool
+    ) -> Int:
+        """What the pending word anchor `a` adds to a state whose look-behind
+        class is `prev_word`: EDFA_MATCH_IF_WORD / _NONWORD when its
+        continuation reaches MATCH under that class of the next byte, and the
+        EOL flags of the continuation under a non-word one ('\\n' and the end
+        of the input are non-word). Combine with `_wb_normalize`."""
+        var fl = 0
+        for nw in range(2):
+            if not _wb_holds(flat.anchors.unsafe_get(a), prev_word, nw > 0):
+                continue
+            var off = len(self.pool)
+            var n = _lf_closure(
+                flat,
+                flat.out1s.unsafe_get(a),
+                False,
+                False,
+                self.pool,
+                WbMode.resolve,
+                prev_word,
+                nw > 0,
+            )
+            var got = 0
+            for k in range(off, off + n):
+                got |= mf.unsafe_get(self.pool.unsafe_get(k))
+            if got & Int(EDFA_MATCH) != 0:
+                fl |= Int(
+                    EDFA_MATCH_IF_WORD if nw > 0 else EDFA_MATCH_IF_NONWORD
+                )
+            if nw < 1:
+                fl |= got & (Int(EDFA_EOL_AT_END) | Int(EDFA_EOL_AT_NEWLINE))
+        return fl
+
+    def intern(
+        mut self,
+        flat: _FlatNFA,
+        mf: List[Int],
+        next: Pointer[Int16, MutAnyOrigin],
+        threads: Int,
+        bits: Int,
+        tail: Int,
+        restart: Bool,
+        behind_word: Bool,
+    ) -> Int:
+        """The id of the state whose `threads` members are the first cells of `next`, or -1
+        where it would be one too many. `bits` are those of its members and of
+        its restart tail (`tail`: one more than the start closure's index, or
+        0). The look-behind class is recorded only while a word anchor is
+        pending in one of them."""
+        var fl = bits & 255
+        var prev = False
+        if bits & _LF_WB != 0:
+            prev = behind_word
+            var more = 0
+            var from_ = 0
+            if tail > 0:
+                more = Int(self.start_len[tail - 1])
+                from_ = Int(self.start_at[tail - 1])
+            for i in range(threads + more):
+                var x: Int
+                if i < threads:
+                    x = Int(next[unsafe_offset=i])
+                else:
+                    x = self.pool.unsafe_get(from_ + i - threads)
+                if mf.unsafe_get(x) & _LF_WB != 0:
+                    fl |= self.word_flags(flat, mf, x, prev)
+            fl = _wb_normalize(fl)
+        next[unsafe_offset=_LF_TAIL_LANE] = Int16(tail)
+        next[unsafe_offset=_LF_RESTART_LANE] = Int16(restart)
+        next[unsafe_offset=_LF_PREV_LANE] = Int16(prev)
+        var h = UInt64(tail) * _LF_TAIL_SALT
+        if restart:
+            h ^= _LF_RESTART_SALT
+        if prev:
+            h ^= _WB_PREV_SALT
+        for i in range(threads):
+            h += UInt64(next[unsafe_offset=i] + 1) * _lf_salt(i)
+        var list = next.unsafe_bitcast[_LFList]()[]
+        var known = Raw(self.lists.unsafe_ptr())
+        var tab = Raw(self.tab.unsafe_ptr().unsafe_bitcast[Int16]())
+        var at = _ht_slot(h)
+        while True:
+            var e = Int(tab[unsafe_offset=at]) - 1
+            if e < 0:
+                break
+            if not (known[unsafe_offset=e] ^ list).reduce_or():
+                return e
+            at = (at + 1) & (_HT_CAP - 1)
+        var n = len(self.lists)
+        if n >= EDFA_STATE_CAP:
+            return -1
+        tab[unsafe_offset=at] = Int16(n + 1)
+        self.lists.append(list)
+        self.flags.append(fl)
+        self.info.append(threads | (tail << 16) | (Int(restart) << 18))
+        return n
 
 
 def build_lf_dfa(nfa: NFA, enabled: Bool, out result: EagerDFA):
@@ -321,31 +447,21 @@ def build_lf_dfa(nfa: NFA, enabled: Bool, out result: EagerDFA):
     var nclasses = flat.nclasses
     var nl_class = flat.nl_class
     var nwords = (nclasses + 63) >> 6
-    ref kinds = flat.kinds
-    ref out1s = flat.out1s
-    ref out2s = flat.out2s
-    ref anchors = flat.anchors
-    ref cls_mask = flat.cls_mask
-    ref consuming_bits = flat.consuming_bits
-    ref match_bits = flat.match_bits
-    ref eol_bits = flat.eol_bits
     var has_bol_ml = flat.has_bol_ml
     var rep_lo = SIMD[DType.int32, 256](0)
     var rep_hi = SIMD[DType.int32, 256](0)
     _class_ranges(flat.reps, rep_lo, rep_hi)
-
-    # Pending-EOL resolution (the continuation never consumes on this
-    # lane — see _eol_ml_continuation_consumes).
-    var eol_end_ok = _StateBits(0)
-    var eol_nl_ok = _StateBits(0)
-    _eol_ok_bits(nfa, flat, eol_end_ok, eol_nl_ok)
-
-    # --- Ordered closures, memoized per (target, context) as chunks. ---
-    var pool = List[Int]()
-    var clo_vec = List[_LFClo]()
-    var clo_off = List[Int]()
-    var cslot_o = List[Int](fill=-1, length=n)
-    var cslot_n = List[Int](fill=-1, length=n)
+    var flags_of = _member_flags(nfa, flat)
+    var mf = Raw(flags_of.unsafe_ptr())
+    var st = _LfStates()
+    # The list under construction, written cell by cell.
+    var next = List[_LFList](fill=_LFList(-1), length=1)
+    var next_p = Raw(next.unsafe_ptr())
+    var cells = (
+        next.unsafe_ptr()
+        .unsafe_bitcast[Int16]()
+        .unsafe_origin_cast[MutAnyOrigin]()
+    )
 
     # --- Word boundaries: look-behind class per state. ---
     # Word anchors stay PENDING members of a state's list (a closure only
@@ -358,83 +474,52 @@ def build_lf_dfa(nfa: NFA, enabled: Bool, out result: EagerDFA):
     # (a continuation reaching MATCH truncates there, like a pending
     # EOL_MULTILINE resolving at '\n').
     var has_wb = _nfa_has_word_anchor(nfa)
-    var wb_bits = _word_anchor_bits(kinds, anchors)
     var word_cls = _word_classes(rep_lo, nclasses)  # classes of word bytes
 
-    # The restart closures (mid-line / after '\n') as lane vectors, with
-    # their flag bytes, whether they end in MATCH, and their pending word
-    # anchors (whose flag contribution depends on the look-behind class
-    # and is added per state).
-    var rv_o = _LFList(-1)
-    var rv_n = _LFList(-1)
-    var r_len_o = 0
-    var r_len_n = 0
-    var r_fl_o = 0
-    var r_fl_n = 0
-    var r_trunc_o = False
-    var r_trunc_n = False
-    var r_wb_o = List[Int]()
-    var r_wb_n = List[Int]()
-    for ctx in range(2):
-        var off = len(pool)
+    # --- Start states: (other, after-nl, at-0[, other-after-word]),
+    # unanchored. The first two are what a restart adds.
+    for ctx in range(3):
+        st.start_at[ctx] = len(st.pool)
         var cnt = _lf_closure(
-            kinds,
-            out1s,
-            out2s,
-            anchors,
-            nfa.start,
-            False,
-            ctx == 1,
-            pool,
-            WbMode.pending,
+            flat, nfa.start, ctx == 2, ctx > 0, st.pool, WbMode.pending
         )
         if cnt > _LF_MAX_MEMBERS:
             return
         var fl = 0
-        var tr = False
         for k in range(cnt):
-            var x = pool.unsafe_get(off + k)
-            if ctx == 1:
-                rv_n[k] = Int16(x)
-            else:
-                rv_o[k] = Int16(x)
-            if (match_bits[x >> 6] >> UInt64(x & 63)) & 1 != 0:
-                fl |= Int(EDFA_MATCH)
-                tr = True
-            elif (eol_bits[x >> 6] >> UInt64(x & 63)) & 1 != 0:
-                if (eol_end_ok[x >> 6] >> UInt64(x & 63)) & 1 != 0:
-                    fl |= Int(EDFA_EOL_AT_END)
-                if (eol_nl_ok[x >> 6] >> UInt64(x & 63)) & 1 != 0:
-                    fl |= Int(EDFA_EOL_AT_NEWLINE)
-            elif (wb_bits[x >> 6] >> UInt64(x & 63)) & 1 != 0:
-                if ctx == 1:
-                    r_wb_n.append(x)
-                else:
-                    r_wb_o.append(x)
-        if ctx == 1:
-            r_len_n = cnt
-            r_fl_n = fl
-            r_trunc_n = tr
-        else:
-            r_len_o = cnt
-            r_fl_o = fl
-            r_trunc_o = tr
-    var has_restart = r_len_o > 0 or r_len_n > 0
+            fl |= mf[
+                unsafe_offset=st.pool.unsafe_get(Int(st.start_at[ctx]) + k)
+            ]
+        st.start_len[ctx] = cnt
+        st.start_fl[ctx] = fl
+    var has_restart = st.start_len[0] + st.start_len[1] > 0
+    var starts = List[Int]()
+    var nctx = 4 if has_wb else 3
+    for ctxk in range(nctx):
+        var ctx = ctxk % 3
+        next_p[unsafe_offset=0] = _LFList(-1)
+        var cnt = Int(st.start_len[ctx])
+        for i in range(cnt):
+            cells[unsafe_offset=i] = Int16(
+                st.pool.unsafe_get(Int(st.start_at[ctx]) + i)
+            )
+        var fl = Int(st.start_fl[ctx])
+        starts.append(
+            st.intern(
+                flat,
+                flags_of,
+                cells,
+                cnt,
+                fl,
+                0,
+                has_restart and fl & Int(EDFA_MATCH) == 0,
+                ctxk == 3,
+            )
+        )
 
-    # --- State store: the thread-derived list per state with the markers
-    # in its last lanes, order-sensitive hashes in lanes, flags, and the
-    # scalars the expansion needs again. ---
-    # Interned states are found through `htab` (static_dfa `_HTab`) and
-    # read through `st_p`, re-taken after each append.
-    var st_list = List[_LFList]()
-    var htab = _HTab(0)
-    var nst = 0
-    var st_p = Raw(st_list.unsafe_ptr())
-    var st_len = List[Int]()
-    var st_restart = List[Bool]()
-    var st_tail = List[Int]()
-    var flags = List[Int]()
-    var hashv = SIMD[DType.uint64, 256](0)
+    # Continuation closures, memoized per (target, context) as chunks.
+    var clo_vec = List[_LFClo]()
+    var clo_off = List[Int]()
     # Self-loop bookkeeping for the acceleration veto (see EDFA_NO_ACCEL):
     # a state self-loops GENUINELY when one of its own threads survives
     # the byte (a `+` loop, a class run) or when nothing at all survives
@@ -445,150 +530,55 @@ def build_lf_dfa(nfa: NFA, enabled: Bool, out result: EagerDFA):
     # skips a byte, and a 32-arm alternation had 17 such states each
     # paying the per-byte accelerated-state dispatch for nothing
     # (measured 1.5x on sheng64_alt_32_search_2KB).
-    var st_selfloop = List[Bool]()
-    var st_genuine = List[Bool]()
-
-    # --- Start states: (other, after-nl, at-0[, other-after-word]),
-    # unanchored.
-    var starts = List[Int]()
-    var nctx = 4 if has_wb else 3
-    for ctxk in range(nctx):
-        var ctx = ctxk if ctxk < 3 else 0
-        var off = len(pool)
-        var cnt = _lf_closure(
-            kinds,
-            out1s,
-            out2s,
-            anchors,
-            nfa.start,
-            ctx == 2,
-            ctx >= 1,
-            pool,
-            WbMode.pending,
-        )
-        if cnt > _LF_MAX_MEMBERS:
-            return
-        var acc = _LFList(-1)
-        var acc_h = UInt64(0)
-        var acc_fl = 0
-        var trunc = False
-        var any_wb_member = False
-        for i in range(cnt):
-            var x = pool.unsafe_get(off + i)
-            acc[i] = Int16(x)
-            acc_h += UInt64(x + 1) * _lf_salt(i)
-            if (match_bits[x >> 6] >> UInt64(x & 63)) & 1 != 0:
-                acc_fl |= Int(EDFA_MATCH)
-                trunc = True
-            elif (eol_bits[x >> 6] >> UInt64(x & 63)) & 1 != 0:
-                if (eol_end_ok[x >> 6] >> UInt64(x & 63)) & 1 != 0:
-                    acc_fl |= Int(EDFA_EOL_AT_END)
-                if (eol_nl_ok[x >> 6] >> UInt64(x & 63)) & 1 != 0:
-                    acc_fl |= Int(EDFA_EOL_AT_NEWLINE)
-            elif (wb_bits[x >> 6] >> UInt64(x & 63)) & 1 != 0:
-                any_wb_member = True
-        var prev = ctxk == 3 and any_wb_member
-        if any_wb_member:
-            for i in range(cnt):
-                var x = pool.unsafe_get(off + i)
-                if (wb_bits[x >> 6] >> UInt64(x & 63)) & 1 != 0:
-                    acc_fl |= _wb_anchor_flags(
-                        kinds,
-                        out1s,
-                        out2s,
-                        anchors,
-                        x,
-                        prev,
-                        match_bits,
-                        eol_end_ok,
-                        eol_nl_ok,
-                    )
-            acc_fl = _wb_normalize(acc_fl)
-        var new_restart = has_restart and not trunc
-        acc[_LF_TAIL_LANE] = 0
-        acc[_LF_RESTART_LANE] = 1 if new_restart else 0
-        acc[_LF_PREV_LANE] = 1 if prev else 0
-        if new_restart:
-            acc_h ^= _LF_RESTART_SALT
-        if prev:
-            acc_h ^= _WB_PREV_SALT
-        var found = -1
-        var hs = _ht_slot(acc_h)
-        while True:
-            var e = Int(htab[hs])
-            if e == 0:
-                break
-            if (
-                hashv[e - 1] == acc_h
-                and ((st_p[unsafe_offset=e - 1] ^ acc).reduce_or()) == 0
-            ):
-                found = e - 1
-                break
-            hs = (hs + 1) & (_HT_CAP - 1)
-        if found < 0:
-            found = nst
-            hashv[found] = acc_h
-            htab[hs] = Int16(found + 1)
-            st_list.append(acc)
-            st_p = Raw(st_list.unsafe_ptr())
-            nst += 1
-            st_len.append(cnt)
-            st_restart.append(new_restart)
-            st_tail.append(0)
-            flags.append(acc_fl)
-            st_selfloop.append(False)
-            st_genuine.append(False)
-        starts.append(found)
 
     # --- Main loop. ---
-    # Per-state scratch lives in Lists allocated once (no `fill=`: every
-    # entry is written before it is read) and is read and written through
-    # raw pointers, like the flat views: in the comptime interpreter a
+    # The scratch arrays are parts of one List allocated once (no `fill=`:
+    # every entry is written before it is read) and are read and written
+    # through raw pointers, like the flat views: in the comptime interpreter a
     # pointer access is ~0.5 us where `unsafe_get` is ~26, `list[i] = x`
     # ~47, and a lane write into a 256- or 512-lane vector 12-18.
     var rows = List[SIMD[DType.int32, 256]]()
     var bounds = _class_bounds(flat.reps)
     var bounds_p = Raw(bounds.unsafe_ptr())
-    var out1_p = Raw(out1s.unsafe_ptr())
-    var cm_p = Raw(cls_mask.unsafe_ptr())
-    var cslo_p = Raw(cslot_o.unsafe_ptr())
-    var csln_p = Raw(cslot_n.unsafe_ptr())
+    var out1_p = Raw(flat.out1s.unsafe_ptr())
+    var cm_p = Raw(flat.cls_mask.unsafe_ptr())
+    var room = List[Int](unsafe_uninit_length=2 * n + 3 * LF_LIST_CAP + 5 * 257)
+    # The slot of each target's memoized closure, for both contexts.
+    var memo_p = Raw(room.unsafe_ptr())
+    for t in range(2 * n):
+        memo_p[unsafe_offset=t] = -1
     # Per list position: consuming index (or -1) and the memoized closure
     # slots for both contexts.
-    var sc_cidx = List[Int](unsafe_uninit_length=LF_LIST_CAP)
-    var sc_slot_o = List[Int](unsafe_uninit_length=LF_LIST_CAP)
-    var sc_slot_n = List[Int](unsafe_uninit_length=LF_LIST_CAP)
-    var cidx_p = Raw(sc_cidx.unsafe_ptr())
-    var slo_p = Raw(sc_slot_o.unsafe_ptr())
-    var sln_p = Raw(sc_slot_n.unsafe_ptr())
+    var cidx_p = memo_p.unsafe_offset(2 * n)
+    var slot_p = cidx_p.unsafe_offset(LF_LIST_CAP)
     # Per class group: key, word class, representative class, target; and
     # per class its group (-1: not expanded in this variant).
-    var sc_gkeys = List[UInt64](unsafe_uninit_length=257)
-    var sc_gword = List[Int](unsafe_uninit_length=257)
-    var sc_grep = List[Int](unsafe_uninit_length=257)
-    var sc_gfound = List[Int](unsafe_uninit_length=257)
-    var sc_cls_group = List[Int](unsafe_uninit_length=256)
-    var gkeys_p = Raw(sc_gkeys.unsafe_ptr())
-    var gword_p = Raw(sc_gword.unsafe_ptr())
-    var grep_p = Raw(sc_grep.unsafe_ptr())
-    var gfound_p = Raw(sc_gfound.unsafe_ptr())
-    var clsg_p = Raw(sc_cls_group.unsafe_ptr())
-    # The successor list under construction, as cells of one `_LFList`.
-    var acc_buf = List[_LFList](fill=_LFList(-1), length=1)
-    var acc_p = acc_buf.unsafe_ptr()
-    var acc_cells = acc_p.unsafe_bitcast[Int16]()
+    var gkeys_p = slot_p.unsafe_offset(2 * LF_LIST_CAP)
+    var gword_p = gkeys_p.unsafe_offset(257)
+    var grep_p = gword_p.unsafe_offset(257)
+    var gfound_p = grep_p.unsafe_offset(257)
+    var clsg_p = gfound_p.unsafe_offset(257)
+    # Per class its signature word: over the consuming members in order, 1
+    # where the member accepts the class. Exact while the member count fits
+    # the word; past _LF_SIG_BITS the words are renumbered to dense ids
+    # (still an exact grouping key) and acceptance falls back to the
+    # class-mask List.
+    var sigs = List[SIMD[DType.uint64, 64]](
+        fill=SIMD[DType.uint64, 64](0), length=4
+    )
+    var sig_v = Raw(sigs.unsafe_ptr())
+    var sig_p = Raw(sigs.unsafe_ptr().unsafe_bitcast[Int]())
     var cur = 0
-    while cur < nst:
-        if nst > EDFA_STATE_CAP:
-            return
-        var lv0 = st_p[unsafe_offset=cur]
-        var llen0 = st_len.unsafe_get(cur)
-        var lrestart = st_restart.unsafe_get(cur)
-        var ltail = st_tail.unsafe_get(cur)
-        var lprev = Int(lv0[_LF_PREV_LANE]) != 0
-        var thread_len0 = (
-            llen0  # members below this are the state's own threads
-        )
+    while cur < len(st.lists):
+        var lv0 = st.lists.unsafe_get(cur)
+        var info = st.info.unsafe_get(cur)
+        # Members below this are the state's own threads.
+        var thread_len0 = info & 0xFFFF
+        var llen0 = thread_len0
+        var ltail = (info >> 16) & 3
+        var lrestart = info >> 18 > 0
+        var lprev = lv0[_LF_PREV_LANE] > 0
+        var self_loop = 0  # 1: spurious, 2 or 3: genuine
 
         # Materialize the restart tail: the tail context's start closure
         # minus what the thread-derived list already holds, in closure
@@ -597,9 +587,8 @@ def build_lf_dfa(nfa: NFA, enabled: Bool, out result: EagerDFA):
             var lbits = _StateBits(0)
             for i in range(llen0):
                 _bs_set(lbits, Int(lv0[i]))
-            var rlen = r_len_n if ltail == 2 else r_len_o
-            for k in range(rlen):
-                var x = Int(rv_n[k]) if ltail == 2 else Int(rv_o[k])
+            for k in range(Int(st.start_len[ltail - 1])):
+                var x = st.pool.unsafe_get(Int(st.start_at[ltail - 1]) + k)
                 if (lbits[x >> 6] >> UInt64(x & 63)) & 1 != 0:
                     continue
                 if llen0 >= _LF_MAX_MEMBERS:
@@ -612,15 +601,13 @@ def build_lf_dfa(nfa: NFA, enabled: Bool, out result: EagerDFA):
         var has_pending = False
         if has_wb:
             for i in range(llen0):
-                var x = Int(lv0[i])
-                if (wb_bits[x >> 6] >> UInt64(x & 63)) & 1 != 0:
+                if mf[unsafe_offset=Int(lv0[i])] & _LF_WB != 0:
                     has_pending = True
                     break
-        var nvariants = 2 if has_pending else 1
 
         rows.append(SIMD[DType.int32, 256](-1))
         var row = _row_cells(rows.unsafe_ptr()).unsafe_offset(cur * 256)
-        for variant in range(nvariants):
+        for variant in range(2 if has_pending else 1):
             var variant_word = variant == 0  # word classes first
             var lv = lv0
             var llen = llen0
@@ -631,73 +618,58 @@ def build_lf_dfa(nfa: NFA, enabled: Bool, out result: EagerDFA):
                 # way, EOL kinds pending, MATCH last), one that does not
                 # is dropped; duplicates keep their first (highest
                 # priority) occurrence.
-                var rl = _LFList(-1)
-                var rlen = 0
                 var rbits = _StateBits(0)
-                var rthread = -1
+                llen = 0
+                # (Stopped by a MATCH inside the own threads: all of them.)
+                thread_len = -1
                 var stop = False
                 for i in range(llen0):
-                    if stop:
-                        break
+                    if i == thread_len0:
+                        thread_len = llen
                     var x = Int(lv0[i])
-                    if (wb_bits[x >> 6] >> UInt64(x & 63)) & 1 == 0:
-                        if (rbits[x >> 6] >> UInt64(x & 63)) & 1 == 0:
-                            _bs_set(rbits, x)
-                            rl[rlen] = Int16(x)
-                            rlen += 1
-                            if (match_bits[x >> 6] >> UInt64(x & 63)) & 1 != 0:
-                                stop = True
-                    elif _wb_holds(anchors.unsafe_get(x), lprev, variant_word):
-                        var off = len(pool)
-                        var cnt = _lf_closure(
-                            kinds,
-                            out1s,
-                            out2s,
-                            anchors,
-                            out1s.unsafe_get(x),
+                    var off = len(st.pool)
+                    var cnt = 1
+                    if mf[unsafe_offset=x] & _LF_WB == 0:
+                        st.pool.append(x)
+                    elif _wb_holds(
+                        flat.anchors.unsafe_get(x), lprev, variant_word
+                    ):
+                        cnt = _lf_closure(
+                            flat,
+                            flat.out1s.unsafe_get(x),
                             False,
                             False,
-                            pool,
+                            st.pool,
                             WbMode.resolve,
                             lprev,
                             variant_word,
                         )
-                        for k in range(cnt):
-                            var y = pool.unsafe_get(off + k)
-                            if (rbits[y >> 6] >> UInt64(y & 63)) & 1 != 0:
-                                continue
-                            if rlen >= _LF_MAX_MEMBERS:
-                                return
-                            _bs_set(rbits, y)
-                            rl[rlen] = Int16(y)
-                            rlen += 1
-                            if (match_bits[y >> 6] >> UInt64(y & 63)) & 1 != 0:
-                                stop = True
-                                break
-                    if i == thread_len0 - 1:
-                        rthread = rlen
-                if rthread < 0:
-                    # Stopped (MATCH) inside the own threads, or none.
-                    rthread = rlen if thread_len0 > 0 else 0
-                lv = rl
-                llen = rlen
-                thread_len = rthread
+                    else:
+                        cnt = 0
+                    for k in range(cnt):
+                        var y = st.pool.unsafe_get(off + k)
+                        if (rbits[y >> 6] >> UInt64(y & 63)) & 1 != 0:
+                            continue
+                        if llen >= _LF_MAX_MEMBERS:
+                            return
+                        _bs_set(rbits, y)
+                        lv[llen] = Int16(y)
+                        llen += 1
+                        if mf[unsafe_offset=y] & Int(EDFA_MATCH) != 0:
+                            stop = True
+                            break
+                    if stop:
+                        break
+                if thread_len < 0:
+                    thread_len = llen
 
             # Per-position prep: consuming index (or -1), memoized closure
-            # slots for both contexts, and the per-class signature words —
-            # lane ci of grp[w] is, over the consuming members in order, 1
-            # where the member accepts class 64*w + ci. Exact while the
-            # member count fits the word; past _LF_SIG_BITS the words are
-            # renumbered to dense ids (still an exact grouping key) and
-            # acceptance falls back to the class-mask List.
+            # slots for both contexts, and the per-class signature words.
             var cpos = SIMD[DType.int16, 64](-1)  # consuming index -> position
-            var grp0 = SIMD[DType.uint64, 64](0)
-            var grp1 = SIMD[DType.uint64, 64](0)
-            var grp2 = SIMD[DType.uint64, 64](0)
-            var grp3 = SIMD[DType.uint64, 64](0)
-            var first_eol_nl_pos = (
-                llen  # first pending EOL_MULTILINE that resolves
-            )
+            for w in range(nwords):
+                sig_v[unsafe_offset=w] = SIMD[DType.uint64, 64](0)
+            # The first pending EOL_MULTILINE that resolves.
+            var first_eol_nl_pos = llen
             var ncons = 0
             var nbits = 0
             # A resolved list can carry MATCH (an anchor's continuation)
@@ -706,102 +678,51 @@ def build_lf_dfa(nfa: NFA, enabled: Bool, out result: EagerDFA):
             for i in range(llen):
                 var s = Int(lv[i])
                 cidx_p[unsafe_offset=i] = -1
-                slo_p[unsafe_offset=i] = -1
-                sln_p[unsafe_offset=i] = -1
-                if (consuming_bits[s >> 6] >> UInt64(s & 63)) & 1 == 0:
-                    if (
-                        first_eol_nl_pos == llen
-                        and (eol_nl_ok[s >> 6] >> UInt64(s & 63)) & 1 != 0
-                    ):
-                        first_eol_nl_pos = i
+                if mf[unsafe_offset=s] & _LF_CONSUMES == 0:
+                    if mf[unsafe_offset=s] & Int(EDFA_EOL_AT_NEWLINE) != 0:
+                        first_eol_nl_pos = min(first_eol_nl_pos, i)
                     continue
                 var t = out1_p[unsafe_offset=s]
-                if t >= 0:
-                    var so = cslo_p[unsafe_offset=t]
-                    if so < 0:
-                        so = _lf_memo_closure(
-                            kinds,
-                            out1s,
-                            out2s,
-                            anchors,
-                            t,
-                            False,
-                            pool,
-                            clo_vec,
-                            clo_off,
+                for nl in range(2 if has_bol_ml else 1):
+                    var slot = memo_p[unsafe_offset=2 * t + nl]
+                    if slot < 0:
+                        # A chunk: the elements in lanes where they fit, the
+                        # count in the last lane, and the place in the pool.
+                        slot = len(clo_vec)
+                        var off = len(st.pool)
+                        var cnt = _lf_closure(
+                            flat, t, False, nl > 0, st.pool, WbMode.pending
                         )
-                        cslo_p[unsafe_offset=t] = so
-                    slo_p[unsafe_offset=i] = so
-                    if has_bol_ml:
-                        var sn = csln_p[unsafe_offset=t]
-                        if sn < 0:
-                            sn = _lf_memo_closure(
-                                kinds,
-                                out1s,
-                                out2s,
-                                anchors,
-                                t,
-                                True,
-                                pool,
-                                clo_vec,
-                                clo_off,
-                            )
-                            csln_p[unsafe_offset=t] = sn
-                        sln_p[unsafe_offset=i] = sn
+                        var cv = _LFClo(-1)
+                        if cnt <= _LF_CLO_ELEMS:
+                            for k in range(cnt):
+                                cv[k] = Int16(st.pool.unsafe_get(off + k))
+                        cv[_LF_CLO_W - 1] = Int16(cnt)
+                        clo_vec.append(cv)
+                        clo_off.append(off)
+                        memo_p[unsafe_offset=2 * t + nl] = slot
+                    slot_p[unsafe_offset=2 * i + nl] = slot
                 cidx_p[unsafe_offset=i] = ncons
                 if ncons < 64:
                     cpos[ncons] = Int16(i)
                 ncons += 1
                 var cm = cm_p[unsafe_offset=s]
-                grp0 = (grp0 << 1) | (
-                    (SIMD[DType.uint64, 64](cm[0]) & _BIT64) >> _IOTA64
-                )
-                if nwords > 1:
-                    grp1 = (grp1 << 1) | (
-                        (SIMD[DType.uint64, 64](cm[1]) & _BIT64) >> _IOTA64
-                    )
-                if nwords > 2:
-                    grp2 = (grp2 << 1) | (
-                        (SIMD[DType.uint64, 64](cm[2]) & _BIT64) >> _IOTA64
-                    )
-                if nwords > 3:
-                    grp3 = (grp3 << 1) | (
-                        (SIMD[DType.uint64, 64](cm[3]) & _BIT64) >> _IOTA64
+                for w in range(nwords):
+                    sig_v[unsafe_offset=w] = (sig_v[unsafe_offset=w] << 1) | (
+                        (SIMD[DType.uint64, 64](cm[w]) & _BIT64) >> _IOTA64
                     )
                 nbits += 1
                 if nbits >= _LF_SIG_BITS:
                     fast = False
-                    var keys = SIMD[DType.uint64, 256](0)
                     var nkeys = 0
                     for ci in range(nclasses):
-                        var w = ci >> 6
-                        var l = ci & 63
-                        var key: UInt64
-                        if w == 0:
-                            key = grp0[l]
-                        elif w == 1:
-                            key = grp1[l]
-                        elif w == 2:
-                            key = grp2[l]
-                        else:
-                            key = grp3[l]
-                        var id = -1
-                        for j in range(nkeys):
-                            if keys[j] == key:
-                                id = j
-                                break
-                        if id < 0:
-                            id = nkeys
-                            keys[nkeys] = key
-                            nkeys += 1
-                        if w == 0:
-                            grp0[l] = UInt64(id)
-                        elif w == 1:
-                            grp1[l] = UInt64(id)
-                        elif w == 2:
-                            grp2[l] = UInt64(id)
-                        else:
-                            grp3[l] = UInt64(id)
+                        var key = sig_p[unsafe_offset=ci]
+                        var id = 0
+                        gkeys_p[unsafe_offset=nkeys] = key
+                        while gkeys_p[unsafe_offset=id] != key:
+                            id += 1
+                        nkeys = max(nkeys, id + 1)
+                        sig_p[unsafe_offset=ci] = id
                     nbits = 8
 
             # Group the classes by signature; '\n' always stands alone (its
@@ -816,43 +737,27 @@ def build_lf_dfa(nfa: NFA, enabled: Bool, out result: EagerDFA):
             var ngroups = 0
             for ci in range(nclasses):
                 clsg_p[unsafe_offset=ci] = -1
+                var cw = Int((word_cls[ci >> 6] >> UInt64(ci & 63)) & 1)
+                if has_pending and (cw > 0) != variant_word:
+                    continue
                 if ci == nl_class:
                     continue
-                var cw = (word_cls[ci >> 6] >> UInt64(ci & 63)) & 1 != 0
-                if has_pending and cw != variant_word:
-                    continue
-                var w = ci >> 6
-                var l = ci & 63
-                var key: UInt64
-                if w == 0:
-                    key = grp0[l]
-                elif w == 1:
-                    key = grp1[l]
-                elif w == 2:
-                    key = grp2[l]
-                else:
-                    key = grp3[l]
-                var cwi = 1 if (has_wb and cw) else 0
-                var g = -1
-                for j in range(ngroups):
-                    if (
-                        gkeys_p[unsafe_offset=j] == key
-                        and gword_p[unsafe_offset=j] == cwi
-                    ):
-                        g = j
-                        break
-                if g < 0:
-                    g = ngroups
+                if not has_wb:
+                    cw = 0
+                var key = sig_p[unsafe_offset=ci]
+                var g = 0
+                while g < ngroups and (
+                    gkeys_p[unsafe_offset=g] != key
+                    or gword_p[unsafe_offset=g] != cw
+                ):
+                    g += 1
+                if g >= ngroups:
                     gkeys_p[unsafe_offset=g] = key
-                    gword_p[unsafe_offset=g] = cwi
+                    gword_p[unsafe_offset=g] = cw
                     grep_p[unsafe_offset=g] = ci
                     ngroups += 1
                 clsg_p[unsafe_offset=ci] = g
-            if (
-                nl_class >= 0
-                and nl_class < nclasses
-                and (not has_pending or not variant_word)
-            ):
+            if not (has_pending and variant_word):
                 grep_p[unsafe_offset=ngroups] = nl_class
                 clsg_p[unsafe_offset=nl_class] = ngroups
                 ngroups += 1
@@ -861,120 +766,75 @@ def build_lf_dfa(nfa: NFA, enabled: Bool, out result: EagerDFA):
                 gfound_p[unsafe_offset=g] = -1  # dead until a target is set
                 var rc = grep_p[unsafe_offset=g]
                 var after_nl = rc == nl_class
-                var rcw = rc >> 6
-                var rcb = UInt64(rc & 63)
-                var sig: UInt64
-                if rcw == 0:
-                    sig = grp0[rc & 63]
-                elif rcw == 1:
-                    sig = grp1[rc & 63]
-                elif rcw == 2:
-                    sig = grp2[rc & 63]
-                else:
-                    sig = grp3[rc & 63]
-                acc_p[unsafe_offset=0] = _LFList(-1)
+                var ctx = Int(after_nl and has_bol_ml)
+                next_p[unsafe_offset=0] = _LFList(-1)
                 var acc_bits = _StateBits(0)
                 var acc_len = 0
-                var acc_h = UInt64(0)
                 var acc_fl = 0
                 var trunc = False
-                var overflow = False
                 var from_thread = False  # some own thread contributed
-                var acc_wb = False  # some appended member is a word anchor
                 # Walk the members in priority order — on the fast path only
                 # those the signature says accept `rc`, highest bit (first
                 # member) first — and append each one's closure.
-                var bits = sig
+                var bits = UInt64(sig_p[unsafe_offset=rc])
                 var step = 0
                 while not trunc:
-                    var i = -1
-                    var ended = False
+                    var i = step
                     if fast:
-                        if bits == 0:
-                            ended = True
-                        else:
+                        if bits > 0:
                             var top = 63 - Int(count_leading_zeros(bits))
                             bits &= ~(UInt64(1) << UInt64(top))
                             i = Int(cpos[ncons - 1 - top])
-                            if after_nl and i > first_eol_nl_pos:
-                                ended = True  # below the resolving EOL
-                    elif step >= llen:
-                        ended = True
-                    else:
-                        i = step
-                        step += 1
-                        var s = Int(lv[i])
-                        var k = cidx_p[unsafe_offset=i]
-                        if k >= 0:
-                            var cm = cm_p[unsafe_offset=s]
-                            if (cm[rcw] >> rcb) & 1 == 0:
-                                i = -1
                         else:
-                            i = -1
-                            if (match_bits[s >> 6] >> UInt64(s & 63)) & 1 != 0:
-                                # A thread matched at the current position:
-                                # nothing below it continues.
-                                trunc = True
-                            elif (
-                                after_nl
-                                and (eol_nl_ok[s >> 6] >> UInt64(s & 63)) & 1
-                                != 0
-                            ):
-                                # Pending EOL_MULTILINE resolving at this
-                                # '\n': its continuation reaches MATCH
-                                # without consuming (the walker recorded the
-                                # end via EDFA_EOL_AT_NEWLINE), so everything
-                                # below it is dropped.
-                                trunc = True
-                    if ended:
-                        if fast and after_nl and first_eol_nl_pos < llen:
-                            trunc = True
+                            i = llen
+                        if after_nl and i > first_eol_nl_pos:
+                            trunc = True  # below the resolving EOL
+                            break
+                    if i >= llen:
                         break
-                    if i < 0:
+                    step = i + 1
+                    var s = Int(lv[i])
+                    if cidx_p[unsafe_offset=i] < 0:
+                        # A thread matched at the current position: nothing
+                        # below it continues. A pending EOL_MULTILINE
+                        # resolving at this '\n': its continuation reaches
+                        # MATCH without consuming (the walker recorded the end
+                        # via EDFA_EOL_AT_NEWLINE), so everything below it is
+                        # dropped.
+                        var ends = Int(EDFA_MATCH)
+                        if after_nl:
+                            ends |= Int(EDFA_EOL_AT_NEWLINE)
+                        trunc = mf[unsafe_offset=s] & ends != 0
                         continue
-                    var slot: Int
-                    if after_nl and has_bol_ml:
-                        slot = sln_p[unsafe_offset=i]
-                    else:
-                        slot = slo_p[unsafe_offset=i]
-                    if slot < 0:
+                    if (
+                        not fast
+                        and (cm_p[unsafe_offset=s][rc >> 6] >> UInt64(rc & 63))
+                        & 1
+                        == 0
+                    ):
                         continue
                     if i < thread_len:
                         from_thread = True
-                    var cv = Raw(clo_vec.unsafe_ptr())[unsafe_offset=slot]
+                    var slot = slot_p[unsafe_offset=2 * i + ctx]
+                    var cv = clo_vec.unsafe_get(slot)
                     var cnt = Int(cv[_LF_CLO_W - 1])
-                    var in_lanes = cnt <= _LF_CLO_ELEMS
-                    var off = 0
-                    if not in_lanes:
-                        off = clo_off.unsafe_get(slot)
                     for k in range(cnt):
                         var x: Int
-                        if in_lanes:
+                        if cnt <= _LF_CLO_ELEMS:
                             x = Int(cv[k])
                         else:
-                            x = pool.unsafe_get(off + k)
+                            x = st.pool.unsafe_get(clo_off.unsafe_get(slot) + k)
                         if (acc_bits[x >> 6] >> UInt64(x & 63)) & 1 != 0:
                             continue
                         if acc_len >= _LF_MAX_MEMBERS:
-                            overflow = True
-                            break
+                            return
                         _bs_set(acc_bits, x)
-                        acc_cells[unsafe_offset=acc_len] = Int16(x)
-                        acc_h += UInt64(x + 1) * _lf_salt(acc_len)
+                        cells[unsafe_offset=acc_len] = Int16(x)
                         acc_len += 1
-                        if (match_bits[x >> 6] >> UInt64(x & 63)) & 1 != 0:
-                            acc_fl |= Int(EDFA_MATCH)
+                        acc_fl |= mf[unsafe_offset=x]
+                        if acc_fl & Int(EDFA_MATCH) != 0:
                             trunc = True
                             break
-                        elif (eol_bits[x >> 6] >> UInt64(x & 63)) & 1 != 0:
-                            if (eol_end_ok[x >> 6] >> UInt64(x & 63)) & 1 != 0:
-                                acc_fl |= Int(EDFA_EOL_AT_END)
-                            if (eol_nl_ok[x >> 6] >> UInt64(x & 63)) & 1 != 0:
-                                acc_fl |= Int(EDFA_EOL_AT_NEWLINE)
-                        elif (wb_bits[x >> 6] >> UInt64(x & 63)) & 1 != 0:
-                            acc_wb = True
-                    if overflow:
-                        return
                 # The restart tail (lowest priority) when the state restarts
                 # and nothing truncated: recorded as a kind, never appended.
                 # Without BOL_MULTILINE the two contexts' closures are the
@@ -982,136 +842,52 @@ def build_lf_dfa(nfa: NFA, enabled: Bool, out result: EagerDFA):
                 # duplicate of every restarting state).
                 var tail = 0
                 if lrestart and not trunc:
-                    tail = 2 if (after_nl and has_bol_ml) else 1
-                    acc_fl |= r_fl_n if after_nl else r_fl_o
+                    tail = 1 + ctx
+                    acc_fl |= Int(st.start_fl[ctx])
                     # Reachable when one context's start closure ends in
                     # MATCH and the other's does not: `(?m)^|a` restarts
                     # mid-line (closure [a]) and its '\n' step appends
                     # [MATCH], which truncates and clears the restart.
-                    var rtr = r_trunc_n if after_nl else r_trunc_o
-                    if rtr:
-                        trunc = True
-                var new_restart = lrestart and not trunc
+                    trunc = acc_fl & Int(EDFA_MATCH) != 0
                 # Dead only when nothing at all is left: no thread and no
                 # restart tail. A tail whose closure ends in MATCH clears
-                # `new_restart` (the truncation above) but is itself the
+                # the restart (the truncation above) but is itself the
                 # new state's content — `(?m)^b?` mid-line holds nothing
                 # but the restart, and its '\n' step lands on [b, MATCH].
-                if acc_len == 0 and tail == 0:
+                if acc_len + tail == 0:
                     continue  # dead transition: the group's lanes stay -1
-                # Look-behind class of the new state: the class of this
-                # byte, recorded only when a word anchor is pending in the
-                # threads or the restart tail.
-                var tail_wb = (
-                    len(r_wb_n)
-                    > 0 if tail
-                    == 2 else (len(r_wb_o) > 0 if tail == 1 else False)
+                var found = st.intern(
+                    flat,
+                    flags_of,
+                    cells,
+                    acc_len,
+                    acc_fl,
+                    tail,
+                    lrestart and not trunc,
+                    (word_cls[rc >> 6] >> UInt64(rc & 63)) & 1 != 0,
                 )
-                var prev = False
-                if acc_wb or tail_wb:
-                    prev = (word_cls[rc >> 6] >> UInt64(rc & 63)) & 1 != 0
-                    for i in range(acc_len):
-                        var x = Int(acc_cells[unsafe_offset=i])
-                        if (wb_bits[x >> 6] >> UInt64(x & 63)) & 1 != 0:
-                            acc_fl |= _wb_anchor_flags(
-                                kinds,
-                                out1s,
-                                out2s,
-                                anchors,
-                                x,
-                                prev,
-                                match_bits,
-                                eol_end_ok,
-                                eol_nl_ok,
-                            )
-                    if tail_wb:
-                        var rwl = len(r_wb_n) if tail == 2 else len(r_wb_o)
-                        for k in range(rwl):
-                            var x = r_wb_n[k] if tail == 2 else r_wb_o[k]
-                            acc_fl |= _wb_anchor_flags(
-                                kinds,
-                                out1s,
-                                out2s,
-                                anchors,
-                                x,
-                                prev,
-                                match_bits,
-                                eol_end_ok,
-                                eol_nl_ok,
-                            )
-                    acc_fl = _wb_normalize(acc_fl)
-                acc_cells[unsafe_offset=_LF_TAIL_LANE] = Int16(tail)
-                acc_cells[
-                    unsafe_offset=_LF_RESTART_LANE
-                ] = 1 if new_restart else 0
-                acc_cells[unsafe_offset=_LF_PREV_LANE] = 1 if prev else 0
-                var acc = acc_p[unsafe_offset=0]
-                if tail == 1:
-                    acc_h ^= _LF_TAIL_SALT_O
-                elif tail == 2:
-                    acc_h ^= _LF_TAIL_SALT_N
-                if new_restart:
-                    acc_h ^= _LF_RESTART_SALT
-                if prev:
-                    acc_h ^= _WB_PREV_SALT
-                var found = -1
-                var hs = _ht_slot(acc_h)
-                while True:
-                    var e = Int(htab[hs])
-                    if e == 0:
-                        break
-                    if (
-                        hashv[e - 1] == acc_h
-                        and ((st_p[unsafe_offset=e - 1] ^ acc).reduce_or()) == 0
-                    ):
-                        found = e - 1
-                        break
-                    hs = (hs + 1) & (_HT_CAP - 1)
                 if found < 0:
-                    if nst >= EDFA_STATE_CAP + 1:
-                        return  # state blowup: stay invalid
-                    found = nst
-                    hashv[found] = acc_h
-                    htab[hs] = Int16(found + 1)
-                    st_list.append(acc)
-                    st_p = Raw(st_list.unsafe_ptr())
-                    nst += 1
-                    st_len.append(acc_len)
-                    st_restart.append(new_restart)
-                    st_tail.append(tail)
-                    flags.append(acc_fl)
-                    st_selfloop.append(False)
-                    st_genuine.append(False)
+                    return  # state blowup: stay invalid
                 if found == cur:
-                    st_selfloop[cur] = True
-                    if from_thread or acc_len == 0:
-                        st_genuine[cur] = True
+                    self_loop |= 2 if from_thread or acc_len == 0 else 1
                 gfound_p[unsafe_offset=g] = found
             # One pass over the classes writes the variant's targets: each
             # class to its group's, dead groups left at -1.
             for ci in range(nclasses):
                 var g = clsg_p[unsafe_offset=ci]
-                if g < 0:
-                    continue
-                var found = gfound_p[unsafe_offset=g]
-                if found < 0:
-                    continue
-                _cells_fill(
-                    row,
-                    bounds_p[unsafe_offset=ci],
-                    bounds_p[unsafe_offset=ci + 1] - 1,
-                    Int32(found),
-                )
+                if g >= 0 and gfound_p[unsafe_offset=g] >= 0:
+                    _cells_fill(
+                        row,
+                        bounds_p[unsafe_offset=ci],
+                        bounds_p[unsafe_offset=ci + 1] - 1,
+                        Int32(gfound_p[unsafe_offset=g]),
+                    )
+        if self_loop == 1:
+            st.flags.unsafe_get(cur) |= Int(EDFA_NO_ACCEL)
         cur += 1
-        if nst > EDFA_STATE_CAP:
-            return
-
-    for s in range(nst):
-        if st_selfloop[s] and not st_genuine[s]:
-            flags[s] |= Int(EDFA_NO_ACCEL)
 
     var pstarts = _edfa_finish(
-        result, rows, flags, starts, rep_lo, rep_hi, nclasses, True, nctx
+        result, rows, st.flags, starts, rep_lo, rep_hi, nclasses, True, nctx
     )
     if has_wb:
         result.start_other_word = pstarts[3]

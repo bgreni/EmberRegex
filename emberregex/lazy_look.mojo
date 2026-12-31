@@ -85,6 +85,10 @@ struct LazySlots(Copyable, Movable):
         self.mark = List[Int]()
         self.stamp = 0
 
+    def __init__(out self, *, copy: Self):
+        """A copy has found nothing yet."""
+        self = Self()
+
     def ensure_init(mut self, nfa: NFA):
         if self.ready:
             return

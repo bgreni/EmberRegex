@@ -1971,19 +1971,13 @@ def _compute_strategy(
     alt_prefix_valid: Bool,
     alt_prefix_min_len: Int,
     dfa_candidate: Bool,
-    lazy_lf_valid: Bool,
 ) -> MatchStrategy:
-    # A lazy pattern rides the DFA lanes only when BOTH tables built:
-    # the classic one for match() and the leftmost-first one for the
-    # search verbs. Otherwise it stays on the backtracker.
-    # `lazy_lf_valid` is only meaningful (and only evaluated by the
-    # caller) when `nfa.has_lazy`.
-    # A word-anchor pattern rides the DFA lanes only when the eager
-    # table built.
-    var use_dfa = (
-        dfa_candidate
-        and (not nfa.has_lazy or (eager_dfa_valid and lazy_lf_valid))
-        and (not nfa.has_word_boundary or eager_dfa_valid)
+    # A lazy pattern and one with a word anchor ride the DFA lanes only when
+    # the eager table built. (Whether the leftmost-first one did is the search
+    # verbs' question, `_use_lf_dfa`: asked here, it brought its builder into
+    # every program that calls match().)
+    var use_dfa = dfa_candidate and (
+        eager_dfa_valid or not (nfa.has_lazy or nfa.has_word_boundary)
     )
     var prefix_len = len(prefix)
     var first_byte_useful = _is_bitmap_useful(first_byte_bitmap)
@@ -2451,9 +2445,36 @@ def _lane_use_look[pattern: String, flags: RegexFlags]() -> Bool:
     return False
 
 
+def _lane_has_lazy_lf[pattern: String, flags: RegexFlags]() -> Bool:
+    """Comptime: does the `Regex` carry the automaton of `_use_lazy_lf`? The
+    fields and `match()` ask this and not that: every program has them, and
+    would compile the word lists and the search tables to leave it out of a
+    few patterns more."""
+    comptime R = Regex[pattern, flags]
+    comptime if (
+        R._use_lazy_dfa or R._wide and not R._strategy.use_dfa
+    ) and lazy_eligible(R.nfa):
+        return True
+    return False
+
+
+def _lane_has_far[pattern: String, flags: RegexFlags]() -> Bool:
+    """Comptime: the same for `_may_go_far`."""
+    comptime R = Regex[pattern, flags]
+    comptime if (
+        R._use_dfa_span_candidate
+        and R._strategy.start_anchor == AnchorKind.none
+        and not R._can_be_empty
+        and lazy_eligible(R.nfa)
+        and not has_anchor(R.nfa)
+    ):
+        return True
+    return False
+
+
 def _lane_use_lazy_slots[pattern: String, flags: RegexFlags]() -> Bool:
     comptime R = Regex[pattern, flags]
-    comptime if R._use_lazy_lf and R._group_count > 0:
+    comptime if R._has_lazy_lf and R._group_count > 0:
         return True
     return False
 
@@ -2544,14 +2565,10 @@ def _lane_use_lf_dfa[pattern: String, flags: RegexFlags]() -> Bool:
 def _lane_may_go_far[pattern: String, flags: RegexFlags]() -> Bool:
     comptime R = Regex[pattern, flags]
     comptime if (
-        R._use_dfa_span_candidate
+        R._has_far
         and not R._use_runs
-        and R._strategy.start_anchor == AnchorKind.none
         and not R._use_scan_filter
-        and not R._can_be_empty
         and not R._use_lazy_lf
-        and lazy_eligible(R.nfa)
-        and not has_anchor(R.nfa)
     ):
         return True
     return False
@@ -4246,17 +4263,6 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         Self._alt_prefix.valid,
         Self._alt_prefix.min_len,
         Self._use_dfa_candidate,
-        # Comptime `and` short-circuits left to right: a greedy pattern's
-        # strategy never touches the leftmost-first tables, and neither
-        # does a CAPTURE pattern's (the value is dead there — `use_dfa`
-        # is off for captures), so they elaborate only when a search
-        # verb asks or a capture-free lazy pattern's strategy needs them.
-        # Without the group guard a match()-only program on `<(.*?)>`
-        # paid three determinizations (measured cold: ~1.5 s).
-        Self._group_count == 0
-        and Self.nfa.has_lazy
-        and Self._lfdfa.valid
-        and Self._rdfa.valid,
     )
     comptime _strategy = _strategy_of[Self.pattern, Self.flags]()
     # The search-family lane (see MatchStrategy's docstring for why it is
@@ -4292,6 +4298,8 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     # attempts keep failing, the same lazy DFA tells it where the next match
     # starts (`_bt_far`). Whether the tables overflow is not asked for the
     # fields, or a program that only calls match() would build them.
+    comptime _has_lazy_lf = _lane_has_lazy_lf[Self.pattern, Self.flags]()
+    comptime _has_far = _lane_has_far[Self.pattern, Self.flags]()
     comptime _may_go_far = _lane_may_go_far[Self.pattern, Self.flags]()
     comptime _use_bt_far = _lane_use_bt_far[Self.pattern, Self.flags]()
     # An anchor asks for a step at the end of the input. A `_wide` pattern
@@ -4399,6 +4407,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         ) else COUNT_NEAR
     )
     comptime _COUNT_MASKS = static_bytes[Self._count_plan.masks]()
+    # The same table for `match()`, which does not ask whether the searches have
+    # one: it would compile the builder of the leftmost-first table.
+    comptime _match_rdfa = build_reverse_dfa(Self.nfa, Self._match_dfa_precheck)
     comptime _RDFA_TN = edfa_table_len(Self._rdfa.num_states)
     comptime _RDFA_DT = edfa_id_dtype(Self._rdfa.num_states)
     comptime _RDFA_TABLE_S = table_bytes[Self._RDFA_DT](
@@ -4780,9 +4791,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
 
     var _dfa_nfa: NFA if (Self._use_lazy_dfa or Self._wide) else NoneType
     var _dfa: LazyLF if Self._use_lazy_dfa else NoneType
-    var _llf: LazyLF if Self._use_lazy_lf else NoneType
+    var _llf: LazyLF if Self._has_lazy_lf else NoneType
     # The same for `_bt_far`.
-    var _far_lf: FarLF if Self._may_go_far else NoneType
+    var _far_lf: FarLF if Self._has_far else NoneType
     var _lazy_slots: LazySlots if Self._use_lazy_slots else NoneType
     var _simd_lit: TypeForPrefixLength[
         Self._strategy.prefix_len
@@ -4798,7 +4809,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     var _stack_hi: Int
 
     def __init__(out self):
-        comptime if Self._may_go_far:
+        comptime if Self._has_far:
             self._far_lf = FarLF()
         else:
             self._far_lf = None
@@ -4828,7 +4839,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             else:
                 self._dfa_nfa = rebind_var[type_of(self._dfa_nfa)](None)
             self._dfa = rebind_var[type_of(self._dfa)](None)
-        comptime if Self._use_lazy_lf:
+        comptime if Self._has_lazy_lf:
             var llf = LazyLF()
             self._llf = rebind_var[type_of(self._llf)](llf^)
         else:
@@ -4848,7 +4859,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     @always_inline
     def _lf_store(mut self) -> Pointer[FarLFStore, MutAnyOrigin]:
         """What `_bt_far` built."""
-        comptime if Self._may_go_far:
+        comptime if Self._has_far:
             return self._far_lf.store()
         else:
             comptime assert False, "a pattern without `_bt_far`"
@@ -7852,13 +7863,20 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             # backtracker (lookaround, backrefs, general shapes).
             comptime if Self._match_dfa_precheck:
                 if len(input) - start >= MATCH_PRECHECK_MIN:
-                    comptime if Self._rdfa.valid:
+                    comptime REV = Self._match_rdfa
+                    comptime if REV.valid:
                         # Both ends: a short forward probe (a dead walk is
                         # final whatever follows), then the reverse DFA
                         # from the end, which decides fullmatch on its own
                         # — a match `[start, len)` exists iff `start`
                         # is its leftmost accepting start. Misses near either
                         # end die in a few steps.
+                        comptime TABLE = table_bytes[
+                            edfa_id_dtype(REV.num_states)
+                        ](REV.table, edfa_table_len(REV.num_states))
+                        comptime FLAGS = int_arr[DType.uint8, REV.num_states](
+                            REV.flags, 0
+                        )
                         var head = edfa_anchored_probe[
                             d=Self._edfa,
                             table=Self._EDFA_TABLE,
@@ -7871,9 +7889,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                             return MatchResult[Self._num_slots].no_match()
                         if (
                             rdfa_find_start[
-                                d=Self._rdfa,
-                                table=Self._RDFA_TABLE,
-                                flags=Self._RDFA_FLAGS,
+                                d=REV,
+                                table=static_bytes[TABLE](),
+                                flags=FLAGS,
                             ](input, len(input), start)
                             != start
                         ):
@@ -11923,7 +11941,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         """`_bt_candidate` for `_use_bt_far` after many failures: the start
         of the next match, from the lazy leftmost-first DFA, or -1."""
         var n = len(input)
-        comptime if Self._may_go_far:
+        comptime if Self._has_far:
             if self._far_lf.at == 0:
                 # Counted over all searches: short inputs add up.
                 self._far_lf.asked += 1
