@@ -499,8 +499,8 @@ included (`<(.+)>`, `(\d+)\.(\d+)`), needs no budget. Pinned to an end (`match()
 confirm) it has no test of one in it, and nobody behind it for when that is
 spent (`Regex._one_walk`). In a search only its loops ask, because an attempt that
 goes over a long run is one of many, or has a table behind it that takes less time,
-and a search on the backtracker lane whose attempts are free has no Pike VM in its
-binary (`_never_raises`). The steps are counted all the same: the lanes charge a
+and a search, a list verb or an iterator on the backtracker lane whose attempts are
+free has no Pike VM in its binary (`_never_raises`). The steps are counted all the same: the lanes charge a
 failed attempt for them. A straight
 chain of states that take a byte each (`\d\d:\d\d`, captures between them or not)
 asks once, at its head, whether the input is long enough, and is charged in two
@@ -987,10 +987,13 @@ attempt on the backtracker reads such a match byte by byte, and each byte class
 and each length is a branch to predict. Where nothing in the pattern has to be
 taken back once the bytes are known, the matches are read out of masks:
 `TokWindow` turns the 63 bytes from the search position on into one 64-bit mask
-per byte set of the pattern, and `_tok_walk` is the walk of the backtracker with
-a run's length as one `ctz`. `tok_plan` (comptime, over the per-state plan)
-decides whether a pattern is one of these: every loop is over bytes that what
-follows cannot begin with, or what follows cannot fail; where arms meet again
+per byte set of the pattern, and `_tok_walk` is the walk of the backtracker over
+places that are single bits: the end of a run is one addition, whose carry goes
+through it (`_behind`), a test of a byte one `and`. `tok_plan` (comptime, over
+the per-state plan) decides whether a pattern is one of these: every loop is
+over bytes that what follows cannot begin with, or what follows cannot fail, or
+one byte says where the loop can be left, and it is left at the last such place
+(`TokPlan.gives`, `_tok_exit`: `[A-Z]+(?![a-z])`, `(\w+)\d`); where arms meet again
 the next byte has decided between them; general loops, one-byte lookbehind, a
 lookahead's body and references to a group are walked too. A body of one class
 (`(?:\d{3})+`) takes as many whole passes as the run has, and the passes of
@@ -1002,15 +1005,30 @@ place where it does not hold costs no attempt: the first byte's set, the start
 of a line or of a word, a one-byte lookbehind (`TokPlan.prior`: the mask of its
 set shifted by one), and a lookahead for whole passes over one class in front of
 the match or behind its first byte (`TokPlan.whole`: `(?=(?:\d{3})+(?!\d))` is
-the run's last places, spread leftwards 3, 6, 12, ... bytes at a time).
+the run's last places, spread leftwards 3, 6, 12, ... bytes at a time). Where a
+match is a run and one of a few bytes behind it (`(\w+)=`, `\d+-`), the runs that
+end in front of another byte go the same way after the first failure
+(`TokPlan.then`).
 
-A walk that comes to byte 63 knows nothing: it asks again with a window that
-begins at the candidate, and a match longer than that is left to the pattern's
-own search lane, as is the text after `TOK_FAILS` failed attempts.
-`_NearGate` then leaves the token lane out for longer and longer. So it goes in
-front of the leftmost-first lane and of the backtracker and replaces their
-attempts in the verb's loop (`_near_list`, `_near_token`); single searches and
-`match()` do not use it. Not used without a fast byte shuffle.
+A walk that comes to byte 63 knows nothing (`TOP`): it asks again with a window
+that begins at the candidate, and a match longer than that is left to the
+pattern's own search lane, as is the text after `TOK_FAILS` failed attempts.
+`_NearGate` then leaves the token lane out for longer and longer. It is asked in
+front of a window, not of a match: what is left of a window that has been read is
+worth its next match whatever was before. So the lane goes in front of the
+leftmost-first lane and of the backtracker and replaces their attempts in the
+verb's loop (`_near_list`, `_near_token`); single searches and `match()` do not
+use it. Not used without a fast byte shuffle.
+
+Which window comes next must not hang on bits of the last one: as a conditional
+move that made each load wait for the end of the last match, 30 to 40 cycles in
+which nothing else could begin (`[A-Z]\w+` over prose: 1.6 times as long, with
+fewer instructions). `_guessed` keeps such a way a branch.
+
+An iterator keeps what the pattern's own lane needs from match to match apart
+from what the tokens need (`_LateRest`). The latter is a handful of numbers that
+stay in registers as long as no part of the iterator has its address taken; the
+former is made once that lane was asked for `LATE_STEPS` matches.
 
 What it must not do is stand in front of something quicker: the candidates of
 `[a-q][^u-z]{13}x` cost 160 times the pattern's own scan. A pattern without a
@@ -1020,13 +1038,11 @@ in any text where it has a scan for something rare (a literal prefix of two
 bytes or more, a pivot, one byte or two in front of one loop: `_tok_second`) or
 a byte to ask for that is not there. `(?m)^` without captures goes from line to
 line there (`_near_walks`): the table of `(?m)^\s*#.*$` reads every byte of a
-line without a `#`. A match that ends more than `TOK_FAR` bytes on counts for
-the gate as none would, so that in a text of few matches the search lane does
-the work. So does one that begins more than `TOK_GAP` (16) bytes and twice its
-length on, where that lane scans for one or two bytes and has one loop to walk
-(`_lane_tok_gap`): `,\s*` over prose took 1.8 times as long in masks. Such a
-pattern does not ask the tokens for what the last `TOK_GAP` bytes hold either
-(`_tok_turn`). Only
+line without a `#`. A window more than `TOK_FAR` bytes on (64
+where that lane has a scan or a plan) counts for the gate as none would, and
+so does one with too few places that can begin a match where that lane goes from
+one to the next by itself (`_lane_tok_least`): `,\s*` over prose took 1.8 times as
+long in masks. Only
 where that lane is the bare backtracker with a wide set of start bytes and
 nothing to scan for (`_lane_tok_patient`: `\b(\w+)\s+\1\b`) the tokens go on
 however many attempts fail.

@@ -51,6 +51,9 @@ def test_lane_pins() raises:
     assert_true(Regex[SPAN]._use_dfa_span)
     assert_false(Regex[BT]._use_lf_lane or Regex[BT]._strategy.use_dfa)
     assert_false(Regex[ALT]._use_lf_lane)
+    # Few ways: nobody behind the walk, in the list verbs neither.
+    assert_true(Regex[ALT]._never_raises)
+    assert_false(Regex["(?:\\w?){16}\\w{16}-"]._never_raises)
     assert_true(Regex[BACKREF]._has_backref)
     assert_false(Regex[EMPTY]._use_lf_lane or Regex[EMPTY]._strategy.use_dfa)
     assert_true(Regex[OPT]._use_lf_dfa)

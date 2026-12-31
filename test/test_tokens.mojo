@@ -6,7 +6,7 @@ the Pike VM: dense, broken, at every length around a window, and with a match
 longer than one now and then."""
 
 from emberregex import Regex
-from emberregex.engine import TOK_FAR, TOK_GAP, _NearGate
+from emberregex.tokens import TokWindow, _NearGate
 from emberregex.simd_kernels import HAS_FAST_BYTE_SHUFFLE
 from std.testing import assert_equal, assert_false, assert_true, TestSuite
 
@@ -113,6 +113,9 @@ def test_loops_and_references() raises:
     """General loops, `(?!\\1).` read out of a mask, whole passes of a counted
     body in a lookahead."""
     _sweep["([\"'])(?:(?!\\1).)*\\1", True](["ab", '"', '\\"', "\n", "c"])
+    _sweep["(?m)^,(?:[0-9a-f]\\t)*(?:(\\s*);)?"](
+        [",", "0\t", " ", "\n", ";", "x"]
+    )
     comptime BIG = "\\d(?=(?:\\d{3})+(?!\\d))"
     assert_equal(Regex[BIG]._TOK.whole_n, 3)
     assert_equal(Regex[BIG]._TOK.whole_at, 1)
@@ -135,6 +138,40 @@ def test_what_the_mask_of_starts_knows() raises:
     # where the run does.
     assert_equal(Regex["(?=(?:\\d{2})+)x*"]._TOK.whole, -1)
     assert_equal(Regex["(?=(?:\\d\\w)+(?!\\w))x*"]._TOK.whole, -1)
+
+
+def test_a_loop_that_gives_back() raises:
+    """Where one byte says whether the loop can be left, it is left at the last
+    such place; in a run that ends with the window that is not known."""
+    comptime LOOK = "[A-Z]+(?![a-z])|[A-Z]?[a-z]+"
+    assert_true(Regex[LOOK]._TOK.gives.reduce_or() != 0)
+    _sweep[LOOK](["AB", "c", "Def", " ", "GHi", "_", "K"])
+    _sweep["([;:!]\\w*)\\d"]([";a", "1", "b", ";2", " ", "é"])
+    # A lower bound that no window holds.
+    _sweep["[a-c]{70,}|\\d"](["a", "bc", "1", " ", "abcabcab"])
+    # The group of a loop over one class is its last byte.
+    _sweep["=(\\w)*;"](["=", "ab", ";", "1", " ", "=c;"])
+
+
+def test_runs_in_front_of_nothing() raises:
+    """`TokPlan.then`: after the first attempt that failed, only the runs with
+    the byte behind them that a match needs."""
+    comptime KEY = "(\\w+)=([^&\\s]*)"
+    assert_true(Regex[KEY]._TOK.then >= 0 and not Regex[KEY]._TOK.then_first)
+    _sweep[KEY](["ab", " ", "=", "c=d", "&", "é", "x1 "])
+    assert_true(Regex["\\s*,\\s*"]._TOK.then_first)
+    _sweep["\\s*,\\s*"]([" ", "a", ",", "  ,", "\t, ", "b "])
+    # An iterator that finds its matches in the search lane, one after the
+    # other, whatever that keeps from match to match.
+    var text = String()
+    for i in range(20):
+        text += String("k", i, "=v") + " x" * (100 + 7 * i)
+        assert_equal(_agree[KEY](text), i + 1)
+
+
+def test_the_count_that_looks_ahead() raises:
+    """It takes over between two matches of a window (`TokWindow.leave`)."""
+    _sweep['"[^"]*"|\\w+'](["ab", '"', " ", '"c d"', "é", "e, f"])
 
 
 def _empty_sweep[p: String](pieces: List[String]) raises:
@@ -180,23 +217,36 @@ def test_which_patterns() raises:
 
 
 def test_matches_far_apart() raises:
-    """A match far on is no success for a pattern whose search lane scans for
-    one byte and walks one loop, unless it is a long one."""
+    """A window with a match or two is no success for a pattern whose search
+    lane scans for one byte and walks one loop; the gate hears of it once per
+    window."""
     comptime R = Regex
-    comptime GAP = R[",\\s*"]._tok_gap
-    assert_equal(GAP, TOK_GAP)
-    assert_true(R["<(\\w+)[^>]*>"]._tok_gap > TOK_GAP)
-    for m in [(20, 22, True), (21, 23, False), (40, 60, True), (-1, -1, False)]:
+    comptime C = R[",\\s*"]
+    comptime assert C._tok_scans and not R["<(\\w+)[^>]*>"]._tok_scans
+    var re = C()
+    for m in [("a, b, c, d,", 0), ("a, b, c", 1)]:
+        var text = String(m[0]) + "-" * 70
         var gate = _NearGate()
-        gate.token((m[0], m[1]), 0, GAP, TOK_FAR)
-        assert_equal(gate.asked(), m[2])
-    # Nor is its turn in the last few bytes of a text, and the gate is not
-    # charged for that.
-    var gate = _NearGate()
-    assert_false(R[",\\s*"]._tok_turn(TOK_GAP, gate))
-    assert_equal(gate.skip, 0)
-    assert_true(R[",\\s*"]._tok_turn(TOK_GAP + 1, gate))
-    assert_true(R["<(\\w+)[^>]*>"]._tok_turn(1, gate))
+        var w = TokWindow(text.byte_length())
+        var pos = 0
+        var slots = Array[Int, C._num_slots](fill=-1)
+        var rng = re._tok_next(text.as_bytes(), pos, w, gate, slots)
+        assert_equal(rng[0], 1)
+        assert_equal(gate.skip, m[1])
+        # The rest of the window, whatever the gate says.
+        while w.starts != 0:
+            rng = re._tok_next(text.as_bytes(), pos, w, gate, slots)
+            assert_true(rng[0] > 1)
+        assert_equal(gate.skip, m[1])
+        # Then it is asked.
+        rng = re._tok_next(text.as_bytes(), pos, w, gate, slots)
+        assert_equal(rng[0], -1)
+        assert_equal(gate.skip, 1 - m[1])
+    assert_equal(C._near_gate(62, 0).skip, 1)
+    # Another pattern's first match is this lane's in a text of two windows.
+    comptime K = R["(\\w+)=([^&\\s]*)"]
+    assert_equal(K._near_gate(128, 0).skip, 0)
+    assert_equal(K._near_gate(129, 0).skip, 1)
 
 
 def main() raises:

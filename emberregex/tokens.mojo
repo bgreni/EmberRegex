@@ -20,9 +20,10 @@ It is the lane for matches close by and no longer than a window. Whatever
 else there is, a longer one, a text without candidates, or one full of false
 ones, `tok_next` leaves to the pattern's own search lane."""
 
-from std.bit import count_leading_zeros, count_trailing_zeros
+from std.bit import count_leading_zeros, count_trailing_zeros, pop_count
 from std.collections import Array
 from std.memory import bitcast
+from std.sys import inlined_assembly
 from std.sys.intrinsics import likely, unlikely
 
 from .raw import Raw
@@ -65,16 +66,64 @@ comptime TOK_STATES = 96
 """The biggest pattern looked at, in NFA states."""
 comptime TOK_CODE = 56
 """The most states walked, those behind an alternation once per arm."""
-comptime TOK_FAILS = 5
-"""Failed attempts after which a call leaves the text to the search lane."""
+comptime TOK_FAILS = 12
+"""Failed attempts after which a call leaves the text to the search lane: a
+list of strings between the pairs of a JSON line has nine."""
+comptime TOK_FAILS_SCAN = 5
+"""The same where that lane scans for something or has a start plan, and goes
+past what fails quicker than the masks do."""
+comptime TOK_THEN = 12
+"""The most bytes `TokPlan.then` has: the digits, `.` and `%`."""
+comptime TOK_FAR = 128
+"""How far on the next window with a candidate may be."""
 comptime TOK_BLOCKS = 2
 """Blocks of 64 bytes without a candidate after which it does."""
+
+comptime TOK_NEAR = 3
+"""Fewer candidates than that in a window: no text for this lane, where the
+search lane scans for one or two bytes and walks one loop."""
 
 comptime TOK_NOWHERE = 1 << 62
 """`TokWindow.base` before the first window."""
 
-comptime _MISSED = 1024
-"""`_miss`."""
+
+struct _NearGate(Copyable):
+    """Whether a list verb still looks for the next match close by in place:
+    in the token lane (`tok_next`), or the candidates one by one
+    (`Regex._near_match`). Where matches lie far apart that is a scan for nothing
+    in front of every match, so each one that finds none doubles the number of
+    matches it then sits out, and each one that finds one halves it."""
+
+    var skip: Int
+    var backoff: Int
+
+    @always_inline
+    def __init__(out self):
+        self.skip = 0
+        self.backoff = 0
+
+    @always_inline
+    def asked(mut self) -> Bool:
+        """Is it this match's turn?"""
+        if self.skip == 0:
+            return True
+        self.skip -= 1
+        return False
+
+    @always_inline
+    def answer(mut self, found: Bool):
+        if found:
+            self.backoff >>= 1
+        else:
+            self.backoff = min(2 * self.backoff + 1, 63)
+            self.skip = self.backoff
+
+    @always_inline
+    def failed(mut self, steps: Int):
+        """An attempt of so many steps came to nothing: the longer it was,
+        the longer until the next."""
+        self.backoff = min(2 * self.backoff + steps, 63)
+        self.skip = self.backoff
 
 
 @fieldwise_init
@@ -115,6 +164,11 @@ struct TokPlan(Copyable, Movable, TrivialRegisterPassable):
     """...how many bytes a pass takes..."""
     var whole_at: Int
     """...and which of the two."""
+    var then: Int
+    """The set of the few bytes that can follow the run that every match begins
+    with, or -1 (`(\\w+)=`)."""
+    var then_first: Bool
+    """That run may be empty (`\\s*,`)."""
     var scan: ByteBits
     """The bytes of the text that a candidate is at or right behind."""
     var joined: SIMD[DType.uint64, 2]
@@ -124,6 +178,10 @@ struct TokPlan(Copyable, Movable, TrivialRegisterPassable):
     var doubt: SIMD[DType.uint64, 2]
     """Those of them that could have to give back a pass, if what is behind
     them fails."""
+    var gives: SIMD[DType.uint64, 2]
+    """The states behind a loop that may have to give bytes back, by
+    `_TokScan.last_exit`."""
+    var may_be_empty: Bool
     var eager: Bool
     """Slots are written on the way in: they are read, or written again."""
     var dirty: Bool
@@ -149,10 +207,14 @@ struct TokPlan(Copyable, Movable, TrivialRegisterPassable):
             whole=-1,
             whole_n=0,
             whole_at=0,
+            then=-1,
+            then_first=False,
             scan=0,
             joined=0,
             loops=0,
             doubt=0,
+            gives=0,
+            may_be_empty=False,
             eager=False,
             dirty=False,
         )
@@ -177,7 +239,10 @@ struct TokPlan(Copyable, Movable, TrivialRegisterPassable):
         )
 
     def find(self, set: ByteBits) -> Int:
-        """Comptime: the index of a set, or -1."""
+        """Comptime: the index of a set, or -1; that is the answer for no byte
+        (which `first` is where every match begins a line) as well."""
+        if set.reduce_or() == 0:
+            return -1
         for k in range(self.n):
             if self.bits(k).ne(set).reduce_or():
                 continue
@@ -304,6 +369,55 @@ struct _TokScan[o: Origin]:
         if not x.simple_loop or x.counted.ok:
             return False
         return (set & ~_takes(self.info(x.out1))).reduce_or() == 0
+
+    def sure(self, start: Int) -> Bool:
+        """Can nothing from `start` on fail any more?"""
+        var s = self.behind_saves(start)
+        var st = self.info(s)
+        if st.simple_loop and st.greedy and not st.counted.ok:
+            # `(.+)$`: `$` holds wherever `.` has to stop.
+            var e = self.info(self.behind_saves(st.out2))
+            if (
+                e.kind == NFAStateKind.anchor
+                and e.anchor_type == AnchorKind.eol_multiline
+                and self.info(e.out1).has(CH_SURE)
+            ):
+                var rest = ~_takes(self.info(st.out1))
+                return (rest & ~bits_of([Int(CHAR_NEWLINE)])).reduce_or() == 0
+        return st.has(CH_SURE)
+
+    def last_exit(self, exit: Int) -> Tuple[ByteBits, Bool]:
+        """Where one byte decides whether a loop can be left for `exit`, the
+        bytes at which it can, and whether it can where the text ends; else no
+        byte. `[A-Z]+(?![a-z])`, `\\n\\s*\\n`: greedy, it ends at the last such
+        place of its run."""
+        var x = self.info(self.behind_saves(exit))
+        if x.kind.is_consuming() and not x.counted.ok:
+            if self.sure(x.out1):
+                return (_takes(x), False)
+        elif x.kind == NFAStateKind.lookahead and self.info(x.out1).has(
+            CH_SURE
+        ):
+            var b = self.info(x.sub_start)
+            if (
+                b.kind.is_consuming()
+                and not b.counted.ok
+                and self.info(b.out1).kind == NFAStateKind.`match`
+            ):
+                return (~_takes(b) if x.negated else _takes(b), x.negated)
+        return (ByteBits(0), False)
+
+    def leaves(mut self, set: ByteBits, exit: Int, word: Bool) -> Bool:
+        """Can `_tok_walk` find the place where the greedy loop over the bytes
+        of `set` ends?"""
+        if self.run_keeps(set, exit, word):
+            return True
+        var at = self.last_exit(exit)
+        if at[0].reduce_or() == 0:
+            return False
+        _ = self.add(~at[0] if at[1] else at[0])
+        _put(self.plan.gives, exit)
+        return True
 
     def group(mut self, g: Int) -> Int:
         """The state in group `g` that all its matches begin at, if they take
@@ -438,7 +552,7 @@ struct _TokScan[o: Origin]:
                 word = word or st.counted.lo > 0
                 if not (
                     st.counted.greedy
-                    and self.run_keeps(set, st.counted.exit, word)
+                    and self.leaves(set, st.counted.exit, word)
                 ):
                     self.plan.ok = False
                 word = word and (set & ~WORD_BITS).reduce_or() == 0
@@ -502,7 +616,7 @@ struct _TokScan[o: Origin]:
                     elif st.simple_loop:
                         var set = _takes(self.info(st.out1))
                         _ = self.add(set)
-                        if not self.run_keeps(set, st.out2, word):
+                        if not self.leaves(set, st.out2, word):
                             self.plan.ok = False
                         word = word and (set & ~WORD_BITS).reduce_or() == 0
                         s = st.out2
@@ -632,6 +746,46 @@ struct _TokScan[o: Origin]:
         self.plan.whole_n = n
         self.plan.whole_at = at
 
+    def run_then(mut self, start: Int, set: ByteBits):
+        """Sets `then` of the plan, every match of which begins with a loop over
+        `set`: to the bytes that have to follow the whole run, where they are
+        few and no words are full of them."""
+        var s = self.behind_saves(start)
+        var some = False
+        while True:
+            var st = self.info(s)
+            if st.counted.ok:
+                some = some or st.counted.lo > 0
+                s = st.counted.exit
+                break
+            if st.simple_loop and st.greedy:
+                s = st.out2
+                break
+            if not st.kind.is_consuming() or _takes(st).ne(set).reduce_or():
+                return
+            some = True
+            s = self.behind_saves(st.out1)
+        var e = self.info(s)
+        var goes = bitcast[DType.uint64, 4](e.search)
+        var x = self.info(self.behind_saves(s))
+        if x.kind == NFAStateKind.lookahead and not x.negated:
+            var b = self.info(x.sub_start)
+            if b.kind.is_consuming():
+                goes &= _takes(b)
+        if (
+            e.has(CH_SURE)
+            or e.has(CH_AT_END)
+            or (
+                goes & (set | bits_of([Int(CHAR_NEWLINE), ord(" "), ord("e")]))
+            ).reduce_or()
+            != 0
+            or pop_count(goes).reduce_add() > TOK_THEN
+            or (self.plan.n == TOK_SETS and self.plan.find(goes) < 0)
+        ):
+            return
+        self.plan.then = self.add(goes)
+        self.plan.then_first = not some
+
     def starts(
         mut self,
         start: Int,
@@ -677,6 +831,7 @@ def tok_plan(
     start: Int,
     lead: Tuple[Bool, SIMD[DType.uint8, 32], Bool],
     word_start: Bool,
+    may_be_empty: Bool,
 ) -> TokPlan:
     """Comptime, once per pattern: `states` is the per-state plan of its `n`
     states (`_SbtPlanOf.plan`), `lead` its `_lead_loop_class`, `word_start` whether
@@ -686,6 +841,7 @@ def tok_plan(
     if not w.plan.ok:
         return w.plan
     w.plan.dirty = w.plan.dirty or w.plan.eager
+    w.plan.may_be_empty = may_be_empty
     var free = ByteBits(0)
     var lined = ByteBits(0)
     var left = TOK_CODE
@@ -713,6 +869,8 @@ def tok_plan(
     w.whole_passes(start)
     if lead[0]:
         w.plan.lead = w.plan.find(bitcast[DType.uint64, 4](lead[1]))
+        if not w.plan.by_line:
+            w.run_then(start, bitcast[DType.uint64, 4](lead[1]))
     # The bytes of single characters are compared with one by one where there
     # is no mask left for them.
     w.masks_of_chars(start, -1)
@@ -750,6 +908,7 @@ struct TokWindow(ImplicitlyCopyable, Movable, TrivialRegisterPassable):
     var room: Int
     """So many of the bytes are there; fewer than 63 where the text ends."""
     var starts: UInt64
+    """Those behind the last match, or attempt."""
     var behind: UInt64
     """The places behind a word byte, where the plan has `word`."""
     var m0: UInt64
@@ -760,8 +919,16 @@ struct TokWindow(ImplicitlyCopyable, Movable, TrivialRegisterPassable):
     var m5: UInt64
 
     @always_inline
-    def __init__(out self):
-        self = Self(-TOK_NOWHERE, 63, 0, 0, 0, 0, 0, 0, 0, 0)
+    def __init__(out self, rest: Int):
+        """For a text of `rest` bytes."""
+        self = Self(-TOK_NOWHERE, min(rest, 63), 0, 0, 0, 0, 0, 0, 0, 0)
+
+    @always_inline
+    def leave(mut self):
+        """The next match is looked for in a window that begins where the
+        caller stands."""
+        self.starts = 0
+        self.base = -TOK_NOWHERE
 
     @always_inline
     def get[k: Int](self) -> UInt64:
@@ -846,6 +1013,8 @@ struct TokWindow(ImplicitlyCopyable, Movable, TrivialRegisterPassable):
         comptime HERE = P.first if P.first >= 0 else 0
         var c = bits_of_set[HERE]()
         self.put[HERE](c)
+        # (Not in front of `fit`, a cheaper test: that cost every short text with
+        # a match 5 to 10 ns.)
         comptime if P.first >= 0 and not P.by_line and not P.at_end:
             if c == 0:
                 self.starts = 0
@@ -875,8 +1044,18 @@ struct TokWindow(ImplicitlyCopyable, Movable, TrivialRegisterPassable):
         comptime if P.prior >= 0:
             c &= _prior[P](self.get[P.prior](), input, at)
         comptime if P.whole >= 0:
-            c &= _whole[P](self.get[P.whole](), self.room == 63)
+            c &= _whole[P](self.get[P.whole](), 0, self.room == 63)
         self.starts = c
+
+
+@always_inline
+def tok_absent(input: Span[Byte, _], start: Int, b: UInt8) -> Bool:
+    """Have the fewer than 63 bytes from `start` on no `b`?"""
+    var rest = len(input) - start
+    if rest <= 0:
+        return True
+    var p = Pointer(input.unsafe_ptr()).unsafe_offset(start)
+    return _mask64(_short_vec(p, rest)[0].eq(_B64(b))) == 0
 
 
 def _prior[P: TokPlan](m: UInt64, input: Span[Byte, _], at: Int) -> UInt64:
@@ -895,12 +1074,13 @@ def _prior[P: TokPlan](m: UInt64, input: Span[Byte, _], at: Int) -> UInt64:
     return ~there if P.prior_not else there
 
 
-def _whole[P: TokPlan](m: UInt64, open: Bool) -> UInt64:
+def _whole[P: TokPlan](m: UInt64, then: UInt64, open: Bool) -> UInt64:
     """The places from which the run of the set `P.whole` has whole passes and
-    no byte more, or (`open`) goes on behind the window; `m`: its mask."""
+    no byte more, or (`open`) goes on behind the window; `m`: its mask. For
+    `P.then`, whose mask is `then`: a run in front of one of those bytes."""
     # From the ends of the runs back, 1, 2, 4, ... passes at a time.
-    comptime N = P.whole_n
-    var good = ~m & (m << 1)
+    comptime N = P.whole_n if P.whole >= 0 else 1
+    var good = (~m if comptime (P.whole >= 0) else then) & (m << 1)
     var some = m
     comptime for k in range(1, N):
         some &= m >> UInt64(k)
@@ -911,22 +1091,55 @@ def _whole[P: TokPlan](m: UInt64, open: Bool) -> UInt64:
     good &= m
     if open:
         good |= ~UInt64(0) << UInt64(64 - count_leading_zeros(~m << 1 >> 1))
+    comptime if P.whole < 0:
+        return good | (then if comptime (P.then_first) else 0)
     return good >> UInt64(P.whole_at)
 
 
-@always_inline
-def _ones(m: UInt64, i: Int) -> Int:
-    """How many bits of `m` are set from bit `i` on, one behind the other.
-    `m`'s highest is not."""
-    return Int(count_trailing_zeros(~(m >> UInt64(i))))
+comptime TOP = UInt64(1) << 63
+"""Behind the last byte of a window: a walk that comes here, or fails here, does
+not know (`$` behind a line of 70 bytes)."""
 
 
 @always_inline
-def _miss(i: Int) -> Int:
-    """What a walk returns that byte `i` ended. Never less than where the walk
-    stood: one that fails at 63 came there on a loop that the window cut off,
-    and says nothing (`$` behind a line of 70 bytes)."""
-    return i - _MISSED
+def _behind(m: UInt64, at: UInt64) -> UInt64:
+    """The place behind the ones of `m` that lie side by side from the place
+    `at` on; that is `at` if there is none. Places are single bits. The carry of
+    one addition runs through the ones, however many: two cycles, where
+    counting them and shifting by what was counted takes six, and the next
+    step of a walk waits for this one. (`m`'s highest is not set.)"""
+    return (m + at) & ~m
+
+
+@always_inline
+def _index(at: UInt64) -> Int:
+    """Which bit the place `at` is."""
+    return Int(count_trailing_zeros(at))
+
+
+@always_inline
+def _lowest(m: UInt64) -> UInt64:
+    """The first place of `m`, or 0."""
+    return m & (0 - m)
+
+
+@always_inline
+def _nearer(a: UInt64, b: UInt64) -> UInt64:
+    """The first of two places; 0 is one behind the window."""
+    return min(a - 1, b - 1) + 1
+
+
+@always_inline
+def _after[n: Int](at: UInt64) -> UInt64:
+    """The place `n` bytes on, 0 if that is behind the window. (A shift by 64
+    or more has no value of its own: `[a-c]{70,}|\\d`.)"""
+    return at << UInt64(n) if comptime (n < 64) else 0
+
+
+@always_inline
+def _miss(at: UInt64) -> UInt64:
+    """What a walk returns that the byte at `at` ended: 0, it failed, or TOP."""
+    return at & TOP
 
 
 def _tok_run[pattern: String, idx: Int, stop: Int]() -> Tuple[Int, Int]:
@@ -958,16 +1171,16 @@ def _tok_walk[
 ](
     input: Span[Byte, _],
     w: TokWindow,
-    i: Int,
+    at: UInt64,
     mut slots: Array[Int, num_slots],
-) -> Int:
-    """A walk of the pattern from state `idx`, at byte `i` of the window, to a
-    match or to `stop`: where it ends, in the window too, or `_miss` of the
-    byte that ended it. What says 63 there, either way, does not know: the
-    window ends in front of it. With `first` the byte is one of the plan's
-    first set. `_sbt_walk` for what `tok_plan` let through."""
+) -> UInt64:
+    """A walk of the pattern from state `idx`, at the place `at` of the window,
+    to a match or to `stop`: the place where it ends, or 0 when it fails. TOP
+    says that it does not know: the window ends in front of it. With `first`
+    the byte is one of the plan's first set. `_sbt_walk` for what `tok_plan`
+    let through."""
     comptime guard idx != stop else:
-        return i
+        return at
     comptime st = _SbtSt[pattern, idx].info
 
     comptime if st.counted.ok or (
@@ -977,17 +1190,37 @@ def _tok_walk[
         comptime BODY = st.counted.body if C else st.out1
         comptime TAKES = _takes(_SbtSt[pattern, BODY].info)
         comptime SET = P.find(TAKES)
-        var r = _ones(w.get[SET](), i)
-        comptime if C and st.counted.hi >= 0:
-            r = min(r, st.counted.hi)
-        comptime if C and st.counted.lo > Int(first and P.begins(TAKES)):
-            if unlikely(r < st.counted.lo):
-                return _miss(i + r)
-        return _tok_walk[
-            pattern, P, st.counted.exit if C else st.out2, stop, num_slots
-        ](input, w, i + r, slots)
+        comptime LO = st.counted.lo if C else 0
+        comptime HI = st.counted.hi if C else -1
+        var to: UInt64
+        comptime if HI == 1:
+            to = at + (w.get[SET]() & at)
+        else:
+            to = _behind(w.get[SET](), at)
+        comptime if 1 < HI < 63:
+            to = _nearer(to, at << UInt64(HI))
+        comptime OUT = st.counted.exit if C else st.out2
+        comptime if _holds(P.gives, OUT):
+            # The last place where what is behind the loop can go on.
+            comptime AT = _tok_exit[pattern, OUT]()
+            var may = w.get[P.find(AT[0])]()
+            comptime if AT[1]:
+                may = ~may
+            if unlikely(to == TOP):
+                return TOP
+            comptime if LO > 0:
+                if unlikely(to - 1 < _after[LO](at) - 1):
+                    return 0
+            may &= (to << 1) - _after[LO](at)
+            if unlikely(may == 0):
+                return 0
+            to = TOP >> UInt64(count_leading_zeros(may))
+        elif LO > Int(first and P.begins(TAKES)):
+            if unlikely(to - 1 < _after[LO](at) - 1):
+                return _miss(to)
+        return _tok_walk[pattern, P, OUT, stop, num_slots](input, w, to, slots)
     elif st.kind == NFAStateKind.`match`:
-        return i
+        return at
     elif st.kind.is_consuming():
         comptime TAKES = _takes(st)
         comptime SET = P.find(TAKES)
@@ -996,30 +1229,34 @@ def _tok_walk[
             st.out1,
         )
         comptime if not (RUN[0] == 1 and first and P.begins(TAKES)):
-            var there: Bool
             comptime if SET < 0:
                 # A byte that the plan has no mask for.
-                there = i < w.room and (
-                    input.unsafe_get(w.base + i) == UInt8(Int(st.char_value))
-                )
+                var i = _index(at)
+                if unlikely(
+                    i >= w.room
+                    or input.unsafe_get(w.base + i) != UInt8(Int(st.char_value))
+                ):
+                    return _miss(at)
+            elif RUN[0] == 1:
+                # (Behind the text, and at TOP, the bit is 0.)
+                if unlikely(w.get[SET]() & at == 0):
+                    return _miss(at)
             else:
-                # (Behind the text, and at 63, the bit is 0.)
                 comptime ALL = (UInt64(1) << UInt64(RUN[0])) - 1
-                there = (w.get[SET]() >> UInt64(i)) & ALL == ALL
-            if not likely(there):
-                return _miss(i + RUN[0] - 1)
+                if unlikely(~w.get[SET]() & (at * ALL) != 0):
+                    return TOP if at >= TOP >> UInt64(RUN[0] - 1) else 0
         return _tok_walk[pattern, P, RUN[1], stop, num_slots](
-            input, w, i + RUN[0], slots
+            input, w, at << UInt64(RUN[0]), slots
         )
     elif st.kind == NFAStateKind.save:
         comptime if st.save_slot >= 0 and P.eager:
-            slots.unsafe_get(st.save_slot) = w.base + i
+            slots.unsafe_get(st.save_slot) = w.base + _index(at)
         var r = _tok_walk[pattern, P, st.out1, stop, num_slots, first](
-            input, w, i, slots
+            input, w, at, slots
         )
         comptime if st.save_slot >= 0 and not P.eager:
-            if likely(r >= 0):
-                slots.unsafe_get(st.save_slot) = w.base + i
+            if likely(r != 0):
+                slots.unsafe_get(st.save_slot) = w.base + _index(at)
         return r
     elif st.kind == NFAStateKind.anchor and st.anchor_type.word_table() != 0:
         comptime HOLDS = st.anchor_type.word_table() & 15
@@ -1027,24 +1264,24 @@ def _tok_walk[
         comptime if not (
             first and P.by_word and not P.at_end and (HOLDS >> 1) & 1 == 1
         ):
-            if unlikely(i > 62):
-                return _miss(63)
-            var here = (w.get[P.word]() >> UInt64(i)) & 1
-            var at = 2 * ((w.behind >> UInt64(i)) & 1) | here
-            if not likely((HOLDS >> Int(at)) & 1 != 0):
-                return _miss(i)
+            if unlikely(at == TOP):
+                return TOP
+            var here = Int(w.get[P.word]() & at != 0)
+            var side = 2 * Int(w.behind & at != 0) | here
+            if not likely((HOLDS >> side) & 1 != 0):
+                return 0
         return _tok_walk[pattern, P, st.out1, stop, num_slots, first](
-            input, w, i, slots
+            input, w, at, slots
         )
     elif st.kind == NFAStateKind.anchor:
         if not likely(
             _sbt_check_anchor[anchor_type=st.anchor_type](
-                input, len(input), w.base + i
+                input, len(input), w.base + _index(at)
             )
         ):
-            return _miss(i)
+            return _miss(at)
         return _tok_walk[pattern, P, st.out1, stop, num_slots, first](
-            input, w, i, slots
+            input, w, at, slots
         )
     elif st.kind == NFAStateKind.lookahead:
         comptime KEPT = num_slots if (
@@ -1052,80 +1289,91 @@ def _tok_walk[
         ) else 0
         var kept = _sbt_slots_load[KEPT](_slots_of(slots))
         var r = _tok_walk[pattern, P, st.sub_start, -1, num_slots](
-            input, w, i, slots
+            input, w, at, slots
         )
         _sbt_slots_store[KEPT](_slots_of(slots), kept)
         # Its end, or the byte that ended it, may lie behind the window.
-        if unlikely((r if r >= 0 else r + _MISSED) > 62):
-            return _miss(63)
-        if not likely((r >= 0) != st.negated):
-            return _miss(i)
+        if unlikely(r == TOP):
+            return TOP
+        if not likely((r != 0) != st.negated):
+            return _miss(at)
         return _tok_walk[pattern, P, st.out1, stop, num_slots, first](
-            input, w, i, slots
+            input, w, at, slots
         )
     elif st.kind == NFAStateKind.backref:
         var s = slots.unsafe_get(2 * st.backref_group - 2)
         var n = slots.unsafe_get(2 * st.backref_group - 1) - s
         if s < 0 or n < 0:
-            return _miss(i)
-        var at = w.base + i
+            return _miss(at)
+        var i = _index(at)
         if i + n > w.room:
-            return _miss(i + n)
+            return TOP if i + n >= 63 else 0
         for k in range(n):
-            if input.unsafe_get(s + k) != input.unsafe_get(at + k):
-                return _miss(i)
+            if input.unsafe_get(s + k) != input.unsafe_get(w.base + i + k):
+                return _miss(at)
         return _tok_walk[pattern, P, st.out1, stop, num_slots](
-            input, w, i + n, slots
+            input, w, at << UInt64(n), slots
         )
     elif first and idx == P.prior_at:
         # (Only here: a loop's second pass comes to the same state.)
         return _tok_walk[pattern, P, st.out1, stop, num_slots, first](
-            input, w, i, slots
+            input, w, at, slots
         )
     elif st.kind == NFAStateKind.lookbehind:
         comptime STOPS = _sbt_body_stops(_SbtSt[pattern, st.sub_start].info)
-        var at = w.base + i
+        var i = w.base + _index(at)
         if not likely(
             (
-                at > 0
+                i > 0
                 and _sbt_first_byte_test[~STOPS, _sbt_single_byte(~STOPS)](
-                    input.unsafe_get(at - 1)
+                    input.unsafe_get(i - 1)
                 )
             )
             != st.negated
         ):
-            return _miss(i)
+            return _miss(at)
         return _tok_walk[pattern, P, st.out1, stop, num_slots, first](
-            input, w, i, slots
+            input, w, at, slots
         )
     elif st.out2 < 0:
         return _tok_walk[pattern, P, st.out1, stop, num_slots, first](
-            input, w, i, slots
+            input, w, at, slots
         )
     elif st.simple_lazy:
         # (`_TokScan.walk`: a state that takes a byte is the way out.)
         comptime BODY = P.find(_takes(_SbtSt[pattern, st.out2].info))
         comptime OUT = _tok_out[pattern, st.out1]()
         comptime EXIT = P.find(_takes(_SbtSt[pattern, OUT].info))
-        var far = w.get[EXIT]() >> UInt64(i)
-        var r = _ones(w.get[BODY](), i)
-        var hop = Int(count_trailing_zeros(far))
-        if unlikely(hop > r):
-            return _miss(i + r)
+        var last = _behind(w.get[BODY](), at)
+        # (`last` is a place of the window, so none is behind it as well.)
+        var to = _lowest(w.get[EXIT]() & (0 - at))
+        if unlikely(to - 1 > last - 1):
+            return _miss(last)
         return _tok_walk[pattern, P, st.out1, stop, num_slots](
-            input, w, i + hop, slots
+            input, w, to, slots
         )
     elif _holds(P.loops, idx):
-        var at = i
+        var here = at
         comptime BODY = _SbtSt[pattern, st.out1].info
         comptime SET = P.find(_takes(BODY)) if BODY.kind.is_consuming() else -1
         comptime RUN = _tok_run[pattern, st.out1, idx]() if SET >= 0 else (0, 0)
         comptime if SET >= 0 and RUN[1] == idx and not BODY.counted.ok:
             # `(?:\d{3})+`: as many whole passes as the run has.
-            var r = _ones(w.get[SET](), i)
-            if unlikely(i + r >= 63):
-                return _miss(63)
-            at += r - r % RUN[0]
+            var to = _behind(w.get[SET](), at)
+            if unlikely(to == TOP):
+                return TOP
+            here = to >> UInt64((_index(to) - _index(at)) % RUN[0])
+        elif P.find(_tok_captured[pattern, st.out1, idx]()) >= 0:
+            # `(\\w)*`: the group is the run's last byte.
+            comptime CAPTURED = P.find(_tok_captured[pattern, st.out1, idx]())
+            here = _behind(w.get[CAPTURED](), at)
+            if unlikely(here == TOP):
+                return TOP
+            if likely(here != at):
+                comptime OPENS = BODY.save_slot
+                var last = w.base + _index(here) - 1
+                slots.unsafe_get(OPENS) = last
+                slots.unsafe_get(OPENS ^ 1) = last + 1
         else:
             comptime KEPT = num_slots if P.dirty and _tok_writes[
                 pattern, st.out1, idx
@@ -1136,24 +1384,24 @@ def _tok_walk[
                 plain = _tok_plain[pattern, P, st.out1, idx](input, w, slots)
             while True:
                 comptime if PLAIN:
-                    at += _ones(plain, at)
+                    here = _behind(plain, here)
                 var kept = _sbt_slots_load[KEPT](_slots_of(slots))
                 var r = _tok_walk[pattern, P, st.out1, idx, num_slots](
-                    input, w, at, slots
+                    input, w, here, slots
                 )
-                if r < 0:
-                    if r >= _miss(63):
-                        return r
+                if r == 0:
                     _sbt_slots_store[KEPT](_slots_of(slots), kept)
                     break
-                at = r
+                if unlikely(r == TOP):
+                    return TOP
+                here = r
         var r = _tok_walk[pattern, P, st.out2, stop, num_slots](
-            input, w, at, slots
+            input, w, here, slots
         )
         comptime if _holds(P.doubt, idx):
             # Fewer passes, or other ways through them: not tried here.
-            if r < 0:
-                return _miss(63)
+            if r == 0:
+                return TOP
         return r
     else:
         comptime JOIN = _holds(P.joined, idx)
@@ -1163,21 +1411,50 @@ def _tok_walk[
         ]() else 0
         var kept = _sbt_slots_load[KEPT](_slots_of(slots))
         var r = _tok_walk[pattern, P, st.out1, TO, num_slots, first](
-            input, w, i, slots
+            input, w, at, slots
         )
-        if r < _miss(63):
+        if r == 0:
             _sbt_slots_store[KEPT](_slots_of(slots), kept)
             r = _tok_walk[pattern, P, st.out2, TO, num_slots, first](
-                input, w, i, slots
+                input, w, at, slots
             )
         comptime if JOIN:
-            if unlikely(r < 0):
+            if unlikely(r == 0 or r == TOP):
                 return r
             return _tok_walk[pattern, P, st.join, stop, num_slots](
                 input, w, r, slots
             )
         else:
             return r
+
+
+def _tok_exit[pattern: String, exit: Int]() -> Tuple[ByteBits, Bool]:
+    """Comptime: the set whose mask says where the loop in front of `exit` can
+    end (`_TokScan.last_exit`): at its bytes, or (True) at all others."""
+    comptime x = _SbtSt[pattern, _tok_out[pattern, exit]()].info
+    comptime if x.kind == NFAStateKind.lookahead:
+        return (_takes(_SbtSt[pattern, x.sub_start].info), x.negated)
+    else:
+        return (_takes(x), False)
+
+
+def _tok_captured[pattern: String, idx: Int, head: Int]() -> ByteBits:
+    """Comptime: the byte set of the loop at `head` whose body, from `idx` on, is
+    a group around one byte; else no byte."""
+    comptime st = _SbtSt[pattern, idx].info
+    comptime if st.kind == NFAStateKind.save and st.save_slot >= 0:
+        comptime byte = _SbtSt[pattern, st.out1].info
+        comptime if byte.kind.is_consuming() and not byte.counted.ok:
+            comptime close = _SbtSt[pattern, byte.out1].info
+            return _takes(byte) if (
+                close.kind == NFAStateKind.save
+                and close.save_slot == st.save_slot ^ 1
+                and close.out1 == head
+            ) else ByteBits(0)
+        else:
+            return ByteBits(0)
+    else:
+        return ByteBits(0)
 
 
 def _tok_has_plain[pattern: String, P: TokPlan, idx: Int, head: Int]() -> Bool:
@@ -1219,7 +1496,7 @@ def _tok_plain[
     pattern: String, P: TokPlan, idx: Int, head: Int
 ](input: Span[Byte, _], w: TokWindow, slots: Array[Int, _]) -> UInt64:
     """The bytes of the window that a pass from `idx` of the loop at `head`
-    takes one by one."""
+    takes one by one. (Never TOP.)"""
     comptime st = _SbtSt[pattern, idx].info
     comptime if st.kind.is_consuming():
         return w.get[P.find(_takes(st))]()
@@ -1283,78 +1560,160 @@ def tok_next[
     P: TokPlan,
     start: Int,
     num_slots: Int,
-    patient: Bool,
+    allowed: Int,
     far: Bool,
+    least: Int,
 ](
     input: Span[Byte, _],
     mut pos: Int,
     mut w: TokWindow,
+    mut near: _NearGate,
     mut slots: Array[Int, num_slots],
 ) -> Tuple[Int, Int]:
     """The next match from `pos` on as (start, end), with its `slots`, which
     were all -1. Or (-1, -1): then `pos` is behind the text when there is none
     left, and else where the search lane has to go on. `w` belongs to one walk
-    over one text.
+    over one text, and as long as it has `starts` nobody else may move `pos`.
     `far`: that lane has no scan for something rare.
-    `patient`: it has none at all, and attempts may fail."""
-    var i = pos - w.base
-    var fails = TOK_FAILS
+    `allowed`: how many attempts may fail, 0 for any number: it has none at
+    all. `least`: it is quicker where a window has fewer candidates (runs
+    of them); 0 where it has nothing to go from one to the next.
+
+    `near` is asked in front of a window, not of a match: a window with places
+    left is worth its next one whatever has been before, and what the gate
+    goes by would cost each match a third of its time. That it was not this
+    lane's turn is the second kind of (-1, -1) as well."""
+    var fails = allowed
     while True:
-        if unlikely(UInt(i) > 62):
-            if w.base + i > len(input):
-                # (The empty match at the end of a text that ends 62 bytes
-                # into the window has failed.)
-                pos = len(input) + 1
+        if unlikely(w.starts == 0):
+            var next = pos
+            var used = w.base >= 0
+            if w.room == 63 and not near.asked():
+                w.leave()
                 return (-1, -1)
-            w.load[P](input, w.base + i)
-            i = 0
-        var c = w.starts >> UInt64(i)
-        if unlikely(c == 0):
-            if w.room < 63:
-                pos = len(input) + 1
-                return (-1, -1)
-            # (The lane's search begins behind the window; it sees the byte
-            # in front.)
-            # A window without a candidate is a failure as well: newlines stop
-            # `_tok_far` on every line, and `(?m)^\d+,` over prose was read to
-            # the end (30 scans for one byte instead of 3).
-            fails -= 1
-            if not comptime (far) or fails == 0:
-                pos = w.base + 63
-                return (-1, -1)
-            var at = _tok_far[P](input, w.base + 63)
-            if at < 0:
-                pos = -at
-                return (-1, -1)
-            w.base = at - 63
-            i = 63
-            continue
-        i += Int(count_trailing_zeros(c))
+            if used:
+                # (Not `pos` on the other way: that of the first window is a
+                # constant.)
+                next = _guessed(w.base + 63)
+            var since = pos
+            # (A match ended in the last window: that is a success, not a
+            # window. Counting them cost each one a tenth of its time.)
+            var hit = used and pos > w.base
+            # (`used` and `next` say in each round what the last one left. To
+            # find that out from `w` again made the compiler prepare a load
+            # in front of every match.)
+            while True:
+                if used:
+                    # Nothing begins in the rest of this window.
+                    # (The empty match at the end of a text that ends 62 bytes
+                    # into the window has failed.)
+                    if w.room < 63 or next > len(input):
+                        pos = len(input) + 1
+                        return (-1, -1)
+                    # (The lane's search begins behind the window; it sees the
+                    # byte in front.)
+                    # A window without a candidate is a failure as well:
+                    # newlines stop `_tok_far` on every line, and `(?m)^\d+,`
+                    # over prose was read to the end (30 scans for one byte
+                    # instead of 3).
+                    fails -= 1
+                    if not comptime (far) or fails == 0:
+                        near.answer(False)
+                        pos = next
+                        w.leave()
+                        return (-1, -1)
+                    next = _tok_far[P](input, next)
+                    if next < 0:
+                        pos = -next
+                        w.leave()
+                        return (-1, -1)
+                w.load[P](input, next)
+                comptime if P.then >= 0 and least > TOK_NEAR:
+                    # (Else behind the first failure, see below.)
+                    if w.room == 63:
+                        w.starts &= _whole[P](
+                            w.get[P.lead](), w.get[P.then](), True
+                        )
+                pos = next
+                if w.starts != 0:
+                    break
+                if w.room < 63:
+                    pos = len(input) + 1
+                    return (-1, -1)
+                used = True
+                next += 63
+            # (In the last window there is nothing left to decide.)
+            if w.room == 63:
+                var few = False
+                comptime if least > 0:
+                    few = Int(pop_count(w.starts & ~(w.starts << 1))) < least
+                comptime if least == TOK_NEAR:
+                    near.answer(not few)
+                elif allowed > 0:
+                    if pos - since > (
+                        64 if comptime (least > 0) else TOK_FAR
+                    ) or (comptime (least > TOK_NEAR) and few):
+                        near.answer(False)
+                    elif hit and not few:
+                        near.backoff = (
+                            0 if comptime (
+                                allowed == TOK_FAILS
+                            ) else near.backoff
+                            >> 2
+                        )
+        var at = _lowest(w.starts)
         var end = _tok_walk[pattern, P, start, -1, num_slots, True](
-            input, w, i, slots
+            input, w, at, slots
         )
-        if likely(UInt(end) < 63):
-            return (w.base + i, w.base + end)
-        comptime if P.dirty and num_slots > 0:
-            slots = Array[Int, num_slots](fill=-1)
-        if end >= _miss(63):
-            if i == 0:
+        if likely(end != 0 and end != TOP):
+            # The next one begins there or behind it, or one byte on.
+            comptime if P.may_be_empty:
+                w.starts &= 0 - (end + (end & at))
+            else:
+                w.starts &= 0 - end
+            return (w.base + _index(at), w.base + _index(end))
+        comptime if num_slots > 0:
+            # (A walk that does not know writes them as one that got through.)
+            if comptime (P.dirty) or end == TOP:
+                slots = Array[Int, num_slots](fill=-1)
+        if end == TOP:
+            pos = w.base + _index(at)
+            w.leave()
+            if at == 1:
+                near.answer(False)
                 # A match, if it is one, longer than a window.
-                pos = w.base
                 return (-1, -1)
             # The window that begins here.
-            w.base += i - 63
-            i = 63
             continue
-        comptime if not patient:
-            fails -= 1
         comptime if P.lead >= 0:
-            i += max(_ones(w.get[P.lead](), i), 1)
+            w.starts &= (0 - _behind(w.get[P.lead](), at)) & ~at
+            comptime if P.then >= 0:
+                # Not before the first failure: it is a dozen cycles.
+                w.starts &= _whole[P](
+                    w.get[P.lead](), w.get[P.then](), w.room == 63
+                )
         else:
-            i += 1
-        if fails == 0:
-            pos = w.base + i
-            return (-1, -1)
+            w.starts ^= at
+        comptime if allowed > 0:
+            fails -= 1
+            if fails == 0:
+                comptime if allowed == TOK_FAILS:
+                    if pos > w.base:
+                        near.backoff = 0
+                pos = min(w.base + _index(w.starts | TOP), len(input) + 1)
+                w.leave()
+                near.answer(False)
+                return (-1, -1)
+
+
+@always_inline
+def _guessed(x: Int) -> Int:
+    """`x`, on a way through a branch that has to stay one. What picks the next
+    window depends on the last one's bits: as a conditional move each load waits
+    for them, 30 to 40 cycles, where a branch lets the processor go ahead."""
+    return inlined_assembly["", Int, constraints="=r,0", has_side_effect=True](
+        x
+    )
 
 
 @no_inline
@@ -1375,5 +1734,5 @@ def _tok_far[P: TokPlan](input: Span[Byte, _], start: Int) -> Int:
         ):
             # (The byte before may be a newline.)
             return at - Int(comptime (P.by_line)) if at > start else at
-        at += 64
+        at = _guessed(at + 64)
     return -at

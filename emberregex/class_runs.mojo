@@ -37,7 +37,7 @@ from std.math import iota
 from std.memory import bitcast, pack_bits, unsafe_memcpy
 from std.sys import simd_width_of
 from std.sys.info import CompilationTarget
-from std.sys.intrinsics import likely, llvm_intrinsic
+from std.sys.intrinsics import likely, llvm_intrinsic, unlikely
 
 from .raw import Raw, ordinal
 from .charset import BITMAP_WIDTH
@@ -2153,6 +2153,17 @@ def _enough[P: RunPlan, start_only: Bool]() -> Int:
 
 
 @always_inline
+def _seldom[P: RunPlan](c: Bool) -> Bool:
+    """`c`, which is false where the runs lie side by side. Those of a lower
+    bound (`[0-9a-f]{64}`) do not: with the same hint a scan over a log for one
+    took 1.25 times as long."""
+    comptime if P.lo > 1:
+        return c
+    else:
+        return unlikely(c)
+
+
+@always_inline
 def _next_run[
     P: RunPlan, start_only: Bool, front: RunPlan
 ](input: Span[Byte, _], tables: Pointer[UInt8, _], mut cur: RunCursor) -> Tuple[
@@ -2163,7 +2174,7 @@ def _next_run[
     for. Of a run whose end does not matter (`_enough`) the end may be that of
     a block it fills (`_read_on`)."""
     comptime ENOUGH = _enough[P, start_only]()
-    if not cur.next[P, front](input, tables):
+    if _seldom[P](not cur.next[P, front](input, tables)):
         comptime if _by_ends[P]():
             # A run up to the end of the input, at the end of a block.
             if cur.last != 0:
@@ -2192,7 +2203,7 @@ def _next_run[
         return (cur.base + 64 - Int(count_leading_zeros(below)), at)
     elif _by_starts[P]():
         var gap = ~cur.bits & (~UInt64(0) << i)
-        while gap == 0:
+        while _seldom[P](gap == 0):
             if cur.base + 64 >= len(input):
                 return (at, len(input))
             comptime if ENOUGH > 0:
@@ -2204,7 +2215,7 @@ def _next_run[
             gap = ~cur.bits
         return (at, min(len(input), cur.base + Int(count_trailing_zeros(gap))))
     else:
-        while cur.marks == 0:
+        while _seldom[P](cur.marks == 0):
             if cur.base + 64 >= len(input):
                 return (at, len(input))
             comptime if ENOUGH > 0:
@@ -2391,7 +2402,7 @@ def run_next[
         var run = _next_run[P, start_only, front](input, tables, cur)
         var start = run[0]
         var end = run[1]
-        if start < 0:
+        if _seldom[P](start < 0):
             return run
         comptime if P.left != RunEdge.free and P.closed(P.left):
             # Only the start of the search can cut into a word.
