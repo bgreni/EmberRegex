@@ -23,6 +23,7 @@ from emberregex.set_index import (
     LitPool,
     LONG_GRAM,
     MAX_STEP,
+    TEDDY_MAX,
     build_lit_index,
     lit_index_fill,
 )
@@ -242,6 +243,25 @@ def _text_of(mut r: _Rng, lits: List[_Lit], n: Int, letters: Int) -> List[Byte]:
     return out^
 
 
+def _syllables(
+    mut r: _Rng, count: Int, least: Int, most: Int, fold: Bool, of: Int = 7
+) -> List[_Lit]:
+    """Literals of `least` to `most` of the first `of` common syllables."""
+    var parts: List[String] = [
+        "the", "ing", "and", "ion", "ent", "ter", "is", "con", "men", "tio",
+        "ver", "pro", "est", "all", "ati", "ess", "her", "out", "ide", "ear",
+    ]  # fmt: skip
+    var lits = List[_Lit]()
+    for _ in range(count):
+        var lit = _Lit()
+        for _ in range(least + r.below(most - least + 1)):
+            for b in parts[r.below(of)].as_bytes():
+                lit.bytes.append(Int(b))
+                lit.fold.append(fold)
+        lits.append(lit^)
+    return lits^
+
+
 def test_against_brute_force() raises:
     var r = _Rng(3)
     # Which fillers ran: Teddy by gram, hashed grams by gram and step.
@@ -272,18 +292,11 @@ def test_against_brute_force() raises:
         (150, 3, 5, 0, 0),
         (90, 4, 6, 0, 1),
     ]
-    var parts: List[String] = ["the", "ing", "and", "ion", "ent", "ter", "is"]
     for round in range(4):
         for k in kinds:
             var lits = List[_Lit]()
             if k[3] == 0:
-                for _ in range(k[0]):
-                    var lit = _Lit()
-                    for _ in range(k[1] + r.below(k[2] - k[1] + 1)):
-                        for b in parts[r.below(len(parts))].as_bytes():
-                            lit.bytes.append(Int(b))
-                            lit.fold.append(k[4] == 1)
-                    lits.append(lit^)
+                lits = _syllables(r, k[0], k[1], k[2], k[4] == 1)
             else:
                 lits = _random_lits(r, k[0], k[1], k[2], k[3], k[4])
             var index = build_lit_index(_pool(lits))
@@ -342,13 +355,29 @@ def test_against_brute_force() raises:
         for g in range(2, LONG_GRAM + 1):
             seen += gram[g * (MAX_STEP + 1) + step]
         assert_true(seen > 0, String("no index of step ", step))
-    var long = 0
-    for step in range(1, MAX_STEP + 1):
-        long += gram[LONG_GRAM * (MAX_STEP + 1) + step]
-    assert_true(long > 0, String("indexes of long grams: ", long))
     comptime if HAS_FAST_BYTE_SHUFFLE:
         for g in range(1, 5):
             assert_true(teddy[g] > 0, String("no Teddy of ", g, " bytes"))
+
+
+def test_grams_of_five_bytes() raises:
+    """They are for literals that share their grams of four, where Teddy does not
+    take so many, or costs as much."""
+    var r = _Rng(5)
+    for fold in [False, True]:
+        var lits = _syllables(r, TEDDY_MAX + 88, 5, 7, fold, 20)
+        var index = build_lit_index(_pool(lits))
+        assert_equal(index.shapes[0].gram, LONG_GRAM)
+        var text = _text_of(r, lits, 600, 26)
+        for b in lits[3].bytes:
+            text.append(UInt8(b))
+        # The last gram has no eight bytes, and the bytes behind the text are
+        # none of its own.
+        for n in [0, 4, 5, 7, 8, 9, 15, 40, 64, 65, 130, len(text)]:
+            var part = Span(text)[len(text) - n :]
+            var want = _brute(lits, part)
+            _assert_same(_fill(index, part, 1 << 60), want, String(n))
+            _assert_same(_fill(index, part, 7), want, String(n, " in steps"))
 
 
 def _words(words: List[String]) -> LitPool:
