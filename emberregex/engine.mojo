@@ -66,7 +66,15 @@ from .tokens import (
     tok_next,
     tok_plan,
 )
-from .fallback import EngineGaveUp, MatchLimitExceeded, SbtFallback
+from .fallback import (
+    EngineGaveUp,
+    MatchLimitExceeded,
+    SBT_HEAP_RETRY_BUDGET,
+    SbtFallback,
+    SbtMemo,
+    sbt_backref_budget,
+    sbt_backref_spent,
+)
 from .flags import RegexFlags
 from .optimize import (
     _any_byte_bitmap,
@@ -201,10 +209,7 @@ from .backtrack import (
     sbt_stack_bounds,
     sbt_stack_floor,
     SBT_BUDGET,
-    SBT_HEAP_RETRY_BUDGET,
     sbt_backref_bounded,
-    sbt_backref_budget,
-    sbt_note_give_up,
     SBT_MEMO_BITS,
     SBT_WALK_STEPS,
     SBT_WALK_STEPS_PIKE,
@@ -327,7 +332,7 @@ def _sbt_run[
     input: Span[Byte, origin],
     pos: Int,
     mut slots: Array[Int, num_slots],
-    mut memo: List[UInt64],
+    mut memo: SbtMemo,
     end_at: Int = -1,
     stack_lo: Int = 0,
     stack_hi: Int = 0,
@@ -432,7 +437,7 @@ def _sbt_run[
             if len(memo) != max(words, 1):
                 # The first give-up on this input (or a stale buffer). A
                 # one-word list stands for "too big for a memo".
-                memo = List[UInt64](fill=0, length=max(words, 1))
+                memo.fill(words)
             return _sbt_stack_continue[pattern=pattern, num_slots=num_slots](
                 input,
                 state_idx,
@@ -440,7 +445,7 @@ def _sbt_run[
                 slots,
                 anchored_end,
                 end_at,
-                Int(memo.unsafe_ptr()) if words > 0 else 0,
+                memo.addr if words > 0 else 0,
             )
         elif unbudgeted:
             # The budget or the stack ran out. The Pike VM cannot run a
@@ -450,9 +455,15 @@ def _sbt_run[
             # memory rather than by the thread's stack. Every SAVE on
             # the unwind restored its slot, so `slots` are as this
             # attempt found them and the restart is exact.
-            sbt_note_give_up(memo)
+            sbt_backref_spent(memo, 0)
             return _sbt_stack_continue[pattern=pattern, num_slots=num_slots](
-                input, state_idx, pos, slots, anchored_end, end_at
+                input,
+                state_idx,
+                pos,
+                slots,
+                anchored_end,
+                end_at,
+                Int(Pointer(to=memo)),
             )
         else:
             comptime if memo_rows > 0:
@@ -476,7 +487,10 @@ def _sbt_run[
     # over words. The attempts of one walk that recurse per byte add up
     # what they spend, and past SBT_WALK_STEPS per byte the walk goes on
     # with its memo (or, without one, on the Pike VM).
-    comptime if plan.general_loop and fallback != SbtFallback.heap:
+    comptime if fallback == SbtFallback.heap:
+        comptime if not sbt_backref_bounded(nfa, plan.general_loop):
+            sbt_backref_spent(memo, budget)
+    elif plan.general_loop:
         if result < 0 and loops_addr != 0:
             var spent = Pointer[Int, MutAnyOrigin](
                 unsafe_from_address=loops_addr
@@ -493,10 +507,7 @@ def _sbt_run[
             if spent[] > SBT_BUDGET + per_byte * pos:
                 comptime if memo_rows > 0:
                     if memo_rows * (len(input) + 1) <= SBT_MEMO_BITS:
-                        memo = List[UInt64](
-                            fill=0,
-                            length=_sbt_memo_words(memo_rows, len(input)),
-                        )
+                        memo.fill(_sbt_memo_words(memo_rows, len(input)))
                 comptime if fallback == SbtFallback.pike:
                     if len(memo) == 0:
                         raise EngineGaveUp.sbt_budget
@@ -507,7 +518,7 @@ def _sbt_run[
                         comptime NST = len(nfa.states)
                         var words = hbt_memo_words(NST, len(input))
                         if words > 0:
-                            memo = List[UInt64](fill=0, length=words)
+                            memo.fill(words)
     return result
 
 
@@ -523,7 +534,7 @@ def _sbt_run_memo_or_heap[
     input: Span[Byte, origin],
     pos: Int,
     mut slots: Array[Int, num_slots],
-    mut memo: List[UInt64],
+    mut memo: SbtMemo,
     end_at: Int,
     stack_lo: Int,
     stack_hi: Int,
@@ -541,7 +552,7 @@ def _sbt_run_memo_or_heap[
     except:
         comptime NST = len(_build_static_nfa(pattern).states)
         var words = hbt_memo_words(NST, len(input))
-        memo = List[UInt64](fill=0, length=max(words, 1))
+        memo.fill(words)
         return _sbt_stack_continue[pattern=pattern, num_slots=num_slots](
             input,
             state_idx,
@@ -549,7 +560,7 @@ def _sbt_run_memo_or_heap[
             slots,
             anchored_end,
             end_at,
-            Int(memo.unsafe_ptr()) if words > 0 else 0,
+            memo.addr if words > 0 else 0,
         )
 
 
@@ -568,7 +579,7 @@ def _sbt_stack_continue[
     """Finish the attempt of a pattern the Pike VM cannot run (a BACKREF,
     an ATOMIC) on the heap-stack backtracker after the specialized walk's
     stack guard tripped, or its budget ended. `memo_addr` is
-    `_heapbt_core`'s failure memo, or 0.
+    `heapbt_match`'s.
 
     One out-of-line instantiation per pattern (not inlined into every
     `_sbt_run` site), elaborated only for such patterns — `_sbt_run`
@@ -599,7 +610,7 @@ def _sbt_run_memo[
     input: Span[Byte, origin],
     pos: Int,
     mut slots: Array[Int, num_slots],
-    mut memo: List[UInt64],
+    mut memo: SbtMemo,
     end_at: Int = -1,
     stack_lo: Int = 0,
     stack_hi: Int = 0,
@@ -635,7 +646,7 @@ def _sbt_run_memo[
         # Wider than the memo cap — hand it to the fallback engine rather
         # than allocate an unbounded bitset.
         raise EngineGaveUp.sbt_budget
-    memo = List[UInt64](fill=0, length=_sbt_memo_words(memo_rows, len(input)))
+    memo.fill(_sbt_memo_words(memo_rows, len(input)))
     return _sbt_run_memoized[
         pattern=pattern,
         state_idx=state_idx,
@@ -655,7 +666,7 @@ def _sbt_run_memoized[
     input: Span[Byte, origin],
     pos: Int,
     mut slots: Array[Int, num_slots],
-    mut memo: List[UInt64],
+    mut memo: SbtMemo,
     end_at: Int = -1,
     stack_lo: Int = 0,
     stack_hi: Int = 0,
@@ -689,7 +700,7 @@ def _sbt_run_memoized[
         pos,
         slots,
         budget,
-        memo_addr=Int(memo.unsafe_ptr()),
+        memo_addr=memo.addr,
         stack_floor=sbt_stack_floor[plan.needs_guard](stack_lo, stack_hi),
         end_at=end_at,
     )
@@ -3808,7 +3819,7 @@ struct _IterRest[pattern: String, flags: RegexFlags](Movable):
     var retried: Bool
     """`_far_each`'s second attempt has been made."""
     var pike: Self._R._Pike
-    var memo: List[UInt64] if not Self.LF else NoneType
+    var memo: SbtMemo if not Self.LF else NoneType
     var loops: Self._R._Loops if not Self.LF else NoneType
     var vm: _LatePike[
         Self._R._num_slots, Self._R._may_look
@@ -3834,7 +3845,7 @@ struct _IterRest[pattern: String, flags: RegexFlags](Movable):
         comptime if Self._R._use_plan:
             self.pike.gap.known = known
         comptime if not Self.LF:
-            self.memo = List[UInt64]()
+            self.memo = SbtMemo()
             self.loops = Self._R._Loops(Self._R._bt_loops)
         else:
             self.memo = None
@@ -4298,7 +4309,7 @@ struct MatchIter[
                             comptime if Self._R._use_plan:
                                 # Its next candidate may be the same start.
                                 own.pike.gap.stop()
-                            own.memo = List[UInt64]()
+                            own.memo.clear()
                             own.loops = Self._R._Loops()
                             return Self._step_again(at, input, start, rest)
                     # The rest of the input is the Pike VM's. One input for the
@@ -5321,7 +5332,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         input: Span[Byte, origin],
         pos: Int,
         mut slots: Array[Int, Self._num_slots],
-        mut memo: List[UInt64],
+        mut memo: SbtMemo,
         mut loops: SbtLoopMemo[rows],
         end_at: Int = -1,
         steps_addr: Int = 0,
@@ -5374,7 +5385,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         state_idx: Int,
         pos: Int,
         mut slots: Array[Int, Self._num_slots],
-        mut memo: List[UInt64],
+        mut memo: SbtMemo,
         mut loops: SbtLoopMemo[rows],
         anchored_end: Bool,
         end_at: Int,
@@ -5387,7 +5398,14 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         ref nfa = rebind[NFA](self._dfa_nfa)
         comptime if sbt_fallback(Self.nfa) == SbtFallback.heap:
             return heapbt_match[num_slots=Self._num_slots, reads=True](
-                nfa, input, state_idx, pos, slots, anchored_end, end_at
+                nfa,
+                input,
+                state_idx,
+                pos,
+                slots,
+                anchored_end,
+                end_at,
+                Int(Pointer(to=memo)),
             )
         ref spent = loops.cells[0]
         var words = hbt_memo_words(len(nfa.states), len(input))
@@ -5405,7 +5423,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                     ):
                         if words == 0:
                             raise EngineGaveUp.sbt_budget
-                        memo = List[UInt64](fill=0, length=words)
+                        memo.fill(words)
                 return end
             slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
         if words == 0:
@@ -5416,7 +5434,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             else:
                 raise EngineGaveUp.sbt_budget
         if len(memo) != words:
-            memo = List[UInt64](fill=0, length=words)
+            memo.fill(words)
         return heapbt_match[num_slots=Self._num_slots](
             nfa,
             input,
@@ -5425,7 +5443,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             slots,
             anchored_end,
             end_at,
-            Int(memo.unsafe_ptr()),
+            memo.addr,
         )
 
     @always_inline
@@ -5436,7 +5454,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         input: Span[Byte, origin],
         pos: Int,
         mut slots: Array[Int, Self._num_slots],
-        mut memo: List[UInt64],
+        mut memo: SbtMemo,
         mut loops: Self._Loops,
         steps_addr: Int = 0,
     ) raises EngineGaveUp -> Int:
@@ -5459,7 +5477,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         input: Span[Byte, origin],
         pos: Int,
         mut slots: Array[Int, Self._num_slots],
-        mut memo: List[UInt64],
+        mut memo: SbtMemo,
         steps_addr: Int,
     ) raises EngineGaveUp -> Int:
         """One attempt of a `try_` verb, for a pattern that does not fall
@@ -5524,7 +5542,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             words = hbt_memo_words(NST, len(input))
             if len(memo) == 0:
                 # One word stands for "too big for a memo", as in _sbt_run.
-                memo = List[UInt64](fill=0, length=max(words, 1))
+                memo.fill(words)
             else:
                 left -= allowance
         # The attempt itself, so that a pattern without a SPLIT counts too.
@@ -5542,7 +5560,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 left,
                 anchored_end,
                 -1,
-                Int(memo.unsafe_ptr()) if words > 0 else 0,
+                memo.addr if words > 0 else 0,
             )
         if left < 0:
             steps[] = -1
@@ -8020,7 +8038,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         else:
             if pike[].sbt_ok:
                 try:
-                    var memo = List[UInt64]()
+                    var memo = SbtMemo()
                     var loops = Self._Loops()
                     var got = self._bt[anchored_end=True](
                         input, start, slots, memo, loops, end_at=end
@@ -8356,7 +8374,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 if known == 0:
                     return MatchResult[Self._num_slots].no_match()
             try:
-                var sbt_memo = List[UInt64]()
+                var sbt_memo = SbtMemo()
                 var sbt_loops = SbtLoopMemo[Self._match_rows]()
                 var slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
                 # anchored_end: MATCH only accepts at end of input, so
@@ -8537,7 +8555,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             # span lane, as in match(): one anchored attempt fills the
             # slots, and nothing has to be determinized for it.
             try:
-                var sbt_memo = List[UInt64]()
+                var sbt_memo = SbtMemo()
                 var sbt_loops = Self._Loops()
                 var slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
                 var end = self._bt(input, start, slots, sbt_memo, sbt_loops)
@@ -9242,7 +9260,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     ) raises EngineGaveUp -> MatchResult[Self._num_slots]:
         """search() on the backtracker lane. `known`: see `_search_lane`."""
         comptime if Self._bt_by_line:
-            var sbt_memo = List[UInt64]()
+            var sbt_memo = SbtMemo()
             var sbt_loops = Self._Loops()
             var slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
             var rng = self._bt_next_bol[filtered=True](
@@ -9267,7 +9285,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         anywhere: the SIMD prefix scan or first-byte class proposes, the
         backtracker decides."""
         # One (state, pos) memo for this whole walk — see _sbt_run.
-        var sbt_memo = List[UInt64]()
+        var sbt_memo = SbtMemo()
         var sbt_loops = Self._Loops()
         var gap = GapAt(Self._use_plan or Self._use_end, True)
         comptime if Self._use_plan:
@@ -9299,7 +9317,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         input: Span[Byte, origin],
         start_pos: Int,
         mut slots: Array[Int, Self._num_slots],
-        mut sbt_memo: List[UInt64],
+        mut sbt_memo: SbtMemo,
         mut sbt_loops: Self._Loops,
         steps_addr: Int = 0,
     ) raises EngineGaveUp -> Tuple[Int, Int]:
@@ -9683,7 +9701,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             # `else`, not a trailing fallthrough (see match()).
             #
             # One (state, pos) memo for this whole walk — see _sbt_run.
-            var sbt_memo = List[UInt64]()
+            var sbt_memo = SbtMemo()
             var sbt_loops = Self._Loops()
             var far_at = 0
             comptime if limited and Self._use_bt_far:
@@ -9790,7 +9808,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         """The rest of `_each_match` from `start` on after the backtracker
         gave up: once more with `_bt_far` in front of it, and the Pike VM if
         it gives up again."""
-        var memo = List[UInt64]()
+        var memo = SbtMemo()
         var loops = Self._Loops()
         var far_at = FAR_NOW
         var pos = start
@@ -10098,7 +10116,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         else:
             # `_search_general`, on a window per candidate.
             var n = len(input)
-            var sbt_memo = List[UInt64]()
+            var sbt_memo = SbtMemo()
             var slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
             var gap = GapAt(Self._use_plan or Self._use_end, True)
             comptime if Self._use_plan:

@@ -56,10 +56,7 @@ from .ast import AST, ASTNode, ASTNodeKind, AnchorKind, AstAnchor
 from .charset import CharSet
 from .backtrack import (
     SBT_BUDGET,
-    SBT_HEAP_RETRY_BUDGET,
     sbt_backref_bounded,
-    sbt_backref_budget,
-    sbt_note_give_up,
     SBT_WALK_STEPS,
     SbtLoopMemo,
     _SbtSt,
@@ -78,7 +75,13 @@ from .executor import (
     _VMBuffers,
 )
 from .choices import _min_match_len
-from .fallback import SbtFallback
+from .fallback import (
+    SBT_HEAP_RETRY_BUDGET,
+    SbtFallback,
+    SbtMemo,
+    sbt_backref_budget,
+    sbt_backref_spent,
+)
 from .flags import RegexFlags
 from .nfa import (
     _ast_nullable,
@@ -847,7 +850,7 @@ def confirm_span[
     comptime fallback = sbt_fallback(nfa)
     comptime unbudgeted = fallback != SbtFallback.pike
     # The heap walk's failure memo: this input and this end pin only.
-    var memo = List[UInt64]()
+    var memo = SbtMemo()
     var lo = leftmost if leftmost >= 0 else 0
     # Once per candidate, not once per start: every attempt below runs
     # from this frame, so the floor is the same, and on Linux the query
@@ -906,26 +909,28 @@ def confirm_span[
                 comptime NST = len(nfa.states)
                 var words = hbt_memo_words(NST, len(input))
                 if len(memo) == 0:
-                    memo = List[UInt64](fill=0, length=max(words, 1))
+                    memo.fill(words)
                 r = _confirm_stack_continue[pattern=pattern, NS=NS](
                     input,
                     s,
                     slots,
                     end,
-                    Int(memo.unsafe_ptr()) if words > 0 else 0,
+                    memo.addr if words > 0 else 0,
                 )
             elif unbudgeted:
                 # The budget or the stack ran out: finish this start on the
                 # heap-stack backtracker, same end pin. Every SAVE on the unwind restored its slot,
                 # so `slots` are as this attempt found them.
-                sbt_note_give_up(memo)
                 r = _confirm_stack_continue[pattern=pattern, NS=NS](
-                    input, s, slots, end
+                    input, s, slots, end, Int(Pointer(to=memo))
                 )
             else:
                 # Starts before `s` are decided (no match); the Pike VM
                 # takes the rest in one pass.
                 return _confirm_pike_continue[pattern=pattern](input, s, end)
+        comptime if fallback == SbtFallback.heap:
+            comptime if not sbt_backref_bounded(nfa, plan.general_loop):
+                sbt_backref_spent(memo, budget)
         if r >= 0:
             return s
         # The starts that fail within their budget add up, as in `_sbt_run`.
@@ -939,7 +944,7 @@ def confirm_span[
                     comptime if fallback == SbtFallback.heap_memo:
                         comptime NST = len(nfa.states)
                         var words = hbt_memo_words(NST, len(input))
-                        memo = List[UInt64](fill=0, length=max(words, 1))
+                        memo.fill(words)
                     else:
                         return _confirm_pike_continue[pattern=pattern](
                             input, s + 1, end
@@ -1018,7 +1023,7 @@ def confirm_span_limited[
     comptime NS = 2 if nfa.group_count <= 0 else 2 * nfa.group_count
     comptime memoized = sbt_fallback(nfa) != SbtFallback.heap
     comptime ROWS = _SbtSt[pattern, nfa.start].info.loop_rows
-    var memo = List[UInt64]()
+    var memo = SbtMemo()
     var words = 0
     comptime if memoized:
         comptime NST = len(nfa.states)
@@ -1067,7 +1072,7 @@ def confirm_span_limited[
                     if spent > SBT_BUDGET + SBT_WALK_STEPS * (s - lo):
                         if not take_steps(steps_addr, words >> 3):
                             return -1
-                        memo = _new_memo(words)
+                        memo.fill(words)
             continue
         comptime if memoized:
             # All of `cap`: see `_charge_walk`.
@@ -1076,14 +1081,14 @@ def confirm_span_limited[
             if len(memo) == 0:
                 if not take_steps(steps_addr, words >> 3):
                     return -1
-                memo = _new_memo(words)
+                memo.fill(words)
         var left = steps[]
         r = _confirm_heap_limited[pattern=pattern, NS=NS](
             input,
             s,
             slots,
             end,
-            Int(memo.unsafe_ptr()) if words > 0 else 0,
+            memo.addr if words > 0 else 0,
             left,
         )
         steps[] = left
@@ -1092,11 +1097,6 @@ def confirm_span_limited[
         if r >= 0:
             return s
     return -1
-
-
-def _new_memo(words: Int) -> List[UInt64]:
-    """An empty failure memo. One word stands for "too big for a memo"."""
-    return List[UInt64](fill=0, length=max(words, 1))
 
 
 @no_inline

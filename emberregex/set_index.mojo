@@ -85,8 +85,6 @@ comptime MAX_CHAIN = 16
 """Literals one gram may lead to: the bound on the work at a position."""
 comptime LONG_CHAIN = 24
 """The same for a gram of LONG_GRAM bytes, which fewer positions let through."""
-comptime INDEX_MAX_RECORDS = 1 << 15
-"""Record numbers are 16 bits."""
 comptime TEDDY_MAX = 512
 """Literals a Teddy segment is considered for. Eight buckets hold many
 that look alike (`k000z`, `k001z`, ...) and few that do not."""

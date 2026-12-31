@@ -62,7 +62,6 @@ from .utf8 import backref_icase_unicode, unicode_word_sides
 from .nfa import (
     _build_static_nfa,
     _kind_of_code,
-    _nfa_has_backref,
     sbt_fallback,
     split_cycle_flags,
     NFA,
@@ -838,13 +837,6 @@ def _sbt_lazy_next[
 # creates O(n) branches within a single depth level.
 comptime SBT_BUDGET = 200_000
 
-# The same for the later attempts of a search whose pattern falls back to
-# the heap walk's failure memo (`SbtFallback.heap_memo`), once one attempt
-# has given up: enough to refuse a start that cannot match without copying
-# the NFA for the heap walk, not enough to explore the same tree again at
-# every start.
-comptime SBT_HEAP_RETRY_BUDGET = 2_000
-
 
 def sbt_backref_bounded(nfa: NFA, general_loop: Bool) -> Bool:
     """Comptime: is a walk that reads captures short without a budget? Without
@@ -858,25 +850,6 @@ def sbt_backref_bounded(nfa: NFA, general_loop: Bool) -> Bool:
         if nfa.states.unsafe_ptr()[unsafe_offset=i].kind == .split:
             splits += 1
     return splits <= 8
-
-
-@always_inline
-def sbt_backref_budget(input_len: Int, memo: List[UInt64]) -> Int:
-    """The budget of a walk that reads captures: what stays linear, or is a few
-    milliseconds of work, never leaves it. An attempt after one that gave up
-    (`sbt_note_give_up`) gets less. Both are the same for every attempt of a
-    search, and their bits show the compiler that they are far above zero, so
-    that the first tests of an attempt fold: 1 to 4 ns each."""
-    if likely(len(memo) == 0):
-        return (1 << 21) | ((input_len << 8) & (Int.max >> 1))
-    return SBT_HEAP_RETRY_BUDGET | ((input_len << 5) & (Int.max >> 1))
-
-
-@always_inline
-def sbt_note_give_up(mut memo: List[UInt64]):
-    """The length of a memo that holds nothing. It must not allocate: a List
-    that may have to be freed cost every search of such a pattern 8 ns."""
-    memo._len = 1
 
 
 # What the failed attempts of one walk may spend together, per byte of input
@@ -1413,7 +1386,9 @@ def sbt_memo_ok(nfa: NFA) -> Bool:
         match sp[unsafe_offset=i].kind:
             case .backref | .lookahead | .lookbehind:
                 return False
-            case _:
+            case .char | .any | .charset | .split | .save | .anchor:
+                pass
+            case .atomic | .cut | .`match`:
                 pass
     return True
 
@@ -1623,6 +1598,9 @@ comptime SBT_LOOP_SMALL = 10
 
 # Loops of one pattern that get a row of `SbtLoopMemo`.
 comptime SBT_LOOP_ROWS = 8
+# A loop whose way on reads a group has a pair of rows for each of so many
+# texts of the group, and is the pattern's only loop with any.
+comptime SBT_TEXT_WAYS = 8
 
 
 struct SbtLoopMemo[rows: Int = SBT_LOOP_ROWS](Movable):
@@ -1647,7 +1625,12 @@ struct SbtLoopMemo[rows: Int = SBT_LOOP_ROWS](Movable):
     `(\\w+)=([^;]*);|(\\d)!` over `a=1!a=1!`, are linear that way.
 
     Only runs longer than SBT_LOOP_NEAR are recorded, or looked up by a
-    greedy loop, so the others pay nothing for it. The walk reaches the
+    greedy loop, so the others pay nothing for it.
+
+    Where the way on reads one group that was captured before the loop, the
+    fact holds for its text: `<(\\w+)>.*?</\\1>` finds no `</br>` behind any
+    `<br>`. Such a loop has a pair of rows for each of a few texts
+    (`_sbt_text_row`), if it takes most bytes. The walk reaches the
     rows through an address (its `memo_addr`, when `memo_on` is off): 0
     means no memo."""
 
@@ -1664,9 +1647,12 @@ struct SbtLoopMemo[rows: Int = SBT_LOOP_ROWS](Movable):
         # `end` = -1 is an empty row; `low` and `top` are read behind it.
         self.cells = Array[Int, 3 * Self.rows + 1](uninitialized=True)
         if used:
+            comptime if Self.rows > SBT_LOOP_ROWS:
+                self.cells = Array[Int, 3 * Self.rows + 1](fill=-1)
+            else:
+                comptime for i in range(Self.rows):
+                    self.cells[3 * i + 1] = -1
             self.cells[0] = 0
-            comptime for i in range(Self.rows):
-                self.cells[3 * i + 1] = -1
 
     @always_inline
     def addr(mut self) -> Int:
@@ -1750,6 +1736,43 @@ def _sbt_eat_run[
 def _sbt_row_addr(memo_addr: Int, row: Int) -> Int:
     """The address of row `row` of the `SbtLoopMemo` at `memo_addr`."""
     return memo_addr + (3 * row + 1) * size_of[Int]()
+
+
+@no_inline
+def _sbt_text_row[
+    origin: Origin, //, group: Int
+](memo_addr: Int, sl: _Slots, input: Span[Byte, origin]) -> Int:
+    """The address of the row for the text that `group` has now: 0 for none.
+    Where no pair of rows is free or about that text, one is emptied."""
+    var at = sl[unsafe_offset=2 * group - 2]
+    var n = sl[unsafe_offset=2 * group - 1] - at
+    if at < 0 or n <= 0:
+        return 0
+    # They are taken one after another, and are never free again.
+    var way = 0
+    while way < SBT_TEXT_WAYS:
+        var row = _sbt_at(_sbt_row_addr(memo_addr, 2 * way))
+        # (Its second half is the text it is about.)
+        var was = row[unsafe_offset=3]
+        if was < 0:
+            break
+        if row[unsafe_offset=4] - was == n:
+            var i = 0
+            while i < n and (
+                input.unsafe_get(was + i) == input.unsafe_get(at + i)
+            ):
+                i += 1
+            if i == n:
+                return _sbt_row_addr(memo_addr, 2 * way)
+        way += 1
+    if way == SBT_TEXT_WAYS:
+        way = (n + Int(input.unsafe_get(at))) % SBT_TEXT_WAYS
+    var row_addr = _sbt_row_addr(memo_addr, 2 * way)
+    var row = _sbt_at(row_addr)
+    row[unsafe_offset=0] = -1
+    row[unsafe_offset=3] = at
+    row[unsafe_offset=4] = at + n
+    return row_addr
 
 
 @always_inline
@@ -2063,6 +2086,8 @@ struct SbtInfo(Copyable, Movable, TrivialRegisterPassable):
     (`_SbtPlanOf.runs`), for the LITERAL and SETS kinds."""
     var loop_row: Int
     """The row of `SbtLoopMemo` the loop this state owns writes, or -1."""
+    var loop_text: Int
+    """The group whose text a row of that loop is about, or 0."""
     var loop_rows: Int
     """The rows the whole pattern uses: the same in every record."""
     var loop_again: Bool
@@ -2351,9 +2376,10 @@ def _sbt_nested_states(nfa: NFA) -> List[Bool]:
 
 
 def _sbt_loop_remembers(
-    nfa: NFA, exit_idx: Int, greedy: Bool, nested: Bool, backrefs: Bool
-) -> Bool:
-    """Comptime: does the loop with this exit get a row of `SbtLoopMemo`?
+    nfa: NFA, split_idx: Int, exit_idx: Int, greedy: Bool, nested: Bool
+) -> Int:
+    """Comptime: does the loop with this exit get a row of `SbtLoopMemo`? 0:
+    no, 1: yes, 1 + g: rows for the texts of group g.
 
     Not when its exit cannot fail (SAVE states and MATCH) or is `$` and
     MATCH; not a lazy loop of the pattern itself whose exit is one byte and
@@ -2361,11 +2387,16 @@ def _sbt_loop_remembers(
     short match a look; inside a lookaround (`nested`) that scan is made
     from every position); and not when the way on from the exit reads a
     capture: the row says "the exit fails at this position", which has to
-    be true whoever asks."""
+    be true whoever asks. If it reads one group, and does not write it, that
+    is true for one text of the group: a loop that takes most bytes, the last
+    such one, has rows for that. Not where the group comes first there
+    (`(.).*?\\1`): behind a text that has no other like it is none to ask for.
+    Nor where the run has one exit, its end, and no byte a match can start at.
+    """
     var n = len(nfa.states)
     var sp = Raw(nfa.states.unsafe_ptr())
     if exit_idx < 0 or exit_idx >= n or _exit_is_eol_then_match(nfa, exit_idx):
-        return False
+        return 0
     var s = exit_idx
     # Bytes read before MATCH; 2 is "too many to rule the row out", and one
     # that is not a lazy loop of the pattern itself may read none.
@@ -2374,7 +2405,7 @@ def _sbt_loop_remembers(
         ref st = sp[unsafe_offset=s]
         match st.kind:
             case .match:
-                return False
+                return 0
             case .save:
                 pass
             case .char | .charset | .any:
@@ -2382,17 +2413,51 @@ def _sbt_loop_remembers(
             case _:
                 bytes = 2
         s = st.out1
-    if not backrefs:
-        return True
     var seen = List[Bool](length=n, fill=False)
     _sbt_flood(nfa, exit_idx, seen)
+    var group = 0
     for i in range(n):
-        if (
-            Raw(seen.unsafe_ptr())[unsafe_offset=i]
-            and sp[unsafe_offset=i].backref_group >= 0
-        ):
-            return False
-    return True
+        ref st = sp[unsafe_offset=i]
+        if Raw(seen.unsafe_ptr())[unsafe_offset=i] and st.backref_group >= 0:
+            if st.kind != NFAStateKind.backref or (
+                group > 0 and group != st.backref_group
+            ):
+                return 0
+            group = st.backref_group
+    if group == 0:
+        return 1
+    s = exit_idx
+    while sp[unsafe_offset=s].kind == NFAStateKind.save:
+        s = sp[unsafe_offset=s].out1
+    if sp[unsafe_offset=s].kind == NFAStateKind.backref:
+        return 0
+    var body = sp[unsafe_offset=split_idx].out1
+    if not greedy:
+        body = sp[unsafe_offset=split_idx].out2
+    var starts = first_byte_bitmap_of(nfa, nfa.start).bitmap
+    var exits = first_byte_bitmap_of(nfa, exit_idx).bitmap
+    if (loop_body_bitmap(nfa, body) & (starts | exits)).reduce_or() == 0:
+        # `<(\w+)>[^<]*</\1>`: one exit, and no attempt from inside the run.
+        return 0
+    for i in range(n):
+        ref st = sp[unsafe_offset=i]
+        if i != split_idx and not Raw(seen.unsafe_ptr())[unsafe_offset=i]:
+            continue
+        if st.kind == NFAStateKind.save and st.save_slot >> 1 == group - 1:
+            return 0
+        if st.kind == NFAStateKind.split:
+            var body = st.out1 if st.greedy else st.out2
+            var wide = (
+                st.out2 >= 0
+                and _sbt_is_simple_body(nfa, i, body)
+                and pop_count(loop_body_bitmap(nfa, body))
+                .cast[DType.int32]()
+                .reduce_add()
+                > 128
+            )
+            if wide != (i == split_idx):
+                return 0
+    return 1 + group
 
 
 def _sbt_chain_meets(nfa: NFA, s: Int, exit: Int, meets: List[Bool]) -> Bool:
@@ -2833,7 +2898,6 @@ def sbt_state_plan(
                     all_flags = _SPF_SAVE_IN | _SPF_COMMITS
     var rows = 0
     var again_rows = 0
-    var backrefs = _nfa_has_backref(nfa)
     var again = _sbt_entered_again(nfa, cyclic, ch)
     var nested = _sbt_nested_states(nfa)
     # The set lane confirms these from every start in front of one end
@@ -2971,20 +3035,22 @@ def sbt_state_plan(
             var round = general and _sbt_reaches(nfa, loop_exit, s)
             if round:
                 flags |= _SPF_LOOP_ROUND
+            var kept = 0
             if (
                 rows < SBT_LOOP_ROWS
                 and (not ct.ok or ct.hi < 0)
                 and not (round and greedy)
-                and _sbt_loop_remembers(
-                    nfa,
-                    loop_exit,
-                    greedy,
-                    nestp[unsafe_offset=s],
-                    backrefs,
-                )
             ):
+                kept = _sbt_loop_remembers(
+                    nfa, s, loop_exit, greedy, nestp[unsafe_offset=s]
+                )
+            if kept == 1 or kept > 1 and rows == 0:
                 rows += 1
-                cells[unsafe_offset=c0 + _SPC_LOOP_ROW] = Int32(rows)
+                cells[unsafe_offset=c0 + _SPC_LOOP_ROW] = Int32(
+                    rows + _SP_AGAIN_UNIT * (kept - 1)
+                )
+                if kept > 1:
+                    rows = 2 * SBT_TEXT_WAYS
                 if againp[unsafe_offset=s]:
                     flags |= _SPF_LOOP_AGAIN
                     again_rows += 1
@@ -3119,7 +3185,8 @@ def sbt_info_at[origin: Origin, //](p: Pointer[Byte, origin]) -> SbtInfo:
         run_exit=Int(cells[unsafe_offset=_SPC_RUN_EXIT]),
         run_kind=Int(cells[unsafe_offset=_SPC_RUN_KIND]),
         run_off=Int(cells[unsafe_offset=_SPC_RUN_OFF]),
-        loop_row=Int(cells[unsafe_offset=_SPC_LOOP_ROW]) - 1,
+        loop_row=Int(cells[unsafe_offset=_SPC_LOOP_ROW]) % _SP_AGAIN_UNIT - 1,
+        loop_text=Int(cells[unsafe_offset=_SPC_LOOP_ROW]) // _SP_AGAIN_UNIT,
         loop_rows=Int(cells[unsafe_offset=_SPC_LOOP_ROWS]) % _SP_AGAIN_UNIT,
         loop_again=(flags & _SPF_LOOP_AGAIN) != 0,
         loop_round=(flags & _SPF_LOOP_ROUND) != 0,
@@ -3326,6 +3393,7 @@ def _sbt_greedy_loop[
     memo_on: Bool,
     alone: Bool,
     row: Int,
+    text: Int,
     again: Bool,
     short: Bool,
     stop: Int,
@@ -3346,7 +3414,8 @@ def _sbt_greedy_loop[
     tried from there back down to `lo_pos`. Shared by the simple loop
     (`lo_pos` = its entry) and the counted greedy chain (`lo_pos` = past
     its required copies). `row` is its row of the loop memo (-1 = none),
-    from the per-state plan of the state that owns it. `short`: nothing of
+    from the per-state plan of the state that owns it, and `text` its
+    `loop_text`. `short`: nothing of
     that for this loop. `own`: CH_OWN_SEARCH or CH_OWN_PINNED, no byte of the
     run can go to the exit.
 
@@ -3448,6 +3517,9 @@ def _sbt_greedy_loop[
             comptime if ROW >= 0:
                 if memo_addr != 0:
                     row_addr = _sbt_row_addr(memo_addr, ROW)
+                    comptime if text > 0:
+                        row_addr = _sbt_text_row[text](memo_addr, slots, input)
+                if row_addr != 0:
                     var m = _sbt_at(row_addr)
                     if max_pos <= m[unsafe_offset=0]:
                         known_end = m[unsafe_offset=0]
@@ -4343,6 +4415,7 @@ def _sbt_walk[
                 memo_on=memo_on,
                 alone=alone,
                 row=state.loop_row,
+                text=state.loop_text,
                 again=state.loop_again,
                 short=state.loop_round or 0 <= chi <= SBT_LOOP_NEAR,
                 stop=stop,
@@ -4784,6 +4857,7 @@ def _sbt_walk[
                     memo_on=memo_on,
                     alone=alone,
                     row=state.loop_row,
+                    text=state.loop_text,
                     again=state.loop_again,
                     short=state.loop_round,
                     stop=stop,
@@ -4837,9 +4911,24 @@ def _sbt_walk[
                     and (state.loop_again or not anchored_end)
                 ) else -1
                 var row_addr = 0
+                comptime TEXT = state.loop_text if ROW >= 0 else 0
                 comptime if ROW >= 0:
-                    if memo_addr != 0:
-                        row_addr = _sbt_row_addr(memo_addr, ROW)
+                    # (Rows for a text: from the first long run that failed on.)
+                    comptime if TEXT > 0:
+                        if (
+                            memo_addr != 0
+                            and _sbt_at(_sbt_row_addr(memo_addr, 0))[
+                                unsafe_offset=3
+                            ]
+                            >= 0
+                        ):
+                            row_addr = _sbt_text_row[TEXT](
+                                memo_addr, slots, input
+                            )
+                    else:
+                        if memo_addr != 0:
+                            row_addr = _sbt_row_addr(memo_addr, ROW)
+                    if row_addr != 0:
                         var known = _sbt_lazy_known(row_addr, pos)
                         if known == -1:
                             return -1
@@ -4906,6 +4995,15 @@ def _sbt_walk[
                         case _:
                             pass
                 comptime if ROW >= 0:
+                    comptime if TEXT > 0:
+                        if (
+                            row_addr == 0
+                            and cur - pos >= SBT_LOOP_NEAR
+                            and memo_addr != 0
+                        ):
+                            row_addr = _sbt_text_row[TEXT](
+                                memo_addr, slots, input
+                            )
                     if (
                         row_addr != 0
                         and cur - pos >= SBT_LOOP_NEAR

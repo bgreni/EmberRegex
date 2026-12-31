@@ -40,6 +40,7 @@ from emberregex.backtrack import (
     sbt_run_shapes,
     sbt_state_plan,
 )
+from emberregex.fallback import SbtMemo
 from emberregex.engine import _sbt_run
 from emberregex.simd_kernels import HAS_FAST_BYTE_SHUFFLE
 from emberregex.nfa import NFA
@@ -570,7 +571,7 @@ def _sbt_end[p: String](input: String, pos: Int = 0) raises -> Int:
     visible instead of being papered over."""
     comptime R = Regex[p]
     var slots = Array[Int, R._num_slots](fill=-1)
-    var memo = List[UInt64]()
+    var memo = SbtMemo()
     return _sbt_run[
         pattern=R.pattern, state_idx=R._start, num_slots=R._num_slots
     ](input.as_bytes(), pos, slots, memo)

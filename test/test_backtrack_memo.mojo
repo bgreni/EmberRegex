@@ -14,11 +14,14 @@ from emberregex.backtrack import (
     SBT_BUDGET,
     SBT_MEMO_BUDGET_FACTOR,
     SBT_LOOP_ROWS,
+    SBT_TEXT_WAYS,
     SBT_MEMO_BUDGET_MIN,
     SbtLoopMemo,
     sbt_look_rows,
     sbt_look_skip,
     _SbtSt,
+    _sbt_loop_remembers,
+    _sbt_nested_states,
     _sbt_single_byte,
     _sbt_try_match,
     sbt_memo_budget,
@@ -26,8 +29,13 @@ from emberregex.backtrack import (
     sbt_saves_eagerly,
 )
 from emberregex.choices import CH_LOOP, sbt_choices
+from emberregex.fallback import SbtMemo
 from emberregex.engine import _sbt_memo_words, _sbt_run
-from emberregex.nfa import split_cycle_flags
+from emberregex.nfa import (
+    NFAStateKind,
+    _build_static_nfa,
+    split_cycle_flags,
+)
 from emberregex.set_prefilter import (
     confirm_end_holds,
     confirm_guarded,
@@ -52,7 +60,7 @@ def _sbt_end[p: String](input: String, pos: Int = 0) raises -> Int:
     is visible instead of being papered over."""
     comptime R = Regex[p]
     var slots = Array[Int, R._num_slots](fill=-1)
-    var memo = List[UInt64]()
+    var memo = SbtMemo()
     return _sbt_run[
         pattern=R.pattern, state_idx=R._start, num_slots=R._num_slots
     ](input.as_bytes(), pos, slots, memo)
@@ -241,12 +249,12 @@ def test_aborted_attempt_leaves_no_poisoned_bits() raises:
     # Find a conceding length by doubling instead of pinning one.
     comptime P = "(a|aa)+b"
     comptime R = Regex[P]
-    var memo = List[UInt64]()
+    var memo = SbtMemo()
     var n = 2200
     var raised = False
     while not raised:
         assert_true(n <= 1 << 20, "no input length exhausts the backtracker")
-        memo = List[UInt64]()
+        memo = SbtMemo()
         var aborts = String("a") * n + "c"
         var slots = Array[Int, R._num_slots](fill=-1)
         try:
@@ -404,7 +412,7 @@ def test_memo_reused_for_same_length_dropped_for_another() raises:
     # buffer sized for a different input length as stale.
     comptime P = "(a|aa)+b"
     comptime R = Regex[P]
-    var memo = List[UInt64]()
+    var memo = SbtMemo()
     var text = String("a") * 300 + "c" + "aab"
     var slots = Array[Int, R._num_slots](fill=-1)
     var end0 = _sbt_run[
@@ -445,13 +453,11 @@ def _marks_its_failures[
             for tail in tails:
                 var text = lead + round * passes + tail
                 var b = text.as_bytes()
-                var memo = List[UInt64](
-                    fill=0, length=_sbt_memo_words(ROWS, len(b))
-                )
+                var memo = SbtMemo(_sbt_memo_words(ROWS, len(b)))
                 for pos in range(len(b) + 1):
                     var with_memo = Array[Int, R._num_slots](fill=-1)
                     var without = Array[Int, R._num_slots](fill=-1)
-                    var none = List[UInt64]()
+                    var none = SbtMemo()
                     var end = _sbt_run[
                         pattern=R.pattern,
                         state_idx=R._start,
@@ -471,7 +477,7 @@ def _marks_its_failures[
                     assert_equal(with_memo[0], without[0], text)
                     assert_equal(with_memo[1], without[1], text)
                 for k in range(len(memo)):
-                    marked += Int(memo[k] != 0)
+                    marked += Int(memo.word(k) != 0)
     assert_true(found > 100, String(found))
     assert_true(marked > 100, String(marked))
 
@@ -530,7 +536,7 @@ def _sbt_slots[p: String](input: String) raises -> List[Int]:
     """[end, slot 0, slot 1, ...] of the backtracker's attempt at 0."""
     comptime R = Regex[p]
     var slots = Array[Int, R._num_slots](fill=-1)
-    var memo = List[UInt64]()
+    var memo = SbtMemo()
     var end = _sbt_run[
         pattern=R.pattern, state_idx=R._start, num_slots=R._num_slots
     ](input.as_bytes(), 0, slots, memo)
@@ -654,10 +660,32 @@ def test_loop_memo_answers_once_per_run() raises:
     assert_true(_loop_memo_steps[LAZY](lines, shared=False) > 50_000)
     assert_true(_loop_memo_steps[LAZY](lines, shared=True) < 5_000)
 
+    # A loop in front of a reference has a row for each of a few texts of the
+    # group: a closed tag, open ones, and one that is closed further on.
+    comptime TAG = "<(\\w+)>.*?</\\1>"
+    comptime LAST = "<(\\w+)>[^\\n]*</\\1>"
+    var tags = (
+        String("<b><i>x</b><br>") * 40
+        + "\n"
+        + String("<b><i></u><br><p>y") * 40
+        + "</p><b></i>"
+    )
+    assert_true(_loop_memo_steps[TAG](tags, shared=False) > 20_000)
+    assert_true(_loop_memo_steps[TAG](tags, shared=True) < 10_000)
+    assert_true(_loop_memo_steps[LAST](tags, shared=False) > 20_000)
+    comptime if HAS_FAST_BYTE_SHUFFLE:
+        assert_true(_loop_memo_steps[LAST](tags, shared=True) < 10_000)
+    assert_equal(comptime (_loop_rows[TAG]()), 2 * SBT_TEXT_WAYS)
+
     # Which loops get a row: not one whose way on reads a capture, or
     # cannot fail; not a bounded one; a lazy one whose exit is a byte and
     # MATCH only inside a lookaround.
     assert_equal(comptime (_loop_rows["(\\w+)-\\1"]()), 0)
+    assert_equal(comptime (_loop_rows["([\"']).*?\\1"]()), 0)
+    # (One exit, and no attempt from inside the run.)
+    assert_equal(comptime (_loop_rows["<(\\w+)>[^<]*</\\1>"]()), 0)
+    assert_equal(comptime (_loop_rows["(.)(.).*\\1\\2"]()), 0)
+    assert_equal(comptime (_loop_rows["(.)(?:.*,(.))+\\2"]()), 0)
     assert_equal(comptime (_loop_rows["(\\w+)"]()), 0)
     assert_equal(comptime (_loop_rows["\\w{2,9}-"]()), 0)
     assert_true(comptime (_loop_rows["\\w{2,}-"]()) > 0)
@@ -667,6 +695,37 @@ def test_loop_memo_answers_once_per_run() raises:
     assert_equal(
         comptime (_loop_rows["a*b" * (SBT_LOOP_ROWS + 1)]()), SBT_LOOP_ROWS
     )
+
+
+def test_which_loops_have_rows_for_the_texts_of_a_group() raises:
+    """1 + g: the rows of a loop hold for one text of group g each."""
+
+    def most(p: String) raises -> Int:
+        var nfa = _build_static_nfa(p)
+        var nested = _sbt_nested_states(nfa)
+        var out = 0
+        for s in range(len(nfa.states)):
+            ref st = nfa.states[s]
+            if st.kind != NFAStateKind.split or not split_cycle_flags(nfa)[s]:
+                continue
+            var exit = st.out2 if st.greedy else st.out1
+            out = max(
+                out, _sbt_loop_remembers(nfa, s, exit, st.greedy, nested[s])
+            )
+        return out
+
+    assert_equal(most("(?i)<(\\w+)>.*?</\\1>"), 2)
+    assert_equal(most("(a)(\\w+):.*x\\2"), 3)
+    # The reference stands right behind the loop, the loop is narrow, or one of
+    # two wide ones, or the group is written again behind it.
+    assert_equal(most("([\"']).*?\\1"), 0)
+    assert_equal(most("(a)b\\w*-\\1"), 0)
+    assert_equal(most("(\\w)-.*x.*y\\1"), 2)
+    assert_equal(most("(.)(?:.*,(.))+\\2"), 0)
+    # Two groups are read; the loop has one exit, and no match begins in it.
+    assert_equal(most("(.)(.).*x\\1\\2"), 0)
+    assert_equal(most("<(\\w+)>[^<]*</\\1>"), 0)
+    assert_equal(most("a*b"), 1)
 
 
 def test_failed_lookahead_rules_out_its_run() raises:
@@ -740,6 +799,24 @@ def test_every_loop_has_its_row() raises:
     assert_equal(re.count(text), len(want))
 
 
+def test_attempts_that_give_up_share_one_credit() raises:
+    # A line with an open quote and 32 pairs is 2 ** 32 ways. The first one
+    # that gives up leaves the later ones 32 steps a byte in all; a second
+    # that gives up has spent them, or each line costs a pass over the text.
+    comptime P = "([\"'])(?:\\\\.|(?!\\1).)*\\1"
+    comptime R = Regex[P]
+    var line = '"' + "\\a" * 32 + "\n"
+    var text = line * 3
+    var memo = SbtMemo()
+    for k in range(3):
+        var slots = Array[Int, R._num_slots](fill=-1)
+        var end = _sbt_run[
+            pattern=R.pattern, state_idx=R._start, num_slots=R._num_slots
+        ](text.as_bytes(), k * line.byte_length(), slots, memo)
+        assert_equal(end, -1)
+        assert_equal(memo.word(0), 0 if k > 0 else 32 * text.byte_length())
+
+
 def test_failing_attempts_add_up() raises:
     # No attempt of this search spends its budget, but each is a pass over
     # the words in front of it. The walk counts them together, and goes on
@@ -750,7 +827,7 @@ def test_failing_attempts_add_up() raises:
     comptime FIRST = 3 * WORDS + 1
     var text = String("ab ") * WORDS + "-ab ab!"
     var bytes = text.as_bytes()
-    var memo = List[UInt64]()
+    var memo = SbtMemo()
     var loops = SbtLoopMemo()
     var built_at = -1
     for pos in range(len(bytes)):
@@ -779,7 +856,7 @@ def test_linear_search_stays_off_the_pike_vm() raises:
     comptime R = Regex[P]
     var text = (String("ab ") * 40 + ". ") * 100
     var bytes = text.as_bytes()
-    var memo = List[UInt64]()
+    var memo = SbtMemo()
     var loops = SbtLoopMemo()
     for pos in range(len(bytes)):
         var slots = Array[Int, R._num_slots](fill=-1)
@@ -792,7 +869,7 @@ def test_linear_search_stays_off_the_pike_vm() raises:
     # a longer text: at 1000 words the coverage build, which is -O0, runs out
     # of stack in the first attempt.)
     text = String("ab ") * 200
-    memo = List[UInt64]()
+    memo = SbtMemo()
     loops = SbtLoopMemo()
     var stopped = -1
     for k in range(2000):

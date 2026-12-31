@@ -27,7 +27,7 @@ from emberregex.backtrack import (
     sbt_stack_low,
 )
 from emberregex.engine import _sbt_run
-from emberregex.fallback import EngineGaveUp
+from emberregex.fallback import EngineGaveUp, SbtMemo
 from std.collections import Array
 from std.testing import assert_true, assert_false, assert_equal, TestSuite
 
@@ -217,7 +217,7 @@ def _burn_then_walk[
         sink[0] = Int(pad[levels & 8191])
         comptime R = Regex[p]
         var slots = materialize[Array[Int, R._num_slots](fill=-1)]()
-        var memo = List[UInt64]()
+        var memo = SbtMemo()
         try:
             return _sbt_run[
                 pattern=R.pattern, state_idx=R._start, num_slots=R._num_slots
@@ -279,7 +279,7 @@ def _check[p: String](text: String) raises:
     # crash, and it may not return a wrong answer.
     var want_end = want.end if (want.matched and want.start == 0) else -1
     var slots = materialize[Array[Int, R._num_slots](fill=-1)]()
-    var memo = List[UInt64]()
+    var memo = SbtMemo()
     try:
         var end = _sbt_run[
             pattern=R.pattern, state_idx=R._start, num_slots=R._num_slots

@@ -644,7 +644,10 @@ heap `List`, so it is bounded by memory rather than by the thread's stack. That
 walk keeps a set of what failed, `_HbtFails`: a SPLIT, a position, and the slots
 of every group that a BACKREF reads, because two walks that agree in these go on
 alike. It starts to fill it after some SPLITs per byte, so that a long walk that
-only ran out of stack pays nothing for it. No
+only ran out of stack pays nothing for it, and it lies in the search's `SbtMemo`,
+so that the later attempts of the search know it too (100 open quotes with 32
+backslashes each cost one set, not 100). At most `HBT_FAILS_MAX` members are
+kept, 12 MB with one group; a full set forgets. No
 walker needs a rule for an empty loop iteration (`(a*)*`): the NFA builder leaves
 no loop that can go round without consuming (`_wrap_nullable_loop`). Both are gated at compile time on
 the pattern actually carrying a BACKREF, so no other pattern's binary
@@ -848,6 +851,12 @@ to the next line that has a byte of every such lookahead that asks for a rare
 one (`(?m)^(?=.*[A-Z])(?=.*\d)`: a capital and a digit; `line_needs`,
 `_line_with`), with one class scan over all the lines between; where that scan
 gains nothing, the next `LINE_TRIES` lines are tried without one.
+A single-byte loop in front of a backreference has rows in the walk's
+`SbtLoopMemo` as well, one pair for each of a few texts of the group
+(`_sbt_text_row`): that no `</b>` follows is asked once for all the `<b>` of a
+text (`<(\w+)>.*?</\1>`). Only the last loop that takes most bytes has them, and
+only where one group is read behind it, which was captured in front of it.
+
 
 Two DFA-admission rules are worth knowing because they cut against the
 "no alternation, no suffix → backtracker" default. A word-boundary

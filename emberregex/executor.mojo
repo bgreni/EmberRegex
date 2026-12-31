@@ -18,6 +18,7 @@ from .constants import (
     is_crlf_line_start,
     is_word_byte,
 )
+from .fallback import SBT_BACKREF_CREDIT, SbtMemo
 from .utf8 import backref_icase_unicode, inside_char, word_sides_in
 from .nfa import NFA, NFAState, NFAStateKind, nfa_unpack
 from .ast import AnchorKind
@@ -42,7 +43,6 @@ struct _LookTab(Copyable):
     """The body writes a slot."""
     var ok: List[UInt8]
     """A byte per position: does the body match starting there."""
-
     var slots: List[Int]
     """With `saves`, a row per position: the slots that match writes, and -1."""
 
@@ -51,7 +51,6 @@ struct _LookTab(Copyable):
         self.supported = False
         self.saves = False
         self.ok = List[UInt8]()
-
         self.slots = List[Int]()
 
 
@@ -1075,9 +1074,11 @@ union _HbtFrame:
 
 # The SPLITs a heap walk with `reads` makes before it writes down what failed
 # (and a few per byte: a linear walk that only ran out of stack never does),
-# and how many failures it keeps.
+# how many failures it keeps, a power of two, and how many places of the table
+# one of them may lie behind its own.
 comptime HBT_FAILS_FROM = 1 << 12
-comptime HBT_FAILS_MAX = 1 << 22
+comptime HBT_FAILS_MAX = 1 << 19
+comptime HBT_FAILS_PROBES = 16
 
 
 struct _HbtFails(Movable):
@@ -1085,23 +1086,28 @@ struct _HbtFails(Movable):
     (SPLIT and position, the slots that decide). Two walks that come to one
     place with the same groups captured go on alike, so no such pair is
     explored twice, and what was exponential in the input
-    (`(["'])(?:\\\\.|(?!\\1).)*\\1` on an open quote and backslashes) is bounded
-    by the places times the captures that reach them."""
+    (`(["'])(?:\\.|(?!\\1).)*\\1` on an open quote and backslashes) is bounded
+    by the places times the captures that reach them.
+
+    The set lies in the search's `SbtMemo`, for its later attempts: behind the
+    header a table of entries by hash, each the place plus one and the slots.
+    A full one forgets, which costs time only: what a walk asks for next is
+    what it wrote last."""
+
+    comptime HEAD = 4
+    """`memo.word(0)`: what the search's walks may still spend (see
+    `sbt_backref_budget`). 1: so many SPLITs yet without the set. 2: its
+    members. 3: the places of the table, less one."""
 
     var reads: List[Int]
     """The slots of the groups that a BACKREF reads, and the hidden ones."""
-    var keys: List[Int]
-    """For each member its hash, the place and the slots."""
-    var index: List[Int32]
-    """The members by hash (open addressing), or -1."""
-    var wait: Int
-    """So many SPLITs yet without it."""
+    var _memo_addr: Int
 
-    def __init__(out self, nfa: NFA, num_slots: Int, input_len: Int):
+    def __init__(
+        out self, nfa: NFA, num_slots: Int, input_len: Int, memo_addr: Int
+    ):
         self.reads = List[Int]()
-        self.keys = List[Int]()
-        self.index = List[Int32](length=1024, fill=-1)
-        self.wait = HBT_FAILS_FROM + 8 * input_len
+        self._memo_addr = memo_addr
         for slot in range(num_slots):
             var wanted = slot >= num_slots - nfa.hidden_slots
             for i in range(len(nfa.states)):
@@ -1110,50 +1116,84 @@ struct _HbtFails(Movable):
                     wanted = wanted or st.backref_group == (slot >> 1) + 1
             if wanted:
                 self.reads.append(slot)
+        if len(self.memo()) == 0:
+            self._table(1024)
+            self.memo().word(0) = SBT_BACKREF_CREDIT * input_len
+            self.memo().word(1) = HBT_FAILS_FROM + 8 * input_len
+
+    @always_inline
+    def memo(self) -> ref[MutAnyOrigin] SbtMemo:
+        return Pointer[SbtMemo, MutAnyOrigin](
+            unsafe_from_address=self._memo_addr
+        )[]
+
+    def _table(self, places: Int):
+        self.memo().fill(Self.HEAD + places * (1 + len(self.reads)))
+        self.memo().word(3) = places - 1
+
+    @always_inline
+    def due(self) -> Bool:
+        """Is what fails written down? Asked once per SPLIT."""
+        ref wait = self.memo().word(1)
+        wait -= 1
+        return wait < 0
 
     def holds(
-        mut self, place: Int, sl: Pointer[Int, MutAnyOrigin], add: Bool
+        self, place: Int, sl: Pointer[Int, MutAnyOrigin], add: Bool
     ) -> Bool:
         """Is `place` with these slots a member; with `add` it is one from now
         on."""
-        var width = 2 + len(self.reads)
+        var n = len(self.reads)
+        ref memo = self.memo()
+        var mask = memo.word(3)
         var bits = UInt64(place) * 0x9E3779B97F4A7C15
         for r in self.reads:
             bits ^= bits >> 29
             bits = (bits + UInt64(sl[unsafe_offset=r] + 1)) * 0xBF58476D1CE4E5B9
-        var hash = Int((bits ^ (bits >> 32)) & 0x7FFFFFFF)
-        var mask = len(self.index) - 1
-        var at = hash & mask
-        while self.index.unsafe_get(at) >= 0:
-            var m = Int(self.index.unsafe_get(at)) * width
-            if self.keys.unsafe_get(m) == hash:
-                var same = self.keys.unsafe_get(m + 1) == place
-                for i in range(width - 2):
-                    var slot = self.reads.unsafe_get(i)
-                    if (
-                        self.keys.unsafe_get(m + 2 + i)
-                        != sl[unsafe_offset=slot]
-                    ):
-                        same = False
-                if same:
-                    return True
-            at = (at + 1) & mask
-        var n = len(self.keys) // width
-        if not add or n >= HBT_FAILS_MAX:
+        var home = Int(bits >> 32)
+        var at = -1
+        for i in range(HBT_FAILS_PROBES):
+            var e = Self.HEAD + ((home + i) & mask) * (1 + n)
+            var key = memo.word(e)
+            if key == 0:
+                at = e
+                break
+            var same = key == place + 1
+            for k in range(n):
+                var slot = self.reads.unsafe_get(k)
+                same = same and memo.word(e + 1 + k) == sl[unsafe_offset=slot]
+            if same:
+                return True
+        if not add:
             return False
-        self.index.unsafe_set(at, Int32(n))
-        self.keys.append(hash)
-        self.keys.append(place)
-        for r in self.reads:
-            self.keys.append(sl[unsafe_offset=r])
-        if 2 * n > mask:
-            mask = 2 * mask + 1
-            self.index = List[Int32](length=mask + 1, fill=-1)
-            for m in range(n + 1):
-                at = self.keys.unsafe_get(m * width) & mask
-                while self.index.unsafe_get(at) >= 0:
-                    at = (at + 1) & mask
-                self.index.unsafe_set(at, Int32(m))
+        if at < 0:
+            at = Self.HEAD + (home & mask) * (1 + n)
+        else:
+            memo.word(2) += 1
+        memo.word(at) = place + 1
+        for k in range(n):
+            memo.word(at + 1 + k) = sl[unsafe_offset=self.reads.unsafe_get(k)]
+        if 2 * memo.word(2) > mask and mask + 1 < HBT_FAILS_MAX:
+            # Half full: the members go over into one of four times the size.
+            var old = SbtMemo()
+            swap(old, memo)
+            self._table(4 * mask + 4)
+            for k in range(2):
+                self.memo().word(k) = old.word(k)
+            var row = List[Int](
+                length=self.reads[n - 1] + 1 if n > 0 else 1, fill=-1
+            )
+            for m in range(mask + 1):
+                var e = Self.HEAD + m * (1 + n)
+                if old.word(e) == 0:
+                    continue
+                for k in range(n):
+                    row[self.reads[k]] = old.word(e + 1 + k)
+                _ = self.holds(
+                    old.word(e) - 1,
+                    row.unsafe_ptr().unsafe_origin_cast[MutAnyOrigin](),
+                    add=True,
+                )
         return False
 
 
@@ -1211,11 +1251,17 @@ def heapbt_match_limited[
     `HBT_GAVE_UP` when `steps` ran out; `steps` is what is left of it. An
     NFA with hidden slots (`NFA.hidden_slots`) walks a wider copy of
     `slots`. `reads`: the pattern has a BACKREF, and the walk writes down what
-    failed (`_HbtFails`)."""
+    failed (`_HbtFails`); `memo_addr` is then the search's `SbtMemo`, or 0."""
     var memo = memo_addr
+    var own = SbtMemo()
     var fails: _HbtFails if reads else NoneType
     comptime if reads:
-        fails = _HbtFails(nfa, num_slots + nfa.hidden_slots, len(input))
+        fails = _HbtFails(
+            nfa,
+            num_slots + nfa.hidden_slots,
+            len(input),
+            memo_addr if memo_addr != 0 else Int(Pointer(to=own)),
+        )
         memo = Int(Pointer(to=fails))
     else:
         fails = None
@@ -1253,6 +1299,7 @@ def heapbt_match_limited[
         )
     # (The walk had its address.)
     _ = fails^
+    _ = own^
     return end
 
 
@@ -1336,7 +1383,7 @@ def _heapbt_core[
     succeeds leaves no bits for what was still open. The body of a
     lookbehind of several widths is pinned to a different end each time,
     so it runs without the bitset. With `reads` it is the address of an
-    `_HbtFails`, which also knows what was captured, for this one walk.
+    `_HbtFails`, which also knows what was captured.
     """
     var sl = Pointer[Int, MutAnyOrigin](unsafe_from_address=slots_addr)
     var input_len = len(input)
@@ -1362,7 +1409,7 @@ def _heapbt_core[
                         ref fails = Pointer[_HbtFails, MutAnyOrigin](
                             unsafe_from_address=memo_addr
                         )[]
-                        if fails.wait < 0:
+                        if fails.memo().word(1) < 0:
                             _ = fails.holds(bit, sl, add=True)
                         entry_pos[split] = old
                         continue
@@ -1428,10 +1475,7 @@ def _heapbt_core[
                             ref fails = Pointer[_HbtFails, MutAnyOrigin](
                                 unsafe_from_address=memo_addr
                             )[]
-                            fails.wait -= 1
-                            if fails.wait < 0 and fails.holds(
-                                bit, sl, add=False
-                            ):
+                            if fails.due() and fails.holds(bit, sl, add=False):
                                 break
                         else:
                             var mp = Pointer[UInt64, MutAnyOrigin](

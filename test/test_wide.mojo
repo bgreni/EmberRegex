@@ -4,6 +4,7 @@ the heap walk for the rest."""
 
 from emberregex import Regex
 from emberregex.executor import PikeVM, _VMBuffers
+from emberregex.fallback import SbtMemo
 from emberregex.lazy_lf import (
     LLF_ID_MASK,
     LLF_MIN_BYTES_PER_STATE,
@@ -268,7 +269,7 @@ def test_a_wide_pattern_with_a_lookahead_is_the_heap_walk() raises:
     # Attempts that fail add up their steps, and a search that has spent more
     # than SBT_WALK_STEPS a byte goes on with the failure memo.
     var text = String("𞤀1𞤀2𞤀3𞤀4𞤀5𞤀6 ") * 700 + "a1b2c3d4e5f"
-    var memo = List[UInt64]()
+    var memo = SbtMemo()
     var loops = R._Loops()
     var turned = -1
     var end = -1
