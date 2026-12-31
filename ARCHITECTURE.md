@@ -333,31 +333,77 @@ text. So:
    unbounded length) or it is much rarer (`_ask_behind`).
 3. There, and close (`_near_ahead`: `NEAR_REQUIRED` bytes, `NEAR_LITERAL` for an
    inner literal, from which the lane starts better): `search` and `is_match`
-   make the first attempts in place (`_near_match`). A `(?m)^` pattern whose lane
-   has only its table to go from line to line does so however far the thing is.
+   make the first attempts in place (`_first_match`, below). A `(?m)^` pattern
+   whose lane has only its table to go from line to line does so however far the
+   thing is.
 4. There, further away or after a few attempts that failed: the lane, which is
    told where the thing is (`_hint`) and does not look for it again. The question
    comes back only once the search has passed that place (`_passed_absent`, and
    `_ask_again` where a start plan is about to be asked).
 
-Three exceptions. In a text of at most `NEAR_ASK_FIRST` (64) bytes whose first byte
-can start a match, where less than a quarter of a text's bytes can
-(`_near_eager`), the attempt is made first: the answer is most often right there.
+Three exceptions. In a text whose first byte can start a match, where less than a
+quarter of a text's bytes can (`_near_eager`), the attempt is made first if the
+text has at most `WINDOW_BYTES` (63) bytes: the answer is most often right there.
 Where more bytes can (`(\w+)@`), but an attempt is one walk without a budget, one
-look for what every match contains goes in front of it (`_short_asks`). Such an
-attempt `search` and `is_match` make in their own code (`_tries_here`,
-`_first_try`), and everything above, the other attempts and the lane included, is
-one call behind it (`_search_rest`), but not behind a literal prefix, where every
-match but one at the start of the text would be a call further away. A
-`^` pattern has no second attempt: a miss is the answer (`_one_absent` in front of
-it), and one that needs no budget and has nothing to ask for is one walk and
-nothing around it, in every verb (`_bol_walk`); `is_match` gives that walk only the
-bytes that decide (`_exists_plan`).
+look for what every match contains goes in front of it (`_short_asks`), and says too
+whether the run that the text begins with ends as it has to. A
+`^` pattern has no second attempt: a miss is the answer, and one that needs no
+budget and has nothing to ask for is one walk and nothing around it, in every verb
+(`_bol_walk`); `is_match` gives that walk only the bytes that decide
+(`_exists_plan`).
 And in front of a start plan only the next `NEAR_REQUIRED` bytes of a text of
 `ASK_WHOLE` (8192) bytes or more are looked at, because the plan's own scan is as
 long as this one. If those bytes have what the plan's scan stops at and not what
 is asked for, the question goes on to the end after all (`_ask_long`): in prose
 the `]` of a log line is rarer than the `P` of its `HTTP/`.
+
+**The first match** (`_first_match`, `_by_window`). `search` and `is_match` have
+one match to find, and in most texts it is near: what a lane sets up for a long
+text would be most of the call. So they make the attempt at the start in their own
+code, if the byte there can begin a match, and take the other places from a 64-bit
+mask of the next 63 bytes (`_window_next`; the windows are those of tokens.mojo):
+the bytes a match can begin with, or two bytes of the literal it begins with, less
+those behind a word byte, away from a line start, behind the last place of what
+every match contains, in the rest of a run in which an attempt has failed, and in
+a run that does not end in one of the bytes it has to end in (`lead_run`: `\w+:`
+begins in no word but the one in front of the colon). A window's other places come
+back as bits (`more`), so it is read once however many of them fail. The two filters
+that cost most are left out where one place is left: it is tried as fast as it is
+ruled out. It goes on up to `WINDOW_FAR` (126) bytes, less `WINDOW_FAIL` (32) for
+every attempt that failed, or 8 (`WINDOW_FAIL_NEXT`) in a window that has been read;
+then the lane goes on from there, and at once behind the attempt at the start of a
+longer text where most bytes can begin a match and nothing says which
+(`_window_blind`: `cat|cow|dog|...`). Where the first window has not one byte that a
+match can begin with, the lane's own scan finds the next (`_bt_first_byte`), and in a
+text of more than one window the literal that every match begins with is looked for
+with its own scan. In such a text the required byte is asked for first, and a match
+begins at most so many bytes in front of it (`most_bytes`, `_lane_must_back`), which
+is where the search then starts. The attempt is the one call of the walk in the verb,
+so that it is inlined, and it is instantiated apart (`_sbt_walk`'s `alone`): where it
+needs no budget (`SbtInfo.free_search`) it has no memo rows either, and its captures
+stay in registers until it has succeeded; the attempt at the start is made then even
+where what every match contains is not close, but no more than `NEAR_REQUIRED` bytes
+off. Everywhere else it has `LF_SBT_ATTEMPT_BUDGET` steps, and the lane goes on
+without attempts when they are spent.
+
+The windows are for the first match, not for places that fail. One attempt that
+failed is enough where the lane goes from literal to literal (`_use_rev_inner`) or
+the backtracker lane has a start plan: both rule out in one scan what the windows
+try place by place (a row of near misses for `(\d{3})-(\d)-(\d{5})-(\d{3})-(\d)`:
+35 ns, and 90 with the windows), unless the window leaves one or two places more
+(`[ (]https?://` in `see (http://...`), for the lane's set-up takes longer. Under
+`(?m)^` the attempts go from line to line, without windows behind the first one and
+without that limit, for the lane would do the same or step its table over whole
+lines; where a start plan is next the limit stays in texts of more than
+`NEAR_REQUIRED // 2` bytes, and a literal inside the match makes it `NEAR_REQUIRED`. None looks at the lines behind it. A short text that does not
+begin with a match is asked for the required byte with one load before a window is
+made of it. An attempt that went over a run which fills the
+window is not made again in the rest of it: `_window_next` goes behind the run and
+hands over. Where attempts may walk the same bytes again, none is made behind the
+place where what every match contains was seen last. And where the byte in front
+can begin no match, but the one behind it can, there is no window at all (except in
+front of such a lane): that is where a search
+that goes on behind a match mostly is.
 
 The class runs ask too, but not in `iter()`, and only in texts of 64 to 2048
 bytes unless they end in a literal (`\w+ing`): in longer ones their kernel reads

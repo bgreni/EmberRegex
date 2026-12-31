@@ -52,7 +52,14 @@ from .template import (
     static_template,
     template_error,
 )
-from .tokens import TOK_STATES, TokPlan, TokWindow, tok_next, tok_plan
+from .tokens import (
+    TOK_STATES,
+    _TokBytes,
+    TokPlan,
+    TokWindow,
+    tok_next,
+    tok_plan,
+)
 from .fallback import EngineGaveUp, MatchLimitExceeded, SbtFallback
 from .flags import RegexFlags
 from .optimize import (
@@ -101,7 +108,7 @@ from .simd_scan import (
     simd_find_literal_rare,
     simd_find_then,
 )
-from std.bit import pop_count
+from std.bit import count_leading_zeros, count_trailing_zeros, pop_count
 from std.memory import bitcast
 from .end_anchor import END_WINDOW, build_end_plan
 from .gap import (
@@ -137,6 +144,7 @@ from .literal_list import (
     list_find,
     splits_and_last_kind,
 )
+from .class_runs import ByteSet, _mask64, _set_bits
 from .constants import is_word_byte
 from .fingerprint import (
     BYTE_PROBS,
@@ -162,8 +170,10 @@ from .choices import (
     _fill_sets,
     _min_match_len,
     ends_with_input,
+    lead_run,
     line_needs,
     match_lengths,
+    most_bytes,
     shortest_nonempty,
 )
 from .class_runs import (
@@ -266,6 +276,8 @@ from .sheng import (
     sheng_viable,
 )
 from .simd_kernels import (
+    ByteBits,
+    bits_of,
     HAS_FAST_BYTE_SHUFFLE,
     _class_contains,
     _class_hit,
@@ -1549,6 +1561,17 @@ comptime NEAR_LITERAL = 24
 # An attempt is made only when what every match contains is this close: it
 # may walk that far and further before it fails.
 comptime NEAR_REQUIRED = 1024
+# A search looks for its first match in windows of so many bytes
+# (`Regex._first_match`), up to so many bytes on, less so many for each attempt
+# that failed, and leaves the rest to the lane.
+comptime WINDOW_BYTES = 63
+comptime WINDOW_FAR = 126
+comptime WINDOW_FAIL = 32
+# (The next place of a window that has been read costs less.)
+comptime WINDOW_FAIL_NEXT = 8
+# A place is passed over whose run does not end in one of the bytes that have
+# to be there, unless they are this common.
+comptime WINDOW_EXIT_MOST = 0.12
 # The token lane looks for the first match of a text of up to so many bytes,
 comptime TOK_FIRST = 128
 # has done well when a match ends so many bytes on or fewer,
@@ -2231,26 +2254,142 @@ def _lane_near_ok[pattern: String, flags: RegexFlags]() -> Bool:
     return False
 
 
-def _lane_tries_here[pattern: String, flags: RegexFlags]() -> Bool:
-    """Is the first attempt worth a copy of the walk of its own? Where it is
-    the only one, or one walk that is a better bet than anything else in a
-    short text (`_first_says`). Not behind a literal: the scan for that comes
-    first, and every hit but one at the text's start would be a call further
-    away."""
+def _lane_by_window[pattern: String, flags: RegexFlags]() -> Bool:
+    """Do `search` and `is_match` look for the first match in a window of
+    the text themselves (`Regex._first_match`)? Where an attempt is one walk
+    without a budget, so that a few that fail cost little, or one the
+    leftmost-first lane would make too."""
     comptime R = Regex[pattern, flags]
     comptime if (
-        R._near_ok
-        and (
-            R._one_match
-            or (
-                (R._near_eager or (R._ask_kind == _Ask.nothing))
-                and not (R._strategy.use_teddy or R._use_scan_filter)
-                and _SbtSt[R._pat, R._start].info.free_search
-            )
+        not (R._use_runs or R._use_words or R._wide or R._refuses)
+        and not (R._strategy.use_teddy or R._strategy.use_simd_literal)
+        and R._strategy.start_anchor != AnchorKind.bol_crlf
+        and not R._whole_input
+        and not (R._use_end and not R._one_match)
+        and R._lengths[0] > 0
+        # (A literal is the lane's scan and nothing else.)
+        and not (
+            R._group_count == 0 and R._strategy.fprefix_len == R._lengths[1]
         )
+        and (R._strategy.first_byte_useful or R._one_match)
+        and not (R._use_lazy_lf or R._use_lazy_dfa)
+        and (R._near_ok or _SbtSt[R._pat, R._start].info.free_search)
     ):
         return True
     return False
+
+
+struct WindowProbes(Copyable, Movable, TrivialRegisterPassable):
+    """What a window of the text is searched for, for a literal: two of its
+    bytes, the rarest first, and their places in it. No pointers inside."""
+
+    var a: ByteSet
+    var b: ByteSet
+    """Empty where the literal is one byte; both where there is none."""
+    var at_a: Int
+    var at_b: Int
+    var low: Int
+    var high: Int
+    """A match has at least and at most so many bytes in front of it. `high`
+    is -1 where there is no bound or none that a window has room for."""
+
+    def __init__(out self, byte: Int):
+        """Comptime. One byte, or none (-1)."""
+        self.a = ByteSet(bits_of([byte]) if byte >= 0 else ByteBits(0), 255)
+        self.b = ByteSet(ByteBits(0), 255)
+        self.at_a = 0
+        self.at_b = 0
+        self.low = 0
+        self.high = -1
+
+    def __init__(out self, bytes: List[UInt8], caseless: List[Bool]):
+        """Comptime. `bytes` are 1 or more."""
+
+        def at(i: Int) {imm bytes, imm caseless} -> ByteSet:
+            var b = Int(bytes[i])
+            if caseless[i]:
+                return ByteSet(bits_of([b, b ^ 32]), 255)
+            return ByteSet(bits_of([b]), 255)
+
+        self = Self(-1)
+        if len(bytes) == 1:
+            self.a = at(0)
+            return
+        var probes = select_probe_offsets(bytes, caseless)
+        self.a = at(probes[0])
+        self.b = at(probes[1])
+        self.at_a = probes[0]
+        self.at_b = probes[1]
+
+    @always_inline
+    def there(self) -> Bool:
+        return self.a.n > 0
+
+    @always_inline
+    def span(self) -> Int:
+        """How far the probes reach behind the literal's first byte."""
+        return max(self.at_a, self.at_b)
+
+    def behind(self, low: Int, high: Int) -> Self:
+        """Comptime. The same with `low` and `high`."""
+        var r = self
+        if 0 <= high < WINDOW_BYTES:
+            r.low = low
+            r.high = high
+        return r
+
+
+@always_inline
+def _probe_bits[P: WindowProbes](v: _TokBytes) -> UInt64:
+    """Where in a window the literal of `P` can begin."""
+    var a = v.fit(_set_bits[P.a](v.bytes)) >> UInt64(P.at_a)
+    comptime if P.b.n > 0:
+        return a & (v.fit(_set_bits[P.b](v.bytes)) >> UInt64(P.at_b))
+    else:
+        return a
+
+
+def _lane_window_must[pattern: String, flags: RegexFlags]() -> WindowProbes:
+    """What `_first_match` asks for, a part of every match."""
+    comptime R = Regex[pattern, flags]
+    comptime if R._use_scan_filter and not R._ask_behind:
+        return WindowProbes(-1)
+    elif R._inner_lit.valid and len(R._inner_lit.bytes) > 1:
+        comptime W = WindowProbes(
+            R._inner_lit.bytes, R._inner_lit.caseless
+        ).behind(R._inner_lit.min_offset, R._inner_lit.max_offset)
+        return W
+    elif R._strategy.required_byte >= 0:
+        # (The literal begins with it.)
+        comptime W = (
+            WindowProbes(R._must.bytes, R._must.caseless) if R._MUST_N
+            > 1 else WindowProbes(R._strategy.required_byte)
+        ).behind(0, most_bytes(R.nfa, R._cyclic, R._strategy.required_byte))
+        return W
+    else:
+        return WindowProbes(-1)
+
+
+def _lane_window_run[
+    pattern: String, flags: RegexFlags
+]() -> Tuple[ByteBits, ByteBits]:
+    """`lead_run`'s sets where asking for them says enough: not `\\w+\\s`, for
+    most words have a blank behind them."""
+    comptime R = Regex[pattern, flags]
+    comptime r = lead_run(R.nfa, bitcast[DType.uint64, 4](R._first_byte_bitmap))
+    comptime if bits_prob(r[1]) >= WINDOW_EXIT_MOST:
+        return (r[0], ByteBits(0))
+    return r
+
+
+def _lane_window_head[pattern: String, flags: RegexFlags]() -> WindowProbes:
+    """The literal that every match begins with, if it has two bytes."""
+    comptime R = Regex[pattern, flags]
+    comptime if R._use_scan_filter and R._strategy.fprefix_len > 1:
+        comptime W = WindowProbes(R._fpre.bytes, R._fpre.caseless)
+        return W
+    else:
+        return WindowProbes(-1)
 
 
 def _lane_bol_walk[pattern: String, flags: RegexFlags]() -> Bool:
@@ -2743,6 +2882,28 @@ def _required_literal(nfa: NFA, inner: InnerLiteral, byte: Int) -> FilterPrefix:
     return out^
 
 
+def _lane_must_back[pattern: String, flags: RegexFlags]() -> Int:
+    comptime R = Regex[pattern, flags]
+    comptime if (
+        R._MUST_N > 0
+        and R._inner_lit.valid
+        and R._MUST_N == len(R._inner_lit.bytes)
+        and R._must.bytes == R._inner_lit.bytes
+    ):
+        return R._inner_lit.max_offset
+    elif R._ask_kind != _Ask.byte:
+        return -1
+    else:
+        # A match holds the byte that is looked for, and its first one.
+        comptime lits = extract_required_literals(
+            R.nfa, R._strategy.required_byte
+        )
+        comptime if lits.valid and len(lits.lits) >= 2:
+            return -1
+        comptime back = most_bytes(R.nfa, R._cyclic, R._strategy.required_byte)
+        return back
+
+
 def _lane_ask_behind[pattern: String, flags: RegexFlags]() -> Bool:
     comptime R = Regex[pattern, flags]
     comptime if R._strategy.required_byte < 0 or R._strategy.fprefix_len == 0:
@@ -2790,7 +2951,7 @@ def _lane_near_eager[pattern: String, flags: RegexFlags]() -> Bool:
 
 def _lane_short_asks[pattern: String, flags: RegexFlags]() -> Bool:
     """Where most texts begin with a byte that a match can begin with: is
-    what every match contains asked for (`_first_go`) before an attempt that
+    what every match contains asked for (`_first_match`) before an attempt that
     goes over the text once?"""
     comptime R = Regex[pattern, flags]
     comptime if (
@@ -2843,18 +3004,6 @@ def _lane_bt_loops[pattern: String, flags: RegexFlags]() -> Bool:
     comptime if not (
         R._strategy.use_simd_literal or R._use_lf_lane or R._strategy.use_teddy
     ) and (R._sbt_general_loop or _SbtSt[R._pat, R._start].info.loop_rows > 0):
-        return True
-    return False
-
-
-def _lane_near_hop[pattern: String, flags: RegexFlags]() -> Bool:
-    comptime R = Regex[pattern, flags]
-    comptime if (
-        R._near_ok
-        and R._lf_pivot[0] >= 0
-        and R._strategy.start_anchor == AnchorKind.none
-        and not R._use_scan_filter
-    ):
         return True
     return False
 
@@ -4527,12 +4676,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         Self.nfa, Self._inner_lit, Self._strategy.required_byte
     )
     # The most bytes a match has in front of it, or -1.
-    comptime _must_back = Self._inner_lit.max_offset if (
-        Self._MUST_N > 0
-        and Self._inner_lit.valid
-        and Self._MUST_N == len(Self._inner_lit.bytes)
-        and Self._must.bytes == Self._inner_lit.bytes
-    ) else -1
+    comptime _must_back = _lane_must_back[Self.pattern, Self.flags]()
     comptime _MUST_N = len(Self._must.bytes)
     comptime _MUST_LIT = list_arr[UInt8, Self._MUST_N](Self._must.bytes, 0)
     comptime _MUST_CL = list_arr[Bool, Self._MUST_N](Self._must.caseless, False)
@@ -4565,12 +4709,10 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     # The verbs try the candidates close to where they start in place,
     # before the lane is entered (`_near_match`).
     comptime _near_ok = _lane_near_ok[Self.pattern, Self.flags]()
-    # `search` and `is_match` make the first attempt in their own code, and
-    # have the rest of the search behind one call.
-    comptime _tries_here = _lane_tries_here[Self.pattern, Self.flags]()
-    # Every match begins at a run that leads to the pivot byte: from an
-    # attempt that failed, `_near_match` goes to the next such run.
-    comptime _near_hop = _lane_near_hop[Self.pattern, Self.flags]()
+    comptime _by_window = _lane_by_window[Self.pattern, Self.flags]()
+    comptime _window_must = _lane_window_must[Self.pattern, Self.flags]()
+    comptime _window_run = _lane_window_run[Self.pattern, Self.flags]()
+    comptime _window_head = _lane_window_head[Self.pattern, Self.flags]()
     # `_near_match` takes its candidates from the literal every match starts
     # with, however far that is: it is what the lane would do.
     comptime _near_scan = _lane_near_scan[Self.pattern, Self.flags]()
@@ -5160,7 +5302,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
 
     @always_inline
     def _near_match[
-        origin: Origin, //, first: Bool = False
+        origin: Origin, //
     ](
         self,
         input: Span[Byte, origin],
@@ -5186,14 +5328,10 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         pattern's first loop are made only as long as they are linear
         together (`_attempts_linear`; one otherwise).
 
-        `first`: this is the verb's only call. `at` is where the thing is that
-        every match contains (`_ask`), or -1 where the verb has made an attempt
-        and asked nothing: that comes first then. No attempt is made where the
-        thing is NEAR_LITERAL or NEAR_REQUIRED bytes on: it would walk that
-        far, and the lane goes there at once, to where the lane finds it
-        (`_hint`). The search goes on behind NEAR_CLOSE bytes without a
-        candidate, from one that the lane's scan finds. The list verbs stop
-        behind NEAR_BYTES: `_NearGate` is to hear that nothing is near."""
+        `at` is where the thing is that every match contains (`_ask`), or -1.
+        The attempts stop behind NEAR_BYTES: `_NearGate` is to hear that
+        nothing is near. A single search has a frame of its own
+        (`_first_match`)."""
         var n = len(input)
         comptime if Self._strategy.start_anchor == AnchorKind.bol:
             if pos > 0:
@@ -5208,7 +5346,6 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         comptime BY_LINE = (
             Self._strategy.start_anchor == AnchorKind.bol_multiline
         )
-        comptime HOP = Self._near_hop
         comptime SCAN = Self._near_scan
         comptime HURRY = (
             Self._strategy.first_byte_useful
@@ -5216,52 +5353,19 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             < NEAR_COMMON
             and not (SCAN or BY_LINE or Self._can_be_empty)
             and Self._strategy.start_anchor == AnchorKind.none
-            and not first
         )
         var p = pos
         # The last position with room for a match, which with a prefix takes
         # a byte whatever `_lengths` knows.
         comptime LOW = max(Self._lengths[0], 1) if SCAN else Self._lengths[0]
         var last = n - LOW
-        var stop = p + (NEAR_CLOSE if first else NEAR_BYTES)
-        # Is the question still to come, behind an attempt right here?
-        comptime EAGER = (
-            first
-            and Self._ask_kind != _Ask.nothing
-            and Self._near_eager
-            and not Self._tries_here
-        )
-        var ask = False
-        comptime if EAGER:
-            ask = self._first_says(input, p)
-        comptime if first and Self._ask_kind != _Ask.nothing:
-            if not ask:
-                if at < 0:
-                    var q: Tuple[Int, Int]
-                    comptime if Self._tries_here:
-                        q = self._ask_on(input, p)
-                    else:
-                        q = self._ask(input, p)
-                    p = q[0]
-                    if p < 0 or p > last:
-                        pos = n + 1
-                        return (-1, -1)
-                    pos = p
-                    at = q[1]
-                if at - p > Self._near_ahead:
-                    return (-1, -1)
-                comptime if Self._lf_pivot_direct:
-                    # The lane goes from run to run itself, and as fast.
-                    work = 0
+        var stop = p + NEAR_BYTES
         comptime if BY_LINE:
             # From line start to line start, however far the next one is:
             # what is skipped is never looked at again. NEAR_LINES of them,
             # for the lane may have a start plan, which goes from anchor to
             # anchor.
             stop = n + 1
-        elif HOP and first:
-            stop = n + 1
-        comptime if BY_LINE:
             if p > 0 and p <= n and input.unsafe_get(p - 1) != CHAR_NEWLINE:
                 p = _line_start_after[crlf=False](input, p)
                 if p < 0:
@@ -5282,13 +5386,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             var hit = True
             comptime if not SCAN:
                 if p >= stop:
-                    comptime if not first:
-                        break
-                    p = self._near_candidate(input, p)
-                    if p < 0 or p > last:
-                        p = n + 1
-                        break
-                    stop = p + NEAR_CLOSE
+                    break
                 comptime if not Self._can_be_empty:
                     # (LOW is 0 for a pattern without a match, too.)
                     hit = (LOW > 0 or p < n) and _sbt_first_byte_test[FB, FB1](
@@ -5324,28 +5422,6 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 p = n + 1
                 break
             else:
-                comptime if EAGER:
-                    if ask:
-                        ask = False
-                        if self._short_absent_from(input, p):
-                            p = n + 1
-                            break
-                        var q = self._ask_on(
-                            input,
-                            p if BY_LINE else self._bt_fail_next(input, p),
-                        )
-                        if q[0] < 0:
-                            p = n + 1
-                            break
-                        pos = q[0]
-                        at = q[1]
-                        if at - pos > Self._near_ahead:
-                            p = pos
-                            break
-                        comptime if not BY_LINE:
-                            p = pos
-                            stop = p + NEAR_CLOSE
-                            continue
                 comptime if BY_LINE:
                     comptime if Self._strategy.fprefix_len > 0:
                         # On to a line that has the literal, until one has it
@@ -5369,13 +5445,6 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                     if lines == 0:
                         break
                 else:
-                    comptime if HOP and first:
-                        if work >= 0:
-                            p = self._near_pivot(input, p, hit)
-                            if p < 0:
-                                p = n + 1
-                                break
-                            continue
                     comptime if Self._lead_loop[0] and SCAN:
                         p = self._lf_retry_candidate(input, p)
                         if p < 0:
@@ -5404,15 +5473,8 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                             ):
                                 p += 1
                             if p + 1 == stop:
-                                comptime if not first:
-                                    p += 1
-                                    break
-                                p = self._lf_retry_candidate(input, p)
-                                if p < 0:
-                                    p = n + 1
-                                    break
-                                stop = p + NEAR_CLOSE
-                                p -= 1
+                                p += 1
+                                break
                     p += 1
                     comptime if HURRY:
                         # Nothing in the first few of NEAR_BYTES: the others in one
@@ -5459,23 +5521,6 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             bitcast[DType.uint64, 4](Self._first_byte_bitmap)
         )
         return find_in_class[kind=km[0], t0=km[1], t1=km[2]](input, pos)
-
-    @no_inline
-    def _near_candidate[
-        origin: Origin, //
-    ](self, input: Span[Byte, origin], pos: Int) -> Int:
-        """`_lf_candidate` out of line, for `_near_match`. Where the lane
-        leaves the search for a candidate to its table, the next byte that a
-        match can begin with."""
-        comptime if (
-            Self._use_scan_filter
-            or Self._strategy.start_anchor == AnchorKind.bol_multiline
-            or Self._lf_pivot[0] >= 0
-            or not Self._strategy.first_byte_useful
-        ):
-            return self._lf_candidate(input, len(input), pos)
-        else:
-            return self._bt_first_byte(input, len(input), pos)
 
     @no_inline
     def _lf_next_line[
@@ -8195,31 +8240,19 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             if start_pos > 0:
                 return MatchResult[Self._num_slots].no_match()
             return self._walk_result[anchored_end=False](input, 0)
-        elif Self._near_ok:
-            if len(input) - start_pos < max(Self._lengths[0], 0):
+        elif Self._by_window:
+            var from_ = start_pos
+            var at = -1
+            var speculate = True
+            var slots = Array[Int, Self._num_slots](fill=-1)
+            var end = self._first_match(input, from_, at, speculate, slots)
+            if likely(end >= 0):
+                return MatchResult[Self._num_slots](
+                    matched=True, start=from_, end=end, slots=slots^
+                )
+            if end == -1:
                 return MatchResult[Self._num_slots].no_match()
-            comptime if Self._tries_here:
-                var from_ = start_pos
-                var at = -1
-                var tried = -1
-                var go = self._first_go(input, from_, at)
-                if go < 0:
-                    return MatchResult[Self._num_slots].no_match()
-                if go > 0:
-                    var slots = Array[Int, Self._num_slots](fill=-1)
-                    tried = self._first_try(input, from_, slots)
-                    if tried >= 0:
-                        return MatchResult[Self._num_slots](
-                            matched=True, start=from_, end=tried, slots=slots^
-                        )
-                    comptime if Self._one_match:
-                        # (One call site for the walk, not a second one behind.)
-                        if tried == -1:
-                            return MatchResult[Self._num_slots].no_match()
-                    tried -= 1
-                return self._search_rest(input, from_, tried, at)
-            else:
-                return self._search_near(input, start_pos, -1, -1)
+            return self._search_far(input, from_, speculate, at)
         else:
             comptime if Self._lengths[0] > 0:
                 if len(input) - start_pos < Self._lengths[0]:
@@ -8230,110 +8263,421 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             return self._search_lane(input, start_pos, True, at)
 
     @always_inline
-    def _first_go[
-        origin: Origin, //
-    ](self, input: Span[Byte, origin], mut start: Int, mut at: Int) -> Int:
-        """What a search from `start` on begins with. -1: there is no match,
-        1: an attempt at `start` (`_first_try`), 0: `_search_rest`. Where what
-        every match contains is asked for first, `start` and `at` are what
-        `_ask` says, and an attempt is made there."""
-        comptime if Self._one_match:
-            # The one attempt goes over the text a byte at a time: the lane
-            # does it where the thing is not close by.
-            if self._one_absent(input, start, at):
-                return -1
-            return Int(at <= Self._near_ahead)
-        var from_ = start
-        # In a short text only where an attempt goes over the text (`(\\w+)@`):
-        # the whole question then, `joe@example.org` has the `.` of `\\.com`.
-        comptime if not Self._short_asks:
-            if self._first_says(input, start):
-                return 1
-        comptime if Self._ask_kind == _Ask.nothing:
-            return 0
-        else:
-            if self._asked_absent(input, from_, at):
-                return -1
-        start = from_
-        comptime if Self._use_end or Self._lf_pivot_direct:
-            return 0
-        return Int(
-            start < len(input)
-            and at - start <= Self._near_ahead
-            and self._first_byte_hit(input.unsafe_get(start))
-        )
-
-    @always_inline
-    def _first_try[
+    def _first_match[
         origin: Origin, //
     ](
         self,
         input: Span[Byte, origin],
-        start: Int,
+        mut pos: Int,
+        mut at: Int,
+        mut speculate: Bool,
         mut slots: Array[Int, Self._num_slots],
     ) -> Int:
-        """The first attempt of a search, `_sbt_match_at` at its start. In
-        place, and before anything else is set up or asked: it is all there is
-        to a search on a short text that begins with its match."""
-        var budget = LF_SBT_ATTEMPT_BUDGET
-        # (One walk that needs no budget has no use for a memo.)
-        comptime ROWS = Self._lf_loops and not _SbtSt[
-            Self._pat, Self._start
-        ].info.free_search
-        var loops = Self._Loops(ROWS)
-        return self._sbt_match_at[memo=ROWS](input, start, slots, budget, loops)
+        """The end of the first match from `pos` on, which begins at the new
+        `pos`, if it begins close by. -1: there is no match at all. -2: the
+        lane is to go on from the new `pos`; `at` and `speculate` are for it.
+
+        The first attempt is made at `pos` itself where its byte says that a
+        match can begin there, for in a short text it often does. Behind it, or
+        where there is nothing to begin with, the places come from a mask of
+        the next 63 bytes. There is one call of the walk, so that it is inlined
+        and its slots stay in registers."""
+        var n = len(input)
+        comptime LOW = Self._lengths[0]
+        comptime BOL = Self._strategy.start_anchor == AnchorKind.bol
+        comptime LINES = Self._strategy.start_anchor == AnchorKind.bol_multiline
+        comptime FREE = _SbtSt[Self._pat, Self._start].info.free_search
+        if n - pos < LOW:
+            return -1
+        comptime if BOL:
+            if pos > 0:
+                return -1
+        # Is there but the attempt at the start itself (`stop` -1)? Where what
+        # every match contains is far off it may go as far, and that is made
+        # good by the one that succeeds.
+        comptime ONCE = Self._window_blind or (
+            FREE and Self._ask_kind != _Ask.nothing
+        )
+        # Attempts that may walk over the same bytes are few.
+        comptime LINEAR = Self._attempts_linear or Self._lengths[1] >= 0
+        comptime FEW = 2 * WINDOW_FAIL if LINEAR else 3 * WINDOW_FAIL // 2
+        # Does one that failed say that the lane is the better bet? It goes to
+        # the literal, or tests more of a place than the windows do.
+        comptime HANDS = Self._use_rev_inner or (
+            Self._use_plan and not Self._use_lf_lane
+        )
+        # How far to go: every attempt that fails brings the end nearer.
+        var stop = pos + WINDOW_FAR
+        var hit = self._first_byte_hit(input.unsafe_get(pos))
+        var near = n - pos <= WINDOW_BYTES
+        var begins = False
+        if likely(near):
+            begins = hit
+            comptime if Self._window_asks:
+                if self._window_absent(input, pos, hit):
+                    return -1
+        else:
+            comptime if Self._ask_kind != _Ask.nothing:
+                var q = self._ask_on(input, pos)
+                if q[0] < 0 or n - q[0] < LOW:
+                    return -1
+                pos = q[0]
+                at = q[1]
+                hit = self._first_byte_hit(input.unsafe_get(pos))
+            stop = pos + WINDOW_FAR
+            comptime if not LINEAR:
+                stop = pos + FEW
+            elif LINES:
+                # From line to line, for the lane has its table or the same
+                # attempts.
+                comptime if Self._use_rev_literal:
+                    stop = pos + NEAR_REQUIRED
+                else:
+                    # (A plan is for longer texts.)
+                    if not Self._use_plan or n - pos <= NEAR_REQUIRED // 2:
+                        stop = Int.max // 2
+            comptime if Self._window_blind:
+                stop = -1
+            elif Self._ask_kind != _Ask.nothing:
+                if at - pos > Self._near_ahead:
+                    # (A walk that goes so far is worth the lane's set-up.)
+                    if not FREE or at - pos > NEAR_REQUIRED:
+                        return -2
+                    stop = -1
+        var p = pos
+        var more = UInt64(0)
+        comptime if Self._use_word_start:
+            hit = hit and not (p > 0 and is_word_byte(input.unsafe_get(p - 1)))
+        comptime if LINES:
+            hit = hit and (p == 0 or input.unsafe_get(p - 1) == CHAR_NEWLINE)
+        if not hit:
+            comptime if BOL:
+                return -1
+            comptime if ONCE:
+                if stop < 0:
+                    self._ask_passed(at, pos, p + 1)
+                    pos = p + 1
+                    return -2
+            comptime if not Self._window_asks:
+                # (Less than a window; most short texts have no match.)
+                if near and self._short_absent_from(input, pos):
+                    return -1
+            comptime NEXT = not (
+                LINES or HANDS or Self._use_word_start or Self._use_scan_filter
+            )
+            if (
+                NEXT
+                and not begins
+                and n - p > LOW
+                and self._first_byte_hit(input.unsafe_get(p + 1))
+            ):
+                # A search behind a match is at a blank more often than not.
+                p += 1
+            else:
+                p = self._window_next(input, p, stop, False, more)
+            # (Behind a scan that went far there are the same few attempts.)
+            stop = max(stop, p + FEW)
+        var loops = Self._Loops(Self._lf_loops and not FREE)
+        while p >= 0:
+            assume(p < n)
+            comptime if not (
+                LINEAR
+                or Self._use_scan_filter
+                or Self._ask_kind == _Ask.nothing
+            ):
+                # What was asked for is behind it: is there another?
+                if unlikely(0 <= at < p):
+                    p = -2 - p
+                    break
+            var end: Int
+            comptime if FREE:
+                var budget = Int.max
+                end = _sbt_try_match[
+                    pattern=Self._pat,
+                    state_idx=Self._start,
+                    num_slots=Self._num_slots,
+                    alone=True,
+                ](input, p, slots, budget, 0)
+            else:
+                var budget = LF_SBT_ATTEMPT_BUDGET
+                end = self._sbt_match_at(input, p, slots, budget, loops)
+            if likely(end >= 0):
+                pos = p
+                return end
+            comptime if not FREE:
+                if end == -2:
+                    self._ask_passed(at, pos, p)
+                    pos = p
+                    speculate = False
+                    return -2
+            comptime if BOL:
+                return -1
+            elif HANDS:
+                # (Its set-up is more than one or two last places to try.)
+                if (
+                    more <= 1
+                    and not (near and Self._window_must.high >= 0 and p == pos)
+                    or pop_count(more) > 3
+                ):
+                    p = -3 - p
+                    break
+            if more > 1:
+                stop -= WINDOW_FAIL_NEXT if LINEAR else WINDOW_FAIL
+                var step = count_trailing_zeros(more & ~UInt64(1))
+                p += Int(step)
+                more = ((more >> step) & ~UInt64(1)) | (more & 1)
+                if n - p < LOW:
+                    return -1
+                if unlikely(p > stop):
+                    p = -2 - p
+                    break
+            elif more == 1:
+                return -1
+            else:
+                comptime if ONCE:
+                    if stop < 0:
+                        p = -3 - p
+                        break
+                stop -= WINDOW_FAIL
+                p = self._window_next(input, p, stop, True, more)
+        if p == -1:
+            return -1
+        p = -2 - p
+        self._ask_passed(at, pos, p)
+        pos = p
+        return -2
+
+    # Does the loop that every match begins with take all the bytes that a
+    # match can begin with, and no others?
+    comptime _lead_is_first = Self._lead_loop[0] and not (
+        Self._lead_loop[1].ne(Self._first_byte_bitmap).reduce_or()
+    )
+    # Can a match begin at most bytes, with nothing to say which? The lane finds
+    # the next place behind an attempt at the start then, but in a short text.
+    comptime _window_blind = not (
+        Self._near_eager
+        or Self._window_must.there()
+        or Self._window_run[1].reduce_or() != 0
+        or Self._lead_loop[0]
+        or Self._use_word_start
+    ) and Self._strategy.start_anchor == AnchorKind.none
+    # Is what every match contains asked for before the first attempt of a
+    # short text? Not where few bytes can begin a match.
+    comptime _window_asks = (
+        Self._window_must.there() and (Self._short_asks or not Self._near_eager)
+    )
 
     @always_inline
-    def _one_absent[
+    def _window_absent[
         origin: Origin, //
-    ](self, input: Span[Byte, origin], start: Int, mut at: Int) -> Bool:
-        """Is there no need for the one attempt of a `^` pattern? In a long
-        text what every match contains is asked for first, and `at` is where
-        it is (`_ask`)."""
-        if start > 0:
-            return True
-        comptime if not Self._can_be_empty:
-            if len(input) == 0 or not self._first_byte_hit(input.unsafe_get(0)):
-                return True
-        if len(input) > NEAR_ASK_FIRST:
-            var pos = 0
-            return self._asked_absent(input, pos, at)
-        return False
+    ](self, input: Span[Byte, origin], pos: Int, mut hit: Bool) -> Bool:
+        """Is what every match contains missing in the at most 63 bytes behind
+        `pos`? `hit` is not, where the run that begins at `pos` does not end in
+        a byte that a match can have there."""
+        var w = TokWindow()
+        w.base = pos
+        var v = w.read(input)
+        comptime if Self._window_run[1].reduce_or() != 0:
+            comptime C = ByteSet(Self._window_run[0], 255)
+            comptime E = ByteSet(Self._window_run[1], 255)
+            var run = count_trailing_zeros(~v.fit(_set_bits[C](v.bytes)))
+            hit = hit and (v.fit(_set_bits[E](v.bytes)) >> run) & 1 != 0
+        comptime if Self._window_must.b.n == 0:
+            if likely(v.short != 0):
+                return _set_bits[Self._window_must.a](v.bytes) == 0
+        return _probe_bits[Self._window_must](v) == 0
 
     @no_inline
-    def _search_rest[
+    def _window_next[
         origin: Origin, //
     ](
-        mut self, input: Span[Byte, origin], start: Int, tried: Int, known: Int
-    ) -> MatchResult[Self._num_slots]:
-        """What `_first_go` and `_first_try` have left of a search."""
-        return self._search_near[far=False](input, start, tried, known)
-
-    @always_inline
-    def _search_near[
-        origin: Origin, //, far: Bool = True
-    ](
-        mut self, input: Span[Byte, origin], start: Int, tried: Int, known: Int
-    ) -> MatchResult[Self._num_slots]:
-        """A search from `start` on, `_near_match` and the lane. `tried`: -1,
-        or what `_first_try` came to there, less one. `known`: where `_ask`
-        found its thing, if it was asked. `far`: the lane is out of line."""
-        var pos = start
-        var at = known
-        var speculate = True
-        var slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
-        var rng = self._near_rest(input, pos, slots, speculate, at, tried)
-        if rng[0] >= 0 or pos > len(input):
-            # A miss has left every slot at -1: `no_match()`.
-            return MatchResult[Self._num_slots](
-                matched=rng[0] >= 0, start=rng[0], end=rng[1], slots=slots^
-            )
-        comptime if far:
-            return self._search_far(input, pos, speculate, at)
-        else:
-            if self._passed_absent(input, pos, at):
-                return MatchResult[Self._num_slots].no_match()
-            return self._search_lane(input, pos, speculate, at)
+        self,
+        input: Span[Byte, origin],
+        pos: Int,
+        stop: Int,
+        failed: Bool,
+        mut more: UInt64,
+    ) -> Int:
+        """The next place behind `pos` where a match can begin; `failed`: an
+        attempt at `pos` has. -1: there is none, and -2 - p: not in front of
+        `p`, which is behind `stop`. It reads 63 bytes at a time. `more` (0 to
+        begin with): the next places, as bits of the distance behind it, but
+        for a pattern whose failed attempt rules some of them out. Bit 0 says
+        that there is none behind them."""
+        comptime EXITS = Self._window_run[1].reduce_or() != 0
+        comptime LINES = Self._strategy.start_anchor == AnchorKind.bol_multiline
+        comptime P = Self._window_must
+        # Are the places tested in every window, and not in the last one only?
+        comptime ALL = (
+            P.there()
+            and not EXITS
+            and 0 <= P.high
+            and P.high + P.span() <= WINDOW_BYTES // 2
+        )
+        var n = len(input)
+        comptime if Self._use_scan_filter:
+            # The scan for the literal is faster than the windows from the
+            # second one on.
+            if n - pos > WINDOW_BYTES:
+                var from_ = pos + 1
+                comptime if Self._lead_loop[0] and not LINES:
+                    if failed:
+                        from_ = self._bt_fail_next(input, pos)
+                var q = self._lf_candidate(input, n, from_)
+                return q if q <= stop or not failed else -2 - q
+        elif LINES:
+            # Nor is there more than one line start in most windows.
+            if n - pos > WINDOW_BYTES:
+                # (No look behind `stop`: most lines may have no such byte.)
+                var cut = min(n, max(pos, stop) + 1)
+                var q = self._lf_candidate(
+                    span_cut(input, 0, cut), cut, pos + 1
+                )
+                if cut < n and not 0 <= q < cut:
+                    return -2 - cut
+                return q if n - q >= Self._lengths[0] else -1
+        # (`pos` itself is not one, and is seen for the run it lies in.)
+        var old = UInt64(1)
+        var again = failed
+        var base = pos
+        var far = stop
+        while True:
+            var w = TokWindow()
+            w.base = base
+            var v = w.read(input)
+            var starts: UInt64
+            comptime if Self._window_head.there():
+                starts = _probe_bits[Self._window_head](v)
+            else:
+                comptime F = ByteSet(
+                    bitcast[DType.uint64, 4](Self._first_byte_bitmap), 255
+                )
+                starts = v.fit(_set_bits[F](v.bytes))
+            var last = n - base <= WINDOW_BYTES
+            if last and starts == 0:
+                return -1
+            var step = WINDOW_BYTES - Self._window_head.span()
+            # (Most windows of a text without a match have none.)
+            if starts != 0:
+                starts &= ~old
+                comptime if LINES:
+                    comptime NL = ByteSet(bits_of([Int(CHAR_NEWLINE)]), 255)
+                    starts &= (v.fit(_set_bits[NL](v.bytes)) << 1) | UInt64(
+                        base == 0 or input.unsafe_get(base - 1) == CHAR_NEWLINE
+                    )
+                comptime if Self._lead_loop[0] and not LINES:
+                    # The rest of the run that the attempt began in fails too.
+                    comptime L = ByteSet(
+                        bitcast[DType.uint64, 4](Self._lead_loop[1]), 255
+                    )
+                    var lead = (starts | old) if Self._lead_is_first else v.fit(
+                        _set_bits[L](v.bytes)
+                    )
+                    if again:
+                        starts &= (lead + old) | ~lead
+                        if unlikely((lead + 1) >> WINDOW_BYTES != 0):
+                            # It goes on behind the window: past all of it.
+                            var q = self._lf_retry_candidate(input, pos)
+                            if q < 0 or n - q < Self._lengths[0]:
+                                return -1
+                            return -2 - q
+                comptime if ALL:
+                    if not last:
+                        # What is behind them is in the next window.
+                        step -= P.high + P.span()
+                        starts &= ~(~UInt64(0) << UInt64(step))
+                # (One place is tried as fast as it is ruled out.)
+                if starts & (starts - 1) != 0:
+                    comptime if Self._use_word_start:
+                        comptime W = ByteSet(WORD_BITS, 255)
+                        starts &= ~(
+                            (v.fit(_set_bits[W](v.bytes)) << 1)
+                            | UInt64(
+                                base > 0
+                                and is_word_byte(input.unsafe_get(base - 1))
+                            )
+                        )
+                    comptime if P.there():
+                        if last or ALL:
+                            # None behind the last place of what every match
+                            # contains, nor further in front of one than a match
+                            # can begin.
+                            var must = _probe_bits[P](v)
+                            if last and must == 0:
+                                return -1
+                            comptime if P.high < 0:
+                                starts &= ~UInt64(0) >> count_leading_zeros(
+                                    must
+                                )
+                            else:
+                                must >>= UInt64(P.low)
+                                comptime for i in range(6):
+                                    # (1, 2, 4 ... more places, then the rest.)
+                                    comptime GOT = (1 << i) - 1
+                                    comptime REST = P.high - P.low - GOT
+                                    comptime if REST > 0:
+                                        must |= must >> UInt64(
+                                            min(GOT + 1, REST)
+                                        )
+                                starts &= must
+                comptime if EXITS:
+                    comptime C = ByteSet(Self._window_run[0], 255)
+                    comptime E = ByteSet(Self._window_run[1], 255)
+                    if starts & (starts - 1) != 0 or starts == 0:
+                        var run = v.fit(_set_bits[C](v.bytes))
+                        var ends = (run << 1) & v.fit(_set_bits[E](v.bytes))
+                        # The run that this window ends in is the next one's
+                        # first, unless it is all there is in this one.
+                        var open = Int(count_leading_zeros(~(run << 1)))
+                        if open == WINDOW_BYTES and not last:
+                            return -2 - base - Int(base == pos)
+                        step -= open
+                        var all = starts
+                        starts = 0
+                        while ends != 0:
+                            # The places in the run in front of the first one.
+                            var below = (ends - 1) & ~ends
+                            var front = 64 - count_leading_zeros(~run & below)
+                            starts = all & below & (~UInt64(0) << front)
+                            if starts != 0:
+                                break
+                            ends &= ends - 1
+                if starts != 0:
+                    var first = count_trailing_zeros(starts)
+                    var p = base + Int(first)
+                    if n - p < Self._lengths[0]:
+                        return -1
+                    comptime if not Self._lead_loop[0]:
+                        more = (starts >> first) & ~UInt64(1)
+                    comptime if not EXITS:
+                        if last and (
+                            not Self._lead_loop[0] or starts & (starts - 1) == 0
+                        ):
+                            more |= 1
+                    return p if p <= far else -2 - p
+            elif base == pos and not last:
+                # Not one byte that a match can begin with: on to the next, and
+                # a window from there.
+                comptime if Self._strategy.first_byte_useful:
+                    base = self._bt_first_byte(input, n, base + step)
+                    if n - base < Self._lengths[0]:
+                        return -1
+                    old = 0
+                    far = max(far, base + WINDOW_BYTES - 1)
+                    continue
+            old = 0
+            again = False
+            if last:
+                return -1
+            base += step
+            comptime if LINES:
+                # (The line that a window ends in may begin with the next.)
+                if input.unsafe_get(base - 1) != CHAR_NEWLINE:
+                    base = _line_start_after[crlf=False](input, base)
+                if base < 0 or n - base < Self._lengths[0]:
+                    return -1
+            if base > far:
+                return -2 - base
 
     @no_inline
     def _search_far[
@@ -8351,82 +8695,6 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         if self._passed_absent(input, from_, at):
             return MatchResult[Self._num_slots].no_match()
         return self._search_lane(input, from_, speculate, at)
-
-    @no_inline
-    def _is_match_rest[
-        origin: Origin, //
-    ](
-        mut self, input: Span[Byte, origin], start: Int, tried: Int, known: Int
-    ) -> Bool:
-        """`_search_rest` for `is_match()`."""
-        return self._is_match_near(input, start, tried, known)
-
-    @always_inline
-    def _is_match_near[
-        origin: Origin, //
-    ](
-        mut self, input: Span[Byte, origin], start: Int, tried: Int, known: Int
-    ) -> Bool:
-        """`_search_near` for `is_match()`."""
-        var pos = start
-        var at = known
-        var speculate = True
-        var slots = Array[Int, Self._num_slots](fill=-1)
-        var rng = self._near_rest(input, pos, slots, speculate, at, tried)
-        if rng[0] >= 0 or pos > len(input):
-            return rng[0] >= 0
-        if self._passed_absent(input, pos, at):
-            return False
-        return self._lf_is_match(input, pos, Self._hint(at))
-
-    @always_inline
-    def _near_rest[
-        origin: Origin, //
-    ](
-        self,
-        input: Span[Byte, origin],
-        mut pos: Int,
-        mut slots: Array[Int, Self._num_slots],
-        mut speculate: Bool,
-        mut at: Int,
-        tried: Int,
-    ) -> Tuple[Int, Int]:
-        """`_near_match` behind the first attempt of a search. No match and
-        `pos` past the input: there is none at all."""
-        speculate = tried > -3
-        var rng = (-1, -1)
-        comptime if not Self._one_match:
-            if tried == -2:
-                # `_bt_fail_next` for a run that is short.
-                var failed = input.unsafe_get(pos)
-                var tried_at = pos
-                pos = _scan_bump[Self._scan_step](input, pos)
-                comptime if Self._lead_loop[0]:
-                    comptime C = Self._lead_loop[1]
-                    comptime ONE = _sbt_single_byte(C)
-                    # (Only a run that the attempt has begun with.)
-                    var stop = pos
-                    if self._first_byte_hit(failed) and _sbt_first_byte_test[
-                        C, ONE
-                    ](failed):
-                        stop = min(pos + NEAR_BYTES, len(input))
-                    while pos < stop and _sbt_first_byte_test[C, ONE](
-                        input.unsafe_get(pos)
-                    ):
-                        pos += 1
-                    if pos == stop and pos - tried_at > NEAR_BYTES:
-                        # A long one is worth a scan: every other attempt
-                        # in it would walk to its end again.
-                        pos = self._bt_fail_next(input, tried_at)
-                self._ask_passed(at, tried_at, pos)
-            if speculate:
-                var loops = Self._Loops(Self._lf_loops)
-                rng = self._near_match[first=True](
-                    input, pos, slots, loops, speculate, at
-                )
-                if rng[0] >= 0 or pos > len(input):
-                    return rng
-        return rng
 
     @always_inline
     def _search_lane[
@@ -9261,32 +9529,23 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             # Nor for the one attempt of a `^` pattern that has choices to
             # come back to, which is no shorter than the table walk.
             comptime if (
-                Self._near_ok
+                Self._by_window
                 and not Self._im_plan[0]
                 and (
                     Self._strategy.start_anchor != AnchorKind.bol
                     or _SbtSt[Self._pat, Self._start].info.one_way
                 )
             ):
-                comptime if Self._tries_here:
-                    var from_ = start
-                    var at = -1
-                    var tried = -1
-                    var go = self._first_go(input, from_, at)
-                    if go < 0:
-                        return False
-                    if go > 0:
-                        var slots = Array[Int, Self._num_slots](fill=-1)
-                        tried = self._first_try(input, from_, slots)
-                        if tried >= 0:
-                            return True
-                        comptime if Self._one_match:
-                            if tried == -1:
-                                return False
-                        tried -= 1
-                    return self._is_match_rest(input, from_, tried, at)
-                else:
-                    return self._is_match_near(input, start, -1, -1)
+                var from_ = start
+                var at = -1
+                var speculate = True
+                var slots = Array[Int, Self._num_slots](fill=-1)
+                var end = self._first_match(input, from_, at, speculate, slots)
+                if end >= -1:
+                    return end >= 0
+                if self._passed_absent(input, from_, at):
+                    return False
+                return self._lf_is_match(input, from_, Self._hint(at))
             else:
                 var at = -1
                 if self._asked_absent(input, start, at):
@@ -11293,22 +11552,6 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     ](self, input: Span[Byte, origin], start: Int) -> Tuple[Int, Int]:
         """`_ask` out of line, for a question that comes later."""
         return self._ask[later=True](input, start)
-
-    @always_inline
-    def _first_says[
-        origin: Origin, //
-    ](self, input: Span[Byte, origin], start: Int) -> Bool:
-        """Is an attempt at `start` the first thing to do? It is where there
-        is nothing to ask for, and a better bet than the question in a short
-        text (`_near_eager`)."""
-        comptime ALWAYS = (Self._ask_kind == _Ask.nothing and not Self._use_end)
-        comptime if not (ALWAYS or Self._near_eager):
-            return False
-        return (
-            (ALWAYS or len(input) - start <= NEAR_ASK_FIRST)
-            and start < len(input)
-            and self._first_byte_hit(input.unsafe_get(start))
-        )
 
     @always_inline
     def _asked_absent[

@@ -417,6 +417,12 @@ def test_rests() raises:
     assert_true(found > 300, String(found))
 
 
+def test_first_windows() raises:
+    """The windows that a search looks for its first match in."""
+    _whole["(\\w+)@(\\w+)\\.com"](["ab", "@", ".com", " ", "x@y.com"])
+    _whole["(?m)^(\\w+): (\\d+)$"](["ab", ": ", "17", "\n", "k: 1\n"])
+
+
 def test_token_windows() raises:
     """The token lane reads its windows at the matches' ends."""
     _whole["(?m)(?:^|,)([a-c]+)(?==)"](["ab", ",", "=", "c=", "\n", ",b="])

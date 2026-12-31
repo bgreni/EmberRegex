@@ -34,6 +34,7 @@ from .constants import CHAR_CR, CHAR_NEWLINE
 from .nfa import NFA, NFAStateKind
 from .fingerprint import bits_prob
 from .optimize import _state_bytes, loop_body_bitmap
+from .simd_kernels import ByteBits
 
 
 comptime _Set = SIMD[DType.uint8, BITMAP_WIDTH]
@@ -71,6 +72,9 @@ same byte, but each with one way to the state where they meet (`join`). A walk
 that is free tries the one and then the other as far as that, and what is behind
 it stands in the code once."""
 
+# `lead_run`: how often its set may grow, and the states it looks at.
+comptime LEAD_RUN_TRIES = 3
+comptime LEAD_RUN_STATES = 64
 # States a walk over a loop's body, or over the arms of an alternation, may
 # visit before the shape is left to the general code.
 comptime CH_REGION_MAX = 128
@@ -1024,10 +1028,17 @@ def match_lengths(nfa: NFA, cyclic: List[Bool]) -> Tuple[Int, Int]:
     """Comptime: (a match takes at least so many bytes, at most so many).
     The first is no more than MATCH_LEN_MAX, the second -1 when there is no
     bound or none is known."""
+    return (_min_match_len(nfa, MATCH_LEN_MAX), most_bytes(nfa, cyclic))
+
+
+def most_bytes(nfa: NFA, cyclic: List[Bool], before: Int = -1) -> Int:
+    """Comptime: a match takes at most so many bytes, or at most so many
+    before the first byte `before` that it takes. -1: no bound, or none is
+    known, or a match need not take that byte (it may have to stand in a
+    lookahead: `(?=(\\w*1)x)a`)."""
     var n = len(nfa.states)
     var sp = Raw(nfa.states.unsafe_ptr())
     var cyc = Raw(cyclic.unsafe_ptr())
-    var low = _min_match_len(nfa, MATCH_LEN_MAX)
     # 2 = on the stack, 3 = `most` is final.
     var seen_l = filled(n + 1, 0)
     var now_l = List[Int](unsafe_uninit_length=n + 2)
@@ -1046,8 +1057,13 @@ def match_lengths(nfa: NFA, cyclic: List[Bool]) -> Tuple[Int, Int]:
         var o2 = st.out2
         if seen[unsafe_offset=s] < 2:
             seen[unsafe_offset=s] = 2
+            if st.kind == NFAStateKind.char and Int(st.char_value) == before:
+                seen[unsafe_offset=s] = 3
+                most[unsafe_offset=s] = 0
+                top -= 1
+                continue
             if cyc[unsafe_offset=s] or st.backref_group >= 0:
-                return (low, -1)
+                return -1
             if o1 >= 0 and seen[unsafe_offset=o1] < 2:
                 now[unsafe_offset=top] = o1
                 top += 1
@@ -1065,6 +1081,8 @@ def match_lengths(nfa: NFA, cyclic: List[Bool]) -> Tuple[Int, Int]:
             len = max(len, most[unsafe_offset=o2])
         match st.kind:
             case .match:
+                if before >= 0:
+                    return -1
                 len = 0
             case .char | .charset | .any:
                 if len >= 0:
@@ -1072,7 +1090,53 @@ def match_lengths(nfa: NFA, cyclic: List[Bool]) -> Tuple[Int, Int]:
             case _:
                 pass
         most[unsafe_offset=s] = len
-    return (low, most[unsafe_offset=nfa.start])
+    return most[unsafe_offset=nfa.start]
+
+
+def lead_run(nfa: NFA, first: ByteBits) -> Tuple[ByteBits, ByteBits]:
+    """Comptime: sets C and E such that every match begins with bytes of C, one
+    at the least, and has a byte of E behind the last of them that stands in a
+    row (`\\b(\\w+): `: word bytes and the colon). They do not meet, so that
+    the byte behind the run of C that a match begins in is of E. E is empty
+    where there is no such pair. `first`: what a match can begin with."""
+    var none = (first, ByteBits(0))
+    var n = len(nfa.states)
+    var sp = Raw(nfa.states.unsafe_ptr())
+    var run = first
+    # A set that has a part of C makes C bigger: once more then.
+    for _ in range(LEAD_RUN_TRIES):
+        var more = run
+        var ends = ByteBits(0)
+        var seen = List[Bool](length=n + 1, fill=False)
+        var stack: List[Int] = [nfa.start]
+        var steps = 0
+        while len(stack) > 0:
+            var s = stack.pop()
+            if s < 0 or seen[s]:
+                continue
+            seen[s] = True
+            steps += 1
+            if steps > LEAD_RUN_STATES:
+                return none
+            ref st = sp[unsafe_offset=s]
+            match st.kind:
+                case .match | .backref | .atomic:
+                    return none
+                case .char | .charset | .any:
+                    var set = bitcast[DType.uint64, 4](loop_body_bitmap(nfa, s))
+                    if (set & run).reduce_or() == 0:
+                        ends |= set
+                        continue
+                    more |= set
+                    stack.append(st.out1)
+                case _:
+                    # (An anchor or a lookaround may hold.)
+                    stack.append(st.out1)
+                    stack.append(st.out2)
+        if (more ^ run).reduce_or() == 0:
+            return (run, ends)
+        run = more
+    return none
 
 
 def ends_with_input(nfa: NFA) -> Bool:

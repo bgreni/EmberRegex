@@ -305,16 +305,14 @@ def test_anchored_first_attempt_paths() raises:
 
 
 def _near[
-    p: StaticString, first: Bool = False
+    p: StaticString
 ](input: String, mut pos: Int, mut speculate: Bool) -> Int:
     """The start `_near_match` finds from `pos`, or -1."""
     var re = Regex[p]()
     var slots = Array[Int, Regex[p]._num_slots](fill=-1)
     var loops = Regex[p]._Loops(Regex[p]._lf_loops)
     var at = -1
-    return re._near_match[first=first](
-        input.as_bytes(), pos, slots, loops, speculate, at
-    )[0]
+    return re._near_match(input.as_bytes(), pos, slots, loops, speculate, at)[0]
 
 
 def test_near_match() raises:
@@ -336,18 +334,9 @@ def test_near_match() raises:
     pos = 0
     assert_equal(_near[R]("-" * 40 + "ab@cd.com", pos, on), -1)
     assert_equal(pos, NEAR_BYTES)
-    # search() has one call to make, but where a literal that every match
-    # contains is some way off, the lane starts from that.
-    pos = 0
-    assert_equal(_near[R, True]("-" * 40 + "ab@cd.com", pos, on), -1)
-    assert_true(pos <= 40)
-    # search() and is_match() ask whether it is there at all, a list verb has
-    # done so before.
+    # A list verb has asked for the literal before.
     pos = 0
     var words = "no at sign in it " * 5
-    assert_equal(_near[R, True](words, pos, on), -1)
-    assert_true(pos > words.byte_length())
-    pos = 0
     assert_equal(_near[R](words, pos, on), -1)
     assert_true(pos <= NEAR_BYTES)
     # In a short text whose first byte says something the attempt comes
@@ -362,7 +351,6 @@ def test_near_match() raises:
     # The same where it goes over the text once, whatever that begins with,
     # if the byte is there at all.
     assert_true(Regex[R]._near_eager and Regex[R]._short_asks)
-    assert_true(Regex[R]._tries_here and not Regex[Amb]._tries_here)
     assert_false(Regex[Rare]._short_asks)
     assert_true(_SbtSt[R, Regex[R]._start].info.free_search)
     assert_false(_SbtSt[Amb, Regex[Amb]._start].info.free_search)
@@ -406,9 +394,6 @@ def test_near_match() raises:
     assert_true(Regex[Word]._near_ok and Regex[Word]._use_word_start)
     pos = 0
     assert_equal(_near[Word]("a apple", pos, on), 2)
-    # Without such a literal search() hops to a candidate far away.
-    pos = 0
-    assert_equal(_near[Word, True]("-" * 40 + "apple", pos, on), 40)
     var six = Regex[Word]()
     assert_equal(len(six.spans("sherlock holmes, " * 9 + "watson")), 10)
     # An attempt that fails outside the leading loop says nothing about the
@@ -416,17 +401,14 @@ def test_near_match() raises:
     comptime Opt = "([A-Z]*)(cb)"
     pos = 0
     assert_equal(_near[Opt]("cZcb", pos, on), 1)
-    pos = 0
-    assert_equal(_near[Opt, True]("cZcb", pos, on), 1)
     # Behind the last byte an attempt that fails has no run to step over: a
     # look for one reads past the input, which `-D ASSERT=all` refuses.
     comptime Null = "(a*)(b*)\\b{start}"
     assert_true(Regex[Null]._near_ok and Regex[Null]._lead_loop[0])
     for text in ["", "ab "]:
-        comptime for first in [False, True]:
-            pos = text.byte_length()
-            assert_equal(_near[Null, first](text, pos, on), -1)
-            assert_true(pos > text.byte_length())
+        pos = text.byte_length()
+        assert_equal(_near[Null](text, pos, on), -1)
+        assert_true(pos > text.byte_length())
     # Where matches lie apart, each miss doubles the matches sat out.
     var gate = _NearGate()
     var asked = 0

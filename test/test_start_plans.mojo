@@ -118,7 +118,7 @@ def test_start_plans() raises:
 def test_line_starts_with_a_literal() raises:
     """From the first line on by its literal, until that stands elsewhere."""
     comptime L = Regex["(?m)^\\[(\\w+)\\]$"]
-    assert_true(L._near_ok and L._use_scan_filter and not L._tries_here)
+    assert_true(L._near_ok and L._use_scan_filter and L._by_window)
     _sweep["(?m)^\\[(\\w+)\\]$"](["[ab]", "\n", "[", "a", "]", " ", "x [a]\n"])
 
 

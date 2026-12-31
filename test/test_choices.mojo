@@ -18,6 +18,7 @@ from emberregex.choices import (
     ends_with_input,
     line_needs,
     match_lengths,
+    most_bytes,
     shortest_nonempty,
     sbt_choices,
     walk_is_free,
@@ -297,6 +298,20 @@ def test_how_long_a_match_can_be() raises:
         assert_equal(ch.one_way, c[4] == 0, what)
         assert_equal(ch.single, c[4] == 0 or c[4] == 5, what)
         assert_equal(ch.one_loop, c[4] == 1, what)
+
+
+def test_most_bytes_before_one() raises:
+    for c in [
+        ("(\\d\\d):(\\d\\d):", 2),
+        ("(?:ab|c):d*", 2),
+        ("(?:[:x]y)?:", 2),
+        ("a*:", -1),
+        ("a:b*", 1),
+        (":a", 0),
+    ]:
+        var nfa = _nfa(c[0])
+        var cyc = split_cycle_flags(nfa)
+        assert_equal(most_bytes(nfa, cyc, ord(":")), c[1], c[0])
 
 
 def test_only_empty() raises:
