@@ -1621,6 +1621,9 @@ comptime PLAN_MIN_REST_BT = 24
 # least so many times rarer: `\n\s*\n` lost 1.8 times by it, at 4, and
 # `<(\w+)[^>]*>[^<]*</\1>` 1.4 times, whose start its anchor leaves open.
 comptime PLAN_BYTE_GAIN = 12.0
+# ...and is asked for with so many states at least: `<.+?>`, `a.*b` have nothing
+# further in that is worth the analysis.
+comptime PLAN_BYTE_STATES = 10
 # A fingerprint found more often than this gives way to a part further in that
 # is 64 times as rare: `[а-я]+ Холмс` in Russian text, where the shares of the
 # bytes are not those `BYTE_PROBS` has.
@@ -3464,7 +3467,11 @@ def _lane_gap_on[pattern: String, flags: RegexFlags]() -> Bool:
         R._plan_ok
         and (
             not R._use_scan_filter
-            or (R._strategy.fprefix_len == 1 and R._use_lf_lane)
+            or (
+                R._strategy.fprefix_len == 1
+                and R._use_lf_lane
+                and len(R.nfa.states) >= PLAN_BYTE_STATES
+            )
         )
         and (not R._fp_ok or R._fp.density >= PLAN_WEAK_FP)
         and (R._use_lf_lane or not (R._bt_by_line or R._use_bt_window))
