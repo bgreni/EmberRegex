@@ -42,6 +42,7 @@ from std.sys.intrinsics import likely, llvm_intrinsic
 from .raw import Raw, ordinal
 from .charset import BITMAP_WIDTH
 from .constants import CHAR_NEWLINE, is_word_byte
+from .fingerprint import bits_prob
 from .flags import RegexFlags
 from .nfa import NFA, RUN_TAIL_MAX, RunEdge, _leaf_points
 from .simd_kernels import (
@@ -63,7 +64,7 @@ from .simd_kernels import (
     nibble_lookup,
 )
 from .optimize import PROBE_RANKS
-from .simd_scan import any_nonzero_lane
+from .simd_scan import any_nonzero_lane, simd_find_byte
 from .static_bytes import filled_string
 from .utf8 import (
     _utf8_decode_at,
@@ -185,6 +186,9 @@ struct RunPlan(Copyable, Movable, TrivialRegisterPassable):
     var second: ByteSet
     """With tables: the second bytes of the characters that have three bytes
     or four; empty where that rules out little."""
+    var lead_by: Int
+    """Which byte is the rarest at the beginning of a `RunEdge.lead`: `by` of
+    `_next_pair`."""
     var whole_word: Bool
     """The class is every word character there is, so both ends of a maximal
     run are word edges by themselves."""
@@ -212,8 +216,14 @@ struct RunPlan(Copyable, Movable, TrivialRegisterPassable):
                 return True
             case .word | .word_u:
                 return self.whole_word
-            case .line | .byte | .no_byte:
+            case .line | .byte | .no_byte | .lead:
                 return False
+
+    @always_inline
+    def by_byte(self) -> Bool:
+        """Every match begins at, or behind, a byte that is looked for by
+        itself: a newline, the `#` of `#\\w+`."""
+        return self.left == RunEdge.line or self.left == RunEdge.lead
 
     @always_inline
     def single(self) -> Bool:
@@ -475,13 +485,14 @@ struct ClassRuns(Movable):
             ends=SIMD[DType.uint64, 4](0),
             lead=none,
             second=none,
+            lead_by=0,
             whole_word=False,
             tail_n=nfa.run.tail_n,
             tail=nfa.run.tail,
             tail_alt=nfa.run.tail_alt,
             boxed=False,
             close=none,
-            inner=0,
+            inner=nfa.run.inner,
             esc=-1,
             escaped=SIMD[DType.uint64, 4](0),
         )
@@ -507,24 +518,29 @@ struct ClassRuns(Movable):
         var wide = flags.unicode() and n > 0 and rp[unsafe_offset=n - 1] > 0x7F
         if n == 0 or (count == 0 and not wide):
             return
-        if nfa.run.hi == 0:
-            # (Positions in front of an ASCII character are never inside one.)
-            if wide:
-                return
-            if nfa.run.left != RunEdge.free:
-                var set = ByteBits(0)
-                var prior = _leaf_points(
-                    nfa, nfa.run.prior, -2 - nfa.run.prior, nfa.run.flags
-                )
-                for r in range(0, len(prior), 2):
-                    if prior[r + 1] > top:
-                        return
-                    set |= bits_between(prior[r], prior[r + 1])
-                if nfa.run.left == RunEdge.no_byte:
-                    set = ~set
-                if set.reduce_or() == 0:
+        # (Positions in front of an ASCII character are never inside one.)
+        if nfa.run.hi == 0 and wide:
+            return
+        var beside = nfa.run.left
+        var before = ByteBits(0)
+        if beside in (RunEdge.byte, RunEdge.no_byte, RunEdge.lead):
+            var set = ByteBits(0)
+            var prior = _leaf_points(
+                nfa, nfa.run.prior, -2 - nfa.run.prior, nfa.run.flags
+            )
+            for r in range(0, len(prior), 2):
+                if prior[r + 1] > top:
                     return
-                self.plan.before = ByteSet(set, 255)
+                set |= bits_between(prior[r], prior[r + 1])
+            if beside == RunEdge.no_byte:
+                set = ~set
+            if set.reduce_or() == 0:
+                return
+            if beside == RunEdge.lead and (set & low).reduce_or() != 0:
+                # `#[^ ]+` begins at the first `#` of a run.
+                return
+            self.plan.before = ByteSet(set, 255)
+            before = set
         if nfa.run.tail_n > 0:
             var tail = ByteBits(0)
             for i in range(nfa.run.tail_n):
@@ -537,7 +553,7 @@ struct ClassRuns(Movable):
         # Neither condition may hold between two members.
         for edge in [self.plan.left, self.plan.right]:
             match edge:
-                case .free | .byte | .no_byte:
+                case .free | .byte | .no_byte | .lead:
                     pass
                 case .line:
                     if (low[0] >> UInt64(CHAR_NEWLINE)) & 1 != 0:
@@ -553,9 +569,21 @@ struct ClassRuns(Movable):
                     self.plan.whole_word = _contained(all, ranges)
         self.plan.low = ByteSet(low, top)
         self.plan.first = self.plan.low
-        if nfa.run.hi != 0:
+        if self.plan.before.n == 0:
             self.plan.before = _edge_set(self.plan.left)
         self.plan.behind = _edge_set(self.plan.right)
+        if beside == RunEdge.lead and (
+            not self.plan.closed(self.plan.right)
+            # The token lane is ahead where one of several bytes is common.
+            or not (
+                wide or self.plan.before.n == 1 and not self.plan.before.out
+            )
+        ):
+            return
+        if beside == RunEdge.lead:
+            if count == 0 or not wide and bits_prob(low) < bits_prob(before):
+                # (A script is there or it is not.)
+                self.plan.lead_by = 1
         self.plan.wide = wide
         self.plan.valid = True
         self.plan.rest = ByteSet(~low, 255)
@@ -671,6 +699,9 @@ def _box_plan(mut plan: RunPlan, nfa: NFA):
     plan.lo = nfa.box.lo
     plan.hi = -1
     plan.inner = nfa.box.inner
+    # (`ClassRunShape` left off in the middle of this pattern.)
+    plan.left = RunEdge.free
+    plan.right = RunEdge.free
     plan.boxed = True
     plan.valid = True
 
@@ -678,7 +709,7 @@ def _box_plan(mut plan: RunPlan, nfa: NFA):
 def _edge_set(edge: RunEdge) -> ByteSet:
     """Comptime: the bytes beside a run that satisfy `edge`."""
     match edge:
-        case .free | .word_u | .byte | .no_byte:
+        case .free | .word_u | .byte | .no_byte | .lead:
             return materialize[_NO_BYTES]()
         case .line:
             return ByteSet(bits_of([Int(CHAR_NEWLINE)]), 255)
@@ -954,6 +985,77 @@ def _next_line_block[S: ByteSet](input: Span[Byte, _], base: Int) -> Int:
         if at == base + 512:
             return _skip_blocks[S](input, at)
     return at
+
+
+@always_inline
+def next_lead[P: RunPlan](input: Span[Byte, _], start: Int) -> Int:
+    """The first `RunEdge.lead` byte from `start` on with a byte of the class
+    behind it, or the end. A search begins there: what it reads is then the
+    block with the match."""
+    var at = start
+    comptime if P.before.n == 1 and not P.before.out and P.lead_by == 0:
+        # One scan for the byte alone, and the other where that is no match:
+        # a full stop, for `\\.\\d+`.
+        at = simd_find_byte(input, P.before.few[0], start)
+        if at < 0:
+            return max(start, len(input))
+        if at + 1 < len(input) and _class_contains[
+            kind=P.first.kind, t0=P.first.t0, t1=P.first.t1
+        ](input.unsafe_get(at + 1)):
+            return at
+    return _next_pair[P.before, P.first, P.lead_by](input, at)
+
+
+@no_inline
+def _next_pair[
+    A: ByteSet, B: ByteSet, by: Int
+](input: Span[Byte, _], start: Int) -> Int:
+    """The first place from `start` on with a byte of `A` and one of `B`
+    behind it, or the end. `by`: the place of the one that is looked for by
+    itself, 0 or 1."""
+    var n = len(input)
+    var p = Pointer(input.unsafe_ptr())
+    var at = start
+
+    @always_inline
+    def alone(q: Int) {p} -> _M64:
+        var v = p.unsafe_offset(q + by).unsafe_load[width=64]()
+        return _hit[B](v) if comptime (by > 0) else _hit[A](v)
+
+    @always_inline
+    def beside(q: Int) {p} -> _M64:
+        """The other one of them."""
+        var v = p.unsafe_offset(q + 1 - by).unsafe_load[width=64]()
+        return _hit[A](v) if comptime (by > 0) else _hit[B](v)
+
+    while at + 64 < n:
+        var a = alone(at) & beside(at)
+        if _any(a):
+            return at + Int(count_trailing_zeros(_mask64(a)))
+        at += 64
+        if n - at >= 1024:
+            # A long scan reads whole cache lines.
+            at -= Int(p.unsafe_offset(at + by)) & 63
+        while at + 256 < n:
+            var a0 = alone(at)
+            var a1 = alone(at + 64)
+            var a2 = alone(at + 128)
+            var a3 = alone(at + 192)
+            if _any(a0 | a1 | a2 | a3):
+                if _any(
+                    a0 & beside(at)
+                    | a1 & beside(at + 64)
+                    | a2 & beside(at + 128)
+                    | a3 & beside(at + 192)
+                ):
+                    break
+            at += 256
+    if at < n:
+        var r = _block_bits[A, B](input, at)
+        var both = r[0] & (r[1] >> 1)
+        if both != 0:
+            return at + Int(count_trailing_zeros(both))
+    return max(start, n)
 
 
 @fieldwise_init
@@ -1730,7 +1832,7 @@ struct RunCursor(ImplicitlyCopyable, Movable, TrivialRegisterPassable):
                 # Too short for a match, whatever it holds.
                 self.base = len(input)
                 return
-        comptime if _by_starts[P]():
+        comptime if _by_starts[P]() and P.left != RunEdge.lead:
             self.left_ok = UInt64(_left_open[P](input, at))
         self.load[P](input, tables, at)
 
@@ -1761,7 +1863,7 @@ struct RunCursor(ImplicitlyCopyable, Movable, TrivialRegisterPassable):
             var ok = _block_bits[P.before](input, base)[0]
             behind = (ok << 1) | self.left_ok
             self.left_ok = ok >> 63
-            comptime if P.left == RunEdge.line:
+            comptime if P.by_byte():
                 self.open = Int(behind | self.left_ok != 0)
                 if not in_run and behind == 0:
                     # Between two line starts the class does not matter. What
@@ -1824,6 +1926,19 @@ struct RunCursor(ImplicitlyCopyable, Movable, TrivialRegisterPassable):
                 if rest != 0:
                     self.open = self.base + 64 - Int(count_leading_zeros(rest))
             var base = self.base + 64
+            comptime if _by_starts[P]() and P.by_byte():
+                if self.open == 0:
+                    comptime if P.left == RunEdge.lead:
+                        base = next_lead[P](input, base)
+                    else:
+                        base = _next_line_block[P.before](input, base)
+                    if base >= len(input):
+                        return False
+                    # (The run that the last block ends in is over with.)
+                    self.last = 0
+                    self.spill = 0
+                    self.load[P](input, tables, base)
+                    continue
             if self.bits != 0:
                 idle = 0
             elif idle >= (3 if PAIRS else _IDLE) and base + 256 <= len(input):
@@ -1845,11 +1960,6 @@ struct RunCursor(ImplicitlyCopyable, Movable, TrivialRegisterPassable):
                     return False
             else:
                 idle += 1
-                comptime if _by_starts[P]() and P.left == RunEdge.line:
-                    if self.open == 0:
-                        base = _next_line_block[P.before](input, base)
-                        if base >= len(input):
-                            return False
             self.load[P](input, tables, base)
         return True
 
@@ -2056,7 +2166,7 @@ def _edge_open[
                 return b == CHAR_NEWLINE
             else:
                 return not is_word_byte(b)
-        case .byte | .no_byte:
+        case .byte | .no_byte | .lead:
             # (`_left_open`.)
             return False
         case .word_u:
@@ -2068,7 +2178,7 @@ def _edge_open[
 @always_inline
 def _left_open[P: RunPlan](input: Span[Byte, _], at: Int) -> Bool:
     """The same for the left end, whichever condition it is."""
-    comptime if P.hi == 0:
+    comptime if P.hi == 0 or P.left == RunEdge.lead:
         if at == 0:
             return P.left == RunEdge.no_byte
         comptime S = P.before
@@ -2173,19 +2283,22 @@ def run_next[
                 and _forward(input, start, end, P.lo) < 0
             ):
                 continue
+        comptime if P.left == RunEdge.lead:
+            return (start - 1, end)
         return (start, end)
 
 
 @always_inline
 def run_at_once[
-    P: RunPlan
+    P: RunPlan, behind: Bool = False
 ](input: Span[Byte, _], tables: Pointer[UInt8, _], at: Int) -> Int:
     """Where the first bytes from `at` on settle that there is a match, how
-    many they are. A few loads, before a block is looked at; 0 says nothing."""
+    many they are. A few loads, before a block is looked at; 0 says nothing.
+    `behind`: there is a `RunEdge.lead` byte in front of `at`."""
     comptime if (
         P.tail_n > 0
         or P.boxed
-        or P.left != RunEdge.free
+        or P.left != (RunEdge.lead if behind else RunEdge.free)
         or P.right != RunEdge.free
         or P.lo > 4
     ):

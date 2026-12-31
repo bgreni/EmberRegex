@@ -899,6 +899,13 @@ and of both ends, so that a string can be read in one way only.
 Not taken: more than three closing bytes, bytes above ASCII in UTF-8 mode, an
 upper bound on the loop, anything before or behind.
 
+An ASCII byte and then a class that lacks it (`#\w+`, `@(\w+)`, `(?u) [а-я]+`;
+`RunEdge.lead`) is a run whose first member has that byte in front. The search
+goes from one such byte to the next (`next_lead`: a memchr, then a scan for the
+byte with a member behind it) and looks at the class in the block that begins
+there. One of several bytes only in front of a class above U+007F: over ASCII
+the token lane is ahead.
+
 A lookahead for one ASCII class, alone or behind a lookbehind for one
 (`(?<=[a-z])(?=[A-Z])`, `(?<![a-z])(?=[A-Z])`, `(?=[A-Z])`; `_look_shape`,
 `RunPlan.hi` 0) matches the empty string in front of every byte of the one with

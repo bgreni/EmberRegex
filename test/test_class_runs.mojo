@@ -133,6 +133,17 @@ def test_byte_kernels_agree_with_pike() raises:
     )
 
 
+def test_a_byte_and_a_run_agree_with_pike() raises:
+    var pieces: List[String] = ["#", "#ab", "#Köln", "a", "é", " ", "日", "x y"]
+    _against_pike["#\\w+"](pieces)
+    _against_pike["#\\w{2,5}\\b"](["#", "x9_", "#ab_cd", " ", "é", "x" * 70])
+    _against_pike["(?u)[#%][a-zé]{2,5}"](["#", "%", "xé", "#ab", " ", "é9"])
+    _against_pike["@[a-z0-9]{3,}"](["@", "@ab", "@abc", "ab", "@@xyz", ", "])
+    comptime U = "(*UTF8)(*UCP)#\\w+"
+    _against_pike[U](pieces)
+    _against_pike["(?u)-[а-я]{2,3}"](["-", "-да", "-нетто", "д", "-я", " "])
+
+
 def test_places_between_two_bytes_agree_with_pike() raises:
     var pieces: List[String] = ["a", "Z", "aZ", "9", ",", "é", " ", "\n"]
     _against_pike["(?<=[a-z0-9])(?=[A-Z])"](pieces)
@@ -296,7 +307,10 @@ def test_shapes() raises:
             )
         return String(
             t"{plan.left} {plan.lo},{plan.hi} {plan.right} {plan.whole_word}"
-        ) + (String(" ", plan.tail_n) if plan.tail_n > 0 else "")
+        ) + (
+            String(" ", plan.tail_n + plan.inner) if plan.tail_n + plan.inner
+            > 0 else ""
+        )
 
     comptime if HAS_FAST_BYTE_SHUFFLE:
         assert_equal(shape("\\w+"), "RunEdge.free 1,-1 RunEdge.free False")
@@ -337,6 +351,10 @@ def test_shapes() raises:
             "RunEdge.byte 1,0 RunEdge.free False",
         )
         assert_equal(shape("(?=x)"), "RunEdge.free 1,0 RunEdge.free False")
+        assert_equal(shape("#(\\w+)"), "RunEdge.lead 1,-1 RunEdge.free False 1")
+        assert_equal(
+            shape("(@(?:\\d{2,3}?))"), "RunEdge.lead 2,2 RunEdge.free False"
+        )
         assert_equal(shape("(?R)(.+)"), "RunEdge.free 1,-1 RunEdge.free False")
         assert_equal(shape("'((?:[^'^]|(?:\\^.))+?)'"), "box 1 1 1 94")
         assert_equal(shape('(?>"[^"\\\\]*+(?:\\\\.[^\\\\"]*)*+")'), "no")
@@ -407,6 +425,17 @@ def test_shapes() raises:
         "(?u)<[^>]*>",
         "(?u)«[a-z]*>",
         "<[^>]*>+",
+        # A byte and a class that has it, that may be empty, or is one byte;
+        # under other flags; with something behind.
+        "#[^ ]+",
+        "#\\w*",
+        "[@#]\\d+",
+        "#\\w",
+        "x(?i:[0-9]+)",
+        "#\\w+x",
+        "#[a-z]+\\b",
+        "(#)\\w+",
+        "(?u)é\\d+",
         # A literal with a byte outside the class, or behind one that is
         # captured, bounded, lazy or possessive; one that is too long.
         "[a-z]+ing ",
@@ -498,6 +527,26 @@ def test_verbs_on_the_lane() raises:
     assert_equal(ends, [2, 7])
     comptime if HAS_FAST_BYTE_SHUFFLE:
         assert_true("class runs" in re.explain())
+
+
+def test_verbs_behind_a_byte() raises:
+    comptime R = Regex["(*UTF8)(*UCP)(#(\\w+))"]
+    comptime assert R._use_runs == HAS_FAST_BYTE_SHUFFLE
+    var re = R()
+    var text = String("#köln ##a1 # b") + "-" * 700 + "#日本"
+    var spans = re.spans(text)
+    assert_equal(spans, [(0, 6), (8, 11), (715, 722)])
+    var m = re.search(text, 1)
+    assert_equal(m.group_span(1)[0], 8)
+    assert_equal(m.group_span(2)[0], 9)
+    assert_equal(m.group_span(2)[1], 11)
+    # The byte in front of a window is not the match's.
+    assert_equal(re.search(text, 9).start, 715)
+    assert_false(re.search(text, 9, 716).matched)
+    assert_equal(re.replace("a #b", "<\\2>"), "a <b>")
+    assert_true(re.match("#ab").matched)
+    assert_false(re.match("ab").matched)
+    assert_false(re.is_match("#"))
 
 
 def test_verbs_between_two_bytes() raises:

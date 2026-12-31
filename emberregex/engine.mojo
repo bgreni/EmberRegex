@@ -182,6 +182,7 @@ from .class_runs import (
     ClassRuns,
     RunCursor,
     count_runs,
+    next_lead,
     _first_tells,
     run_at_once,
     whole_run,
@@ -8415,11 +8416,15 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                     return MatchResult[Self._num_slots](
                         matched=True, start=rng[0], end=rng[1], slots=slots^
                     )
-            var cur = RunCursor()
             if self._run_absent(input, start_pos):
                 return MatchResult[Self._num_slots].no_match()
-            Self._run_start(input, start_pos, cur)
-            var rng = Self._run_step(input, start_pos, cur)
+            var rng: Tuple[Int, Int]
+            comptime if Self._RUN_PLAN.left == RunEdge.lead:
+                rng = self._run_first[start_only=False](input, start_pos)
+            else:
+                var cur = RunCursor()
+                Self._run_start(input, start_pos, cur)
+                rng = Self._run_step(input, start_pos, cur)
             var slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
             Self._run_slots(rng, slots)
             return MatchResult[Self._num_slots](
@@ -9558,6 +9563,16 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         """Puts `cur` where a search of the class-run lane starts."""
         cur.start[Self._RUN_PLAN](input, Self._RUN_TABLES.ptr(), start)
 
+    @no_inline
+    def _run_first[
+        origin: Origin, //, start_only: Bool
+    ](self, input: Span[Byte, origin], start: Int) -> Tuple[Int, Int]:
+        """The first match from `start` on, out of line: a text without the
+        byte in front of the run has its answer before this frame."""
+        var cur = RunCursor()
+        Self._run_start(input, start, cur)
+        return Self._run_step[start_only=start_only](input, start, cur)
+
     @staticmethod
     @always_inline
     def _run_step[
@@ -9582,7 +9597,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             comptime if INNER == 1:
                 if rng[0] >= 0:
                     slots.unsafe_get(2 * g) = rng[0] + 1
-                    slots.unsafe_get(2 * g + 1) = rng[1] - 1
+                    slots.unsafe_get(2 * g + 1) = rng[1] - Int(
+                        Self._RUN_PLAN.boxed
+                    )
 
     @staticmethod
     @always_inline
@@ -9691,6 +9708,14 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 return True
             if self._run_absent(input, start):
                 return False
+            comptime if Self._RUN_PLAN.left == RunEdge.lead:
+                return (
+                    run_at_once[Self._RUN_PLAN, behind=True](
+                        input, Self._RUN_TABLES.ptr(), start + 1
+                    )
+                    > 0
+                    or self._run_first[start_only=True](input, start)[0] >= 0
+                )
             var cur = RunCursor()
             Self._run_start(input, start, cur)
             return Self._run_step[start_only=True](input, start, cur)[0] >= 0
@@ -11796,8 +11821,12 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     ](self, input: Span[Byte, origin], mut start: Int) -> Bool:
         """The same for the class runs, whose first look at a text takes in
         NEAR_ASK_FIRST bytes. In a long text they are as fast as the question,
-        but for those that end in a literal."""
-        comptime if Self._ask_kind == _Ask.nothing:
+        but for those that end in a literal. Those behind a byte look for
+        that one first in any text."""
+        comptime if Self._RUN_PLAN.left == RunEdge.lead:
+            start = next_lead[Self._RUN_PLAN](input, start)
+            return start >= len(input)
+        elif Self._ask_kind == _Ask.nothing:
             return False
         else:
             if len(input) - start <= NEAR_ASK_FIRST:

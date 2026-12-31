@@ -307,6 +307,9 @@ enum RunEdge(Writable):
     """A byte of `ClassRunShape.prior`: `(?<=[a-z])(?=[A-Z])`."""
     case no_byte
     """None of them: `(?<![a-z])(?=[A-Z])`."""
+    case lead
+    """A byte of `ClassRunShape.prior`, no member of the class, which is the
+    first one of the match: `#\\w+`."""
 
     def __eq__(self, other: Self) -> Bool:
         return ordinal(self) == ordinal(other)
@@ -348,7 +351,10 @@ struct ClassRunShape(Copyable, Movable, TrivialRegisterPassable):
     """They, and as `tail_alt` each in its other case under (?i)."""
     var tail_alt: SIMD[DType.uint8, RUN_TAIL_MAX]
     var prior: Int
-    """The class of `RunEdge.byte`: `charset`, or -2 less the character."""
+    """The class of `RunEdge.byte` and `.lead`: `charset`, or -2 less the
+    character."""
+    var inner: Int
+    """Bit g: group g + 1 holds the match without its `RunEdge.lead` byte."""
 
     @staticmethod
     def none() -> Self:
@@ -367,6 +373,7 @@ struct ClassRunShape(Copyable, Movable, TrivialRegisterPassable):
             SIMD[DType.uint8, RUN_TAIL_MAX](0),
             SIMD[DType.uint8, RUN_TAIL_MAX](0),
             -1,
+            0,
         )
 
     def add_tail(mut self, ch: Int, flags: RegexFlags) -> Bool:
@@ -658,8 +665,8 @@ def _class_run_shape(ast: AST, var flags: RegexFlags) -> ClassRunShape:
     """The pattern as `C{lo,hi}` with a condition on either side: one class,
     `.` or character under at most one quantifier, in groups that hold all of
     the match, behind and in front of `\\b` or a line anchor of (?m); or as
-    `C{lo,}` and a literal between such conditions. Not `valid` for anything
-    else; that costs a node or two."""
+    `C{lo,}` and a literal between such conditions; or as a byte and
+    `C{lo,hi}`. Not `valid` for anything else; that costs a node or two."""
     var out = ClassRunShape.none()
     if ast.root < 0:
         return out
@@ -769,7 +776,24 @@ def _class_run_shape(ast: AST, var flags: RegexFlags) -> ClassRunShape:
                     ):
                         if body >= 0:
                             if (
+                                (
+                                    part.kind == ASTNodeKind.quantifier
+                                    or part.kind == ASTNodeKind.group
+                                )
+                                and out.left == RunEdge.free
+                                and not counted
+                                and search
+                            ):
+                                out.prior = _run_leaf(nodes, body)
+                                if out.prior == -1:
+                                    return out
+                                out.left = RunEdge.lead
+                                out.inner = groups
+                                out.flags = flags.value
+                                body = c
+                            elif (
                                 part.kind != ASTNodeKind.literal
+                                or out.left == RunEdge.lead
                                 or counted
                                 or tailed
                                 or out.right != RunEdge.free
@@ -803,6 +827,11 @@ def _class_run_shape(ast: AST, var flags: RegexFlags) -> ClassRunShape:
         out.tail_n > 0 and (out.hi >= 0 or not greedy or atomic)
     ):
         return out
+    if out.left == RunEdge.lead:
+        # (The byte and the class are read under the same flags.)
+        if not counted or out.flags != flags.value:
+            return out
+        out.inner = (1 << groups) - (1 << out.inner)
     out.most = out.hi
     if out.right != RunEdge.free:
         if atomic and out.hi >= 0:
@@ -813,10 +842,23 @@ def _class_run_shape(ast: AST, var flags: RegexFlags) -> ClassRunShape:
     out.flags = flags.value
     out.valid = search
     # (Between conditions there is no empty word.)
-    out.whole = out.lo > 0 or (
-        out.left == RunEdge.free and out.right == RunEdge.free
+    out.whole = (
+        out.left != RunEdge.lead
+        and out.lo > 0
+        or (out.left == RunEdge.free and out.right == RunEdge.free)
     )
     return out
+
+
+def _run_leaf(nodes: Raw[ASTNode, _], n: Int) -> Int:
+    """The class or character at node `n` as `ClassRunShape.prior` has it, or
+    -1."""
+    ref nd = nodes[unsafe_offset=n]
+    if nd.kind == ASTNodeKind.char_class:
+        return nd.charset_index
+    if nd.kind == ASTNodeKind.literal and nd.char_value <= 0x7F:
+        return -2 - Int(nd.char_value)
+    return -1
 
 
 def _look_shape(
@@ -829,24 +871,15 @@ def _look_shape(
     """`(?=[A-Z])` at node `ahead`, behind `(?<=[a-z])` or `(?<![a-z])` at node
     `behind` if there is one, each of one class or character."""
 
-    def leaf(n: Int) {imm nodes} -> Int:
-        """As `prior` has it, or -1."""
-        ref nd = nodes[unsafe_offset=n]
-        if nd.kind == ASTNodeKind.char_class:
-            return nd.charset_index
-        if nd.kind == ASTNodeKind.literal and nd.char_value <= 0x7F:
-            return -2 - Int(nd.char_value)
-        return -1
-
     ref look = nodes[unsafe_offset=ahead]
     if look.kind != ASTNodeKind.lookahead or look.negated:
         return False
-    var set = leaf(look.children[0])
+    var set = _run_leaf(nodes, look.children[0])
     if behind >= 0:
         ref look = nodes[unsafe_offset=behind]
         if look.kind != ASTNodeKind.lookbehind:
             return False
-        out.prior = leaf(look.children[0])
+        out.prior = _run_leaf(nodes, look.children[0])
         if out.prior == -1:
             return False
         out.left = RunEdge.no_byte if look.negated else RunEdge.byte
