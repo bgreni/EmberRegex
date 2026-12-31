@@ -14,7 +14,7 @@ numbering every downstream table keys off, not just the language.
 """
 
 from emberregex.ast import AST, ASTNode, AnchorKind, _anchor_of_code
-from emberregex.choices import sbt_choices
+from emberregex.choices import CH_TRIES, sbt_choices
 from emberregex.backtrack import (
     SBT_LAST_BYTES_MAX_STATES,
     SBT_LANES_MAX_SETS,
@@ -1872,8 +1872,17 @@ def _check_state_plan(
     var lb = sbt_last_bytes(nfa)
     var meets = List[Bool](length=n, fill=False)
     for s in range(n):
-        if ch.join[s] >= 0:
-            meets[ch.join[s]] = True
+        var j = ch.join[s]
+        if j < 0:
+            continue
+        # (Trying an arm of one byte steps over nothing.)
+        var short = ch.flags[s] & CH_TRIES != 0
+        for arm in [nfa.states[s].out1, nfa.states[s].out2]:
+            ref a = nfa.states[arm]
+            short = short and (
+                arm == j or a.kind.is_consuming() and a.out1 == j
+            )
+        meets[j] = meets[j] or not short
     assert_true(plan.byte_length() >= n * _SP_STRIDE, what)
     var counted = 0
     var runs: List[Int] = [0, 0, 0, 0, 0]
@@ -1903,7 +1912,9 @@ def _check_state_plan(
         assert_equal(info.eol_then_match, _exit_is_eol_then_match(nfa, s), what)
         assert_equal(info.save_once, once[s], what)
         assert_equal(info.choice, ch.flags[s], what)
-        assert_equal(info.join, ch.join[s], what)
+        var tries = ch.flags[s] & CH_TRIES != 0
+        assert_equal(info.tries if tries else info.join, ch.join[s], what)
+        assert_equal(info.join if tries else info.tries, -1, what)
         assert_equal(info.enters, ch.enters[s], what)
         assert_equal(info.inner, ch.inner[s], what)
         assert_true(_same_set(info.search, ch.search[s]), what)

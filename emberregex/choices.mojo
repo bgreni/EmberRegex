@@ -3,7 +3,7 @@ backtracker (backtrack.mojo) run a pattern without choice points.
 
 A backtracker tries an alternative, and what is behind it, and comes back for
 the next one. Where at most one alternative can lead to a match, given the
-byte that comes next, there is nothing to come back for, and three things
+byte that comes next, there is nothing to come back for, and some things
 follow that this module finds out, once per pattern:
 
 - an alternation picks its arm and is done with it. The arms then need not
@@ -13,6 +13,9 @@ follow that this module finds out, once per pattern:
 - a loop with any body becomes a loop (`CH_LOOP`): its body is walked up to
   the loop's own SPLIT, and the walk starts over from where that ended. The
   recursion per iteration, its frames and the stack guard go;
+- where two arms can go on at the same byte, but each has one way to the state
+  where they meet, a walk without a budget still walks what is behind it in one
+  place, for the one arm and then for the other (`CH_TRIES`);
 - a SAVE no alternative can be tried behind writes its slot and is done
   (`CH_COMMIT`): there is nobody to put the old value back for.
 
@@ -62,6 +65,12 @@ second run would end where this one did."""
 comptime CH_OWN_PINNED = 1 << 9
 """The same in a walk pinned to an end."""
 
+comptime CH_TRIES = 1 << 10
+"""A general SPLIT on no cycle both of whose arms can lead to a match at the
+same byte, but each with one way to the state where they meet (`join`). A walk
+that is free tries the one and then the other as far as that, and what is behind
+it stands in the code once."""
+
 # States a walk over a loop's body, or over the arms of an alternation, may
 # visit before the shape is left to the general code.
 comptime CH_REGION_MAX = 128
@@ -83,7 +92,8 @@ struct SbtChoices(Movable):
     """`CH_*` bits."""
     var join: List[Int]
     """A general SPLIT whose arms are walked up to the state they meet at:
-    that state. -1 for every other one."""
+    that state. -1 for every other one. With CH_TRIES only a free walk
+    does it."""
     var enters: List[Int]
     """A state that is the first of the body of CH_LOOPs or CH_PIN_LOOPs, as in
     `(?:ab)+`, whose first pass begins behind the SPLIT: the outermost of
@@ -587,7 +597,9 @@ def _commit(nfa: NFA, mut ch: SbtChoices):
             elif fl[unsafe_offset=d] & CH_LOOP != 0:
                 # A greedy one: a lazy loop is one only by CH_EXCL_SEARCH.
                 stop = d
-            elif jn[unsafe_offset=d] >= 0:
+            elif (
+                jn[unsafe_offset=d] >= 0 and fl[unsafe_offset=d] & CH_TRIES == 0
+            ):
                 stop = jn[unsafe_offset=d]
             if (stop >= 0) != (settled == 1):
                 continue
@@ -681,6 +693,27 @@ def sbt_choices(nfa: NFA, cyclic: List[Bool]) -> SbtChoices:
                 continue
             ref st = sp[unsafe_offset=s]
             if fl[unsafe_offset=s] & CH_EXCL_PINNED == 0:
+                if ch.plain and not cyc[unsafe_offset=s]:
+                    # Each arm by itself.
+                    if len(ch.meet) == 0:
+                        ch.meet = _meeting_points(nfa)
+                    var j = Raw(ch.meet.unsafe_ptr())[unsafe_offset=s]
+                    if j < 0 or j == s:
+                        continue
+                    var left = CH_REGION_MAX
+                    var kept = 0
+                    var r = _region(
+                        nfa, ch, st.out1, j, CH_EXCL_SEARCH, m, left, kept
+                    )
+                    var q = _region(
+                        nfa, ch, st.out2, j, CH_EXCL_SEARCH, m, left, kept
+                    )
+                    if r & q & 5 == 5:
+                        jn[unsafe_offset=s] = j
+                        kp[unsafe_offset=s] = kept
+                        fl[unsafe_offset=s] |= CH_TRIES | (
+                            CH_SAVES if (r | q) & 2 != 0 else 0
+                        )
                 continue
             var both = fl[unsafe_offset=s] & CH_EXCL_SEARCH != 0
             var left = CH_REGION_MAX
@@ -848,6 +881,7 @@ def walk_is_free(
     var cyc = Raw(cyclic.unsafe_ptr())
     var sets = Raw((ch.pinned if pin else ch.search).unsafe_ptr())
     var excl = CH_EXCL_PINNED if pin else CH_EXCL_SEARCH
+    var loops = CH_LOOP | (CH_PIN_LOOP if pin else 0)
     # -1: not seen, -2: its ways on are being looked at.
     var cost_l = filled(n + 1, -1)
     var cost = Raw(cost_l.unsafe_ptr())
@@ -869,7 +903,11 @@ def walk_is_free(
             a = st.out2 if st.greedy else st.out1
             b = -1
         elif st.out2 >= 0 and cyc[unsafe_offset=s]:
-            return False
+            if fl[unsafe_offset=s] & loops == 0:
+                return False
+            # (One way through its body, and one time out of it.)
+            a = st.out2 if st.greedy else st.out1
+            b = -1
         if a < 0:
             cost[unsafe_offset=s] = 1
             continue
@@ -904,6 +942,8 @@ def walk_is_free(
                 if loop > 0 or ca > FREE_EXIT_STEPS:
                     return False
                 c = 8 + 4 * ca
+            loop = LOOP
+        elif b < 0 and cyc[unsafe_offset=s] and st.out2 >= 0:
             loop = LOOP
         elif one:
             c = 1 + max(ca, cb)

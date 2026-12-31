@@ -36,6 +36,7 @@ from .backtrack import (
     _sbt_first_byte_test,
     _sbt_single_byte,
     _sbt_slots_load,
+    _slots_of,
     _sbt_slots_store,
     sbt_info_at,
 )
@@ -1049,11 +1050,11 @@ def _tok_walk[
         comptime KEPT = num_slots if (
             st.negated and P.dirty and _tok_writes[pattern, st.sub_start, -1]()
         ) else 0
-        var kept = _sbt_slots_load[KEPT](Int(slots.unsafe_ptr()))
+        var kept = _sbt_slots_load[KEPT](_slots_of(slots))
         var r = _tok_walk[pattern, P, st.sub_start, -1, num_slots](
             input, w, i, slots
         )
-        _sbt_slots_store[KEPT](Int(slots.unsafe_ptr()), kept)
+        _sbt_slots_store[KEPT](_slots_of(slots), kept)
         # Its end, or the byte that ended it, may lie behind the window.
         if unlikely((r if r >= 0 else r + _MISSED) > 62):
             return _miss(63)
@@ -1136,14 +1137,14 @@ def _tok_walk[
             while True:
                 comptime if PLAIN:
                     at += _ones(plain, at)
-                var kept = _sbt_slots_load[KEPT](Int(slots.unsafe_ptr()))
+                var kept = _sbt_slots_load[KEPT](_slots_of(slots))
                 var r = _tok_walk[pattern, P, st.out1, idx, num_slots](
                     input, w, at, slots
                 )
                 if r < 0:
                     if r >= _miss(63):
                         return r
-                    _sbt_slots_store[KEPT](Int(slots.unsafe_ptr()), kept)
+                    _sbt_slots_store[KEPT](_slots_of(slots), kept)
                     break
                 at = r
         var r = _tok_walk[pattern, P, st.out2, stop, num_slots](
@@ -1160,12 +1161,12 @@ def _tok_walk[
         comptime KEPT = num_slots if P.dirty and _tok_writes[
             pattern, st.out1, TO
         ]() else 0
-        var kept = _sbt_slots_load[KEPT](Int(slots.unsafe_ptr()))
+        var kept = _sbt_slots_load[KEPT](_slots_of(slots))
         var r = _tok_walk[pattern, P, st.out1, TO, num_slots, first](
             input, w, i, slots
         )
         if r < _miss(63):
-            _sbt_slots_store[KEPT](Int(slots.unsafe_ptr()), kept)
+            _sbt_slots_store[KEPT](_slots_of(slots), kept)
             r = _tok_walk[pattern, P, st.out2, TO, num_slots, first](
                 input, w, i, slots
             )

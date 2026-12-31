@@ -446,15 +446,22 @@ recursion whose steps the pattern alone bounds (`FREE_STEPS`), or that goes over
 the input once, a loop that hands its bytes back to an exit of a few steps
 included (`<(.+)>`, `(\d+)\.(\d+)`), needs no budget. Pinned to an end (`match()`, the span
 confirm) it has no test of one in it, and nobody behind it for when that is
-spent. In a search only its loops ask, because an attempt that goes over a long run
-is one of many, or has a table behind it that takes less time. The steps are
-counted all the same: the lanes charge a failed attempt for them. A straight
+spent (`Regex._one_walk`). In a search only its loops ask, because an attempt that
+goes over a long run is one of many, or has a table behind it that takes less time,
+and a search on the backtracker lane whose attempts are free has no Pike VM in its
+binary (`_never_raises`). The steps are counted all the same: the lanes charge a
+failed attempt for them. A straight
 chain of states that take a byte each (`\d\d:\d\d`, captures between them or not)
 asks once, at its head, whether the input is long enough, and is charged in two
 sums (`sbt_chains`). A slot that every match writes exactly once
 (`SbtInfo.fresh`) is written straight away: who comes later overwrites it, and
 `_sbt_try_match` clears what a failed attempt has left. A loop whose exit may
-fail keeps the slots that its passes write (`SbtChoices.kept`), not all.
+fail keeps the slots that its passes write (`SbtChoices.kept`), not all. An
+alternation or an optional part whose arms begin with the same byte, each with one
+way to the state where they meet (`(?:(\d+)h)?(?:(\d+)m)?`: `CH_TRIES`), is a loop
+over its arms in such a walk, and what is behind them stands in the code once: with
+a copy of it behind every arm three of these in a row were eight copies, or three
+calls.
 
 **One walk** (`Regex._one_walk`): where the next byte leaves one way on at
 every decision of a walk to a known end (`SbtChoices.single`) and every

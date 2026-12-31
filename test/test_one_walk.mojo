@@ -10,7 +10,9 @@ expectations hold whichever lane serves them, and each one's lane is pinned.
 """
 
 from emberregex import Regex
+from emberregex.choices import CH_TRIES, sbt_choices
 from emberregex.executor import PikeVM, _VMBuffers
+from emberregex.nfa import runtime_nfa, split_cycle_flags
 from emberregex.result import MatchResult
 from std.testing import assert_true, assert_false, assert_equal, TestSuite
 
@@ -189,7 +191,8 @@ def test_match_anchors() raises:
     assert_false(rnb.match("hello").matched)
     # `(a)\b|(a)` on "a": the first arm holds at end of input.
     comptime S_ra = Regex["(a)\\b|(a)"]
-    assert_false(S_ra._one_walk)
+    # (Two ways on, and no loop: that needs no budget either.)
+    assert_true(S_ra._one_walk)
     var ra = S_ra()
     _assert_groups(ra.match("a"), ra._pike_match("a"), "a wb")
 
@@ -315,6 +318,38 @@ def test_an_anchored_way_beside_a_free_one() raises:
         _assert_groups(
             r4.match(inp), r4._pike_match(inp), String("\\b| c m ", inp)
         )
+
+
+def _every_text[p: String](letters: String, longest: Int) raises:
+    """`match` and `search` of every text of these letters."""
+    comptime R = Regex[p]
+    assert_true(R._one_walk)
+    var nfa = runtime_nfa[R._pat]()
+    var ch = sbt_choices(nfa, split_cycle_flags(nfa))
+    var tries = 0
+    for f in ch.flags:
+        tries += Int(f & CH_TRIES != 0)
+    assert_true(tries > 0)
+    var re = R()
+    var k = letters.byte_length()
+    for n in range(longest + 1):
+        for code in range(k**n):
+            var text = List[Byte]()
+            var c = code
+            for _ in range(n):
+                text.append(letters.as_bytes()[c % k])
+                c //= k
+            var s = String(unsafe_from_utf8=Span(text))
+            _assert_groups(re.match(s), re._pike_match(s), s)
+            _assert_groups(re.search(s), re._pike_search(s), s)
+
+
+def test_arms_with_the_same_first_byte() raises:
+    """Where the arms of an alternation can begin with one byte, both are
+    tried up to where they meet (`CH_TRIES`), and the slots of the first are
+    put back."""
+    _every_text["^(?:(\\d+)h)?(?:(\\d+)m)?(?:(\\d+)s)?$"]("1hms", 6)
+    _every_text["(?:(a)b|(a))(\\w)c"]("abc-", 6)
 
 
 def test_utf8_mode() raises:

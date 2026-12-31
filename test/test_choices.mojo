@@ -21,6 +21,7 @@ from emberregex.choices import (
     shortest_nonempty,
     sbt_choices,
     walk_is_free,
+    CH_TRIES,
 )
 from emberregex.backtrack import (
     _SP_STRIDE,
@@ -192,7 +193,8 @@ def test_which_loops_and_alternations_are_taken_apart() raises:
         var commits = 0
         for s in range(len(nfa.states)):
             loops += Int(ch.flags[s] & CH_LOOP != 0)
-            joins += Int(ch.join[s] >= 0)
+            # (With CH_TRIES both arms are tried.)
+            joins += Int(ch.join[s] >= 0 and ch.flags[s] & CH_TRIES == 0)
             commits += Int(
                 nfa.states[s].kind == NFAStateKind.save
                 and ch.flags[s] & CH_COMMIT != 0
@@ -359,8 +361,13 @@ def test_which_walks_need_no_budget() raises:
         ("[a-z]+\\.?[a-z]*", True, False, 0),
         # What a pin makes of it.
         ("(\\d+)\\w*", True, False, 0b11),
-        # It calls itself; too many ways; the slots of one arm.
+        # It calls itself, at once or behind a part that does not.
         ("(?:ab|a)*c", False, False, 0),
+        ("(\\d+)(?:-(?:a|ab)+)?", False, False, 0b11),
+        ("(\\d*)\\d(?:-(?:a|ab)+)?", False, False, 0b11),
+        # A loop that does not, in front of a choice.
+        ("(\\d)(?:,\\d)*(?:ab|a)", True, True, 0b11),
+        # Too many ways; the slots of one arm.
         ("(?:a?b?c?d?){6}x", False, False, 0),
         ("(a)|(b)c", True, True, 0),
         ("(?:(a)|b)(?:c|cd)e(f)", True, True, 0b1100),

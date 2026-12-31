@@ -152,6 +152,7 @@ from .fingerprint import (
     fingerprint_find,
 )
 from std.sys import simd_width_of
+from std.sys.intrinsics import assume, likely, unlikely
 from .charset import BITMAP_WIDTH
 from .choices import (
     CH_AT_END,
@@ -2647,7 +2648,7 @@ def _lane_match_dfa_precheck[pattern: String, flags: RegexFlags]() -> Bool:
         and R._edfa.valid
         and not R._wide
         # One way to go at every byte is one pass as well.
-        and not _SbtSt[R._pat, R._start].info.single
+        and not (_SbtSt[R._pat, R._start].info.single or R._one_walk)
     ):
         return True
     return False
@@ -3073,10 +3074,26 @@ def _lane_one_walk[pattern: String, flags: RegexFlags]() -> Bool:
         (R._group_count > 0 or not R._strategy.use_dfa)
         and not R._wide
         and not R._sbt_plan.pinned_guard
-        and _SbtSt[R._pat, R._start].info.single
+        and (
+            _SbtSt[R._pat, R._start].info.single
+            or _SbtSt[R._pat, R._start].info.free_pinned
+        )
     ):
         return True
     return False
+
+
+def _lane_never_raises[pattern: String, flags: RegexFlags]() -> Bool:
+    """Does an attempt of a search never give up? Behind a backreference and
+    an atomic group is the heap walk; a walk that needs no budget has none,
+    unless its failed attempts are added up (`_sbt_run`)."""
+    comptime R = Regex[pattern, flags]
+    comptime if R._has_backref:
+        return True
+    elif not (R._wide or R._sbt_general_loop):
+        return _SbtSt[R._pat, R._start].info.free_search
+    else:
+        return False
 
 
 def _lane_build_lf[pattern: String, flags: RegexFlags]() -> Bool:
@@ -3831,10 +3848,10 @@ struct MatchIter[
                         )
                     return Self.Element.no_match()
             except EngineGaveUp:
-                # See match(): dead for a backreference pattern, gated so
+                # See match(): dead under `_never_raises`, gated so
                 # the Pike VM is not elaborated into its binary.
-                comptime if Self._R._has_backref:
-                    assert False, "backref lane raised"
+                comptime if Self._R._never_raises:
+                    assert False, "a walk without a budget raised"
                     return Self.Element.no_match()
                 else:
                     comptime if Self._R._use_bt_far:
@@ -4615,6 +4632,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     # one way to go at every byte and calls itself nowhere: `match()` and the
     # span confirm of the capture lane (`_span_fill_slots`) are that walk,
     # with no budget, no stack guard and no engine behind it.
+    comptime _never_raises = _lane_never_raises[Self.pattern, Self.flags]()
     comptime _one_walk = _lane_one_walk[Self.pattern, Self.flags]()
 
     var _dfa_nfa: NFA if (Self._use_lazy_dfa or Self._wide) else NoneType
@@ -7889,7 +7907,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                     # `step_limit`: the counter says so to the verb.
                     return MatchResult[Self._num_slots].no_match()
                 elif Self._has_backref:
-                    assert False, "backref lane raised"
+                    assert False, "a walk without a budget raised"
                     return MatchResult[Self._num_slots].no_match()
                 else:
                     return self._pike_match(input, start)
@@ -7907,11 +7925,11 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         """What one walk from `start` comes to, for a pattern whose walks need
         no budget (`SbtInfo.free`, `_one_walk`)."""
         var budget = Int.max
-        return self._walk_result[anchored_end](input, start, budget)
+        return self._walk_result[anchored_end, alone=True](input, start, budget)
 
     @always_inline
     def _walk_result[
-        origin: Origin, //, anchored_end: Bool
+        origin: Origin, //, anchored_end: Bool, alone: Bool = False
     ](
         self, input: Span[Byte, origin], start: Int, mut budget: Int
     ) -> MatchResult[Self._num_slots]:
@@ -7923,6 +7941,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             state_idx=Self._start,
             num_slots=Self._num_slots,
             anchored_end=anchored_end,
+            alone=alone,
         ](input, start, slots, budget, 0, 0, -1)
         comptime if Self._num_slots == 0:
             # A select over the two results has a date wait for the walk's
@@ -8022,6 +8041,8 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 return Self._span_result(start, end)
             except EngineGaveUp:
                 return self._pike_prefix(input, start)
+        elif not Self._wide and _SbtSt[Self._pat, Self._start].info.free_search:
+            return self._walk_result[anchored_end=False](input, start)
         else:
             # Capture patterns stay here even where search() has the DFA
             # span lane, as in match(): one anchored attempt fills the
@@ -8037,10 +8058,10 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                     matched=True, start=start, end=end, slots=slots^
                 )
             except EngineGaveUp:
-                # See match(): dead for a backreference pattern, gated so
+                # See match(): dead under `_never_raises`, gated so
                 # the Pike VM is not elaborated into its binary.
-                comptime if Self._has_backref:
-                    assert False, "backref lane raised"
+                comptime if Self._never_raises:
+                    assert False, "a walk without a budget raised"
                     return MatchResult[Self._num_slots].no_match()
                 else:
                     return self._pike_prefix(input, start)
@@ -8467,10 +8488,10 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             try:
                 return self._search_impl(input, start_pos, known)
             except EngineGaveUp:
-                # See match(): dead for a backreference pattern, gated so
+                # See match(): dead under `_never_raises`, gated so
                 # the Pike VM is not elaborated into its binary.
-                comptime if Self._has_backref:
-                    assert False, "backref lane raised"
+                comptime if Self._never_raises:
+                    assert False, "a walk without a budget raised"
                     return MatchResult[Self._num_slots].no_match()
                 else:
                     comptime if Self._use_bt_far:
@@ -9022,13 +9043,13 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                         return
                     pos = Self._go_on(input, pos, end)
             except EngineGaveUp:
-                # See match(): dead for a backreference pattern, gated so
+                # See match(): dead under `_never_raises`, gated so
                 # the Pike VM is not elaborated into its binary.
                 comptime if limited:
                     # `step_limit`: the counter says so to the verb.
                     pass
-                elif Self._has_backref:
-                    assert False, "backref lane raised"
+                elif Self._never_raises:
+                    assert False, "a walk without a budget raised"
                 elif Self._use_bt_far:
                     self._far_each(input, pos, f, start)
                 else:
@@ -9285,9 +9306,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             try:
                 return self._bt_is_match(input, start, at)
             except EngineGaveUp:
-                # Dead for a backreference pattern, as in _search_in().
-                comptime if Self._has_backref:
-                    assert False, "backref lane raised"
+                # Dead under `_never_raises`, as in _search_in().
+                comptime if Self._never_raises:
+                    assert False, "a walk without a budget raised"
                     return False
                 else:
                     comptime if Self._use_bt_far:
@@ -12050,6 +12071,8 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             search_engine = "Teddy"
         elif Self._has_backref:
             search_fallback = "heap-stack backtracker"
+        elif Self._never_raises:
+            pass
         elif Self._use_bt_far:
             search_engine += " + lazy leftmost-first DFA"
             search_fallback = "Pike VM"
