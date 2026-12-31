@@ -193,6 +193,15 @@ def test_backref_html_tag() raises:
     var re = Regex["<([a-z]+)>.*?</\\1>"]()
     assert_true(re.search("<b>text</b>").matched)
     assert_false(re.search("<b>text</i>").matched)
+    # Behind the prefix `<` it asks for `</`, not for the `>` that is in most texts; in a short text for the `/`.
+    comptime R = Regex["<([a-z]+)>.*?</\\1>"]
+    assert_equal(R._strategy.required_byte, ord("/"))
+    assert_true(R._ask_behind)
+    assert_equal(R._MUST_N, 2)
+    var many = "a < b > c / d; " * 20
+    assert_false(re.search(many).matched)
+    assert_false(re.search(many + "<b>x< /b>").matched)
+    assert_equal(re.count(many + "<b>x</b>" + many + "</i><a><b></a>"), 2)
 
 
 def test_backref_in_search() raises:

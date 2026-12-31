@@ -380,39 +380,18 @@ def _flat_closure(
                             top += 1
                     case .eol | .eol_multiline:
                         _bs_set(bits, s)
-                    case (
-                        .word_boundary
-                        | .not_word_boundary
-                        | .word_start
-                        | .word_end
-                        | .word_start_half
-                        | .word_end_half
-                    ):
-                        match wb_mode:
-                            case .pending:
+                    case _:
+                        # Of the others only the ASCII word kinds: the rest
+                        # (`can_use_dfa` keeps them off the tables)
+                        # contributes nothing.
+                        if at.is_word_kind():
+                            if wb_mode == WbMode.pending:
                                 _bs_set(bits, s)
-                            case .resolve:
-                                if _wb_holds(at, prev_word, next_word):
-                                    sp[unsafe_offset=top] = out1_p[
-                                        unsafe_offset=s
-                                    ]
-                                    top += 1
-                            case .drop:
-                                pass
-                    case (
-                        .bol_crlf
-                        | .eol_crlf
-                        | .word_boundary_u
-                        | .not_word_boundary_u
-                        | .word_start_u
-                        | .word_end_u
-                        | .word_start_half_u
-                        | .word_end_half_u
-                        | .none
-                    ):
-                        # Not an anchor kind, or one that `can_use_dfa`
-                        # keeps off the tables: contributes nothing.
-                        pass
+                            elif wb_mode == WbMode.resolve and _wb_holds(
+                                at, prev_word, next_word
+                            ):
+                                sp[unsafe_offset=top] = out1_p[unsafe_offset=s]
+                                top += 1
             case _:
                 # CHAR, CHARSET, ANY, MATCH, and non-DFA kinds
                 _bs_set(bits, s)
@@ -465,42 +444,16 @@ def _closure_pool(
                 expands[s] = True
                 ch1[s] = out1s.unsafe_get(s)
             case .anchor:
-                match anchors.unsafe_get(s):
-                    case .bol:
-                        expands[s] = True  # dead: no children, empty closure
-                    case .bol_multiline:
-                        expands[s] = True
-                        if after_newline:
-                            ch1[s] = out1s.unsafe_get(s)
-                    case (
-                        .eol
-                        | .eol_multiline
-                        | .word_boundary
-                        | .not_word_boundary
-                        | .word_start
-                        | .word_end
-                        | .word_start_half
-                        | .word_end_half
-                    ):
-                        # EOL kinds and word anchors: pending self members.
-                        _bs_set(clo[s], s)
-                    case (
-                        .bol_crlf
-                        | .eol_crlf
-                        | .word_boundary_u
-                        | .not_word_boundary_u
-                        | .word_start_u
-                        | .word_end_u
-                        | .word_start_half_u
-                        | .word_end_half_u
-                        | .none
-                    ):
-                        # An ANCHOR state without a kind contributes NOTHING,
-                        # exactly as `_flat_closure`'s `.none` arm does. The
-                        # NFA builder never emits one, so this is unreachable
-                        # today — it is written out so the pool cannot
-                        # silently diverge from the reference.
-                        expands[s] = True  # no children => empty closure
+                var at = anchors.unsafe_get(s)
+                if at.is_eol_kind() or at.is_word_kind():
+                    # Pending self members.
+                    _bs_set(clo[s], s)
+                else:
+                    # `.bol` is dead, and a kind that `_flat_closure` does not
+                    # know contributes nothing here either.
+                    expands[s] = True
+                    if after_newline and at == AnchorKind.bol_multiline:
+                        ch1[s] = out1s.unsafe_get(s)
             case _:
                 _bs_set(clo[s], s)
 

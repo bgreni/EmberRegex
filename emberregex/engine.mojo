@@ -90,6 +90,7 @@ from .optimize import (
     extract_literal_prefix,
     extract_literal_suffix,
     extract_first_byte_bitmap,
+    bytes_in_front,
     extract_required_byte,
     extract_required_literals,
     extract_required_next,
@@ -3005,6 +3006,21 @@ def _required_literal(nfa: NFA, inner: InnerLiteral, byte: Int) -> FilterPrefix:
     var nexts = extract_required_next(nfa, byte)
     if nexts[0] == 1:
         out.bytes = [UInt8(byte), nexts[1][0]]
+        out.caseless = [False, False]
+        return out^
+    # (`</`, where the inner literal is another one.)
+    var sp = Raw(nfa.states.unsafe_ptr())
+    var front = bytes_in_front(nfa)
+    var first = -1
+    for i in range(len(nfa.states)):
+        ref st = sp[unsafe_offset=i]
+        if st.kind == NFAStateKind.char and Int(st.char_value) == byte:
+            var b = front.unsafe_get(i)
+            if b < 0 or (first >= 0 and b != first):
+                return out^
+            first = b
+    if first >= 0:
+        out.bytes = [UInt8(first), UInt8(byte)]
         out.caseless = [False, False]
     return out^
 
@@ -12407,6 +12423,10 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 input, max(start, at - LONGEST + 1)
             )[0]
         elif Self._MUST_N > 1:
+            comptime if Self._MUST_N == 2 and Self._ask_behind:
+                # In a short text the byte alone says nearly as much.
+                if len(input) - start <= NEAR_ASK_FIRST:
+                    return simd_find_byte(input, BYTE, start)
             comptime probes = select_probe_offsets(
                 Self._must.bytes, Self._must.caseless
             )

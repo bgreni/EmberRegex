@@ -562,6 +562,25 @@ def _char_behind(nfa: NFA, start: Int) -> Int:
                 return -1
 
 
+def bytes_in_front(nfa: NFA) -> List[Int]:
+    """Comptime: for a CHAR state that only another CHAR state leads to, the
+    byte of that one, else -1 (or less)."""
+    var n = len(nfa.states)
+    var sp = Raw(nfa.states.unsafe_ptr())
+    # -1: nothing leads there, -2: more than one state does.
+    var front = List[Int](fill=-1, length=n + 1)
+    var fp = Raw(front.unsafe_ptr())
+    for i in range(n):
+        ref st = sp[unsafe_offset=i]
+        var b = -2
+        if st.kind == NFAStateKind.char:
+            b = Int(st.char_value)
+        for o in [st.out1, st.out2]:
+            if o >= 0:
+                fp[unsafe_offset=o] = b if fp[unsafe_offset=o] == -1 else -2
+    return front^
+
+
 def extract_required_byte(
     nfa: NFA,
     skip: SIMD[DType.uint8, BITMAP_WIDTH] = SIMD[DType.uint8, BITMAP_WIDTH](0),
@@ -580,7 +599,8 @@ def extract_required_byte(
     further on, and looks for the byte with what follows it
     (extract_required_next). A byte with one other always behind it then
     counts as the pair: `<(\\w+)[^>]*/>` asks for the `/` of `/>`, not for
-    the `>`, which is rarer and which every tag has.
+    the `>`, which is rarer and which every tag has. So does one with another
+    always in front of it: `<(\\w+)>.*?</\\1>` asks for the `/` of `</`.
     """
     var num_states = len(nfa.states)
     var sp = Raw(nfa.states.unsafe_ptr())
@@ -588,6 +608,9 @@ def extract_required_byte(
     var score_l = List[Int](unsafe_uninit_length=256)
     var score = Raw(score_l.unsafe_ptr())
     var ranks = PROBE_RANKS
+    var front = List[Int]()
+    if pairs:
+        front = bytes_in_front(nfa)
     # Collect candidate bytes from CHAR states (skip non-ASCII codepoints)
     var seen = SIMD[DType.uint8, BITMAP_WIDTH](0)
     for i in range(num_states):
@@ -597,11 +620,15 @@ def extract_required_byte(
                 if st.char_value < 256:
                     var ch = Int(st.char_value)
                     var bit = UInt8(1) << UInt8(ch & 7)
-                    var rank = Int(ranks[ch])
+                    var rank = 2 * Int(ranks[ch])
                     if pairs:
-                        var next = _char_behind(nfa, st.out1)
-                        if next >= 0:
-                            rank += Int(ranks[next]) - PROBE_RANK_ALL
+                        var other = _char_behind(nfa, st.out1)
+                        if other < 0:
+                            # (Of the bytes of one pair the first.)
+                            other = front.unsafe_get(i)
+                            rank += 1
+                        if other >= 0:
+                            rank += 2 * (Int(ranks[other]) - PROBE_RANK_ALL)
                     # (Of the places a byte has, the least telling.)
                     if seen[ch >> 3] & bit == 0 or (
                         rank > score[unsafe_offset=ch]

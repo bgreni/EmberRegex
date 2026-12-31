@@ -302,8 +302,9 @@ contains — unless another scan already fails fast on it (the pure-literal
 scan, Teddy, the Teddy prefix, the pivot; a filter prefix only covers its
 own bytes, so `(a|aa)+b` still checks for `b`). Of several it is the one
 that is rarest in text (behind a filter prefix a byte that always has the same
-one behind it counts as the two: `<(\w+)[^>]*/>` asks for `/>`, not for the `>`
-that every tag has), and what a positive lookahead asks for counts
+one behind it, or in front of it, counts as the two: `<(\w+)[^>]*/>` asks for
+`/>`, not for the `>` that every tag has, and `<(\w+)>.*?</\1>` for `</`; in a
+text of up to `NEAR_ASK_FIRST` bytes for the `/` alone), and what a positive lookahead asks for counts
 (`(?=.*x)a` needs an `x`). Every CHAR state of that
 byte sits inside a forced chain of CHAR states, and the set of those
 chains is required too (`extract_required_literals`): for the AWS-key

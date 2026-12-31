@@ -1487,7 +1487,7 @@ def test_required_byte_of_several() raises:
             extract_required_byte(_nfa(c[0])), Int(c[1].as_bytes()[0]), c[0]
         )
     # Behind a literal prefix the caller looks for the byte with the one that
-    # always follows it, and a common pair is rarer than a rare byte. Not
+    # always follows it, or is always in front of it, and a common pair is rarer than a rare byte. Not
     # where only some of the byte's places have that one.
     var skip = SIMD[DType.uint8, 32](0)
     skip[ord("<") >> 3] = UInt8(1) << UInt8(ord("<") & 7)
@@ -1496,6 +1496,8 @@ def test_required_byte_of_several() raises:
         ("<(\\w+)[^>]*/\\s*>", ">"),
         ("<.*(?:/>|/\\d).*>", ">"),
         ("<.*(/)(>).*q", "/"),
+        ("<.*</\\w+>", "/"),
+        ("<.*[a<]/\\w+>", ">"),
         ("<.*er.*z", "z"),
     ]:
         assert_equal(

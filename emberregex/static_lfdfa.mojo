@@ -179,40 +179,19 @@ def _lf_closure(
                     case .eol | .eol_multiline:
                         pool.append(s)
                         count += 1
-                    case (
-                        .word_boundary
-                        | .not_word_boundary
-                        | .word_start
-                        | .word_end
-                        | .word_start_half
-                        | .word_end_half
-                    ):
-                        match wb_mode:
-                            case .pending:
+                    case _:
+                        # Of the others only the ASCII word kinds: the rest
+                        # (`can_use_dfa` keeps them off the tables)
+                        # contributes nothing.
+                        if at.is_word_kind():
+                            if wb_mode == WbMode.pending:
                                 pool.append(s)
                                 count += 1
-                            case .resolve:
-                                if _wb_holds(at, prev_word, next_word):
-                                    sp[unsafe_offset=top] = out1_p[
-                                        unsafe_offset=s
-                                    ]
-                                    top += 1
-                            case .drop:
-                                pass
-                    case (
-                        .bol_crlf
-                        | .eol_crlf
-                        | .word_boundary_u
-                        | .not_word_boundary_u
-                        | .word_start_u
-                        | .word_end_u
-                        | .word_start_half_u
-                        | .word_end_half_u
-                        | .none
-                    ):
-                        # Not an anchor kind, or one that `can_use_dfa`
-                        # keeps off the tables: contributes nothing.
-                        pass
+                            elif wb_mode == WbMode.resolve and _wb_holds(
+                                at, prev_word, next_word
+                            ):
+                                sp[unsafe_offset=top] = out1_p[unsafe_offset=s]
+                                top += 1
             case .match:
                 pool.append(s)
                 count += 1
