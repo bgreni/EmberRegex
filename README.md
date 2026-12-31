@@ -755,7 +755,7 @@ print(Regex["(\\d+)-(\\d+)"].explain())
 | `flags` | letters of the `RegexFlags` parameter, or `none` (inline flags are part of `pattern`; `UCP` and `VERSION1` have no letter and are not shown) |
 | `mode` | `bytes`, or `UTF-8` under `(?u)` / `(*UTF8)` |
 | `group names` | `1=year 2=month`, or `none` |
-| `match engine` | what `match()` runs: `literal sandwich`, `SIMD literal`, `Teddy`, `Sheng DFA (N lanes)`, `eager DFA`, `lazy DFA`, `backtracker`, `heap-stack backtracker` (a pattern too wide for the other) |
+| `match engine` | what `match()` runs: `class run` (behind a table: `eager DFA, class run from 24 bytes`), `literal sandwich`, `SIMD literal`, `Teddy`, `Sheng DFA (N lanes)`, `eager DFA`, `lazy DFA`, `backtracker`, `heap-stack backtracker` (a pattern too wide for the other) |
 | `search engine` | what `search` / `finditer` / `findall` / `spans` / `replace` / `split` run: `class runs`, `word list (N)`, `literal list (N)`, `SIMD literal`, `leftmost-first DFA`, `leftmost-first DFA + backtracker captures`, `lazy leftmost-first DFA` (each of these three may end ` (Sheng, N lanes)`), `Teddy`, `backtracker`, `heap-stack backtracker` |
 | `match fallback`, `search fallback` | the engine a verb continues on when the first gives up: `Pike VM`, `heap-stack backtracker` (patterns with a backreference or an atomic group), or `none` |
 | `prefilter` | how the search verbs find candidate starts, comma-separated: `literal prefix ".."`, `Teddy prefix`, `inner literal ".."`, `reverse-inner literal ".."`, `pivot byte`, `line starts`, `literal window ".."`, `repeated byte`, `word starts`, `first-byte set`, `fingerprint`, `start masks`, `bucket masks` or `grams` (of a literal list), `gap before a rare part`, `from the end`, or `none` |
@@ -1440,7 +1440,7 @@ At compile time, EmberRegex selects the fastest engine for the pattern:
 
 | Condition | Engine |
 | --- | --- |
-| pattern is one repeated class (`\w+`, `[^,]{2,}`, `(\S+)`, `\b\d{4}\b`, `(?u)\p{L}`, `(?m)[ \t]+$`), a class and a literal inside it (`\w+ing`, `\b[a-z]+ed\b`), or a class between two bytes it lacks (`<[^>]*>`, `"([^"]*)"`, `<.*?>`, with escapes `"(?:[^"\\]\|\\.)*"`), or the places between two classes (`(?<=[a-z])(?=[A-Z])`, `(?=[A-Z])`) | class runs: 64 bytes at a time become a bit mask, and the matches are read out of it (search verbs) |
+| pattern is one repeated class (`\w+`, `[^,]{2,}`, `(\S+)`, `\b\d{4}\b`, `(?u)\p{L}`, `(?m)[ \t]+$`), a class and a literal inside it (`\w+ing`, `\b[a-z]+ed\b`), or a class between two bytes it lacks (`<[^>]*>`, `"([^"]*)"`, `<.*?>`, with escapes `"(?:[^"\\]\|\\.)*"`), or the places between two classes (`(?<=[a-z])(?=[A-Z])`, `(?=[A-Z])`) | class runs: 64 bytes at a time become a bit mask, and the matches are read out of it (search verbs); `match()` of one repeated class looks for a byte that is no member |
 | pattern is a literal string whose length is a power of two, up to twice the SIMD width | SIMD literal scan |
 | `prefix + .* + suffix` under `(?s)`, `match()` | sandwich (startswith/endswith) |
 | `\b(?:if\|else\|while\|...)\b`: whole words from a list of 8 or more, `(?i)` or not (search verbs) | byte masks at the rarest offsets, where a word begins, then one hash of the word |

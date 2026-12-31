@@ -8,9 +8,10 @@ from emberregex.class_runs import (
     _long_runs,
     count_runs,
     run_next,
+    whole_run,
 )
 from emberregex.executor import PikeVM, _VMBuffers
-from emberregex.nfa import _build_static_nfa
+from emberregex.nfa import RunEdge, _build_static_nfa
 from emberregex.simd_kernels import HAS_FAST_BYTE_SHUFFLE
 from emberregex.static_bytes import static_bytes
 from std.testing import assert_equal, assert_false, assert_true, TestSuite
@@ -43,6 +44,10 @@ def _against_pike[p: String](pieces: List[String]) raises:
     comptime assert runs.plan.valid == HAS_FAST_BYTE_SHUFFLE
     comptime if runs.plan.valid:
         comptime PLAN = runs.plan
+        comptime RUN = _build_static_nfa(p).run
+        comptime WHOLE = RUN.whole and PLAN.left == RunEdge.free
+        comptime MOST = RUN.most
+        comptime LEAST = PLAN.lo + PLAN.tail_n
         var tables = static_bytes[runs.tables]().ptr()
         var nfa = _build_static_nfa(p)
         var bufs = _VMBuffers(len(nfa.states), 0)
@@ -74,6 +79,23 @@ def _against_pike[p: String](pieces: List[String]) raises:
                     )
                 if not want.matched:
                     break
+                comptime if WHOLE:
+                    # What a search found, and that with a byte more.
+                    for end in range(want.end, min(want.end + 2, n + 1)):
+                        var size = end - want.start
+                        comptime if not PLAN.wide:
+                            if size < LEAST or MOST >= 0 and size > MOST:
+                                continue
+                        var full = vm._execute_with_bufs(
+                            bytes[:end], want.start, bufs, full=True
+                        )
+                        if (
+                            whole_run[PLAN, MOST](
+                                bytes[:end], tables, want.start
+                            )
+                            != full.matched
+                        ):
+                            raise Error(t"{p}: match({want.start}, {end})")
                 found += 1
                 at = want.end + Int(want.end == want.start)
             assert_equal(count_runs[PLAN](bytes, tables, start), found, p)
@@ -263,9 +285,10 @@ def test_shapes() raises:
     """What is one repeated class, and what only looks like it."""
 
     def shape(p: String) raises -> String:
-        var runs = ClassRuns(_build_static_nfa(p))
+        var nfa = _build_static_nfa(p)
+        var runs = ClassRuns(nfa)
         ref plan = runs.plan
-        if not plan.valid:
+        if not (plan.valid and (nfa.run.valid or nfa.box.valid)):
             return "no"
         if plan.boxed:
             return String(t"box {plan.lo} {plan.close.n} {plan.inner}") + (
@@ -396,6 +419,49 @@ def test_shapes() raises:
         "(?u)\\p{L}+ing",
     ]:
         assert_equal(shape(p), "no", p)
+
+
+def test_whole_shapes() raises:
+    """What `match()` may read as so many of one class."""
+
+    def shape(p: String) raises -> String:
+        var run = _build_static_nfa(p).run
+        return String(t"{run.lo},{run.most}") if run.whole else "no"
+
+    assert_equal(shape("^[^<>]{1,500}$"), "1,500")
+    assert_equal(shape("\\A(?:\\w*)\\z"), "0,-1")
+    assert_equal(shape("\\d{2,4}?"), "2,4")
+    assert_equal(shape("(?m)^[a-z]+?$"), "1,-1")
+    assert_equal(shape("\\b\\w+\\b"), "1,-1")
+    for p in [
+        "\\b\\w*\\b",
+        "[a-z]{0}",
+        "$[a-z]+",
+        "(?:^[a-z])+",
+        "[a-z]+[0-9]",
+        "[a-z]{2,4}ing",
+        "(?=[a-z])",
+        "(?:[a-z]{2})+",
+    ]:
+        assert_equal(shape(p), "no", p)
+
+
+def test_match_of_a_run() raises:
+    comptime R = Regex["^[^<>]{1,70}$"]
+    comptime assert (R._whole_run == 1) == HAS_FAST_BYTE_SHUFFLE
+    comptime assert not R._use_runs
+    # A small table keeps the words of its own.
+    comptime assert Regex["(?u)[^\\s]{3,}"]._whole_run == 0
+    var re = R()
+    for n in range(1, 73):
+        var text = String("x") * n
+        assert_equal(re.match(text).matched, n <= 70)
+        assert_equal(re.match(text, 1).matched, False)
+        for at in range(0, n, 3):
+            var b = List(text.as_bytes())
+            b[at] = 60
+            assert_false(re.match(Span(b)).matched)
+    assert_false(re.match("").matched)
 
 
 def test_verbs_on_the_lane() raises:

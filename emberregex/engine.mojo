@@ -27,6 +27,7 @@ from .constants import (
     is_crlf_line_start,
 )
 from .nfa import (
+    RunEdge,
     nfa_bytes,
     runtime_nfa,
     apply_flags,
@@ -182,6 +183,7 @@ from .class_runs import (
     count_runs,
     _first_tells,
     run_at_once,
+    whole_run,
     run_next,
 )
 from .backtrack import (
@@ -1681,6 +1683,10 @@ comptime MATCH_PRECHECK_MIN = 64
 # Bytes of the forward probe that precedes the reverse full-match walk.
 comptime MATCH_PRECHECK_HEAD = 16
 
+# `match()` of a run of characters above U+007F leaves its table for the kernel
+# of the class from so many bytes on.
+comptime WHOLE_WIDE_MIN = 24
+
 # Longest tail verified by the match() suffix fast-fail. The check is a
 # necessary condition only, so truncating to the last bytes stays sound.
 comptime MATCH_SUFFIX_CHECK_MAX = 8
@@ -2614,6 +2620,44 @@ def _lane_use_runs[pattern: String, flags: RegexFlags]() -> Bool:
     comptime if (R.nfa.run.valid or R.nfa.box.valid) and R._runs.plan.valid:
         return True
     return False
+
+
+def _lane_whole_run[
+    pattern: String, flags: RegexFlags, ranged: Bool = False
+]() -> Int:
+    """Comptime: may `match()` be a scan for a byte that is no member of the
+    pattern's one class? 1, or 2 for a class above U+007F, where a short text
+    is left to the table. `ranged`: from any place in the text on."""
+    comptime R = Regex[pattern, flags]
+    comptime if (
+        R.nfa.run.whole
+        # (A fixed number of them is one compare already, `SBT_RUN_LANES`.)
+        and R.nfa.run.lo != R.nfa.run.most
+        and R._group_count == 0
+        and not R._strategy.use_simd_literal
+        and R._runs.plan.valid
+        # A small table is ahead of the class's own on a word of UTF-8.
+        and (R._runs.plan.leaves_at == 0 or R._use_lazy_dfa)
+        and (
+            not ranged
+            or R._runs.plan.left == RunEdge.free
+            and R.nfa.start_anchor == AnchorKind.none
+        )
+    ):
+        return 1 + Int(R._runs.plan.wide)
+    return 0
+
+
+@always_inline
+def _match_run[
+    pattern: String, flags: RegexFlags
+](input: Span[Byte, _], start: Int) -> Bool:
+    """`whole_run` of the pattern. (Out here it costs the patterns that are
+    none nothing: a method's body was built for them, too.)"""
+    comptime R = Regex[pattern, flags]
+    return whole_run[R._RUN_PLAN, R.nfa.run.most](
+        input, R._RUN_TABLES.ptr(), start
+    )
 
 
 def _alt_longest(alt: LiteralAlt) -> Int:
@@ -4326,6 +4370,8 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     comptime _runs = ClassRuns(Self.nfa)
     comptime _use_runs = _lane_use_runs[Self.pattern, Self.flags]()
     comptime _RUN_PLAN = Self._runs.plan
+    # And match(): a scan for a byte that is no member.
+    comptime _whole_run = _lane_whole_run[Self.pattern, Self.flags]()
     comptime _RUN_TABLES = static_bytes[Self._runs.tables]()
     # The `span` type parameter of the lane's per-walk state (`_SpanPike`
     # / `_LFWalk`): on the lane, "fills slots" is exactly "has captures"
@@ -7741,6 +7787,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                     return False
         elif (
             HIGH < 0
+            and Self._whole_run != 1
             and (Self._group_count > 0 or Self._short_walk)
             and not Self._wide
         ):
@@ -7765,6 +7812,17 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         shorter answer for. `limited`: see `_try_steps`."""
         if not self._match_fits(input, start):
             return MatchResult[Self._num_slots].no_match()
+        comptime RUN = _lane_whole_run[Self.pattern, Self.flags, ranged]()
+        comptime guard RUN != 1 else:
+            if _match_run[Self.pattern, Self.flags](input, start):
+                return Self._span_result(start, len(input))
+            return MatchResult[Self._num_slots].no_match()
+        comptime if RUN == 2:
+            # (A word of UTF-8 is through a table before a block is masked.)
+            if len(input) - start >= WHOLE_WIDE_MIN:
+                if _match_run[Self.pattern, Self.flags](input, start):
+                    return Self._span_result(start, len(input))
+                return MatchResult[Self._num_slots].no_match()
         comptime if ranged and Self._strategy.use_sandwich_match:
             # The two end checks imply a leading `^` only from offset 0.
             if start == 0:
@@ -12298,6 +12356,8 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             match_engine = "literal sandwich"
         elif Self._strategy.use_simd_literal:
             match_engine = "SIMD literal"
+        elif Self._whole_run == 1:
+            match_engine = "class run"
         elif Self._strategy.use_dfa:
             comptime if Self._strategy.use_teddy:
                 match_engine = "Teddy"
@@ -12312,6 +12372,10 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             match_fallback = "heap-stack backtracker"
         elif not Self._one_walk:
             match_fallback = "Pike VM"
+        comptime if Self._whole_run == 2:
+            match_engine += String(
+                ", class run from ", WHOLE_WIDE_MIN, " bytes"
+            )
         out += "match engine: " + match_engine + "\n"
         out += "match fallback: " + match_fallback + "\n"
 

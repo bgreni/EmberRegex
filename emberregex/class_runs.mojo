@@ -451,7 +451,8 @@ struct ClassRuns(Movable):
 
     def __init__(out self, nfa: NFA):
         """The plan of `nfa`'s pattern; not `valid` when it is not one
-        repeated class or its conditions can hold inside a run."""
+        repeated class or its conditions can hold inside a run. A search
+        asks for `nfa.run.valid` as well."""
         var none = materialize[_NO_BYTES]()
         self.plan = RunPlan(
             valid=False,
@@ -488,7 +489,7 @@ struct ClassRuns(Movable):
         if nfa.box.valid and HAS_FAST_BYTE_SHUFFLE:
             _box_plan(self.plan, nfa)
             return
-        if not nfa.run.valid or not HAS_FAST_BYTE_SHUFFLE:
+        if not (nfa.run.valid or nfa.run.whole) or not HAS_FAST_BYTE_SHUFFLE:
             return
         var flags = RegexFlags(nfa.run.flags)
         var ranges = nfa.run.code_points(nfa)
@@ -2222,6 +2223,83 @@ def _wide_at[
     var cp = 0
     var n = _utf8_decode_at(input, at, len(input), cp)
     return n if n > 0 and _wide_leaf_has[P](tables, cp) else 0
+
+
+@always_inline
+def whole_run[
+    P: RunPlan, most: Int
+](input: Span[Byte, _], tables: Pointer[UInt8, _], start: Int) -> Bool:
+    """Is all of `input` from `start` on a run of `P.lo` to `most` members (and
+    ends in the literal)? The caller has tested the length in bytes, and what
+    the edges say of `start`."""
+    var n = len(input) - start
+
+    @always_inline
+    def member[S: ByteSet](at: Int) {imm} -> Bool:
+        return _class_contains[kind=S.kind, t0=S.t0, t1=S.t1](
+            input.unsafe_get(at)
+        )
+
+    comptime for i in range(P.tail_n):
+        if not member[_tail_set(P, i)](len(input) - P.tail_n + i):
+            return False
+    comptime if P.wide:
+        # (Not a character at a time first: eight of them take as long as three
+        # blocks.)
+        return _whole_wide[P, most](input, tables, start)
+    elif P.rest.n == 0:
+        return True
+    else:
+        # Most texts that are no match begin or end like none.
+        if n == 0:
+            return True
+        if not (member[P.low](start) and member[P.low](len(input) - 1)):
+            return False
+        if n <= 2:
+            return True
+        if n <= 4:
+            return member[P.low](start + 1) and member[P.low](len(input) - 2)
+        var p = Pointer(input.unsafe_ptr()).unsafe_offset(start)
+        if n <= 64:
+            var v = _short_vec(p, n)
+            var out = ~_set_bits[P.low](v[0])
+            return out << UInt64(64 - 2 * v[1]) == 0
+
+        @always_inline
+        def rest(at: Int) {imm} -> _M64:
+            return _hit[P.rest](p.unsafe_offset(at).unsafe_load[width=64]())
+
+        var at = 0
+        while at + 64 < n:
+            if _any(rest(at)):
+                return False
+            at += 64
+            while at + 256 <= n:
+                if _any(
+                    rest(at) | rest(at + 64) | rest(at + 128) | rest(at + 192)
+                ):
+                    return False
+                at += 256
+        return not _any(rest(n - 64))
+
+
+@no_inline
+def _whole_wide[
+    P: RunPlan, most: Int
+](input: Span[Byte, _], tables: Pointer[UInt8, _], start: Int) -> Bool:
+    """`whole_run` for characters above U+007F."""
+    var found = 0
+    var base = start
+    var spill = UInt64(0)
+    while base < len(input):
+        var r = _wide_block[P](input, tables, base, spill)
+        var left = max(64 - (len(input) - base), 0)
+        if ~r.bytes << UInt64(left) != 0:
+            return False
+        found += Int(pop_count(r.starts))
+        spill = r.spill
+        base += 64
+    return found >= P.lo and (most < 0 or found <= most)
 
 
 @always_inline

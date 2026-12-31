@@ -357,6 +357,29 @@ def _whole[pattern: String](pieces: List[String]) raises:
     assert_true(hits > 50, pattern)
 
 
+def _match_whole[pattern: String](piece: String, odd: String) raises:
+    var re = Regex[pattern]()
+    assert_true("class run" in re.explain())
+    var pages = GuardPages()
+    var texts = Texts(29)
+    for n in scan_lengths():
+        for k in range(3):
+            var text = texts.make([piece], n - n % piece.byte_length())
+            if k > 0 and len(text) > 0:
+                text[texts.draw(len(text))] = odd.as_bytes()[0]
+            for front in [False, True]:
+                assert_equal(
+                    re.match(pages.hold(text, front)).matched,
+                    k == 0 or len(text) == 0,
+                )
+
+
+def test_match_of_a_run() raises:
+    """`match()` of one repeated class."""
+    _match_whole["[a-z]*"]("k", ",")
+    _match_whole["(?u)[а-яё]*"]("я", "z")
+
+
 def test_lazy_loop_scan() raises:
     """The way of a lazy loop to its next exit, up to a limit that may be
     the end of the text or lie in front of it."""

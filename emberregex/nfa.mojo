@@ -324,6 +324,11 @@ struct ClassRunShape(Copyable, Movable, TrivialRegisterPassable):
     over, and most patterns are not this."""
 
     var valid: Bool
+    var whole: Bool
+    """`match()` asks for no more than `lo` to `most` members of the class (and
+    the literal): also set for `^[a-z]*$`, which is no search of this lane."""
+    var most: Int
+    """`hi`, but for a lazy repetition, which `match()` takes to its end."""
     var lo: Int
     var hi: Int
     """-1: no upper bound. 0: the class is only looked at, `(?=[A-Z])`."""
@@ -349,6 +354,8 @@ struct ClassRunShape(Copyable, Movable, TrivialRegisterPassable):
     def none() -> Self:
         return Self(
             False,
+            False,
+            0,
             0,
             0,
             RunEdge.free,
@@ -663,6 +670,7 @@ def _class_run_shape(ast: AST, var flags: RegexFlags) -> ClassRunShape:
     var greedy = True
     var atomic = False
     var tailed = False
+    var search = True
     out.lo = 1
     out.hi = 1
     while True:
@@ -690,9 +698,10 @@ def _class_run_shape(ast: AST, var flags: RegexFlags) -> ClassRunShape:
                 atomic = True
                 n = nd.children[0]
             case .quantifier:
-                if counted or (nd.quantifier_min < 1 and out.tail_n == 0):
+                if counted or nd.quantifier_max == 0:
                     return out
                 counted = True
+                search = search and (nd.quantifier_min > 0 or out.tail_n > 0)
                 out.lo = nd.quantifier_min
                 out.hi = nd.quantifier_max
                 greedy = nd.greedy
@@ -732,6 +741,19 @@ def _class_run_shape(ast: AST, var flags: RegexFlags) -> ClassRunShape:
                     var c = nd.children[i]
                     ref part = nodes[unsafe_offset=c]
                     if part.kind == ASTNodeKind.anchor:
+                        if (
+                            not (counted or tailed)
+                            and (
+                                part.anchor_type
+                                in (AstAnchor.eol, AstAnchor.eos) if body
+                                >= 0 else part.anchor_type
+                                in (AstAnchor.bol, AstAnchor.bos)
+                            )
+                            and not flags.multiline()
+                        ):
+                            # An end of the input: nothing to `match()`.
+                            search = False
+                            continue
                         var edge = _run_edge(part.anchor_type, flags, body < 0)
                         if edge == RunEdge.free or counted or tailed:
                             return out
@@ -781,6 +803,7 @@ def _class_run_shape(ast: AST, var flags: RegexFlags) -> ClassRunShape:
         out.tail_n > 0 and (out.hi >= 0 or not greedy or atomic)
     ):
         return out
+    out.most = out.hi
     if out.right != RunEdge.free:
         if atomic and out.hi >= 0:
             # Gives nothing back to end where the condition holds.
@@ -788,7 +811,11 @@ def _class_run_shape(ast: AST, var flags: RegexFlags) -> ClassRunShape:
     elif not greedy:
         out.hi = out.lo
     out.flags = flags.value
-    out.valid = True
+    out.valid = search
+    # (Between conditions there is no empty word.)
+    out.whole = out.lo > 0 or (
+        out.left == RunEdge.free and out.right == RunEdge.free
+    )
     return out
 
 

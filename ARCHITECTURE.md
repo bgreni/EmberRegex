@@ -121,7 +121,7 @@ Selected fastest-first at compile time:
 
 | Condition | Engine | File |
 | --- | --- | --- |
-| pattern is one repeated class, alone or between `\b` / `(?m)` line anchors, such a class and a literal of its bytes (`\w+ing`), or a class between two bytes (`<[^>]*>`, `<.*?>`, with escapes `"(?:[^"\\]\|\\.)*"`), search-family verbs | class runs (`_use_runs`) | `class_runs.mojo` |
+| pattern is one repeated class, alone or between `\b` / `(?m)` line anchors, such a class and a literal of its bytes (`\w+ing`), or a class between two bytes (`<[^>]*>`, `<.*?>`, with escapes `"(?:[^"\\]\|\\.)*"`), search-family verbs; of the first kind also `match()` | class runs (`_use_runs`, `_whole_run`) | `class_runs.mojo` |
 | `\b(?:...)\b` over a list of at least 8 strings (options, small sets and `(?i)` included), alone or in groups that hold the whole match, search-family verbs | word list (`_use_words`, `_LIST_PLAN.words`) | `literal_list.mojo` |
 | a bare list of 9 to 8192 strings (options, small sets and `(?i)` included), alone or in groups that hold the whole match, search-family verbs | literal list (`_use_words`) | `literal_list.mojo` |
 | pattern is a literal string, its length a power of two up to twice the SIMD width | SIMD literal scan | `simd_scan.mojo` |
@@ -909,7 +909,17 @@ the text's quotation marks may share. Where few second bytes occur behind the
 long leads (`RunPlan.second`), they are asked for before the tables. A search
 for one character of a class that most characters are in (`(?u).`, `[^,]`), or
 that has tables, looks at the first one by itself (`run_at_once`). Not used
-without a fast byte shuffle. `match()` is not affected.
+without a fast byte shuffle.
+
+`match()` of such a class, bounded or not and also between `^` and `$`
+(`[^<>]{1,500}`, `^\w+$`; `ClassRunShape.whole`, `_lane_whole_run`), is the
+question whether the text has a byte that is no member and as many characters
+as the bounds ask for: `whole_run` tests the length, then the first and the
+last byte, then masks. A class above ASCII takes it from `WHOLE_WIDE_MIN` (24)
+bytes on, below which its table is through sooner. A fixed number of members
+(`[0-9a-f]{32}`) stays with the backtracker's vector compare. No `match()` of
+another pattern pays for it: the length test of `Regex._match_fits` is its
+first step, too.
 
 ### Lists of strings (`literal_list.mojo`)
 
