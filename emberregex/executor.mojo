@@ -10,6 +10,7 @@ per-state heap allocations. SAVE states use in-place modification
 with restore-on-return to eliminate slot copying.
 """
 
+from .raw import Raw
 from .constants import (
     CHAR_NEWLINE,
     ascii_to_lower,
@@ -42,11 +43,16 @@ struct _LookTab(Copyable):
     var ok: List[UInt8]
     """A byte per position: does the body match starting there."""
 
+    var slots: List[Int]
+    """With `saves`, a row per position: the slots that match writes, and -1."""
+
     def __init__(out self, state: Int):
         self.state = state
         self.supported = False
         self.saves = False
         self.ok = List[UInt8]()
+
+        self.slots = List[Int]()
 
 
 struct _LookMemo(Copyable):
@@ -59,8 +65,8 @@ struct _LookMemo(Copyable):
 
     `state` — the lookaround state whose walk last gave up: its next
     evaluations skip the walk. `tabs` — the tables of the lookaheads that
-    were asked for one, for the input at (`addr`, `len`). A `no` answers the
-    assertion outright, and a `yes` too where the body has no group.
+    were asked for one, for the input at (`addr`, `len`). They answer the
+    assertion outright, with what it captures.
 
     `spent` — the steps of the walks of lookaheads so far. Each may be cheap
     and all of them together quadratic (`\\d(?=(?:\\d{3})+(?!\\d))` on one long
@@ -660,11 +666,15 @@ struct PikeVM[num_slots: Int, looks: Bool = True](Copyable):
                                     if tab.supported:
                                         known = Int(tab.ok.unsafe_get(sub_pos))
                                         if known == 1 and tab.saves:
-                                            known = 2
-                                if known == 0:
-                                    sub_end = -1
-                                elif known == 1 or known == 2 and state.negated:
-                                    sub_end = sub_pos
+                                            comptime NS = Self.num_slots
+                                            for s in range(NS):
+                                                var v = tab.slots.unsafe_get(
+                                                    sub_pos * NS + s
+                                                )
+                                                if v >= 0:
+                                                    sub_slots.unsafe_set(s, v)
+                                if known >= 0:
+                                    sub_end = sub_pos if known == 1 else -1
                                 elif look.state != state_idx:
                                     sub_end = _bt_try_match(
                                         self.nfa,
@@ -767,18 +777,17 @@ struct PikeVM[num_slots: Int, looks: Bool = True](Copyable):
         self, input: Span[Byte, origin], mut tab: _LookTab, mut look: _LookMemo
     ) -> Bool:
         """`tab.ok[q] = 1` iff the body of the lookahead `tab.state` matches
-        starting at `q`, for every `q` in `[0, len(input)]` —
-        one pass from the end of the input to its start, O(states) per
-        byte, where asking position by position costs a simulation over
-        the rest of the input each time.
+        starting at `q`, for every `q` in `[0, len(input)]`, and `tab.slots`
+        what that match captures: one pass from the end of the input to its
+        start, O(states) per byte, where asking position by position costs a
+        walk over the rest of the input each time.
 
-        `R(q)` is the set of body states from which MATCH is reachable
-        when the state is entered at `q`: MATCH itself (the body may end
-        anywhere), a consuming state that accepts byte `q` and whose
-        successor is in `R(q + 1)`, and every epsilon state (SPLIT, SAVE,
-        an ANCHOR that holds at `q`) with a successor in `R(q)`. Marks
-        are stamped with the position, so one array holds `R(q + 1)`
-        while the seeds of `R(q)` are collected and `R(q)` after.
+        Whether MATCH is reached from a state entered at `q` follows from the
+        same question for its successors: at `q + 1` behind a state that takes
+        a byte, at `q` behind the others, which are therefore answered in an
+        order where a successor comes first (the builder makes no cycle that
+        takes nothing). A SPLIT goes on through `out1` where that leads to
+        MATCH, as the walk does, and a group keeps the last write of the way.
 
         A lookahead inside the body is answered by a table of its own.
         Returns False, with `ok` unspecified, for a body that holds a
@@ -788,137 +797,137 @@ struct PikeVM[num_slots: Int, looks: Bool = True](Copyable):
         var ns = len(self.nfa.states)
         var n = len(input)
         var sub_start = self.nfa.states.unsafe_get(tab.state).sub_start
-        # The body: states reachable from `sub_start`.
-        var seen = List[Bool](length=ns, fill=False)
-        var body = List[Int]()
+        # The states of the body, each behind those it reaches without a byte.
+        # `seen`: 1 on the stack, 2 in `order`.
+        var seen = List[UInt8](length=ns, fill=0)
+        var order = List[Int]()
+        var roots = List[Int]()
+        roots.append(sub_start)
         var stack = List[Int]()
-        stack.append(sub_start)
-        while len(stack) > 0:
-            var s = stack.pop()
-            if s < 0 or seen.unsafe_get(s):
-                continue
-            seen.unsafe_set(s, True)
-            body.append(s)
-            ref st = self.nfa.states.unsafe_get(s)
-            match st.kind:
-                case .lookbehind | .backref | .atomic | .cut:
-                    return False
-                case .lookahead:
-                    ref inner = look.tabs[self._look_tab(input, s, look)]
-                    if not inner.supported:
-                        return False
-                    tab.saves = tab.saves or inner.saves
-                    stack.append(st.out1)
-                case .match:
-                    pass
-                case .split:
-                    stack.append(st.out1)
-                    stack.append(st.out2)
-                case .save:
-                    tab.saves = True
-                    stack.append(st.out1)
-                case .anchor | .char | .charset | .any:
-                    stack.append(st.out1)
-        # Epsilon predecessors of every body state, as offsets into one
-        # list (`poff[t] .. poff[t + 1]`).
-        var poff = List[Int](length=ns + 1, fill=0)
-        for i in range(len(body)):
-            ref st = self.nfa.states.unsafe_get(body.unsafe_get(i))
-            match st.kind:
-                case .split:
-                    if st.out1 >= 0:
-                        poff.unsafe_set(st.out1 + 1, poff[st.out1 + 1] + 1)
-                    if st.out2 >= 0:
-                        poff.unsafe_set(st.out2 + 1, poff[st.out2 + 1] + 1)
-                case .save | .anchor | .lookahead:
-                    if st.out1 >= 0:
-                        poff.unsafe_set(st.out1 + 1, poff[st.out1 + 1] + 1)
-                case _:
-                    pass
-        for t in range(ns):
-            poff.unsafe_set(t + 1, poff[t + 1] + poff[t])
-        var preds = List[Int](length=poff[ns], fill=0)
-        var at = poff.copy()
-        var consuming = List[Int]()
-        var accepts = List[Int]()
-        for i in range(len(body)):
-            var s = body.unsafe_get(i)
-            ref st = self.nfa.states.unsafe_get(s)
-            match st.kind:
-                case .split:
-                    if st.out1 >= 0:
-                        preds.unsafe_set(at[st.out1], s)
-                        at.unsafe_set(st.out1, at[st.out1] + 1)
-                    if st.out2 >= 0:
-                        preds.unsafe_set(at[st.out2], s)
-                        at.unsafe_set(st.out2, at[st.out2] + 1)
-                case .save | .anchor | .lookahead:
-                    if st.out1 >= 0:
-                        preds.unsafe_set(at[st.out1], s)
-                        at.unsafe_set(st.out1, at[st.out1] + 1)
-                case .match:
-                    accepts.append(s)
-                case _:
-                    assert st.kind.is_consuming(), "no pass looks further"
-                    consuming.append(s)
-
-        ref ok = tab.ok
-        ok.resize(n + 1, 0)
-        var mark = List[Int](length=ns, fill=-1)
-        var ptr = Pointer(input.unsafe_ptr())
-        var q = n
-        while q >= 0:
-            # Seeds of R(q), read while the marks still say R(q + 1).
-            stack.clear()
-            for i in range(len(accepts)):
-                stack.append(accepts.unsafe_get(i))
-            if q < n:
-                var ch = UInt32(ptr.unsafe_offset(q).unsafe_load())
-                for i in range(len(consuming)):
-                    var s = consuming.unsafe_get(i)
-                    ref st = self.nfa.states.unsafe_get(s)
-                    if st.out1 < 0 or mark.unsafe_get(st.out1) != q + 1:
-                        continue
-                    var hit = False
-                    match st.kind:
-                        case .char:
-                            hit = ch == st.char_value
-                        case .any:
-                            hit = ch != UInt32(CHAR_NEWLINE)
-                        case .charset:
-                            hit = self.nfa.charsets.unsafe_get(
-                                st.charset_index
-                            ).contains(ch)
-                        case _:
-                            pass
-                    if hit:
-                        stack.append(s)
-            # R(q): the seeds and their epsilon predecessors.
-            var seeds = len(stack)
-            for i in range(seeds):
-                mark.unsafe_set(stack.unsafe_get(i), q)
+        while len(roots) > 0:
+            stack.append(roots.pop())
             while len(stack) > 0:
-                var t = stack.pop()
-                for k in range(poff.unsafe_get(t), poff.unsafe_get(t + 1)):
-                    var s = preds.unsafe_get(k)
-                    if mark.unsafe_get(s) == q:
-                        continue
-                    ref st = self.nfa.states.unsafe_get(s)
-                    if (
-                        st.kind == NFAStateKind.anchor
-                        and not _nfa_anchor_holds(self.nfa, st, input, n, q)
-                    ):
-                        continue
-                    if st.kind == NFAStateKind.lookahead:
+                var s = stack[len(stack) - 1]
+                if seen.unsafe_get(s) != 0:
+                    _ = stack.pop()
+                    if seen.unsafe_get(s) == 1:
+                        seen.unsafe_set(s, 2)
+                        order.append(s)
+                    continue
+                seen.unsafe_set(s, 1)
+                ref st = self.nfa.states.unsafe_get(s)
+                match st.kind:
+                    case .lookbehind | .backref | .atomic | .cut:
+                        return False
+                    case .lookahead:
                         ref inner = look.tabs[self._look_tab(input, s, look)]
-                        if (inner.ok.unsafe_get(q) != 0) == st.negated:
-                            continue
-                    mark.unsafe_set(s, q)
-                    stack.append(s)
-            ok.unsafe_set(
-                q, UInt8(1) if mark.unsafe_get(sub_start) == q else UInt8(0)
-            )
-            q -= 1
+                        if not inner.supported:
+                            return False
+                        tab.saves = tab.saves or inner.saves and not st.negated
+                        stack.append(st.out1)
+                    case .match:
+                        pass
+                    case .split:
+                        stack.append(st.out1)
+                        if st.out2 >= 0:
+                            stack.append(st.out2)
+                    case .save:
+                        tab.saves = True
+                        stack.append(st.out1)
+                    case .anchor:
+                        stack.append(st.out1)
+                    case .char | .charset | .any:
+                        roots.append(st.out1)
+
+        comptime NS = Self.num_slots
+        var width = NS if tab.saves else 0
+        tab.ok.resize(n + 1, 0)
+        tab.slots.resize((n + 1) * width, -1)
+        # Per state its answer and slots at `q`, and at `q + 1`.
+        var here = List[Bool](length=ns, fill=False)
+        var behind = here.copy()
+        var row = List[Int](length=ns * width, fill=-1)
+        var row_behind = row.copy()
+        # Each state and, where it takes a byte, the one behind it, else -1:
+        # nearly all states of a wide body are out of it by that.
+        var steps = List[Int](capacity=2 * len(order))
+        for s in order:
+            ref st = self.nfa.states.unsafe_get(s)
+            steps.append(s)
+            steps.append(st.out1 if st.kind.is_consuming() else -1)
+        for q in range(n, -1, -1):
+            swap(here, behind)
+            swap(row, row_behind)
+            var sp = Raw(steps.unsafe_ptr())
+            var hp = Raw(here.unsafe_ptr())
+            var bp = Raw(behind.unsafe_ptr())
+            for i in range(0, len(steps), 2):
+                var s = sp[unsafe_offset=i]
+                var to = sp[unsafe_offset=i + 1]
+                if to >= 0 and not bp[unsafe_offset=to]:
+                    hp[unsafe_offset=s] = False
+                    continue
+                ref st = self.nfa.states.unsafe_get(s)
+                var next = st.out1
+                var ok = False
+                var takes = False
+                var inner = -1
+                match st.kind:
+                    case .match:
+                        for k in range(width):
+                            row.unsafe_set(s * width + k, -1)
+                        hp[unsafe_offset=s] = True
+                        continue
+                    case .split:
+                        if not hp[unsafe_offset=next]:
+                            next = st.out2
+                        ok = next >= 0
+                    case .save:
+                        ok = True
+                    case .anchor:
+                        ok = _nfa_anchor_holds(self.nfa, st, input, n, q)
+                    case .lookahead:
+                        inner = self._look_tab(input, s, look)
+                        ref t = look.tabs[inner]
+                        ok = (t.ok.unsafe_get(q) != 0) != st.negated
+                        if st.negated or not t.saves:
+                            inner = -1
+                    case .char:
+                        takes = True
+                        ok = q < n and st.char_value == UInt32(
+                            input.unsafe_get(q)
+                        )
+                    case .any:
+                        takes = True
+                        ok = q < n and input.unsafe_get(q) != CHAR_NEWLINE
+                    case .charset:
+                        takes = True
+                        ok = q < n and self.nfa.charsets.unsafe_get(
+                            st.charset_index
+                        ).contains(UInt32(input.unsafe_get(q)))
+                    case _:
+                        assert False, "the order holds no such state"
+                ok = ok and (takes or hp[unsafe_offset=next])
+                hp[unsafe_offset=s] = ok
+                if not ok:
+                    continue
+                for k in range(width):
+                    var v = (row_behind if takes else row).unsafe_get(
+                        next * width + k
+                    )
+                    if v < 0 and inner >= 0:
+                        v = look.tabs[inner].slots.unsafe_get(q * width + k)
+                    row.unsafe_set(s * width + k, v)
+                if st.kind == NFAStateKind.save and st.save_slot < width:
+                    var at = s * width + st.save_slot
+                    if row.unsafe_get(at) < 0:
+                        row.unsafe_set(at, q)
+            if hp[unsafe_offset=sub_start]:
+                tab.ok.unsafe_set(q, 1)
+                for k in range(width):
+                    tab.slots.unsafe_set(
+                        q * width + k, row.unsafe_get(sub_start * width + k)
+                    )
         return True
 
     @no_inline

@@ -352,9 +352,8 @@ def test_pike_lookahead_table_decides_every_position_once() raises:
     # for the abandoned walk and a nested simulation over the rest of the
     # input at EVERY position: quadratic per search (`(?=(a+)+b)a` over
     # 5000 `a`s took 0.94 s; 0.6 ms now). It builds one reverse table
-    # instead — for each position, does the body match there — and only a
-    # positive assertion that holds still runs the nested simulation, for
-    # its captures. Runtime-built NFAs, driven directly: no comptime
+    # instead: for each position, does the body match there, and what does it
+    # capture. Runtime-built NFAs, driven directly: no comptime
     # instantiation, no lane pin.
     var nfa = _build_static_nfa("(?=(a+)+b)a")
     var num_states = len(nfa.states)
@@ -367,8 +366,7 @@ def test_pike_lookahead_table_decides_every_position_once() raises:
     assert_equal(len(bufs.look.tabs), 1)
     assert_true(bufs.look.tabs[0].supported)
     # The same buffers on another input: the table is not kept (`keep`
-    # is the verb loops' word that the input is the same), and the hit's
-    # captures come from the nested run.
+    # is the verb loops' word that the input is the same).
     var hit = "c" + String("a") * 3000 + "b"
     var m = vm._execute_with_bufs(hit.as_bytes(), 0, bufs, unanchored=True)
     assert_true(m.matched)
@@ -385,6 +383,9 @@ def test_pike_lookahead_table_decides_every_position_once() raises:
         ("(?=(?:.|a)*b|a(.)c)a", "axb\naac a\nc abc\na"),
         # (A lookahead in the body has a table of its own.)
         ("(?=(\\d{3})+(?!\\d))\\d", "1234567 12 a333 4444444"),
+        # (A capturing one, whose group a later write replaces.)
+        ("(?=(?:(?=.(b))a|(?=(.))c){1,3}|(d))\\w", "abcab cab acbd bbab"),
+        ("(?=(?:(a)|b)*?(?:(b)|)c)\\w", "abcab cab acbd bbabac c"),
     ]:
         var nfa2 = _build_static_nfa(c[0])
         var sub = -1
@@ -394,9 +395,9 @@ def test_pike_lookahead_table_decides_every_position_once() raises:
                 look = i
                 sub = nfa2.states[i].sub_start
         assert_true(sub >= 0)
-        var vm2 = PikeVM[2](nfa2^)
+        var vm2 = PikeVM[6](nfa2^)
         var text = String(c[1])
-        var memo = _VMBuffers(1, 2)
+        var memo = _VMBuffers(1, 6)
         ref tab = memo.look.tabs[
             vm2._look_tab(text.as_bytes(), look, memo.look)
         ]
@@ -405,12 +406,15 @@ def test_pike_lookahead_table_decides_every_position_once() raises:
         assert_equal(len(ok), text.byte_length() + 1)
         var yes = 0
         for q in range(text.byte_length() + 1):
-            var slots = List[Int](length=3, fill=-1)
+            var slots = List[Int](length=7, fill=-1)
             var end = vm2._look_pike(text.as_bytes(), sub, q, -1, slots)
             assert_equal(
                 Int(ok[q]), 1 if end >= 0 else 0, String(c[0], " at ", q)
             )
             yes += Int(ok[q])
+            if end >= 0:
+                for i in range(6):
+                    assert_equal(tab.slots[6 * q + i], slots[i], c[0])
         assert_true(yes > 4 and yes < text.byte_length())
 
 
