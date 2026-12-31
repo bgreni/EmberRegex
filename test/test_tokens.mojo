@@ -6,7 +6,9 @@ the Pike VM: dense, broken, at every length around a window, and with a match
 longer than one now and then."""
 
 from emberregex import Regex
-from emberregex.tokens import TokWindow, _NearGate
+from emberregex.engine import _lane_tok_least
+from emberregex.flags import RegexFlags
+from emberregex.tokens import TOK_NEAR, TokWindow, _NearGate
 from emberregex.simd_kernels import HAS_FAST_BYTE_SHUFFLE
 from std.testing import assert_equal, assert_false, assert_true, TestSuite
 
@@ -243,6 +245,12 @@ def test_matches_far_apart() raises:
         assert_equal(rng[0], -1)
         assert_equal(gate.skip, 1 - m[1])
     assert_equal(C._near_gate(62, 0).skip, 1)
+    # Two loops behind one byte take their time in the walk: a window with one
+    # match is no failure there (tags 36 bytes apart: 1.6 times as long).
+    comptime LEAST = _lane_tok_least[",\\s*", RegexFlags()]()
+    assert_true(LEAST[0] == TOK_NEAR and LEAST[1])
+    comptime TAGS = _lane_tok_least["<(\\w+)[^>]*>", RegexFlags()]()
+    assert_true(TAGS[0] == 2 and not TAGS[1])
     # Side by side they stay this lane's from window to window.
     var dense = "ab, " * 50
     var gate = _NearGate()

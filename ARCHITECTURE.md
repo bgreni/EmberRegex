@@ -1038,15 +1038,15 @@ in any text where it has a scan for something rare (a literal prefix of two
 bytes or more, a pivot, one byte or two in front of one loop: `_tok_second`) or
 a byte to ask for that is not there. `(?m)^` without captures goes from line to
 line there (`_near_walks`): the table of `(?m)^\s*#.*$` reads every byte of a
-line without a `#`. A window more than `TOK_FAR` bytes on (64
-where that lane has a scan or a plan) counts for the gate as none would, and
-so does one with too few places that can begin a match where that lane goes from
-one to the next by itself (`_lane_tok_least`): `,\s*` over prose took 1.8 times as
-long in masks. The window behind one with a match is read all the same, also
-where that lane scans for something rare: over CSV the next comma is there. Only
-where that lane is the bare backtracker with a wide set of start bytes and
-nothing to scan for (`_lane_tok_patient`: `\b(\w+)\s+\1\b`) the tokens go on
-however many attempts fail.
+line without a `#`. Where that lane has a scan or a plan of its own, a window
+more than `TOK_FAR` (64) bytes on counts for the gate as none would, and so does
+one with too few places that can begin a match where that lane goes from one to
+the next by itself (`_lane_tok_least`): `,\s*` over prose took 1.8 times as long
+in masks. The window behind one with a match is read all the same, also where
+that lane scans for something rare: over CSV the next comma is there. Only where
+that lane is the bare backtracker with a wide set of start bytes and nothing to
+scan for (`_lane_tok_patient`: `\b(\w+)\s+\1\b`) the tokens go on however many
+attempts fail.
 
 ### Empty matches in a row (`_lane_empty_run`)
 

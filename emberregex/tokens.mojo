@@ -71,11 +71,13 @@ comptime TOK_FAILS = 12
 list of strings between the pairs of a JSON line has nine."""
 comptime TOK_FAILS_SCAN = 5
 """The same where that lane scans for something or has a start plan, and goes
-past what fails quicker than the masks do."""
+past what fails quicker than the masks do; and where only a window can still
+fail (`TokPlan.then`)."""
 comptime TOK_THEN = 12
 """The most bytes `TokPlan.then` has: the digits, `.` and `%`."""
-comptime TOK_FAR = 128
-"""How far on the next window with a candidate may be."""
+comptime TOK_FAR = 64
+"""How far on the next window with a candidate may be, where the search lane
+has a scan or a plan of its own to go there."""
 comptime TOK_BLOCKS = 2
 """Blocks of 64 bytes without a candidate after which it does."""
 
@@ -1576,6 +1578,7 @@ def tok_next[
     far: Bool,
     least: Int,
     strict: Bool,
+    scanned: Bool,
 ](
     input: Span[Byte, _],
     mut pos: Int,
@@ -1591,7 +1594,8 @@ def tok_next[
     `allowed`: how many attempts may fail, 0 for any number: it has none at
     all. `least`: a window with fewer candidates (runs of them) is no success,
     because that lane goes from one to the next by itself; `strict`: it is a
-    failure. 0 where that lane has nothing to do so with.
+    failure. 0 where that lane has nothing to do so with. `scanned`: it goes
+    over a gap with a scan, so one of more than TOK_FAR bytes is a failure.
 
     `near` is asked in front of a window, not of a match: a window with places
     left is worth its next one whatever has been before, and what the gate
@@ -1602,7 +1606,9 @@ def tok_next[
         if unlikely(w.starts == 0):
             var next = pos
             var used = w.base >= 0
-            if w.room == 63 and not near.asked():
+            # (The last window is this lane's whatever the gate says: the other
+            # one's set-up takes longer than to see that nothing is there.)
+            if w.room == 63 and len(input) - pos >= 63 and not near.asked():
                 w.leave()
                 return (-1, -1)
             if used:
@@ -1668,8 +1674,11 @@ def tok_next[
                 comptime if least > 0:
                     few = Int(pop_count(w.starts & ~(w.starts << 1))) < least
                 comptime if allowed > 0:
-                    comptime FAR = 64 if least > 0 else TOK_FAR
-                    if few if comptime (strict) else pos - since > FAR:
+                    # (Where that lane has no scan it is no better at a gap that
+                    # `_tok_far` crosses.)
+                    if few if comptime (strict) else (
+                        comptime (scanned) and pos - since > TOK_FAR
+                    ):
                         near.answer(False)
                     elif not few and (comptime (strict) or hit):
                         comptime if allowed == TOK_FAILS and not strict:

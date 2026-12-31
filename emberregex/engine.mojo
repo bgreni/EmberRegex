@@ -3210,9 +3210,10 @@ def _lane_tok_least[pattern: String, flags: RegexFlags]() -> Tuple[Int, Bool]:
     """`tok_next`'s `least` and `strict`: one match in 63 bytes is the search
     lane's, if that has a scan or a plan for the next place that can begin one.
     (A table that is stepped over what lies between takes five times as long as
-    the masks: `(\\w+)\\s+(\\w+)`.)"""
+    the masks: `(\\w+)\\s+(\\w+)`. And with a second loop, or groups, that lane's
+    walk is what takes the time.)"""
     comptime R = Regex[pattern, flags]
-    comptime if _byte_count(R._first_byte_bitmap) <= 2:
+    comptime if R._tok_scans:
         return (TOK_NEAR, True)
     comptime RARE = bits_prob(
         bitcast[DType.uint64, 4](R._first_byte_bitmap)
@@ -11865,6 +11866,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             far=not Self._tok_second,
             least=_lane_tok_least[Self.pattern, Self.flags]()[0],
             strict=_lane_tok_least[Self.pattern, Self.flags]()[1],
+            scanned=Self._tok_second
+            or Self._use_plan
+            or Self._strategy.fprefix_len > 0,
         ](input, pos, w, near, slots)
 
     @staticmethod
