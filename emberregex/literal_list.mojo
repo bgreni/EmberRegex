@@ -49,12 +49,10 @@ from .raw import Raw, filled
 from .set_index import BYTE_FREQ, _cell_freq
 from .simd_kernels import (
     HAS_FAST_BYTE_SHUFFLE,
-    HAS_TABLE_64,
     WORD_BITS,
     _class_hit,
     class_masks,
     nibble_lookup,
-    table_lookup_64,
 )
 from .simd_scan import (
     LANE_BIT_SHIFT,
@@ -101,9 +99,11 @@ comptime _MUL = UInt64(0x9E3779B97F4A7C15)
 comptime _EITHER = 256
 comptime _FOLD8 = UInt64(0x2020202020202020)
 
-# Bytes of the table of an offset: a bit for the low six bits of a byte, or two
-# nibbles.
-comptime _ROW = 64 if HAS_TABLE_64 else 32
+# Bytes of the table of an offset: a row for either nibble of a byte. Not one of
+# 64 cells where a target looks that up at once (`HAS_TABLE_64`): it goes by six
+# bits of a byte, so most of what it saved it let by, and most lists were
+# refused.
+comptime _ROW = 32
 comptime _F8 = SIMD[DType.float64, 8]
 # How often the strings are dealt out into the buckets.
 comptime _DEALS = 3
@@ -184,7 +184,7 @@ struct LiteralList(Movable):
 
     var plan: ListPlan
     var tables: String
-    """The masks (two nibble tables an offset, or one of 64 cells) or the gram
+    """The masks (two nibble tables an offset) or the gram
     table; 16 bits for every hash, where its strings begin; every string's
     first eight bytes, then the bits of those that count; four words a string:
     its size, the same two for the eight bytes behind those (or the last eight,
@@ -638,23 +638,16 @@ def _plan_masks(
                 ]
                 for both in range(1 + cell // _EITHER):
                     var v = (cell & 255) - 32 * both
-                    comptime if _ROW == 64:
-                        out[unsafe_offset=64 * j + (v & 63)] |= bit
-                    else:
-                        out[unsafe_offset=32 * j + (v & 15)] |= bit
-                        out[unsafe_offset=32 * j + 16 + (v >> 4)] |= bit
+                    out[unsafe_offset=32 * j + (v & 15)] |= bit
+                    out[unsafe_offset=32 * j + 16 + (v >> 4)] |= bit
         var passes = _F8(1.0)
         for j in range(k):
             var sums = _F8(0.0)
             for v in range(256):
-                var bits: UInt8
-                comptime if _ROW == 64:
-                    bits = out[unsafe_offset=64 * j + (v & 63)]
-                else:
-                    bits = (
-                        out[unsafe_offset=32 * j + (v & 15)]
-                        & out[unsafe_offset=32 * j + 16 + (v >> 4)]
-                    )
+                var bits = (
+                    out[unsafe_offset=32 * j + (v & 15)]
+                    & out[unsafe_offset=32 * j + 16 + (v >> 4)]
+                )
                 if bits != 0:
                     sums += (
                         (SIMD[DType.uint8, 8](bits) & _BIT)
@@ -883,17 +876,9 @@ def list_find[
 @always_inline
 def _bucket_at[j: Int](tables: Pointer[UInt8, _], v: _V) -> _V:
     """The buckets with a string that has the lane's byte at offset `j`."""
-    comptime if _ROW == 64:
-        return rebind[_V](
-            table_lookup_64(
-                tables.unsafe_offset(64 * j).unsafe_load[width=64](),
-                rebind[SIMD[DType.uint8, 64]](v),
-            )
-        )
-    else:
-        var lo = tables.unsafe_offset(32 * j).unsafe_load[width=16]()
-        var hi = tables.unsafe_offset(32 * j + 16).unsafe_load[width=16]()
-        return nibble_lookup(lo, v & 15) & nibble_lookup(hi, v >> 4)
+    var lo = tables.unsafe_offset(32 * j).unsafe_load[width=16]()
+    var hi = tables.unsafe_offset(32 * j + 16).unsafe_load[width=16]()
+    return nibble_lookup(lo, v & 15) & nibble_lookup(hi, v >> 4)
 
 
 @always_inline
