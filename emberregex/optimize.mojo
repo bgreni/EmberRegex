@@ -11,6 +11,7 @@ from .nfa import NFA, NFAStateKind, split_cycle_flags
 from .charset import BITMAP_WIDTH
 from .static_bytes import pack_int_lists, table_bytes, unpack_int_lists
 from std.collections import Array
+from std.memory import bitcast
 
 
 def extract_literal_prefix(nfa: NFA) -> List[UInt8]:
@@ -1577,139 +1578,112 @@ def rev_inner_safe(nfa: NFA, lit: InnerLiteral) -> Bool:
     var ls = lit.lit_state
     if not lit.valid or ls < 0 or ls >= n:
         return False
-    var litset = SIMD[DType.uint8, 32](0)
+    comptime Set = SIMD[DType.uint64, 4]
+    var own = Set(0)
     for k in range(len(lit.bytes)):
         var b = Int(lit.bytes[k])
-        litset[b >> 3] = litset[b >> 3] | (UInt8(1) << UInt8(b & 7))
-        if lit.caseless[k]:
-            var u = b - 32
-            litset[u >> 3] = litset[u >> 3] | (UInt8(1) << UInt8(u & 7))
+        for u in range(b - 32 * Int(lit.caseless[k]), b + 1, 32):
+            own[u >> 6] |= UInt64(1) << UInt64(u & 63)
 
-    var seen = List[Bool](fill=False, length=n)
-    var consuming = List[Int]()
-    var consumed = SIMD[DType.uint8, 32](0)
-    var stack: List[Int] = [nfa.start]
-    while len(stack) > 0:
-        var s = stack.pop()
-        if s < 0 or s >= n or s == ls or seen[s]:
+    # The consuming states of the prefix: those that the match starts with,
+    # and then those behind them.
+    var takes_l = List[Int](unsafe_uninit_length=n + 1)
+    var takes = Raw(takes_l.unsafe_ptr())
+    var sets_l = List[Set](unsafe_uninit_length=n + 1)
+    var sets = Raw(sets_l.unsafe_ptr())
+    # 1: a state of the prefix, 2: no byte is between it and the literal.
+    var mark_l = List[Int](fill=0, length=n)
+    var mark = Raw(mark_l.unsafe_ptr())
+    var stack_l = List[Int](unsafe_uninit_length=2 * n + 2)
+    var stack = Raw(stack_l.unsafe_ptr())
+    stack[unsafe_offset=0] = nfa.start
+    var top = 1
+    var count = 0
+    var done = 0
+    var first = -1
+    var opens = False
+    var all = Set(0)
+    while True:
+        if top == 0:
+            if first < 0:
+                first = count
+            if done == count:
+                break
+            stack[unsafe_offset=0] = sp[
+                unsafe_offset=takes[unsafe_offset=done]
+            ].out1
+            done += 1
+            top = 1
+        top -= 1
+        var s = stack[unsafe_offset=top]
+        if s == ls:
+            opens = opens or first < 0
             continue
-        seen[s] = True
-        var k = sp[unsafe_offset=s].kind
-        match k:
-            case .split:
-                stack.append(sp[unsafe_offset=s].out1)
-                stack.append(sp[unsafe_offset=s].out2)
-            case .save | .anchor:
-                stack.append(sp[unsafe_offset=s].out1)
-            case .match:
-                continue
+        if s < 0 or s >= n or mark[unsafe_offset=s] != 0:
+            continue
+        mark[unsafe_offset=s] = 1
+        ref st = sp[unsafe_offset=s]
+        match st.kind:
             case .char | .charset | .any:
-                consuming.append(s)
-                consumed |= _state_bytes(nfa, s)
-                stack.append(sp[unsafe_offset=s].out1)
+                var set = bitcast[DType.uint64, 4](_state_bytes(nfa, s))
+                takes[unsafe_offset=count] = s
+                sets[unsafe_offset=count] = set
+                all |= set
+                count += 1
+            case .split | .save | .anchor:
+                stack[unsafe_offset=top] = st.out1
+                stack[unsafe_offset=top + 1] = st.out2
+                top += 2
+            case .match:
+                pass
             case _:
                 return False  # lookaround / backreference
-    if (litset & ~consumed).reduce_or() != 0:
+    if (own & ~all).reduce_or() != 0:
         return True
-
-    # Separator. Epsilon predecessors of the literal state, transitively.
-    var into = List[Bool](fill=False, length=n)  # epsilon-reaches `ls`
-    into[ls] = True
-    var changed = True
-    while changed:
-        changed = False
-        for s in range(n):
-            if into[s] or not seen[s]:
-                continue
-            var k = sp[unsafe_offset=s].kind
-            var hit = False
-            match k:
-                case .split:
-                    var o1 = sp[unsafe_offset=s].out1
-                    var o2 = sp[unsafe_offset=s].out2
-                    hit = (o1 >= 0 and o1 < n and into[o1]) or (
-                        o2 >= 0 and o2 < n and into[o2]
-                    )
-                case .save | .anchor:
-                    var o = sp[unsafe_offset=s].out1
-                    hit = o >= 0 and o < n and into[o]
-                case _:
-                    pass
-            if hit:
-                into[s] = True
-                changed = True
-    if into[nfa.start]:
+    if opens:
         return False  # the literal can start the match
-    # Last separator: the consuming states that lead into the literal.
-    if _separator_ok(nfa, consuming, into, litset, lead_in=True):
-        return True
-    # First separator (`\\s[a-zA-Z]{0,12}ing`): the consuming states the
-    # match starts with.
-    var first = List[Bool](fill=False, length=n)
-    var stack2: List[Int] = [nfa.start]
-    var seen2 = List[Bool](fill=False, length=n)
-    while len(stack2) > 0:
-        var s = stack2.pop()
-        if s < 0 or s >= n or s == ls or seen2[s]:
-            continue
-        seen2[s] = True
-        var k = sp[unsafe_offset=s].kind
-        match k:
-            case .split:
-                stack2.append(sp[unsafe_offset=s].out1)
-                stack2.append(sp[unsafe_offset=s].out2)
-            case .save | .anchor:
-                stack2.append(sp[unsafe_offset=s].out1)
-            case .char | .charset | .any:
-                first[s] = True
-            case _:
-                pass
-    return _separator_ok(nfa, consuming, first, litset, lead_in=False)
+    mark[unsafe_offset=ls] = 2
 
+    @always_inline
+    def leads(o: Int) {imm} -> Bool:
+        return 0 <= o < n and mark[unsafe_offset=o] == 2
 
-def _separator_ok(
-    nfa: NFA,
-    consuming: List[Int],
-    mark: List[Bool],
-    litset: SIMD[DType.uint8, 32],
-    lead_in: Bool,
-) -> Bool:
-    """The separator test of `rev_inner_safe`. The candidate separator
-    states are the consuming prefix states whose `out1` is marked
-    (`lead_in`: they lead into the literal) or that are themselves marked
-    (the states a match starts with). They must all accept one class C,
-    C must share no byte with the literal, and every OTHER consuming
-    prefix state must share none with C — then the separator run cannot
-    be slid across the literal or the rest of the prefix."""
-    var n = len(nfa.states)
-    var sep = SIMD[DType.uint8, 32](0)
-    var have_sep = False
-    var is_sep = List[Bool](fill=False, length=len(consuming))
-    for i in range(len(consuming)):
-        var s = consuming[i]
-        var hit: Bool
-        if lead_in:
-            var o = nfa.states[s].out1
-            hit = o >= 0 and o < n and mark[o]
-        else:
-            hit = mark[s]
-        if not hit:
-            continue
-        is_sep[i] = True
-        var bs = _state_bytes(nfa, s)
-        if not have_sep:
-            sep = bs
-            have_sep = True
-        elif bs.ne(sep).reduce_or():
-            return False
-    if not have_sep or (sep & litset).reduce_or() != 0:
-        return False
-    for i in range(len(consuming)):
-        if is_sep[i]:
-            continue
-        if (_state_bytes(nfa, consuming[i]) & sep).reduce_or() != 0:
-            return False
-    return True
+    var again = True
+    while again:
+        again = False
+        for s in range(n):
+            ref st = sp[unsafe_offset=s]
+            if (
+                mark[unsafe_offset=s] == 1
+                and not st.kind.is_consuming()
+                and (leads(st.out1) or leads(st.out2))
+            ):
+                mark[unsafe_offset=s] = 2
+                again = True
+    # The separator: the states that lead into the literal, or those that the
+    # match starts with (`\\s[a-zA-Z]{0,12}ing`). They take one class, which
+    # has no byte of the literal and none of any other state's: the run of it
+    # cannot be slid across the literal or the rest of the prefix.
+    for way in range(2):
+        var sep = Set(0)
+        var others = own
+        var ok = True
+        for i in range(count):
+            var set = sets[unsafe_offset=i]
+            if (
+                i
+                < first if way
+                == 1 else leads(sp[unsafe_offset=takes[unsafe_offset=i]].out1)
+            ):
+                ok = ok and (
+                    sep.reduce_or() == 0 or sep.ne(set).reduce_or() == False
+                )
+                sep = set
+            else:
+                others |= set
+        if ok and sep.reduce_or() != 0 and (sep & others).reduce_or() == 0:
+            return True
+    return False
 
 
 comptime _RANKS_HIGH = (
