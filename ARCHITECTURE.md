@@ -770,8 +770,11 @@ the fingerprint asks apart.
 The patterns that no table can run (lookaround, backreferences, `\b`
 under `(*UCP)`) get these plans, too, from fewer bytes on
 (`PLAN_MIN_REST_BT`). A plan takes
-nothing from the lane behind it. With fewer than `PLAN_MIN_REST` bytes to go
-it is not asked, and with more an attempt is made first at the first
+nothing from the lane behind it. With fewer than `PLAN_MIN_REST` (256) bytes to
+go it is not asked, or, where the lane is a scan for the bytes a match begins with
+and an attempt at each of them, with so few that `PLAN_STOPS` of those are
+expected (64 at the least, `_plan_stops_often`): `(?i)\b(?:error|fatal)\b` stops at every
+other word of a line. With more an attempt is made first at the first
 candidate within `PLAN_NEAR` bytes, or on the backtracker lane at that lane's
 own first candidate (`GapAt.near_now`; a list verb leaves that out as long as
 it finds nothing), and in a long text only when the required byte is among the

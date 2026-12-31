@@ -1609,6 +1609,11 @@ comptime LF_PIVOT_ATTEMPTS = 2
 # begin (`\w+ \d+`): those scans go a byte at a time there.
 comptime PLAN_MIN_REST = 256
 comptime PLAN_MIN_REST_COMMON = 96
+# ...or where the lane is a scan for the bytes a match begins with and an
+# attempt at each that it finds, so many that PLAN_STOPS of them are expected,
+# but no fewer than this (the start masks read windows of 64 bytes).
+comptime PLAN_MIN_REST_STOPS = 64
+comptime PLAN_STOPS = 2.5
 # ...and this many in front of the backtracker alone, which makes an attempt
 # at every candidate: the first of them is always its own (`GapAt.near_now`).
 comptime PLAN_MIN_REST_BT = 24
@@ -3469,6 +3474,20 @@ def _lane_gap_on[pattern: String, flags: RegexFlags]() -> Bool:
     return False
 
 
+def _lane_plan_stops_often[pattern: String, flags: RegexFlags]() -> Bool:
+    comptime R = Regex[pattern, flags]
+    comptime if (
+        R._use_lf_lane
+        and not R._use_lazy_lf
+        and R._lf_pivot[0] < 0
+        and not R._use_scan_filter
+        and R._strategy.first_byte_useful
+        and R._strategy.start_anchor != AnchorKind.bol_multiline
+    ):
+        return True
+    return False
+
+
 def _lane_gap_fp[pattern: String, flags: RegexFlags]() -> Bool:
     comptime R = Regex[pattern, flags]
     comptime if R._use_gap and R._gap.narrows() and R._fp.valid:
@@ -3523,6 +3542,12 @@ def _start_plans[pattern: String, flags: RegexFlags]() -> StartPlans:
             R._strategy.start_anchor != AnchorKind.bol_multiline
         ):
             min_rest = PLAN_MIN_REST_COMMON
+        comptime if R._plan_stops_often:
+            # A fingerprint reads such a text in the time of a stop or two.
+            var stops = first * (0.25 if R._use_word_start else 1.0)
+            # (No share at all: `[\x01\x02]`.)
+            if stops * Float64(min_rest) > PLAN_STOPS:
+                min_rest = max(PLAN_MIN_REST_STOPS, Int(PLAN_STOPS / stops))
     comptime if not R._use_lf_lane:
         min_rest = PLAN_MIN_REST_BT
     var scan_rest = min_rest
@@ -4618,6 +4643,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     comptime _asks_part = _lane_asks_part[Self.pattern, Self.flags]()
     comptime _use_plan = _lane_use_plan[Self.pattern, Self.flags]()
     comptime _plan_min_rest = Self._plans.min_rest
+    comptime _plan_stops_often = _lane_plan_stops_often[
+        Self.pattern, Self.flags
+    ]()
     comptime _plan_scan_rest = Self._plans.scan_rest
     comptime _plan_hop_shift = _lane_plan_hop_shift[Self.pattern, Self.flags]()
     # `_plan_scan` stops where nothing is alive, to go on at the plan's next
@@ -5904,6 +5932,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 elif self._plan_worth(input, p) and walk.pike[].gap.on(p):
                     if self._ask_again(input, p, walk.pike[].gap):
                         return (-1, -1)
+                    p = self._plan_first_stop(input, p)
+                    if p < 0:
+                        return (-1, -1)
                     var r = self._plan_lane(input, p, walk, slots, fill)
                     if r[0] > -2:
                         return r
@@ -6430,6 +6461,24 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     ](self, input: Span[Byte, origin], pos: Int) -> Bool:
         """Is there enough input behind `pos` for the start plan?"""
         return len(input) - pos >= Self._plan_min_rest
+
+    @always_inline
+    def _plan_first_stop[
+        origin: Origin, //
+    ](self, input: Span[Byte, origin], pos: Int) -> Int:
+        """Where the plan is asked from: in a short text the first byte that a
+        match can begin with, or -1 where there is none, which is what the
+        lane sees first. `pos` where that leaves too little for the plan."""
+        comptime if Self._plan_stops_often and (
+            Self._plan_min_rest < PLAN_MIN_REST
+        ):
+            if len(input) - pos < PLAN_MIN_REST:
+                var p = self._next_candidate_pos(input, len(input), pos)
+                if p >= len(input):
+                    return -1
+                if self._plan_worth(input, p):
+                    return p
+        return pos
 
     @always_inline
     def _plan_near[
@@ -9894,8 +9943,11 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                     # match in front needs no plan.
                     if self._plan_attempt[True](input, start) >= 0:
                         return True
+                from_ = self._plan_first_stop(input, start)
+                if from_ < 0:
+                    return False
                 # The verdict, or where to go on from.
-                from_ = self._plan_is_match(input, start)
+                from_ = self._plan_is_match(input, from_)
                 if from_ < 0:
                     return from_ == -2
         var lit_pos = -1

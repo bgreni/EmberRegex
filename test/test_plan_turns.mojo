@@ -97,5 +97,26 @@ def test_plan_behind_the_scan_for_one_byte() raises:
     _long["(?u)[А-ЯЁ][а-яё]+ [А-ЯЁ]\\."](["Иван Б ", "А. "], "Петров В.")
 
 
+def test_plan_on_a_line() raises:
+    """Where many bytes can begin a match the plan is asked on a short text,
+    too, from the first of them on."""
+    comptime Q = Regex["(?i)\\b(?:union\\s+all|drop\\s+it|or\\s+1)\\b"]
+    assert_true(Q._use_lf_dfa and Q._plan_stops_often)
+    comptime if HAS_FAST_BYTE_SHUFFLE:
+        assert_true(Q._use_fp and Q._plan_min_rest == 64)
+    _sweep["(?i)\\b(?:union\\s+all|drop\\s+it|or\\s+1)\\b"](
+        ["order ", "union ", "all", "DROP it", " or", " 1", "- - - - ", "for 1"]
+    )
+    comptime D = Regex["(\\d+)-(\\d+)-(\\d+)"]
+    comptime if HAS_FAST_BYTE_SHUFFLE:
+        assert_true(64 <= D._plan_min_rest < 96)
+    _sweep["(\\d+)-(\\d+)-(\\d+)"](["12", "-", "1-2-3", "x", " ab cd ef "])
+    # A first byte that no text is taken to have.
+    comptime Z = Regex["[\\x01\\x02](?:ab|cd)x?"]
+    assert_true(Z._plan_stops_often)
+    var z = Z()
+    assert_equal(z.search("ab \x02cdx").end, 7)
+
+
 def main() raises:
     TestSuite.discover_tests[__functions_in_module()]().run()
