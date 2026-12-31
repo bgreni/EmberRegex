@@ -1008,20 +1008,32 @@ struct TokWindow(ImplicitlyCopyable, Movable, TrivialRegisterPassable):
         @always_inline
         def bits_of_set[k: Int]() {imm v} -> UInt64:
             comptime S = ByteSet(P.bits(k), 255)
-            return v.fit(_set_bits[S](v.bytes))
+            return _set_bits[S](v.bytes)
 
+        # The sets that are looked at side by side come before any `fit`, which
+        # has a branch: compares that two of them share would otherwise live
+        # across it, and AVX2 takes such a vector of bits apart lane by lane
+        # (`[^,"\\n]*` over a short row: 60 `vpextrb`).
         comptime HERE = P.first if P.first >= 0 else 0
-        var c = bits_of_set[HERE]()
-        self.put[HERE](c)
-        # (Not in front of `fit`, a cheaper test: that cost every short text with
-        # a match 5 to 10 ns.)
-        comptime if P.first >= 0 and not P.by_line and not P.at_end:
+        comptime ALONE = P.first >= 0 and not P.by_line and not P.at_end
+        var c = UInt64(0)
+        comptime if ALONE:
+            c = v.fit(bits_of_set[HERE]())
+            # (Not in front of `fit`, a cheaper test: that cost every short text
+            # with a match 5 to 10 ns.)
             if c == 0:
                 self.starts = 0
                 return
         comptime for k in range(P.n):
-            comptime if k != HERE:
+            comptime if k != HERE or not ALONE:
                 self.put[k](bits_of_set[k]())
+        comptime for k in range(P.n):
+            comptime if k != HERE or not ALONE:
+                self.put[k](v.fit(self.get[k]()))
+        comptime if ALONE:
+            self.put[HERE](c)
+        else:
+            c = self.get[HERE]()
         comptime if P.first < 0:
             c = (UInt64(1) << UInt64(self.room)) - 1
         comptime if P.by_line:
