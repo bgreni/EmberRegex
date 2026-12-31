@@ -99,7 +99,22 @@ def scan_lengths() -> List[Int]:
     """Every length to 130 (two chunks of the widest vector) and some at
     which the unrolled loops and their aligned entries run."""
     var out = [n for n in range(131)]
-    for n in [255, 256, 257, 263, 519, 520, 1023, 1031, 1032, 1097, 1290, 2100]:
+    for n in [
+        255,
+        256,
+        257,
+        263,
+        519,
+        520,
+        1023,
+        1024,
+        1025,
+        1031,
+        1032,
+        1097,
+        1290,
+        2100,
+    ]:
         out.append(n)
     return out^
 
@@ -290,6 +305,7 @@ def test_start_scans() raises:
     )
     # Class runs in UTF-8 mode: characters cut off at the end of the text.
     _whole["(?u)[а-я中-龥]{2,}"](["при", "вет", " ", "中文", "é", "x"])
+    _whole["(?u)[。😀]"](["。", "😀", "。", "é", "xyz"])
     _whole["(?<=[a-z])(?=[A-Z])"](["ab", "C", " "])
     # Lists of strings, by masks and by grams.
     _whole["(?i)jan|feb|mar|apr|may|jun|jul|august|sep(?:tember)?|oct"](

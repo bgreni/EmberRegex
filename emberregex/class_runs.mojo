@@ -65,7 +65,12 @@ from .simd_kernels import (
 from .optimize import PROBE_RANKS
 from .simd_scan import any_nonzero_lane
 from .static_bytes import filled_string
-from .utf8 import normalize_ranges, ucp_word_ranges, unicode_word_sides
+from .utf8 import (
+    _utf8_decode_at,
+    normalize_ranges,
+    ucp_word_ranges,
+    unicode_word_sides,
+)
 
 comptime _B64 = SIMD[DType.uint8, 64]
 comptime _M64 = SIMD[DType.bool, 64]
@@ -167,6 +172,19 @@ struct RunPlan(Copyable, Movable, TrivialRegisterPassable):
     `RunEdge.word_u`."""
     var leaves_at: Int
     """Offset of the leaves in the tables."""
+    var groups: Int
+    """A class with few characters above U+007F has no tables. They are in so
+    many groups, four at most, of characters that share all their bytes but
+    the last..."""
+    var group: SIMD[DType.uint8, 16]
+    """...per group how many bytes a character has, and the shared ones..."""
+    var ends: SIMD[DType.uint64, 4]
+    """...and the last ones, bit k for 0x80 + k."""
+    var lead: ByteSet
+    """The bytes that begin the characters above U+007F."""
+    var second: ByteSet
+    """With tables: the second bytes of the characters that have three bytes
+    or four; empty where that rules out little."""
     var whole_word: Bool
     """The class is every word character there is, so both ends of a maximal
     run are word edges by themselves."""
@@ -296,7 +314,13 @@ struct _LeadSets(Movable):
 
     var full: ByteBits
     var some: ByteBits
+    var second: ByteBits
+    """The second bytes behind the leads of three bytes and four."""
     var tables: String
+
+
+comptime _SECOND_MAX = 24
+"""`RunPlan.second` has at most so many of the 64."""
 
 
 def _lead_sets(blocks: _Blocks) -> _LeadSets:
@@ -354,6 +378,7 @@ def _lead_sets(blocks: _Blocks) -> _LeadSets:
 
     var full = ByteBits(0)
     var some = ByteBits(0)
+    var second = ByteBits(0)
     for lead in range(0xC2, 0xE0):
         var id = Int(bp[unsafe_offset=lead & 0x1F])
         if id == 1:
@@ -405,13 +430,14 @@ def _lead_sets(blocks: _Blocks) -> _LeadSets:
         any = any & legal
         if not any.reduce_or():
             continue
+        second[2] |= UInt64(pack_bits(any))
         if not (all ^ legal).reduce_or():
             full[3] |= UInt64(1) << UInt64(lead & 63)
             continue
         some[3] |= UInt64(1) << UInt64(lead & 63)
         row(at, UInt64(pack_bits(all)))
         row(at + 16, UInt64(pack_bits(any & ~all)))
-    return _LeadSets(full, some, out^)
+    return _LeadSets(full, some, second, out^)
 
 
 # --- The plan ---------------------------------------------------------------
@@ -443,6 +469,11 @@ struct ClassRuns(Movable):
             before=none,
             behind=none,
             leaves_at=0,
+            groups=0,
+            group=SIMD[DType.uint8, 16](0),
+            ends=SIMD[DType.uint64, 4](0),
+            lead=none,
+            second=none,
             whole_word=False,
             tail_n=nfa.run.tail_n,
             tail=nfa.run.tail,
@@ -529,15 +560,66 @@ struct ClassRuns(Movable):
         self.plan.rest = ByteSet(~low, 255)
         if not wide:
             return
+        if self._few_groups(ranges):
+            var lead = ByteBits(0)
+            self.plan.longest = 0
+            for g in range(self.plan.groups):
+                lead |= bits_of([Int(self.plan.group[4 * g + 1])])
+                self.plan.longest = max(
+                    self.plan.longest, Int(self.plan.group[4 * g])
+                )
+            self.plan.lead = ByteSet(lead, 0)
+            self.plan.first = ByteSet(low | lead, 255)
+            return
         var blocks = _Blocks(ranges)
         var sets = _lead_sets(blocks)
         self.plan.full = ByteSet(sets.full, 0)
         self.plan.some = ByteSet(sets.some, 0)
+        self.plan.lead = ByteSet(sets.full | sets.some, 0)
         self.plan.first = ByteSet(low | sets.full | sets.some, 255)
         var leads = (sets.full | sets.some)[3] >> 32
         self.plan.longest = 2 + Int(leads != 0) + Int(leads >> 16 != 0)
         self.plan.leaves_at = sets.tables.byte_length() - 8 * len(blocks.leaves)
+        if bits_count(sets.second) <= _SECOND_MAX:
+            self.plan.second = ByteSet(sets.second, 0)
         self.tables = sets.tables
+
+    def _few_groups(mut self, ranges: List[Int]) -> Bool:
+        """Sets `groups` and what belongs to them, if four are enough."""
+        var rp = Raw(ranges.unsafe_ptr())
+        var n = 0
+        var last = -1
+        for r in range(0, len(ranges), 2):
+            var lo = max(rp[unsafe_offset=r], 0x80)
+            var hi = rp[unsafe_offset=r + 1]
+            while lo <= hi:
+                var block = lo >> 6
+                if block != last:
+                    if n == 4:
+                        return False
+                    last = block
+                    # The bytes in front of the last one.
+                    ref g = self.plan.group
+                    if block < 0x20:
+                        g[4 * n] = 2
+                        g[4 * n + 1] = UInt8(0xC0 | block)
+                    elif block < 0x400:
+                        g[4 * n] = 3
+                        g[4 * n + 1] = UInt8(0xE0 | block >> 6)
+                        g[4 * n + 2] = UInt8(0x80 | block & 63)
+                    else:
+                        g[4 * n] = 4
+                        g[4 * n + 1] = UInt8(0xF0 | block >> 12)
+                        g[4 * n + 2] = UInt8(0x80 | (block >> 6) & 63)
+                        g[4 * n + 3] = UInt8(0x80 | block & 63)
+                    n += 1
+                var to = min(hi, (block << 6) | 63)
+                self.plan.ends[n - 1] |= (
+                    ~UInt64(0) >> UInt64(63 - (to - lo))
+                ) << UInt64(lo & 63)
+                lo = to + 1
+        self.plan.groups = n
+        return True
 
 
 def _box_plan(mut plan: RunPlan, nfa: NFA):
@@ -903,6 +985,69 @@ def _wide_leaf_has[P: RunPlan](tables: Pointer[UInt8, _], cp: Int) -> Bool:
 
 
 @always_inline
+def _group_hits[P: RunPlan, bytes: Int](p: Pointer[UInt8, _]) -> _M64:
+    """The places among the 64 at `p` where a character of `P.group` begins
+    that has so many bytes."""
+    var m = _M64(fill=False)
+    comptime for g in range(P.groups):
+        comptime if Int(P.group[4 * g]) == bytes:
+            var t = _hit[_group_end(P, g)](
+                p.unsafe_offset(bytes - 1).unsafe_load[width=64]()
+            )
+            comptime for k in range(bytes - 1):
+                t = t & p.unsafe_offset(k).unsafe_load[width=64]().eq(
+                    _B64(P.group[4 * g + 1 + k])
+                )
+            m = m | t
+    return m
+
+
+def _group_end(P: RunPlan, g: Int) -> ByteSet:
+    """Comptime: the last bytes of group `g`."""
+    return ByteSet(ByteBits(0, 0, P.ends[g], 0), 0)
+
+
+def _group_has(P: RunPlan, bytes: Int) -> Bool:
+    """Comptime: is there a group of characters with so many bytes?"""
+    for g in range(P.groups):
+        if Int(P.group[4 * g]) == bytes:
+            return True
+    return False
+
+
+@no_inline
+def _skip_wide[P: RunPlan](input: Span[Byte, _], base: Int) -> Int:
+    """`_skip_blocks` for a character of a wide class: a byte that could be
+    its first, and then, in a script that shares it, the bytes behind."""
+    var at = base
+    while True:
+        at = _skip_blocks[P.first](input, at)
+        if at + 64 + 3 > len(input):
+            return at
+        var q = Pointer(input.unsafe_ptr()).unsafe_offset(at)
+        var v = q.unsafe_load[width=64]()
+        comptime if P.groups > 0:
+            var m = _hit[P.low](v) if comptime (P.low.n > 0) else _M64(
+                fill=False
+            )
+            comptime for k in range(2, 5):
+                comptime if _group_has(P, k):
+                    m = m | _group_hits[P, k](q)
+            if _any(m):
+                return at
+        else:
+            if _any(
+                _hit[P.first](v)
+                & (
+                    v.lt(0xE0)
+                    | _hit[P.second](q.unsafe_offset(1).unsafe_load[width=64]())
+                )
+            ):
+                return at
+        at += 64
+
+
+@always_inline
 def _wide_mixed[
     P: RunPlan, short: Bool = False
 ](
@@ -955,10 +1100,52 @@ def _wide_mixed[
             return _set_bits[S](b)
 
     var in_ascii = in_set[P.low]()
-    if in_set[P.first]() == in_ascii:
-        # The other characters are all of blocks the class is not in.
+    # The other characters are all of blocks the class is not in. (`likely`:
+    # or what follows is done first and thrown away.)
+    if likely(not _any(_hit[P.lead](b))):
         return _WideBits(in_ascii, in_ascii | spill, 0)
+    comptime if P.groups > 0:
+        # (Every byte of these is known: no other test of their form.)
+        @always_inline
+        def at[bytes: Int]() {imm} -> UInt64:
+            comptime if not _group_has(P, bytes):
+                return 0
+            elif not short:
+                return _mask64(_group_hits[P, bytes](p))
+            else:
+                var m = UInt64(0)
+                comptime for g in range(P.groups):
+                    comptime if Int(P.group[4 * g]) == bytes:
+                        var t = in_set[_group_end(P, g)]() >> UInt64(bytes - 1)
+                        comptime for k in range(bytes - 1):
+                            t &= mask(b.eq(_B64(P.group[4 * g + 1 + k]))) >> (
+                                UInt64(k)
+                            )
+                        m |= t
+                return m
+
+        var four = at[4]()
+        var three = at[3]() | four
+        var all = at[2]() | three
+        return _WideBits(
+            starts=in_ascii | all,
+            bytes=in_ascii
+            | all
+            | (all << 1)
+            | (three << 2)
+            | (four << 3)
+            | spill,
+            spill=(all >> 63) | (three >> 62) | (four >> 61),
+        )
     var n1 = ahead(1)
+    comptime if P.second.n > 0:
+        # Quotation marks and dashes begin like many a script.
+        if (
+            in_set[P.first]()
+            & ~in_ascii
+            & (mask(b.lt(0xE0)) | back(_hit[P.second](n1), 1))
+        ) == 0:
+            return _WideBits(in_ascii, in_ascii | spill, 0)
     # Well-formed characters, by their lead byte.
     var cont1 = back((n1 & 0xC0).eq(0x80), 1)
     var lead2 = mask((b - 0xC2).lt(0xE0 - 0xC2)) & cont1
@@ -1066,12 +1253,16 @@ def _wide_block[
     var n = len(input)
     var p = Pointer(input.unsafe_ptr()).unsafe_offset(base)
     if base + 64 + 3 <= n:
+        comptime if P.groups > 0:
+            return _wide_mixed[P](p, tables, spill)
         var b = p.unsafe_load[width=64]()
         if _mask64(b.ge(0x80)) == 0:
             var bits = _set_bits[P.low](b)
             return _WideBits(bits, bits | spill, 0)
         return _wide_full[P](p, tables, spill)
     if n - base <= 64:
+        comptime if P.groups > 0:
+            return _wide_mixed[P, short=True](p, tables, spill, n - base)
         var r = _block_bits[P.low, _HIGH_BYTES](input, base)
         if r[1] == 0:
             return _WideBits(r[0], r[0] | spill, 0)
@@ -1641,6 +1832,8 @@ struct RunCursor(ImplicitlyCopyable, Movable, TrivialRegisterPassable):
                     if base == at:
                         # Pairs in every other block.
                         idle = 0
+                elif P.groups > 0 or P.second.n > 0:
+                    base = _skip_wide[P](input, base)
                 else:
                     base = _skip_blocks[P.first](input, base)
                 comptime if _by_starts[P]() and P.before.n > 0:
@@ -1983,9 +2176,11 @@ def run_next[
 
 
 @always_inline
-def run_at_once[P: RunPlan](input: Span[Byte, _], at: Int) -> Bool:
-    """Do the first bytes from `at` on settle that there is a match? A few
-    loads, before a block is looked at; False says nothing."""
+def run_at_once[
+    P: RunPlan
+](input: Span[Byte, _], tables: Pointer[UInt8, _], at: Int) -> Int:
+    """Where the first bytes from `at` on settle that there is a match, how
+    many they are. A few loads, before a block is looked at; 0 says nothing."""
     comptime if (
         P.tail_n > 0
         or P.boxed
@@ -1993,16 +2188,40 @@ def run_at_once[P: RunPlan](input: Span[Byte, _], at: Int) -> Bool:
         or P.right != RunEdge.free
         or P.lo > 4
     ):
-        return False
+        return 0
     else:
         if at + P.lo > len(input):
-            return False
+            return 0
         comptime for i in range(P.lo):
+            var b = input.unsafe_get(at + i)
             if not _class_contains[kind=P.low.kind, t0=P.low.t0, t1=P.low.t1](
-                input.unsafe_get(at + i)
+                b
             ):
-                return False
-        return True
+                comptime if P.leaves_at > 0 and P.lo == 1:
+                    if b >= 0x80:
+                        return _wide_at[P](input, tables, at)
+                return 0
+        return P.lo
+
+
+def _first_tells(P: RunPlan) -> Bool:
+    """Comptime: does a search for one member look at one byte first? Where
+    most bytes are members, or the block kernel is the long one."""
+    return (
+        P.single()
+        and P.hi == 1
+        and (P.low.n >= 60 or P.low.out or P.leaves_at > 0)
+    )
+
+
+@no_inline
+def _wide_at[
+    P: RunPlan
+](input: Span[Byte, _], tables: Pointer[UInt8, _], at: Int) -> Int:
+    """The length of the member of a wide class at `at`, or 0."""
+    var cp = 0
+    var n = _utf8_decode_at(input, at, len(input), cp)
+    return n if n > 0 and _wide_leaf_has[P](tables, cp) else 0
 
 
 @always_inline
@@ -2068,7 +2287,10 @@ def count_runs[
                 if cur.bits != 0 or cur.marks != 0:
                     idle = 0
                 elif idle >= _IDLE and base + 256 <= len(input):
-                    base = _skip_blocks[P.first](input, base)
+                    comptime if P.groups > 0 or P.second.n > 0:
+                        base = _skip_wide[P](input, base)
+                    else:
+                        base = _skip_blocks[P.first](input, base)
                 else:
                     idle += 1
                 cur.load[P](input, tables, base)

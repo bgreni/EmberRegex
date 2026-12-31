@@ -180,6 +180,7 @@ from .class_runs import (
     ClassRuns,
     RunCursor,
     count_runs,
+    _first_tells,
     run_at_once,
     run_next,
 )
@@ -8217,6 +8218,17 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             comptime if Self._lengths[0] > 1:
                 if len(input) - start_pos < Self._lengths[0]:
                     return MatchResult[Self._num_slots].no_match()
+            comptime if _first_tells(Self._RUN_PLAN):
+                var n = run_at_once[Self._RUN_PLAN](
+                    input, Self._RUN_TABLES.ptr(), start_pos
+                )
+                if n > 0:
+                    var rng = (start_pos, start_pos + n)
+                    var slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
+                    Self._run_slots(rng, slots)
+                    return MatchResult[Self._num_slots](
+                        matched=True, start=rng[0], end=rng[1], slots=slots^
+                    )
             var cur = RunCursor()
             if self._run_absent(input, start_pos):
                 return MatchResult[Self._num_slots].no_match()
@@ -9487,7 +9499,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             if len(input) - start < Self._lengths[0]:
                 return False
         comptime if Self._use_runs:
-            if run_at_once[Self._RUN_PLAN](input, start):
+            if run_at_once[Self._RUN_PLAN](
+                input, Self._RUN_TABLES.ptr(), start
+            ):
                 return True
             if self._run_absent(input, start):
                 return False

@@ -900,8 +900,16 @@ lead byte decides by itself for most of the code space (all of its characters
 are in the class, or none); for the other leads the block is asked once per
 distinct lead byte, with a 16-byte row over the second byte, and only what
 that leaves open (`\p{L}` inside U+2000..2FFF) goes through a bitmap, one
-character at a time. Not used without a fast byte shuffle. `match()` is not
-affected.
+character at a time. A class whose characters above U+007F share all bytes but
+the last in at most four groups (`[а-яё]`, `[“”]`, `[\x{200B}-\x{200D}]`,
+`[、。！？]`, an emoji block; `RunPlan.groups`) has no tables: a compare per
+shared byte and one byte set for the last, ANDed, are exact, and the search
+skips by them (`_skip_wide`) and not by the lead byte alone, which a script or
+the text's quotation marks may share. Where few second bytes occur behind the
+long leads (`RunPlan.second`), they are asked for before the tables. A search
+for one character of a class that most characters are in (`(?u).`, `[^,]`), or
+that has tables, looks at the first one by itself (`run_at_once`). Not used
+without a fast byte shuffle. `match()` is not affected.
 
 ### Lists of strings (`literal_list.mojo`)
 
