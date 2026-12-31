@@ -4005,7 +4005,7 @@ struct MatchIter[
         comptime if Self._R._use_runs:
             var rng = Self._R._run_step(input, self._pos, self._run)
             var slots = materialize[ALL_NEG_ONES[Self._R._num_slots]]()
-            Self._R._run_slots(rng, slots)
+            Self._R._run_slots(input, rng, slots)
             return Self._found(rng, slots)
         elif Self._R._use_words:
             var rng = re._words_next(
@@ -4411,6 +4411,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     comptime _runs = ClassRuns(Self.nfa)
     comptime _use_runs = _lane_use_runs[Self.pattern, Self.flags]()
     comptime _RUN_PLAN = Self._runs.plan
+    comptime _RUN_FRONT = (
+        Self._runs.front if Self._RUN_PLAN.front_at >= 0 else Self._RUN_PLAN
+    )
     # And match(): a scan for a byte that is no member.
     comptime _whole_run = _lane_whole_run[Self.pattern, Self.flags]()
     comptime _RUN_TABLES = static_bytes[Self._runs.tables]()
@@ -8461,7 +8464,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 if n > 0:
                     var rng = (start_pos, start_pos + n)
                     var slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
-                    Self._run_slots(rng, slots)
+                    Self._run_slots(input, rng, slots)
                     return MatchResult[Self._num_slots](
                         matched=True, start=rng[0], end=rng[1], slots=slots^
                     )
@@ -8475,7 +8478,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 Self._run_start(input, start_pos, cur)
                 rng = Self._run_step(input, start_pos, cur)
             var slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
-            Self._run_slots(rng, slots)
+            Self._run_slots(input, rng, slots)
             return MatchResult[Self._num_slots](
                 matched=rng[0] >= 0, start=rng[0], end=rng[1], slots=slots^
             )
@@ -9320,7 +9323,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                     return
                 pos = rng[1]
                 var slots = materialize[ALL_NEG_ONES[Self._num_slots]]()
-                Self._run_slots(rng, slots)
+                Self._run_slots(input, rng, slots)
                 if not f(rng[0], rng[1], slots^):
                     return
         elif Self._use_words:
@@ -9610,7 +9613,9 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     @always_inline
     def _run_start(input: Span[Byte, _], start: Int, mut cur: RunCursor):
         """Puts `cur` where a search of the class-run lane starts."""
-        cur.start[Self._RUN_PLAN](input, Self._RUN_TABLES.ptr(), start)
+        cur.start[Self._RUN_PLAN, Self._RUN_FRONT](
+            input, Self._RUN_TABLES.ptr(), start
+        )
 
     @no_inline
     def _run_first[
@@ -9628,14 +9633,16 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         start_only: Bool = False
     ](input: Span[Byte, _], pos: Int, mut cur: RunCursor) -> Tuple[Int, Int]:
         """The next match of the class-run lane, or (-1, -1)."""
-        return run_next[Self._RUN_PLAN, start_only](
+        return run_next[Self._RUN_PLAN, start_only, Self._RUN_FRONT](
             input, Self._RUN_TABLES.ptr(), pos, cur
         )
 
     @staticmethod
     @always_inline
     def _run_slots(
-        rng: Tuple[Int, Int], mut slots: Array[Int, Self._num_slots]
+        input: Span[Byte, _],
+        rng: Tuple[Int, Int],
+        mut slots: Array[Int, Self._num_slots],
     ):
         """The groups of a class-run pattern hold the whole match, or what
         lies between its first and its last byte."""
@@ -9645,7 +9652,11 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             slots.unsafe_get(2 * g + 1) = rng[1]
             comptime if INNER == 1:
                 if rng[0] >= 0:
-                    slots.unsafe_get(2 * g) = rng[0] + 1
+                    var first = rng[0] + 1
+                    comptime if Self._RUN_PLAN.front_at >= 0:
+                        while input.unsafe_get(first) & 0xC0 == 0x80:
+                            first += 1
+                    slots.unsafe_get(2 * g) = first
                     slots.unsafe_get(2 * g + 1) = rng[1] - Int(
                         Self._RUN_PLAN.boxed
                     )
@@ -9757,7 +9768,10 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 return True
             if self._run_absent(input, start):
                 return False
-            comptime if Self._RUN_PLAN.left == RunEdge.lead:
+            comptime if (
+                Self._RUN_PLAN.left == RunEdge.lead
+                and Self._RUN_PLAN.front_at < 0
+            ):
                 return (
                     run_at_once[Self._RUN_PLAN, behind=True](
                         input, Self._RUN_TABLES.ptr(), start + 1
@@ -10179,7 +10193,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             var start = w[0]
             if self._run_absent(text, start):
                 return 0
-            return count_runs[Self._RUN_PLAN](
+            return count_runs[Self._RUN_PLAN, Self._RUN_FRONT](
                 text, Self._RUN_TABLES.ptr(), start
             )
         var n = 0
@@ -11876,7 +11890,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         but for those that end in a literal. Those behind a byte look for
         that one first in any text."""
         comptime if Self._RUN_PLAN.left == RunEdge.lead:
-            start = next_lead[Self._RUN_PLAN](input, start)
+            start = next_lead[Self._RUN_PLAN, Self._RUN_FRONT](input, start)
             return start >= len(input)
         elif Self._ask_kind == _Ask.nothing:
             return False

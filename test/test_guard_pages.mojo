@@ -305,6 +305,7 @@ def test_start_scans() raises:
     )
     # Class runs in UTF-8 mode: characters cut off at the end of the text.
     _whole["(?u)[а-я中-龥]{2,}"](["при", "вет", " ", "中文", "é", "x"])
+    _whole["(?u)\\p{Lu}[a-zа-я]+"](["Я", "да", "Ab", "Ꙛ", " ", "x"])
     _whole["-[a-z]+"](["-", "ab", "- ", "x-y"])
     _whole["(?u)[。😀]"](["。", "😀", "é", "xyz", "x" * 700])
     _whole["(?<=[a-z])(?=[A-Z])"](["ab", "C", " "])

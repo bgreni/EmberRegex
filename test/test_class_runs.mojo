@@ -44,6 +44,7 @@ def _against_pike[p: String](pieces: List[String]) raises:
     comptime assert runs.plan.valid == HAS_FAST_BYTE_SHUFFLE
     comptime if runs.plan.valid:
         comptime PLAN = runs.plan
+        comptime FRONT = runs.front if PLAN.front_at >= 0 else PLAN
         comptime RUN = _build_static_nfa(p).run
         comptime WHOLE = RUN.whole and PLAN.left == RunEdge.free
         comptime MOST = RUN.most
@@ -59,7 +60,7 @@ def _against_pike[p: String](pieces: List[String]) raises:
             var bytes = Span(text)
             var start = 0 if n % 2 == 0 else (x >> 7) % (len(text) + 1)
             var cur = RunCursor()
-            cur.start[PLAN](bytes, tables, start)
+            cur.start[PLAN, FRONT](bytes, tables, start)
             var at = start
             var found = 0
             while at <= len(text):
@@ -68,10 +69,12 @@ def _against_pike[p: String](pieces: List[String]) raises:
                 )
                 # Asked anew at each place, only whether there is one.
                 var ask = RunCursor()
-                ask.start[PLAN](bytes, tables, at)
-                var any = run_next[PLAN, True](bytes, tables, at, ask)[0] >= 0
+                ask.start[PLAN, FRONT](bytes, tables, at)
+                var any = (
+                    run_next[PLAN, True, FRONT](bytes, tables, at, ask)[0] >= 0
+                )
                 assert_equal(any, want.matched, p)
-                var got = run_next[PLAN](bytes, tables, at, cur)
+                var got = run_next[PLAN, front=FRONT](bytes, tables, at, cur)
                 if got[0] != want.start or got[1] != want.end:
                     raise Error(
                         t"{p} n={n} from {start}: {got[0]}, {got[1]} for"
@@ -98,13 +101,15 @@ def _against_pike[p: String](pieces: List[String]) raises:
                             raise Error(t"{p}: match({want.start}, {end})")
                 found += 1
                 at = want.end + Int(want.end == want.start)
-            assert_equal(count_runs[PLAN](bytes, tables, start), found, p)
+            assert_equal(
+                count_runs[PLAN, FRONT](bytes, tables, start), found, p
+            )
         # A window that ends before it starts.
         var cur = RunCursor()
         var none = Span(List[UInt8]())
-        cur.start[PLAN](none, tables, 1)
-        assert_equal(run_next[PLAN](none, tables, 1, cur)[0], -1)
-        assert_equal(count_runs[PLAN](none, tables, 1), 0)
+        cur.start[PLAN, FRONT](none, tables, 1)
+        assert_equal(run_next[PLAN, front=FRONT](none, tables, 1, cur)[0], -1)
+        assert_equal(count_runs[PLAN, FRONT](none, tables, 1), 0)
 
 
 def test_byte_kernels_agree_with_pike() raises:
@@ -138,10 +143,58 @@ def test_a_byte_and_a_run_agree_with_pike() raises:
     _against_pike["#\\w+"](pieces)
     _against_pike["#\\w{2,5}\\b"](["#", "x9_", "#ab_cd", " ", "é", "x" * 70])
     _against_pike["(?u)[#%][a-zé]{2,5}"](["#", "%", "xé", "#ab", " ", "é9"])
+    _against_pike["\\bv\\d{1,3}\\b"](["v", "v1", " ", "23", "x", "vv7 "])
     _against_pike["@[a-z0-9]{3,}"](["@", "@ab", "@abc", "ab", "@@xyz", ", "])
     comptime U = "(*UTF8)(*UCP)#\\w+"
     _against_pike[U](pieces)
     _against_pike["(?u)-[а-я]{2,3}"](["-", "-да", "-нетто", "д", "-я", " "])
+    # At the beginning of a line only, by the newline or by the byte; and by the
+    # class, which is the rarer one.
+    _against_pike["(?m)^ [a-z]{2,}"]([" ", " ab", "x", "\n", "\n ab", "word "])
+    _against_pike["(?m)^#[a-z ]+"](["#", " # ", "x", "\n", "\n# a", "\n#"])
+    _against_pike["\\ba[0-9]+"](["a", "a1", " a22", "word ", "7", "-a3"])
+
+
+def test_a_character_and_a_run_agree_with_pike() raises:
+    """The first character is above U+007F, or may be."""
+    var ru: List[String] = ["Я", "Ян", "да", "Ё", "жё", " ", "Ab", "№", "x"]
+    _against_pike["(?u)[А-ЯЁ][а-яё]+"](ru)
+    _against_pike["(?u)\\p{Lu}\\p{Ll}{2,4}"](ru)
+    _against_pike["(?u)\\p{Lu}[a-zé]+"](
+        ["É", "Éa", "é", "Z", "Zé", "ẞ", "𝐀b", " "]
+    )
+    _against_pike["(?u)[«😀][^»😀«]{3,}"](["«", "a", "«да", "»", "😀", "日本", " "])
+    comptime U = "(*UTF8)(*UCP)\\b\\p{Lu}\\p{Ll}+\\b"
+    _against_pike[U](ru)
+    _against_pike["(?um)^[№-][а-яё]{2,}$"](["№", "-", "да", "№нет", "\n", "x"])
+    # Long stretches without the first class, and its lead byte among them.
+    _against_pike["(?u)\\p{Lu}[a-z]+"](["日本", "Б", "Ott", "Ꙛa", "x", "中"])
+
+
+def test_no_jump_over_half_a_character() raises:
+    """Blocks without a match are passed four at a time, but not while the
+    last of them ends in a character that a match can begin with: what is known
+    of its other half would be taken for the first bytes behind the jump."""
+    comptime P = "(?u)\\p{Lu}\\p{Ll}+"
+    comptime runs = ClassRuns(_build_static_nfa(P))
+    comptime if runs.plan.valid:
+        comptime PLAN = runs.plan
+        comptime FRONT = runs.front
+        var tables = static_bytes[runs.tables]().ptr()
+        for ahead in range(312, 328):
+            for behind in range(250, 330):
+                var text = "-" * ahead + "Ꙛ" + "-" * behind + "Ott" + "-" * 300
+                var at = ahead + 3 + behind
+                var bytes = text.as_bytes()
+                var cur = RunCursor()
+                cur.start[PLAN, FRONT](bytes, tables, 0)
+                var m = run_next[PLAN, front=FRONT](bytes, tables, 0, cur)
+                assert_equal(m[0], at)
+                assert_equal(m[1], at + 3)
+                assert_equal(
+                    run_next[PLAN, front=FRONT](bytes, tables, at + 3, cur)[0],
+                    -1,
+                )
 
 
 def test_places_between_two_bytes_agree_with_pike() raises:
@@ -353,6 +406,9 @@ def test_shapes() raises:
         assert_equal(shape("(?=x)"), "RunEdge.free 1,0 RunEdge.free False")
         assert_equal(shape("#(\\w+)"), "RunEdge.lead 1,-1 RunEdge.free False 1")
         assert_equal(
+            shape("(?u)[é№](\\d+)"), "RunEdge.lead 1,-1 RunEdge.free False 1"
+        )
+        assert_equal(
             shape("(@(?:\\d{2,3}?))"), "RunEdge.lead 2,2 RunEdge.free False"
         )
         assert_equal(shape("(?R)(.+)"), "RunEdge.free 1,-1 RunEdge.free False")
@@ -433,9 +489,15 @@ def test_shapes() raises:
         "#\\w",
         "x(?i:[0-9]+)",
         "#\\w+x",
-        "#[a-z]+\\b",
         "(#)\\w+",
+        "(?u)[é1]\\d+",
         "(?u)é\\d+",
+        # `\\b` in front of a first character that is no word character asks for
+        # one before it.
+        "\\b#\\w+",
+        "\\b{start}-[a-z]+",
+        "(?u)\\b[А-Я][а-я]+",
+        "(*UTF8)(*UCP)\\b[№é]\\d+",
         # A literal with a byte outside the class, or behind one that is
         # captured, bounded, lazy or possessive; one that is too long.
         "[a-z]+ing ",

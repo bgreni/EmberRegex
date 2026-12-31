@@ -308,8 +308,8 @@ enum RunEdge(Writable):
     case no_byte
     """None of them: `(?<![a-z])(?=[A-Z])`."""
     case lead
-    """A byte of `ClassRunShape.prior`, no member of the class, which is the
-    first one of the match: `#\\w+`."""
+    """A character of `ClassRunShape.prior`, no member of the class, which is
+    the first one of the match: `#\\w+`, `\\p{Lu}\\p{Ll}+`."""
 
     def __eq__(self, other: Self) -> Bool:
         return ordinal(self) == ordinal(other)
@@ -353,8 +353,10 @@ struct ClassRunShape(Copyable, Movable, TrivialRegisterPassable):
     var prior: Int
     """The class of `RunEdge.byte` and `.lead`: `charset`, or -2 less the
     character."""
+    var outer: RunEdge
+    """What a `RunEdge.lead` asks of the text in front of it."""
     var inner: Int
-    """Bit g: group g + 1 holds the match without its `RunEdge.lead` byte."""
+    """Bit g: group g + 1 holds the match without its `RunEdge.lead`."""
 
     @staticmethod
     def none() -> Self:
@@ -373,6 +375,7 @@ struct ClassRunShape(Copyable, Movable, TrivialRegisterPassable):
             SIMD[DType.uint8, RUN_TAIL_MAX](0),
             SIMD[DType.uint8, RUN_TAIL_MAX](0),
             -1,
+            RunEdge.free,
             0,
         )
 
@@ -780,13 +783,14 @@ def _class_run_shape(ast: AST, var flags: RegexFlags) -> ClassRunShape:
                                     part.kind == ASTNodeKind.quantifier
                                     or part.kind == ASTNodeKind.group
                                 )
-                                and out.left == RunEdge.free
+                                and out.left != RunEdge.lead
                                 and not counted
                                 and search
                             ):
                                 out.prior = _run_leaf(nodes, body)
                                 if out.prior == -1:
                                     return out
+                                out.outer = out.left
                                 out.left = RunEdge.lead
                                 out.inner = groups
                                 out.flags = flags.value
@@ -851,8 +855,8 @@ def _class_run_shape(ast: AST, var flags: RegexFlags) -> ClassRunShape:
 
 
 def _run_leaf(nodes: Raw[ASTNode, _], n: Int) -> Int:
-    """The class or character at node `n` as `ClassRunShape.prior` has it, or
-    -1."""
+    """The class or ASCII character at node `n` as `ClassRunShape.prior` has
+    it, or -1."""
     ref nd = nodes[unsafe_offset=n]
     if nd.kind == ASTNodeKind.char_class:
         return nd.charset_index

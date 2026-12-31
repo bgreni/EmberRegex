@@ -186,9 +186,14 @@ struct RunPlan(Copyable, Movable, TrivialRegisterPassable):
     var second: ByteSet
     """With tables: the second bytes of the characters that have three bytes
     or four; empty where that rules out little."""
+    var outer: RunEdge
+    """The condition in front of a `RunEdge.lead`."""
     var lead_by: Int
     """Which byte is the rarest at the beginning of a `RunEdge.lead`: `by` of
     `_next_pair`."""
+    var front_at: Int
+    """For a `RunEdge.lead` above U+007F, which has a plan of its own
+    (`ClassRuns.front`), where that one's tables begin; else -1."""
     var whole_word: Bool
     """The class is every word character there is, so both ends of a maximal
     run are word edges by themselves."""
@@ -223,7 +228,9 @@ struct RunPlan(Copyable, Movable, TrivialRegisterPassable):
     def by_byte(self) -> Bool:
         """Every match begins at, or behind, a byte that is looked for by
         itself: a newline, the `#` of `#\\w+`."""
-        return self.left == RunEdge.line or self.left == RunEdge.lead
+        return self.left == RunEdge.line or (
+            self.left == RunEdge.lead and self.front_at < 0
+        )
 
     @always_inline
     def single(self) -> Bool:
@@ -457,6 +464,9 @@ struct ClassRuns(Movable):
     """Comptime: `RunPlan` and, for a wide class, its tables."""
 
     var plan: RunPlan
+    var front: RunPlan
+    """The class of the first character where `plan.front_at` >= 0, or the
+    plan as it was at first."""
     var tables: String
 
     def __init__(out self, nfa: NFA):
@@ -485,7 +495,9 @@ struct ClassRuns(Movable):
             ends=SIMD[DType.uint64, 4](0),
             lead=none,
             second=none,
+            outer=nfa.run.outer,
             lead_by=0,
+            front_at=-1,
             whole_word=False,
             tail_n=nfa.run.tail_n,
             tail=nfa.run.tail,
@@ -496,6 +508,7 @@ struct ClassRuns(Movable):
             esc=-1,
             escaped=SIMD[DType.uint64, 4](0),
         )
+        self.front = self.plan
         self.tables = String()
         if nfa.box.valid and HAS_FAST_BYTE_SHUFFLE:
             _box_plan(self.plan, nfa)
@@ -529,18 +542,41 @@ struct ClassRuns(Movable):
                 nfa, nfa.run.prior, -2 - nfa.run.prior, nfa.run.flags
             )
             for r in range(0, len(prior), 2):
-                if prior[r + 1] > top:
+                if prior[r + 1] > top and beside != RunEdge.lead:
                     return
-                set |= bits_between(prior[r], prior[r + 1])
+                set |= bits_between(prior[r], min(top, prior[r + 1]))
             if beside == RunEdge.no_byte:
                 set = ~set
-            if set.reduce_or() == 0:
-                return
-            if beside == RunEdge.lead and (set & low).reduce_or() != 0:
-                # `#[^ ]+` begins at the first `#` of a run.
-                return
-            self.plan.before = ByteSet(set, 255)
-            before = set
+            if beside == RunEdge.lead:
+                if _overlap(ranges, prior):
+                    # `#[^ ]+` begins at the first `#` of a run.
+                    return
+                # `\b#` holds behind a word character, `\bv` where none is:
+                # `_edge_open` answers for a first character of a word.
+                match nfa.run.outer:
+                    case .word:
+                        if (set & ~WORD_BITS).reduce_or() != 0 or (
+                            len(prior) > 0 and prior[len(prior) - 1] > top
+                        ):
+                            return
+                    case .word_u:
+                        if not _contained(
+                            prior, normalize_ranges(ucp_word_ranges())
+                        ):
+                            return
+                    case _:
+                        pass
+                if len(prior) > 0 and prior[len(prior) - 1] > top:
+                    if not flags.unicode():
+                        return
+                    self.plan.front_at = 0
+                    self.front.low = ByteSet(set, top)
+                    self.tables = _wide_sets(self.front, prior, set)
+            if self.plan.front_at < 0:
+                if set.reduce_or() == 0:
+                    return
+                self.plan.before = ByteSet(set, 255)
+                before = set
         if nfa.run.tail_n > 0:
             var tail = ByteBits(0)
             for i in range(nfa.run.tail_n):
@@ -572,16 +608,20 @@ struct ClassRuns(Movable):
         if self.plan.before.n == 0:
             self.plan.before = _edge_set(self.plan.left)
         self.plan.behind = _edge_set(self.plan.right)
-        if beside == RunEdge.lead and (
-            not self.plan.closed(self.plan.right)
+        if beside == RunEdge.lead and not (
+            wide
+            or self.plan.front_at >= 0
             # The token lane is ahead where one of several bytes is common.
-            or not (
-                wide or self.plan.before.n == 1 and not self.plan.before.out
-            )
+            or self.plan.before.n == 1
+            and not self.plan.before.out
         ):
             return
         if beside == RunEdge.lead:
-            if count == 0 or not wide and bits_prob(low) < bits_prob(before):
+            var share = bits_prob(before)
+            if nfa.run.outer == RunEdge.line:
+                if share > bits_prob(bits_of([Int(CHAR_NEWLINE)])):
+                    self.plan.lead_by = -1
+            elif count == 0 or not wide and bits_prob(low) < share:
                 # (A script is there or it is not.)
                 self.plan.lead_by = 1
         self.plan.wide = wide
@@ -589,66 +629,89 @@ struct ClassRuns(Movable):
         self.plan.rest = ByteSet(~low, 255)
         if not wide:
             return
-        if self._few_groups(ranges):
-            var lead = ByteBits(0)
-            self.plan.longest = 0
-            for g in range(self.plan.groups):
-                lead |= bits_of([Int(self.plan.group[4 * g + 1])])
-                self.plan.longest = max(
-                    self.plan.longest, Int(self.plan.group[4 * g])
-                )
-            self.plan.lead = ByteSet(lead, 0)
-            self.plan.first = ByteSet(low | lead, 255)
-            return
-        var blocks = _Blocks(ranges)
-        var sets = _lead_sets(blocks)
-        self.plan.full = ByteSet(sets.full, 0)
-        self.plan.some = ByteSet(sets.some, 0)
-        self.plan.lead = ByteSet(sets.full | sets.some, 0)
-        self.plan.first = ByteSet(low | sets.full | sets.some, 255)
-        var leads = (sets.full | sets.some)[3] >> 32
-        self.plan.longest = 2 + Int(leads != 0) + Int(leads >> 16 != 0)
-        self.plan.leaves_at = sets.tables.byte_length() - 8 * len(blocks.leaves)
-        if bits_count(sets.second) <= _SECOND_MAX:
-            self.plan.second = ByteSet(sets.second, 0)
-        self.tables = sets.tables
+        var own = _wide_sets(self.plan, ranges, low)
+        if self.plan.front_at >= 0:
+            self.plan.front_at = own.byte_length()
+        var both = own + self.tables
+        self.tables = both^
 
-    def _few_groups(mut self, ranges: List[Int]) -> Bool:
-        """Sets `groups` and what belongs to them, if four are enough."""
-        var rp = Raw(ranges.unsafe_ptr())
-        var n = 0
-        var last = -1
-        for r in range(0, len(ranges), 2):
-            var lo = max(rp[unsafe_offset=r], 0x80)
-            var hi = rp[unsafe_offset=r + 1]
-            while lo <= hi:
-                var block = lo >> 6
-                if block != last:
-                    if n == 4:
-                        return False
-                    last = block
-                    # The bytes in front of the last one.
-                    ref g = self.plan.group
-                    if block < 0x20:
-                        g[4 * n] = 2
-                        g[4 * n + 1] = UInt8(0xC0 | block)
-                    elif block < 0x400:
-                        g[4 * n] = 3
-                        g[4 * n + 1] = UInt8(0xE0 | block >> 6)
-                        g[4 * n + 2] = UInt8(0x80 | block & 63)
-                    else:
-                        g[4 * n] = 4
-                        g[4 * n + 1] = UInt8(0xF0 | block >> 12)
-                        g[4 * n + 2] = UInt8(0x80 | (block >> 6) & 63)
-                        g[4 * n + 3] = UInt8(0x80 | block & 63)
-                    n += 1
-                var to = min(hi, (block << 6) | 63)
-                self.plan.ends[n - 1] |= (
-                    ~UInt64(0) >> UInt64(63 - (to - lo))
-                ) << UInt64(lo & 63)
-                lo = to + 1
-        self.plan.groups = n
-        return True
+
+def _wide_sets(mut plan: RunPlan, ranges: List[Int], low: ByteBits) -> String:
+    """Comptime: what `plan` needs to know of a class that goes above U+007F,
+    `low` being its ASCII members, and its tables."""
+    if _few_groups(plan, ranges):
+        var lead = ByteBits(0)
+        plan.longest = 0
+        for g in range(plan.groups):
+            lead |= bits_of([Int(plan.group[4 * g + 1])])
+            plan.longest = max(plan.longest, Int(plan.group[4 * g]))
+        plan.lead = ByteSet(lead, 0)
+        plan.first = ByteSet(low | lead, 255)
+        return String()
+    var blocks = _Blocks(ranges)
+    var sets = _lead_sets(blocks)
+    plan.full = ByteSet(sets.full, 0)
+    plan.some = ByteSet(sets.some, 0)
+    plan.lead = ByteSet(sets.full | sets.some, 0)
+    plan.first = ByteSet(low | sets.full | sets.some, 255)
+    var leads = (sets.full | sets.some)[3] >> 32
+    plan.longest = 2 + Int(leads != 0) + Int(leads >> 16 != 0)
+    plan.leaves_at = sets.tables.byte_length() - 8 * len(blocks.leaves)
+    if bits_count(sets.second) <= _SECOND_MAX:
+        plan.second = ByteSet(sets.second, 0)
+    return sets.tables
+
+
+def _few_groups(mut plan: RunPlan, ranges: List[Int]) -> Bool:
+    """Sets `groups` and what belongs to them, if four are enough."""
+    var rp = Raw(ranges.unsafe_ptr())
+    var n = 0
+    var last = -1
+    for r in range(0, len(ranges), 2):
+        var lo = max(rp[unsafe_offset=r], 0x80)
+        var hi = rp[unsafe_offset=r + 1]
+        while lo <= hi:
+            var block = lo >> 6
+            if block != last:
+                if n == 4:
+                    return False
+                last = block
+                # The bytes in front of the last one.
+                ref g = plan.group
+                if block < 0x20:
+                    g[4 * n] = 2
+                    g[4 * n + 1] = UInt8(0xC0 | block)
+                elif block < 0x400:
+                    g[4 * n] = 3
+                    g[4 * n + 1] = UInt8(0xE0 | block >> 6)
+                    g[4 * n + 2] = UInt8(0x80 | block & 63)
+                else:
+                    g[4 * n] = 4
+                    g[4 * n + 1] = UInt8(0xF0 | block >> 12)
+                    g[4 * n + 2] = UInt8(0x80 | (block >> 6) & 63)
+                    g[4 * n + 3] = UInt8(0x80 | block & 63)
+                n += 1
+            var to = min(hi, (block << 6) | 63)
+            plan.ends[n - 1] |= (
+                ~UInt64(0) >> UInt64(63 - (to - lo))
+            ) << UInt64(lo & 63)
+            lo = to + 1
+    plan.groups = n
+    return True
+
+
+def _overlap(a: List[Int], b: List[Int]) -> Bool:
+    """Comptime: does a code point lie in both lists of (lo, hi) pairs?"""
+    var i = 0
+    var j = 0
+    while i < len(a) and j < len(b):
+        if a[i + 1] < b[j]:
+            i += 2
+        elif b[j + 1] < a[i]:
+            j += 2
+        else:
+            return True
+    return False
 
 
 def _box_plan(mut plan: RunPlan, nfa: NFA):
@@ -988,10 +1051,20 @@ def _next_line_block[S: ByteSet](input: Span[Byte, _], base: Int) -> Int:
 
 
 @always_inline
-def next_lead[P: RunPlan](input: Span[Byte, _], start: Int) -> Int:
+def next_lead[
+    P: RunPlan, front: RunPlan = P
+](input: Span[Byte, _], start: Int) -> Int:
     """The first `RunEdge.lead` byte from `start` on with a byte of the class
     behind it, or the end. A search begins there: what it reads is then the
-    block with the match."""
+    block with the match. Of a lead above U+007F the byte that all of them
+    begin with; `start` where there is none."""
+    comptime if P.front_at >= 0:
+        comptime if front.first.n != 1 or front.first.out:
+            return start
+        else:
+            var at = simd_find_byte(input, front.first.few[0], start)
+            return at if at >= 0 else max(start, len(input))
+    comptime LINE = P.outer == RunEdge.line
     var at = start
     comptime if P.before.n == 1 and not P.before.out and P.lead_by == 0:
         # One scan for the byte alone, and the other where that is no match:
@@ -1002,17 +1075,20 @@ def next_lead[P: RunPlan](input: Span[Byte, _], start: Int) -> Int:
         if at + 1 < len(input) and _class_contains[
             kind=P.first.kind, t0=P.first.t0, t1=P.first.t1
         ](input.unsafe_get(at + 1)):
-            return at
-    return _next_pair[P.before, P.first, P.lead_by](input, at)
+            if not LINE or at == 0 or input.unsafe_get(at - 1) == CHAR_NEWLINE:
+                return at
+    return _next_pair[P.before, P.first, LINE, P.lead_by](input, at)
 
 
 @no_inline
 def _next_pair[
-    A: ByteSet, B: ByteSet, by: Int
+    A: ByteSet, B: ByteSet, line: Bool, by: Int
 ](input: Span[Byte, _], start: Int) -> Int:
     """The first place from `start` on with a byte of `A` and one of `B`
-    behind it, or the end. `by`: the place of the one that is looked for by
-    itself, 0 or 1."""
+    behind it, or the end; with `line` only at the beginning of a line. `by`:
+    the place of the one that is looked for by itself, 0, 1, or -1 for the
+    newline."""
+    comptime NL = _edge_set(RunEdge.line)
     var n = len(input)
     var p = Pointer(input.unsafe_ptr())
     var at = start
@@ -1020,16 +1096,39 @@ def _next_pair[
     @always_inline
     def alone(q: Int) {p} -> _M64:
         var v = p.unsafe_offset(q + by).unsafe_load[width=64]()
-        return _hit[B](v) if comptime (by > 0) else _hit[A](v)
+        comptime if by < 0:
+            return _hit[NL](v)
+        elif by > 0:
+            return _hit[B](v)
+        else:
+            return _hit[A](v)
 
     @always_inline
     def beside(q: Int) {p} -> _M64:
-        """The other one of them."""
-        var v = p.unsafe_offset(q + 1 - by).unsafe_load[width=64]()
-        return _hit[A](v) if comptime (by > 0) else _hit[B](v)
+        """Another one of them..."""
+        comptime if line and by >= 0:
+            return _hit[NL](p.unsafe_offset(q - 1).unsafe_load[width=64]())
+        elif by != 0:
+            return _hit[A](p.unsafe_offset(q).unsafe_load[width=64]())
+        else:
+            return _hit[B](p.unsafe_offset(q + 1).unsafe_load[width=64]())
 
+    @always_inline
+    def last(q: Int) {p} -> _M64:
+        """...and what is left, with `line`."""
+        comptime if not line:
+            return _M64(fill=True)
+        else:
+            return _hit[B](p.unsafe_offset(q + 1).unsafe_load[width=64]())
+
+    comptime if line:
+        if at == 0 and n > 1:
+            var r = _block_bits[A, B](input, 0)
+            if r[0] & (r[1] >> 1) & 1 != 0:
+                return 0
+        at = max(at, 1)
     while at + 64 < n:
-        var a = alone(at) & beside(at)
+        var a = alone(at) & beside(at) & last(at)
         if _any(a):
             return at + Int(count_trailing_zeros(_mask64(a)))
         at += 64
@@ -1042,17 +1141,26 @@ def _next_pair[
             var a2 = alone(at + 128)
             var a3 = alone(at + 192)
             if _any(a0 | a1 | a2 | a3):
-                if _any(
-                    a0 & beside(at)
-                    | a1 & beside(at + 64)
-                    | a2 & beside(at + 128)
-                    | a3 & beside(at + 192)
-                ):
-                    break
+                a0 = a0 & beside(at)
+                a1 = a1 & beside(at + 64)
+                a2 = a2 & beside(at + 128)
+                a3 = a3 & beside(at + 192)
+                if _any(a0 | a1 | a2 | a3):
+                    comptime if not line:
+                        break
+                    if _any(
+                        a0 & last(at)
+                        | a1 & last(at + 64)
+                        | a2 & last(at + 128)
+                        | a3 & last(at + 192)
+                    ):
+                        break
             at += 256
     if at < n:
         var r = _block_bits[A, B](input, at)
         var both = r[0] & (r[1] >> 1)
+        comptime if line:
+            both &= _block_bits[NL](input, at - 1)[0]
         if both != 0:
             return at + Int(count_trailing_zeros(both))
     return max(start, n)
@@ -1803,7 +1911,7 @@ struct RunCursor(ImplicitlyCopyable, Movable, TrivialRegisterPassable):
 
     @always_inline
     def start[
-        P: RunPlan
+        P: RunPlan, front: RunPlan = P
     ](mut self, input: Span[Byte, _], tables: Pointer[UInt8, _], first: Int):
         """Begins a search at `first`."""
         var at = first
@@ -1832,9 +1940,11 @@ struct RunCursor(ImplicitlyCopyable, Movable, TrivialRegisterPassable):
                 # Too short for a match, whatever it holds.
                 self.base = len(input)
                 return
-        comptime if _by_starts[P]() and P.left != RunEdge.lead:
+        comptime if P.front_at >= 0:
+            self.open = 0
+        elif _by_starts[P]() and P.left != RunEdge.lead:
             self.left_ok = UInt64(_left_open[P](input, at))
-        self.load[P](input, tables, at)
+        self.load[P, front=front](input, tables, at)
 
     @always_inline
     def _load_box[P: RunPlan](mut self, input: Span[Byte, _], base: Int):
@@ -1847,7 +1957,7 @@ struct RunCursor(ImplicitlyCopyable, Movable, TrivialRegisterPassable):
 
     @always_inline
     def load[
-        P: RunPlan, in_run: Bool = False
+        P: RunPlan, in_run: Bool = False, front: RunPlan = P
     ](mut self, input: Span[Byte, _], tables: Pointer[UInt8, _], base: Int):
         """Reads the block at `base`, the one behind the current block or
         the first. `in_run`: a run goes on in it."""
@@ -1859,8 +1969,35 @@ struct RunCursor(ImplicitlyCopyable, Movable, TrivialRegisterPassable):
             return
         # The places behind a byte that satisfies the condition on the left.
         var behind = ~UInt64(0)
-        comptime if _by_starts[P]() and P.before.n > 0:
+        comptime if P.front_at >= 0:
+            # The last bytes of its characters. (`open` is the `spill` of that
+            # class.)
+            var f = _wide_block[front](
+                input,
+                Pointer(to=tables[unsafe_offset=P.front_at]),
+                base,
+                UInt64(self.open),
+            )
+            self.open = Int(f.spill)
+            var ends = f.bytes & ~((f.bytes & ~f.starts) >> 1)
+            if f.spill != 0:
+                ends &= ~UInt64(0) >> 1
+            behind = (ends << 1) | self.left_ok
+            self.left_ok = ends >> 63
+            if not in_run and behind | self.left_ok == 0:
+                self.bits = 0
+                self.last = 0
+                self.spill = 0
+                return
+        elif _by_starts[P]() and P.before.n > 0:
             var ok = _block_bits[P.before](input, base)[0]
+            comptime if P.outer == RunEdge.line:
+                # Most of the bytes that a line begins with stand elsewhere.
+                comptime NL = _edge_set(RunEdge.line)
+                if base > 0:
+                    ok &= _block_bits[NL](input, base - 1)[0]
+                else:
+                    ok &= (_block_bits[NL](input, 0)[0] << 1) | 1
             behind = (ok << 1) | self.left_ok
             self.left_ok = ok >> 63
             comptime if P.by_byte():
@@ -1913,7 +2050,7 @@ struct RunCursor(ImplicitlyCopyable, Movable, TrivialRegisterPassable):
 
     @always_inline
     def next[
-        P: RunPlan
+        P: RunPlan, front: RunPlan = P
     ](mut self, input: Span[Byte, _], tables: Pointer[UInt8, _]) -> Bool:
         """Loads blocks until one has a mark; False at the end."""
         comptime PAIRS = P.lo > 1 and not (P.wide or _by_edge[P]())
@@ -1941,8 +2078,19 @@ struct RunCursor(ImplicitlyCopyable, Movable, TrivialRegisterPassable):
                     continue
             if self.bits != 0:
                 idle = 0
-            elif idle >= (3 if PAIRS else _IDLE) and base + 256 <= len(input):
-                comptime if PAIRS:
+            elif (
+                idle >= (3 if PAIRS else _IDLE)
+                and base + 256 <= len(input)
+                # (The first character of a match reaches into that block.)
+                and (P.front_at < 0 or self.open | Int(self.left_ok) == 0)
+            ):
+                comptime if P.front_at >= 0:
+                    base = next_lead[P, front](input, base)
+                    comptime if front.groups > 0 or front.second.n > 0:
+                        base = _skip_wide[front](input, base)
+                    else:
+                        base = _skip_blocks[front.first](input, base)
+                elif PAIRS:
                     var at = base
                     base = _skip_short[P.low](input, base)
                     if base == at:
@@ -1960,7 +2108,7 @@ struct RunCursor(ImplicitlyCopyable, Movable, TrivialRegisterPassable):
                     return False
             else:
                 idle += 1
-            self.load[P](input, tables, base)
+            self.load[P, front=front](input, tables, base)
         return True
 
 
@@ -1972,13 +2120,20 @@ def _by_edge[P: RunPlan]() -> Bool:
 
 @always_inline
 def _by_ends[P: RunPlan]() -> Bool:
-    comptime YES = not P.closed(P.right)
+    comptime YES = not P.closed(P.right) and P.left != RunEdge.lead
     return YES
 
 
 @always_inline
 def _by_starts[P: RunPlan]() -> Bool:
-    comptime YES = P.closed(P.right) and not P.closed(P.left)
+    comptime YES = not (_by_ends[P]() or P.closed(P.left))
+    return YES
+
+
+@always_inline
+def _asks_end[P: RunPlan]() -> Bool:
+    """Is the condition on the right asked at the end of each run?"""
+    comptime YES = P.left == RunEdge.lead and not P.closed(P.right)
     return YES
 
 
@@ -1989,7 +2144,7 @@ def _enough[P: RunPlan, start_only: Bool]() -> Int:
     0: the end of the run has to be found."""
     comptime W = 4 if P.wide else 1
     comptime CUT = P.hi >= 0 and P.right == RunEdge.free
-    comptime if start_only and (CUT or P.hi < 0):
+    comptime if start_only and (CUT or P.hi < 0 and not _asks_end[P]()):
         return P.lo * W
     elif CUT:
         return P.hi * W
@@ -1999,7 +2154,7 @@ def _enough[P: RunPlan, start_only: Bool]() -> Int:
 
 @always_inline
 def _next_run[
-    P: RunPlan, start_only: Bool
+    P: RunPlan, start_only: Bool, front: RunPlan
 ](input: Span[Byte, _], tables: Pointer[UInt8, _], mut cur: RunCursor) -> Tuple[
     Int, Int
 ]:
@@ -2008,7 +2163,7 @@ def _next_run[
     for. Of a run whose end does not matter (`_enough`) the end may be that of
     a block it fills (`_read_on`)."""
     comptime ENOUGH = _enough[P, start_only]()
-    if not cur.next[P](input, tables):
+    if not cur.next[P, front](input, tables):
         comptime if _by_ends[P]():
             # A run up to the end of the input, at the end of a block.
             if cur.last != 0:
@@ -2043,7 +2198,7 @@ def _next_run[
             comptime if ENOUGH > 0:
                 if cur.base + 64 - at >= ENOUGH:
                     return (at, cur.base + 64)
-            cur.load[P, True](
+            cur.load[P, True, front](
                 input, tables, _run_goes_on[P, ENOUGH](input, cur.base + 64)
             )
             gap = ~cur.bits
@@ -2189,7 +2344,7 @@ def _left_open[P: RunPlan](input: Span[Byte, _], at: Int) -> Bool:
 
 @always_inline
 def run_next[
-    P: RunPlan, start_only: Bool = False
+    P: RunPlan, start_only: Bool = False, front: RunPlan = P
 ](
     input: Span[Byte, _],
     tables: Pointer[UInt8, _],
@@ -2233,7 +2388,7 @@ def run_next[
                 if end >= 0:
                     return (pos, end)
     while True:
-        var run = _next_run[P, start_only](input, tables, cur)
+        var run = _next_run[P, start_only, front](input, tables, cur)
         var start = run[0]
         var end = run[1]
         if start < 0:
@@ -2252,7 +2407,11 @@ def run_next[
         ):
             if not _edge_open[P.left, False](input, start):
                 continue
-        comptime if P.right == RunEdge.word_u and not P.closed(P.right):
+        comptime if (
+            P.right == RunEdge.word_u
+            and not P.closed(P.right)
+            or _asks_end[P]()
+        ):
             if not _edge_open[P.right, True](input, end):
                 continue
         comptime if P.lo > 1:
@@ -2284,7 +2443,13 @@ def run_next[
             ):
                 continue
         comptime if P.left == RunEdge.lead:
-            return (start - 1, end)
+            start -= 1
+            comptime if P.front_at >= 0:
+                while input.unsafe_get(start) & 0xC0 == 0x80:
+                    start -= 1
+            comptime if P.outer != RunEdge.free:
+                if not _edge_open[P.outer, False](input, start):
+                    continue
         return (start, end)
 
 
@@ -2299,6 +2464,7 @@ def run_at_once[
         P.tail_n > 0
         or P.boxed
         or P.left != (RunEdge.lead if behind else RunEdge.free)
+        or P.outer != RunEdge.free
         or P.right != RunEdge.free
         or P.lo > 4
     ):
@@ -2448,7 +2614,7 @@ def _found[P: RunPlan](cur: RunCursor) -> Int:
 
 @always_inline
 def count_runs[
-    P: RunPlan
+    P: RunPlan, front: RunPlan = P
 ](input: Span[Byte, _], tables: Pointer[UInt8, _], start: Int) -> Int:
     """The number of matches from `start` on."""
     comptime EVERY = P.single() or (
@@ -2460,7 +2626,7 @@ def count_runs[
         and P.closed(P.right)
     )
     var cur = RunCursor()
-    cur.start[P](input, tables, start)
+    cur.start[P, front](input, tables, start)
     var n = 0
     comptime if EVERY:
         # A match per member, or per run: count the marks (of a run, the one
@@ -2517,7 +2683,7 @@ def count_runs[
     else:
         var at = start
         while True:
-            var m = run_next[P](input, tables, at, cur)
+            var m = run_next[P, front=front](input, tables, at, cur)
             if m[0] < 0:
                 return n
             n += 1

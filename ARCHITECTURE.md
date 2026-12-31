@@ -902,12 +902,18 @@ and of both ends, so that a string can be read in one way only.
 Not taken: more than three closing bytes, bytes above ASCII in UTF-8 mode, an
 upper bound on the loop, anything before or behind.
 
-An ASCII byte and then a class that lacks it (`#\w+`, `@(\w+)`, `(?u) [а-я]+`;
-`RunEdge.lead`) is a run whose first member has that byte in front. The search
-goes from one such byte to the next (`next_lead`: a memchr, then a scan for the
-byte with a member behind it) and looks at the class in the block that begins
-there. One of several bytes only in front of a class above U+007F: over ASCII
-the token lane is ahead.
+An ASCII byte and then a class that lacks it (`#\w+`, `@(\w+)`, `(?u) [а-я]+`,
+`(?m)^\t[a-z]+`; `RunEdge.lead`) is a run whose first member has that byte in
+front. The search goes from one such byte to the next (`next_lead`: a memchr,
+then a scan for the byte with a member behind it) and looks at the class in the
+block that begins there. One of several bytes only in front of a class above
+U+007F: over ASCII the token lane is ahead. The first character may be one of a
+class above U+007F as well (`[А-Я][а-я]+`, `\b\p{Lu}\p{Ll}+\b`), which then has a
+plan and tables of its own (`ClassRuns.front`): its mask gives the places behind
+its characters. A condition in front of the first character, and one behind the
+class, is asked at the ends of a run that is found; `(?m)^` in the masks and in
+`next_lead`, because most bytes that a line can begin with stand elsewhere. `\b`
+is only taken in front of a word character: `\b#\w+` is not this lane's.
 
 A lookahead for one ASCII class, alone or behind a lookbehind for one
 (`(?<=[a-z])(?=[A-Z])`, `(?<![a-z])(?=[A-Z])`, `(?=[A-Z])`; `_look_shape`,
