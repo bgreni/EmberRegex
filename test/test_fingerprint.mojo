@@ -22,6 +22,7 @@ from emberregex.gap import (
     GapAt,
     GapPlan,
     build_gap_plan,
+    build_gap_plans,
     gap_part_absent,
     gap_seek,
 )
@@ -353,12 +354,13 @@ def test_what_a_plan_starts_from() raises:
     def show(p: String, absent: Bool = False, on: Bool = True) raises -> String:
         var nfa = _build_static_nfa(p)
         var cyc = split_cycle_flags(nfa)
-        var plan = build_gap_plan(nfa, cyc, on, absent=absent)
+        var plans = build_gap_plans(nfa, cyc, on, absent=absent)
+        var plan = plans.first
         if not plan.valid:
             return "no"
         var out = String(plan.min_off, "..", plan.max_off)
-        if plan.other.valid:
-            out += String(" and ", plan.other_off)
+        if plans.other.valid:
+            out += String(" and ", plans.other.min_off)
         return out^
 
     comptime if HAS_FAST_BYTE_SHUFFLE:
@@ -463,10 +465,10 @@ def test_second_anchor() raises:
     asks for that one when the first has stopped paying."""
     comptime P = "(?m)^(\\w+) \\d\\d:\\d\\d ([a-z]+): (.*)$"
     comptime nfa = _build_static_nfa(P)
-    comptime plan = build_gap_plan(nfa, split_cycle_flags(nfa), True)
+    comptime plans = build_gap_plans(nfa, split_cycle_flags(nfa), True)
     comptime if HAS_FAST_BYTE_SHUFFLE:
-        assert_true(plan.valid)
-        assert_true(plan.other.valid)
+        assert_true(plans.first.valid)
+        assert_true(plans.other.valid)
         assert_true(Regex[P]._use_gap)
         var re = Regex[P]()
         var text = "Jan 12:34 cron started\n" * 200

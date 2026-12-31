@@ -792,8 +792,18 @@ On the lazy automaton the starts a plan names go to the backtracker first
 window over most bytes (`_tries_first`): such a window makes that automaton a
 new state at nearly every byte, each as dear as a walk over hundreds. Below
 `PLAN_ASKS_FIRST` (2048) bytes the plan does not go before the lane. At the same
-point a plan with a second anchor (`GapPlan.other`) asks once whether the
+point a plan with a second anchor (`GapPlans.other`) asks once whether the
 input has that one: lines that all have the first part and lack a later one.
+Where that one says where a match begins, too, the scan goes over to it when
+attempts at the places of the first keep failing, and stays with the one whose
+failures lie further apart (`GapAt.turn`, a trial after 1, 16, 32, ... of them):
+every line of a log has the ` HTTP/` of `"([A-Z]+) (\S+) HTTP/[\d.]+" 50([234]) `,
+few have `" 50`. A pattern whose lane scans for its one first byte (a quote, the
+lead byte of `[А-Я]`) has a gap plan only if the anchor is `PLAN_BYTE_GAIN` times
+as rare, and it stands behind the first failed attempts of that lane
+(`_plan_late`), where matches that lie close together never come to.
+In a text of less than `ASK_WHOLE` bytes that lane asks once whether the rarest
+part is there at all (`_part_absent`), as it does without a plan.
 
 A pattern whose every match leaves through one `$` is tried from there
 (`end_anchor.mojo`): a reverse walk of at most `END_WINDOW` bytes from the

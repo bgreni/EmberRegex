@@ -127,15 +127,23 @@ comptime BYTE_PROBS = RANK_SHARES / SIMD[DType.float64, 256](7.5)
 comptime FP_HIGH_SHARE = 0.01
 
 
-def bits_prob(set: ByteBits) -> Float64:
-    """Comptime: the estimated share of the set's bytes in text. The ranks
-    of the bytes from 0x80 up are those of a text in the script that has
-    them. A set of such bytes alone is looked for in such texts; one that
-    has ASCII bytes too (`[^a-z]`, `[x\\xE0-\\xFF]`) is taken to meet ASCII."""
+def bits_prob(set: ByteBits, script: Bool = False) -> Float64:
+    """Comptime: the estimated share of the set's bytes in text. A set of
+    bytes from 0x80 up alone is looked for in text of a script that has them:
+    half of the bytes are trail bytes, evenly, and a script has few lead bytes
+    (Russian 0.30 and 0.13, Chinese 0.03 to 0.08 each). One that has ASCII
+    bytes too (`[^a-z]`, `[x\\xE0-\\xFF]`) is taken to meet ASCII, unless what
+    stands beside it says that the text is of such a `script`."""
+    var trail = Float64(Int(pop_count(set[2])))
+    var two = Float64(Int(pop_count(set[3] & 0xFFFFFFFF)))
+    var more = Float64(Int(pop_count(set[3] >> 32)))
+    var t = trail / 128.0 + two * 0.2 + more * 0.06
+    if (set[0] | set[1]) == 0:
+        return min(t, 1.0)
     var probs = BYTE_PROBS
-    var t = 0.0
-    var ascii = (set[0] | set[1]) != 0
-    for j in range(2 if ascii else 4):
+    if not script:
+        t = (trail + two + more) * (FP_HIGH_SHARE / 128.0)
+    for j in range(2):
         var w = set[j]
         var b = 64 * j
         while w != 0:
@@ -143,12 +151,6 @@ def bits_prob(set: ByteBits) -> Float64:
                 t += probs[b]
             w >>= 1
             b += 1
-    if ascii:
-        t += (
-            Float64(Int(pop_count(set[2]) + pop_count(set[3])))
-            * FP_HIGH_SHARE
-            / 128.0
-        )
     return min(t, 1.0)
 
 
@@ -731,14 +733,18 @@ def _fingerprint_of(
     fp.checked = NOT_IN_WORD if word_start else 1.0
     var last_set = ByteBits(0)
     var last_prob = 0.0
+    var script = False
     for j in range(length):
         var v = ByteBits(0)
         for b in range(offs.branches):
             v |= Raw(offs.sets.unsafe_ptr())[unsafe_offset=b * offs.span + j]
+        joined[unsafe_offset=j] = v
+        script = script or (v[0] | v[1]) == 0
+    for j in range(length):
+        var v = joined[unsafe_offset=j]
         if v.ne(last_set).reduce_or():
             last_set = v
-            last_prob = bits_prob(v)
-        joined[unsafe_offset=j] = v
+            last_prob = bits_prob(v, script)
         prob[j] = last_prob
         if j < FP_VERIFY:
             fp.checked *= last_prob

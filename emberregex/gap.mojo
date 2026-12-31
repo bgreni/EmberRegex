@@ -56,6 +56,9 @@ comptime GAP_CREDIT_MAX = 4096
 # Bytes a walk goes on without its plan once the credit is spent: at first,
 # and twice as many each time after (`GapAt.on`).
 comptime GAP_WAIT = 2048
+# Failed attempts from the second best kind of anchor before it is compared
+# with the first (`GapAt.turn`).
+comptime GAP_TRIAL = 2
 # `GapAt.credit` of a walk that has not asked its plan yet.
 comptime GAP_NOT_BEGUN = Int.max
 # Longest bounded gap, in bytes, that is followed to its end, and the states
@@ -98,11 +101,6 @@ struct GapPlan(Copyable, Movable, TrivialRegisterPassable):
     """...the most bytes ahead of the loop..."""
     var behind: Int
     """...and between it and the anchor, or -1 for a gap of another kind."""
-    var other: Fingerprint
-    """The second best anchor, or an invalid one. Asked for once the first
-    has stopped paying: lines that look right and lack one delimiter."""
-    var other_off: Int
-    """`min_off` of that one."""
 
     def __init__(out self):
         self = Self(
@@ -117,13 +115,21 @@ struct GapPlan(Copyable, Movable, TrivialRegisterPassable):
             ByteBits(0),
             0,
             -1,
-            Fingerprint(),
-            0,
         )
 
     def narrows(self) -> Bool:
         """An anchor says from where on a match can begin."""
         return self.bounded or self.max_off >= 0 or self.behind >= 0
+
+
+@fieldwise_init
+struct GapPlans(Copyable, Movable, TrivialRegisterPassable):
+    """The pattern's best anchor and the second best, or an invalid one. A
+    scan whose attempts from the one keep failing goes over to the other
+    (`GapAt.failed`): lines that look right and lack one part."""
+
+    var first: GapPlan
+    var other: GapPlan
 
 
 struct _Stretch(Copyable, Movable, TrivialRegisterPassable):
@@ -198,6 +204,18 @@ def build_gap_plan(
     absent: Bool = False,
     past: Int = 1,
 ) -> GapPlan:
+    """Comptime: the first of `build_gap_plans`."""
+    return build_gap_plans(nfa, cyclic, enabled, taken, absent, past).first
+
+
+def build_gap_plans(
+    nfa: NFA,
+    cyclic: List[Bool],
+    enabled: Bool,
+    taken: Int = -1,
+    absent: Bool = False,
+    past: Int = 1,
+) -> GapPlans:
     """Comptime: the pattern's gap plan, or an invalid one: when no state
     that every match passes, other than the first, is rare enough. `taken`:
     a byte another scan looks for already, whose state is no anchor.
@@ -205,10 +223,10 @@ def build_gap_plan(
     match starts, and without `taken` only for a part of several bytes: one
     byte is what the required byte is for. `past`: the anchor has at least this many bytes ahead of
     it."""
-    var plan = GapPlan()
+    var plans = GapPlans(GapPlan(), GapPlan())
     var n = len(nfa.states)
     if not enabled or not HAS_FAST_BYTE_SHUFFLE or n == 0:
-        return plan
+        return plans
     var sp = Raw(nfa.states.unsafe_ptr())
     var cyc = Raw(cyclic.unsafe_ptr())
 
@@ -493,18 +511,11 @@ def build_gap_plan(
         full[j] = fp.full
         costs[j] = cost
         lengths[j] = fp.last() + 1
-    # The cheapest that is a filter: `(\\w)\\w* \\1\\w*mes` has a blank, too.
-    var chosen = -1
-    var v = -1
-    while not plan.fp.valid:
-        chosen = 0
-        for j in range(1, found):
-            if costs[j] < costs[chosen]:
-                chosen = j
-        if found == 0 or costs[chosen] >= 1e30:
-            return GapPlan()
-        costs[chosen] = 1e30
-        v = best[unsafe_offset=chosen]
+
+    @always_inline
+    def fill(mut plan: GapPlan, j: Int) {imm} -> None:
+        """The plan of the anchor `j`."""
+        var v = best[unsafe_offset=j]
         plan.lead = 1 if level[unsafe_offset=v] > 0 else 0
         plan.fp = _fingerprint_of(
             _collect_offsets(
@@ -517,36 +528,44 @@ def build_gap_plan(
             2,
             GAP_MAX_DENSITY,
         )
-        if absent and taken < 0 and plan.fp.n < 2:
-            plan.fp.valid = False
-    var length = Int(lengths[chosen])
+        if not plan.fp.valid or (absent and taken < 0 and plan.fp.n < 2):
+            return
+        plan.valid = True
+        plan.min_off = level[unsafe_offset=v]
+        ref ways = Raw(best_ways.unsafe_ptr())[unsafe_offset=j]
+        plan.inside = ways.far[way[j]]
+        if way[j] != 0:
+            plan.near = ways.near[way[j]]
+        plan.max_off = -1 if best_loops[j] else _longest_gap(nfa, nfa.start, v)
+        plan.bounded = out[j] > GAP_MIN_OUTSIDE
+        if best_loops[j] and not plan.bounded and not absent:
+            _one_loop_gap(nfa, cyc, v, plan)
+
+    # The cheapest that is a filter: `(\\w)\\w* \\1\\w*mes` has a blank, too.
+    var chosen = 0
+    while not plans.first.valid:
+        chosen = 0
+        for j in range(1, found):
+            if costs[j] < costs[chosen]:
+                chosen = j
+        if found == 0 or costs[chosen] >= 1e30:
+            return plans
+        costs[chosen] = 1e30
+        fill(plans.first, chosen)
+    if absent:
+        return plans
     # The other: the best of those that share no byte with it.
     var second = -1
-    var from_ = level[unsafe_offset=v]
+    var from_ = plans.first.min_off
     for j in range(found):
         var lv = level[unsafe_offset=best[unsafe_offset=j]]
-        if lv >= from_ + length and (second < 0 or full[j] < full[second]):
+        if (
+            lv >= from_ + Int(lengths[chosen]) or lv + Int(lengths[j]) <= from_
+        ) and (second < 0 or full[j] < full[second]):
             second = j
-    if second >= 0 and not absent:
-        var v2 = best[unsafe_offset=second]
-        plan.other = _fingerprint_of(
-            _collect_offsets(nfa, v2, _bytes_before(nfa, v2), GAP_SPAN),
-            False,
-            2,
-            GAP_MAX_DENSITY,
-        )
-        plan.other_off = level[unsafe_offset=v2]
-    plan.valid = True
-    plan.min_off = level[unsafe_offset=v]
-    ref ways = Raw(best_ways.unsafe_ptr())[unsafe_offset=chosen]
-    plan.inside = ways.far[way[chosen]]
-    if way[chosen] != 0:
-        plan.near = ways.near[way[chosen]]
-    plan.max_off = -1 if best_loops[chosen] else _longest_gap(nfa, nfa.start, v)
-    plan.bounded = out[chosen] > GAP_MIN_OUTSIDE
-    if best_loops[chosen] and not plan.bounded and not absent:
-        _one_loop_gap(nfa, cyc, v, plan)
-    return plan
+    if second >= 0:
+        fill(plans.other, second)
+    return plans
 
 
 def _has_bytes[o: MutOrigin](part: Raw[_Stretch, o], parts: Int) -> Bool:
@@ -783,6 +802,20 @@ struct GapAt(TrivialRegisterPassable):
     var known: Int
     """What every match contains was seen here, or looked for from here on
     (`Regex._ask_again`)."""
+    var second: Bool
+    """The anchors looked for are those of `GapPlans.other`."""
+    var fails: Int
+    """Failed attempts from this kind of anchor (`turn`)..."""
+    var since: Int
+    """...from this position on..."""
+    var other_way: Int
+    """...and the bytes one of them led on with the other kind."""
+    var turns: Int
+    """So many of them, and the other kind is tried..."""
+    var next_turns: Int
+    """...and so many after that."""
+    var trial: Bool
+    """The kind looked for is on trial."""
     var end_open: Bool
     """The walk from the end of the input (end_anchor.mojo) has not run into
     its limit."""
@@ -820,6 +853,41 @@ struct GapAt(TrivialRegisterPassable):
         self.wait = GAP_WAIT
         self.rate = -1
         self.masks = False
+        self.second = False
+        self.fails = 0
+        self.since = -1
+        self.turns = 1
+        self.next_turns = 16
+        self.trial = False
+
+    @always_inline
+    def turn(mut self, pos: Int):
+        """An attempt from an anchor has failed, and the scan goes on at
+        `pos`: is it time to look for the other kind of anchor? Behind the
+        second failure it is, and what is left of the text is read for that one
+        once if it is not there. The kind whose failures lie further apart
+        stays until the next trial, twice as many failures on as the last."""
+        if self.since < 0:
+            self.since = pos
+            return
+        self.fails += 1
+        if self.fails < self.turns:
+            return
+        var way = (pos - self.since) // self.fails
+        self.fails = 0
+        self.since = pos
+        self.trial = not self.trial
+        if self.trial:
+            self.turns = GAP_TRIAL
+        else:
+            self.turns = self.next_turns
+            self.next_turns *= 2
+            if way >= self.other_way:
+                return
+        self.other_way = way
+        self.second = not self.second
+        self.anchor = -1
+        self.credit = max(self.credit, GAP_CREDIT)
 
     @always_inline
     def earn(mut self, skipped: Int, cost: Int):

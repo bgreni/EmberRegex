@@ -6,7 +6,7 @@ pieces (see test_lane_edges, which has the lanes without a plan).
 
 from emberregex import Regex
 from emberregex.simd_kernels import HAS_FAST_BYTE_SHUFFLE
-from std.testing import assert_equal, assert_false, assert_true, TestSuite
+from std.testing import assert_equal, assert_true, TestSuite
 
 
 def _next(mut seed: UInt64) -> Int:
