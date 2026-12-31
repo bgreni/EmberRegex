@@ -242,6 +242,7 @@ from .lazy_lf import (
     FarLF,
     FarLFStore,
     LazyLF,
+    QuietNotes,
     _Cache,
     has_anchor,
     lazy_eligible,
@@ -3758,7 +3759,7 @@ enum _Ask(Equatable, ImplicitlyCopyable, Movable, TrivialRegisterPassable):
     """The byte that every match contains, with what must follow it."""
 
 
-struct _SpanPike[num_slots: Int, span: Bool, rows: Int](Movable):
+struct _SpanPike[num_slots: Int, span: Bool, rows: Int, lazy: Bool](Movable):
     """The capture lane's per-walk span-confirm state, declared by the
     verbs and reached through `_LFWalk.pike` — a pointer, never the
     struct by value (see `_LFWalk`).
@@ -3780,6 +3781,8 @@ struct _SpanPike[num_slots: Int, span: Bool, rows: Int](Movable):
 
     `gap` — how the walk's start plan stands (`GapAt`); set up only for a
     pattern that has one (`Regex._tracks_gap`).
+
+    `quiet` — on the lazy lane, where its walks found nothing more.
     """
 
     var sbt_ok: Bool
@@ -3788,6 +3791,7 @@ struct _SpanPike[num_slots: Int, span: Bool, rows: Int](Movable):
     var gap: GapAt
     var loops: SbtLoopMemo[Self.rows]
     var vm: _LatePike[Self.num_slots, False] if Self.span else NoneType
+    var quiet: QuietNotes if Self.lazy else NoneType
 
     @always_inline
     def __init__(
@@ -3800,11 +3804,13 @@ struct _SpanPike[num_slots: Int, span: Bool, rows: Int](Movable):
             self.vm = _LatePike[Self.num_slots, False]()
         else:
             self.vm = None
+        comptime if Self.lazy:
+            self.quiet = QuietNotes()
+        else:
+            self.quiet = None
 
 
-struct _LFWalk[num_slots: Int, span: Bool, rows: Int, origin: MutOrigin](
-    Copyable, Movable
-):
+struct _LFWalk[P: Movable, origin: MutOrigin](Copyable, Movable):
     """Per-walk state of the leftmost-first lane (one per search / finditer
     / findall / replace / split call), threaded through `_lf_next_match`.
 
@@ -3829,9 +3835,7 @@ struct _LFWalk[num_slots: Int, span: Bool, rows: Int, origin: MutOrigin](
     var speculate: Bool
     # What `_lf_try_sbt` may still lose in this walk: none, no attempt.
     var credit: Int
-    var pike: Pointer[
-        _SpanPike[Self.num_slots, Self.span, Self.rows], Self.origin
-    ]
+    var pike: Pointer[Self.P, Self.origin]
     # The forward walker's acceleration still pays on this input; the
     # first walk that finds it does not clears it for the rest of the verb
     # (`edfa_match_at_adaptive`), so a findall over prose stops re-probing
@@ -3846,9 +3850,7 @@ struct _LFWalk[num_slots: Int, span: Bool, rows: Int, origin: MutOrigin](
     @always_inline
     def __init__(
         out self,
-        pike: Pointer[
-            _SpanPike[Self.num_slots, Self.span, Self.rows], Self.origin
-        ],
+        pike: Pointer[Self.P, Self.origin],
     ):
         self.speculate = True
         self.credit = LF_TRY_CREDIT
@@ -5076,7 +5078,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     comptime _ahead = _lane_ahead[Self.pattern, Self.flags]()
     comptime _Ahead = Ahead[ahead_cell(Self._lfdfa.num_states)]
     comptime _Pike = _SpanPike[
-        Self._num_slots, Self._span_lane, Self._loop_rows
+        Self._num_slots, Self._span_lane, Self._loop_rows, Self._use_lazy_lf
     ]
     # Does the backtracker lane's walk look at its `SbtLoopMemo` (see
     # `_bt`)? False, and nothing elaborated, on the other lanes.
@@ -6015,9 +6017,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         mut self,
         input: Span[Byte, origin],
         pos: Int,
-        mut walk: _LFWalk[
-            Self._num_slots, Self._span_lane, Self._loop_rows, wo
-        ],
+        mut walk: _LFWalk[Self._Pike, wo],
         mut slots: Array[Int, Self._num_slots],
         fill: Bool,
         lit_hint: Int = -1,
@@ -6583,9 +6583,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         self,
         input: Span[Byte, origin],
         pos: Int,
-        mut walk: _LFWalk[
-            Self._num_slots, Self._span_lane, Self._loop_rows, wo
-        ],
+        mut walk: _LFWalk[Self._Pike, wo],
         mut slots: Array[Int, Self._num_slots],
         pivot: Int,
     ) -> Tuple[Int, Int]:
@@ -6634,9 +6632,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         self,
         input: Span[Byte, origin],
         pos: Int,
-        mut walk: _LFWalk[
-            Self._num_slots, Self._span_lane, Self._loop_rows, wo
-        ],
+        mut walk: _LFWalk[Self._Pike, wo],
         mut slots: Array[Int, Self._num_slots],
         once: Bool = False,
     ) -> Tuple[Int, Int]:
@@ -6831,9 +6827,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         self,
         input: Span[Byte, origin],
         pos: Int,
-        mut walk: _LFWalk[
-            Self._num_slots, Self._span_lane, Self._loop_rows, wo
-        ],
+        mut walk: _LFWalk[Self._Pike, wo],
         mut slots: Array[Int, Self._num_slots],
         mut from_: Int,
     ) -> Tuple[Int, Int]:
@@ -6869,9 +6863,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         self,
         input: Span[Byte, origin],
         pos: Int,
-        mut walk: _LFWalk[
-            Self._num_slots, Self._span_lane, Self._loop_rows, wo
-        ],
+        mut walk: _LFWalk[Self._Pike, wo],
         mut slots: Array[Int, Self._num_slots],
         fill: Bool,
     ) -> Tuple[Int, Int]:
@@ -6928,9 +6920,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         self,
         input: Span[Byte, origin],
         pos: Int,
-        mut walk: _LFWalk[
-            Self._num_slots, Self._span_lane, Self._loop_rows, wo
-        ],
+        mut walk: _LFWalk[Self._Pike, wo],
         mut slots: Array[Int, Self._num_slots],
         fill: Bool,
     ) -> Tuple[Int, Int]:
@@ -6949,9 +6939,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         self,
         input: Span[Byte, origin],
         failed: Int,
-        mut walk: _LFWalk[
-            Self._num_slots, Self._span_lane, Self._loop_rows, wo
-        ],
+        mut walk: _LFWalk[Self._Pike, wo],
         mut slots: Array[Int, Self._num_slots],
         fill: Bool,
     ) -> Tuple[Int, Int]:
@@ -6973,9 +6961,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         self,
         input: Span[Byte, origin],
         pos: Int,
-        mut walk: _LFWalk[
-            Self._num_slots, Self._span_lane, Self._loop_rows, wo
-        ],
+        mut walk: _LFWalk[Self._Pike, wo],
         mut slots: Array[Int, Self._num_slots],
         fill: Bool,
     ) -> Tuple[Int, Int]:
@@ -7019,9 +7005,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         input: Span[Byte, origin],
         first: Int,
         end: Int,
-        mut walk: _LFWalk[
-            Self._num_slots, Self._span_lane, Self._loop_rows, wo
-        ],
+        mut walk: _LFWalk[Self._Pike, wo],
         mut slots: Array[Int, Self._num_slots],
         fill: Bool,
     ) -> Tuple[Int, Int]:
@@ -7053,9 +7037,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         self,
         input: Span[Byte, origin],
         pos: Int,
-        mut walk: _LFWalk[
-            Self._num_slots, Self._span_lane, Self._loop_rows, wo
-        ],
+        mut walk: _LFWalk[Self._Pike, wo],
         mut slots: Array[Int, Self._num_slots],
         fill: Bool,
     ) -> Tuple[Int, Int]:
@@ -7581,8 +7563,13 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 if p < 0:
                     return (-1, -1)
                 var fe = self._llf_find_end[
-                    earliest=earliest, tries=Self._llf_tries
-                ](input, p, Pointer(to=gap))
+                    earliest=earliest, tries=Self._llf_tries, notes=not earliest
+                ](
+                    input,
+                    p,
+                    Pointer(to=gap),
+                    Pointer(to=rebind[QuietNotes](pike[].quiet)),
+                )
                 var end = fe[0]
                 if end < 0:
                     comptime if Self._llf_tries:
@@ -7715,12 +7702,18 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
     def _llf_find_end[
         origin: Origin,
         go: MutOrigin,
+        qo: MutOrigin,
         //,
         earliest: Bool = False,
         tries: Bool = False,
         anchored: Bool = False,
+        notes: Bool = False,
     ](
-        mut self, input: Span[Byte, origin], p: Int, gap_at: Pointer[GapAt, go]
+        mut self,
+        input: Span[Byte, origin],
+        p: Int,
+        gap_at: Pointer[GapAt, go],
+        quiet: Pointer[QuietNotes, qo],
     ) raises EngineGaveUp -> Tuple[Int, Int]:
         """Leftmost-first end of the first match starting at or after `p`
         (a candidate), or -1: one unanchored walk of the forward lazy
@@ -7729,7 +7722,8 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         `earliest` ends the walk at the first match it
         meets: is_match()'s question. `tries`: (-2, q) when nothing is alive
         at `q` and the start plan is on, for `_llf_try` to go on there.
-        `anchored`: of the match that starts at `p`."""
+        `anchored`: of the match that starts at `p`. `notes`: `quiet` is the
+        verb's."""
         ref gap = gap_at[]
         ref nfa = self._rt_nfa()
         ref llf = self._rt_llf()
@@ -7752,10 +7746,13 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         var tb = llf.fwd.trans.unsafe_ptr().unsafe_bitcast[UInt8]()
         var cls = llf.cls.unsafe_ptr()
         var rest = q + llf.rests.wait
+        # Where the walk asks whether another one came by.
+        var stop = quiet[].begin(p) if notes else Int.max
+        var near = min(input_len, stop)
         while True:
             # Plain transitions (no tag, not unknown/dead) four at a time:
             # one unsigned compare per byte, the walk's only branch.
-            while q + 4 <= input_len:
+            while q + 4 <= near:
                 var a = _llf_step(tb, cls, input, cur, q)
                 if UInt(a) > UInt(LLF_ID_MASK):
                     break
@@ -7780,16 +7777,32 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                     # the state is the same. With anchors nothing was found
                     # that gains by it, and 96 keys behind `\b` lost 17 %.)
                     if q >= rest and a4 == cur:
+                        # (Not far past the place where it asks.)
+                        var to = input_len
+                        comptime if notes:
+                            to = min(to - 64, stop) + 64
                         q = llf.rests.skip(
-                            llf.fwd, llf.cls, llf.ncls, input, q, cur
+                            llf.fwd,
+                            llf.cls,
+                            llf.ncls,
+                            span_cut(input, 0, to),
+                            q,
+                            cur,
                         )
                         rest = llf.rests.next
                         tb = llf.fwd.trans.unsafe_ptr().unsafe_bitcast[UInt8]()
                         cls = llf.cls.unsafe_ptr()
                 cur = a4
             var t: Int
-            if q < input_len:
+            if q < near:
                 t = _llf_step(tb, cls, input, cur, q)
+            elif notes and q < input_len:
+                while q >= stop and stop >= 0:
+                    stop = quiet[].ask(llf.fwd, stop, cur, max(p, last))
+                if stop < 0:
+                    break
+                near = min(input_len, stop)
+                continue
             else:
                 comptime if Self._use_look:
                     # `$`, `\b`: the end of the input is a column too.
@@ -7848,11 +7861,17 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                             llf.fwd.bytes += q - llf.run_start
                             llf.run_start = c
                             q = c
+                            comptime if notes:
+                                stop = quiet[].begin(q)
+                                near = min(input_len, stop)
                             comptime if Self._use_look:
                                 cur = row * llf.f_start(nfa, left_ctx(input, q))
                         tb = llf.fwd.trans.unsafe_ptr().unsafe_bitcast[UInt8]()
                         cls = llf.cls.unsafe_ptr()
         llf.fwd.bytes += max(q - llf.run_start, 0)
+        comptime if notes:
+            if last >= 0:
+                quiet[].done(llf.fwd, last, q, input_len)
         return (last, q)
 
     @no_inline
@@ -7863,9 +7882,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         input: Span[Byte, origin],
         first: Int,
         found: Tuple[Int, Int],
-        mut walk: _LFWalk[
-            Self._num_slots, Self._span_lane, Self._loop_rows, wo
-        ],
+        mut walk: _LFWalk[Self._Pike, wo],
         mut slots: Array[Int, Self._num_slots],
     ) -> Tuple[Int, Int]:
         """The first match from `found` on that is not `_refused`: what
@@ -7995,9 +8012,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         pos: Int,
         mut far: Self._Ahead,
         mut slots: Array[Int, Self._num_slots],
-        pike: Pointer[
-            _SpanPike[Self._num_slots, Self._span_lane, Self._loop_rows], wo
-        ],
+        pike: Pointer[Self._Pike, wo],
         fill: Bool = True,
     ) -> Tuple[Int, Int]:
         """`_lf_next_match` where the walks read far behind their matches
@@ -8598,9 +8613,10 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         elif Self._use_lazy_dfa and Self._use_lazy_lf:
             # Not the backtracker: too wide for a table is dear to compile.
             var gap = GapAt(False)
+            var quiet = QuietNotes()
             try:
                 var end = self._llf_find_end[anchored=True](
-                    input, start, Pointer(to=gap)
+                    input, start, Pointer(to=gap), Pointer(to=quiet)
                 )[0]
                 if end < 0:
                     return MatchResult[Self._num_slots].no_match()
@@ -12630,7 +12646,10 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
             var p = self._llf_candidate(input, n, pos)
             var read = self._rt_llf().fwd.bytes
             var gap = GapAt(Self._use_plan)
-            var end = self._llf_find_end(input, p, Pointer(to=gap))[0]
+            var quiet = QuietNotes()
+            var end = self._llf_find_end(
+                input, p, Pointer(to=gap), Pointer(to=quiet)
+            )[0]
             if end < 0:
                 return -1
             read = self._rt_llf().fwd.bytes - read

@@ -33,6 +33,9 @@ from emberregex.lazy_lf import (
     LLF_MIN_CLEARS,
     LLF_ROW_BYTES,
     LLF_STATE_CAP,
+    NOTE_MISSES,
+    NOTE_STEP,
+    QuietNotes,
 )
 from emberregex.nfa import NFA
 from std.testing import assert_equal, assert_false, assert_true, TestSuite
@@ -399,6 +402,44 @@ def test_an_anchored_overflow_searches_on_the_lazy_dfa() raises:
     var line = String("a") * 26 + "b" * 60
     assert_equal(ret.search(line).span(), (0, 1))
     assert_equal(ret.search(line, 25).span(), (25, 26))
+
+
+def test_no_place_behind_a_match_is_read_again_and_again() raises:
+    # Behind every letter the walk goes on to the first `;`, for the first arm.
+    comptime P = Regex["(?:a[^;]*;){1,90}x|\\w"]
+    assert_true(P._use_lazy_lf)
+    var re = P()
+    var text = "ab c " * 3000
+    var n = text.byte_length()
+    assert_equal(re.count(text), 9000)
+    # (All of them would be 67 million, the first few 0.1.)
+    assert_true(re._rt_llf().fwd.bytes < 3_000_000)
+    text += "b;ab;;ab;ac;x"
+    var spans = re.spans(text)
+    assert_equal(len(spans), 9004)
+    assert_equal(spans[9000], (n, n + 1))
+    assert_equal(spans[9001], (n + 2, n + 3))
+    assert_equal(spans[9003], (n + 6, n + 13))
+    # Walks that never meet a note do without, until they have read much more.
+    ref fwd = re._rt_llf().fwd
+    var quiet = QuietNotes()
+    quiet.done(fwd, 0, n, n)
+    assert_true(quiet.at != 0)
+    for _ in range(NOTE_MISSES + 1):
+        assert_true(quiet.begin(0) == NOTE_STEP)
+        quiet.done(fwd, 0, n, n)
+    assert_equal(quiet.at, 0)
+    quiet.done(fwd, 0, n, n)
+    assert_equal(quiet.begin(0), Int.max)
+    # What a walk has noted holds until the cache drops its states.
+    var kept = QuietNotes()
+    kept.done(fwd, 0, n, n)
+    var at = kept.begin(0)
+    assert_true(kept.ask(fwd, at, 512, 0) > at)
+    kept.done(fwd, 0, n, n)
+    assert_equal(kept.ask(fwd, at, 512, 0), -1)
+    fwd.clears += 1
+    assert_true(kept.ask(fwd, at, 512, 0) > at)
 
 
 def main() raises:

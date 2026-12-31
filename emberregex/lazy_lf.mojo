@@ -66,6 +66,15 @@ comptime LLF_JUMP_PROBATION = 64
 comptime LLF_JUMP_MIN_AVG = 16
 comptime LLF_STATE_CAP = 16384
 """Cached states per direction before the cache is cleared."""
+# `QuietNotes`: every NOTE_STEP bytes up to NOTE_NEAR behind the match, every
+# NOTE_FAR further on.
+comptime NOTE_STEP = 256
+comptime NOTE_NEAR = 8192
+comptime NOTE_FAR = 4096
+comptime NOTE_WAYS = 8
+comptime NOTE_FROM = 4096
+# So many walks in a row that met no note, and there are none for a while.
+comptime NOTE_MISSES = 32
 
 comptime LLF_MIN_CLEARS = 3
 comptime LLF_MIN_BYTES_PER_STATE = 10
@@ -505,6 +514,137 @@ struct Rests(Copyable, Movable):
         elif self.credit == REST_CREDIT:
             self.wait = REST_WAIT
         return p
+
+
+struct QuietNotes(Movable):
+    """What the walks of a list verb found out behind their matches: from this
+    state at this place no match end is to come. `(?:a[^;]*;){1,200}x|\\w` reads
+    to the end of the text behind every letter, which was quadratic. The
+    compile-time tables have `Ahead` for it.
+
+    A walk is asked at every NOTE_STEP-th position, further on at every
+    NOTE_FAR-th, and ends where an earlier one came by in the same state.
+    Nothing is asked, and nothing allocated, before the walks of the verb that
+    go so far have read NOTE_FROM bytes in vain. Where the walks come by in more
+    states than a place has room for no note is ever met, and to ask cuts the
+    long scans of `Rests` in pieces: the notes go, each time for four times
+    as long."""
+
+    # Of the `_Notes`, 0 as long as there are none.
+    var at: Int
+    var waste: Int
+    var pause: Int
+
+    @always_inline
+    def __init__(out self):
+        self.at = 0
+        self.waste = 0
+        self.pause = 4
+
+    @always_inline
+    def __deinit__(deinit self):
+        if self.at != 0:
+            _notes_free(self.at)
+
+    @always_inline
+    def begin(self, pos: Int) -> Int:
+        """The first place at which a walk from `pos` is to ask."""
+        if self.at == 0:
+            return Int.max
+        _notes(self.at)[].trail.clear()
+        return (pos // NOTE_STEP + 1) * NOTE_STEP
+
+    @always_inline
+    def done(mut self, fwd: _Cache, last: Int, q: Int, length: Int):
+        """A walk that found the match end `last` is over at `q`."""
+        if q - last >= NOTE_STEP:
+            self._note(fwd, last, q, length)
+
+    @no_inline
+    def _note(mut self, fwd: _Cache, last: Int, q: Int, length: Int):
+        if self.at == 0:
+            self.waste += q - last
+            if self.waste > NOTE_FROM + length // 64:
+                var p = unsafe_alloc[_Notes](1)
+                p.unsafe_write(_Notes(length, fwd.clears))
+                self.at = Int(p)
+            return
+        ref notes = _notes(self.at)[]
+        notes.misses += 1
+        if notes.misses > NOTE_MISSES:
+            _notes_free(self.at)
+            self.at = 0
+            self.waste = -self.pause * length
+            self.pause *= 4
+            return
+        notes.fresh(fwd)
+        for i in range(len(notes.trail) - 1, -1, -1):
+            var t = notes.trail.unsafe_get(i)
+            if (t >> 32) * NOTE_STEP <= last:
+                break
+            var p = notes.cells.unsafe_ptr().unsafe_offset(
+                (t >> 32) * NOTE_WAYS
+            )
+            # The oldest one goes.
+            for k in range(NOTE_WAYS - 1):
+                p[unsafe_offset=k] = p[unsafe_offset=k + 1]
+            p[unsafe_offset=NOTE_WAYS - 1] = Int32(t & 0xFFFFFFFF)
+
+    @no_inline
+    def ask(self, fwd: _Cache, at: Int, cur: Int, since: Int) -> Int:
+        """The walk is in state `cur` at the place `at`, `since` its start or
+        its last match end: where it asks next, or -1, there is no match end
+        to come."""
+        ref notes = _notes(self.at)[]
+        notes.fresh(fwd)
+        var cell = at // NOTE_STEP
+        var p = notes.cells.unsafe_ptr().unsafe_offset(cell * NOTE_WAYS)
+        if p.unsafe_load[width=NOTE_WAYS]().eq(Int32(cur)).reduce_or():
+            notes.misses = -1
+            return -1
+        notes.trail.append(cell << 32 | cur)
+        var step = NOTE_STEP if at - since < NOTE_NEAR else NOTE_FAR
+        return (at // step + 1) * step
+
+
+struct _Notes(Movable):
+    """What `QuietNotes` points at."""
+
+    # NOTE_WAYS states for each place, by their row offset.
+    var cells: List[Int32]
+    # The places of the current walk: the cell, and the state in 32 bits.
+    var trail: List[Int]
+    var clears: Int
+    # The walks since one met a note.
+    var misses: Int
+
+    def __init__(out self, length: Int, clears: Int):
+        self.cells = List[Int32](
+            fill=-1, length=(length // NOTE_STEP + 1) * NOTE_WAYS
+        )
+        self.trail = List[Int]()
+        self.clears = clears
+        self.misses = 0
+
+    def fresh(mut self, fwd: _Cache):
+        """Forgets it all where the states of before are no more."""
+        if self.clears != fwd.clears:
+            for i in range(len(self.cells)):
+                self.cells.unsafe_get(i) = -1
+            self.trail.clear()
+            self.clears = fwd.clears
+
+
+@always_inline
+def _notes(at: Int) -> Pointer[_Notes, MutAnyOrigin]:
+    return Pointer[_Notes, MutAnyOrigin](unsafe_from_address=at)
+
+
+@no_inline
+def _notes_free(at: Int):
+    var p = _notes(at)
+    p.unsafe_deinit_pointee()
+    p.unsafe_free()
 
 
 struct StartJumps(Copyable, Movable):

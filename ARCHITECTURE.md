@@ -597,6 +597,12 @@ close by sends the search back to attempts; a walk that reads far more than it
 skips is the last of its search, so that the whole stays linear. Nothing is
 allocated before the first such question.
 
+A walk that has its match may read on to the end of the text for a better one,
+as behind every letter of `(?:a[^;]*;){1,200}x|\w`. `QuietNotes` is for that
+lane what `Ahead` is for the tables: from 4 KB read in vain on, a list verb's
+walks write down their state every 256 bytes (further out every 4096), and one
+that comes to a noted place in the noted state ends there.
+
 **Wide patterns** (`Regex._wide`, `lazy_look.mojo`). The specialized
 backtracker is a function per NFA state, and LLVM takes milliseconds for each:
 past `WALK_MAX_STATES` of them (`walk_size` counts what the walk would
