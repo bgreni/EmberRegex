@@ -1449,10 +1449,10 @@ comptime ALL_NEG_ONES[Size: Int] = Array[Int, Size](fill=-1)
 # the lane stops speculating for the rest of the walk.
 comptime LF_SBT_ATTEMPT_BUDGET = 2048
 
-comptime WALK_MAX_STATES = 2500
+comptime WALK_MAX_STATES = 2250
 """The most states (`walk_size`) for which the backtracker is compiled. Its
 code grows with them, and LLVM's time with the code: 1500 states take a
-minute, 3000 took longer than anyone waited."""
+minute, 2466 five of them and 4 GB, and 3000 took longer than anyone waited."""
 
 # Capture patterns whose tables overflow at compile time: failed attempts of
 # the backtracker before the lazy leftmost-first DFA is asked where the next

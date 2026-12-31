@@ -158,10 +158,14 @@ def test_noncapturing_group_node_is_transparent() raises:
 
 
 def test_multiway_alternation_is_right_to_left_split_chain() raises:
-    # `a|b|c` is ONE 3-child ALTERNATION node; the builder emits the last
-    # arm first, then SPLIT(b, c), then SPLIT(a, SPLIT(b, c)) — so `c` is
-    # state 0 and the entry SPLIT is the last state before MATCH.
-    var nfa = _nfa("a|b|c")
+    # `a|b|c`, which is one class unless an arm has a count, is ONE 3-child
+    # ALTERNATION node; the builder emits the last arm first, then
+    # SPLIT(b, c), then SPLIT(a, SPLIT(b, c)) — so `c` is state 0 and the
+    # entry SPLIT is the last state before MATCH.
+    assert_equal(len(_nfa("a|[b-d]|_").states), 2)
+    assert_equal(len(_nfa("a|[^b]").states), 4)
+    assert_equal(len(_nfa("a|é").states), 5)
+    var nfa = _nfa("a{1}|b|c")
     assert_equal(len(nfa.states), 6)
     assert_equal(nfa.start, 4)
     _assert_state(nfa, 0, NFAStateKind.char, 5, -1)
@@ -1996,23 +2000,23 @@ def test_state_plan_records_match_the_reference_helpers() raises:
         # 16 or more. 21 literal bytes: the first 6. `x`, 36 hex digits,
         # `y`: 23. Four classes in turn: too many for the vectors, so 32
         # states are asked for, and 5 of 36 start that many.
-        ("[a-c]{36}(?:x|y)", 0, 0, 0, 0, 21),
-        ("(?:[ab][cd][ef][gh]){9}(?:x|y)", 0, 0, 0, 5, 0),
+        ("[a-c]{36}(?:x{1}|y)", 0, 0, 0, 0, 21),
+        ("(?:[ab][cd][ef][gh]){9}(?:x{1}|y)", 0, 0, 0, 5, 0),
         ("(\\w+) the quick brown fox (\\d+)", 0, 0, 6, 0, 0),
         ("x[0-9a-f]{36}y", 0, 0, 0, 0, 23),
         # A run stops where a counted chain starts: 16 `x`, then `a{2,5}`.
         # And a stretch of one byte inside a longer mixed run is still
         # compared as bytes: `[xy]`, then 20 `a`.
         ("x{16}a{2,5}b", 1, 1, 0, 0, 0),
-        ("[xy]a{20}(?:b|c)", 0, 5, 0, 0, 1),
+        ("[xy]a{20}(?:b{1}|c)", 0, 5, 0, 0, 1),
         # 34 states, `.` and a byte in turn.
-        ("(?:a.){17}(?:b|c)", 0, 0, 0, 0, 19),
+        ("(?:a.){17}(?:b{1}|c)", 0, 0, 0, 0, 19),
         # Not one loop: the greediness changes on the way; the two classes
         # share a bitmap, one of them negated; an inner arm goes on to `d`,
         # or a skip to `c`, where the other copies do not.
         ("a?a?a??b", 1, 0, 0, 0, 0),
         ("x[^ab]?[ab]?[ab]?y", 1, 0, 0, 0, 0),
-        ("(?:a(?:a|c))?d", 0, 0, 0, 0, 0),
+        ("(?:a(?:a{1}|c))?d", 0, 0, 0, 0, 0),
         ("(?:aa?c)?d", 0, 0, 0, 0, 0),
         ("(?:aa?)?d", 1, 0, 0, 0, 0),
         # Exits a loop's giveback can use, or not: a negated class, a byte
@@ -2021,9 +2025,9 @@ def test_state_plan_records_match_the_reference_helpers() raises:
         ("(x)[a-c]*b", 0, 0, 0, 0, 0),
         ("(x)a*(?:|\\b)b", 0, 0, 0, 0, 0),
         # An arm of the alternation is walked up to a state of the chain.
-        ("(?m)\\A(?:A|a)a+\\z", 0, 0, 0, 0, 0),
+        ("(?m)\\A(?:A{1}|a)a+\\z", 0, 0, 0, 0, 0),
         ("(?:(?>ab|a)c)*(?:(?:a-)*b)*", 0, 0, 0, 0, 0),
-        ("(?:[ab][cd]){12}(?:x|y)", 0, 0, 0, 0, 9),
+        ("(?:[ab][cd]){12}(?:x{1}|y)", 0, 0, 0, 0, 9),
     ]
     var total = 0
     for i in range(len(cases)):
@@ -2288,7 +2292,7 @@ def test_inner_literal_behind_options_and_alternations() raises:
     assert_equal(_inner("xa?b?c?d?e?f?g?h?i?j?k?l?m?foo"), (1, 14))
     assert_equal(_inner("[xy]a??b??foo"), (1, 3))
     assert_equal(_inner("[xy](?:a|b(?:c|d(?:e|f(?:gh|i))))foo"), (2, 6))
-    assert_equal(_inner("[xy](?:(?:a|b)*c|(?>a|ab))foo"), (2, -1))
+    assert_equal(_inner("[xy](?:(?:a{1}|b)*c|(?>a|ab))foo"), (2, -1))
     assert_equal(_inner("[xy](?:(\\d)\\1|(?=a)a)foo"), (2, -1))
     assert_equal(
         _inner(
@@ -2302,7 +2306,7 @@ def test_inner_literal_behind_options_and_alternations() raises:
     assert_equal(_inner("([xy])(?:)(?>ab|a)(?>b)\\1(?i)foo[ab]"), (3, -1))
     # The rarest run, of two bytes at least.
     assert_equal(_inner("[xy]e[ab]foo[ab]ee"), (3, 3))
-    assert_equal(_inner("[xy](?:(?:a|b)+|c)foo"), (-9, -9))
+    assert_equal(_inner("[xy](?:(?:a{1}|b)+|c)foo"), (-9, -9))
     assert_equal(_inner("[xy]a{600}foo"), (-9, -9))
     # A loop over an alternation has no single way on, and twenty of them in a
     # row are more than _INNER_MAX_WORK.
@@ -2324,11 +2328,11 @@ def test_literals_that_a_branch_begins_with() raises:
         ("(?i)(?:a1-|bc)\\d", "a/32 1- b/32 c/32"),
         ("(?:abcdefghij|kl+)m", "abcdefgh kl"),
         # Two arms of one length that differ in a bit at each place.
-        ("(?:ab|cd)(?:e|g)x", "abg/2 x cdg/2 x"),
+        ("(?:ab|cd)(?:e{1}|g)x", "abg/2 x cdg/2 x"),
         ("(?:ab|cd)(?:pq|rs)x", "abr/2 s/2 x cdr/2 s/2 x"),
         # ...in more than one, and none beside a byte.
-        ("(?:ab|cd)(?:a|b)x", "ab cd"),
-        ("(?:ab|cd)(?:e|[xy])x", "ab cd"),
+        ("(?:ab|cd)(?:a{1}|b)x", "ab cd"),
+        ("(?:ab|cd)(?:e{1}|[xy])x", "ab cd"),
         # The whole pattern, one byte, a loop, an anchor, one branch, many.
         ("ab|cd", none),
         ("(?:a|bcd)\\d", none),

@@ -513,7 +513,7 @@ def test_failed_attempts_cost_their_run_once() raises:
         "<(.*?)>",
         "(\\d{4})-(\\d{2})",
         "(?m)^(\\w+) (\\w+)",  # one attempt per line
-        "(?:a|b|c|d|e|f|g)-(\\d+)",  # six ways to branch, no more
+        "(?:a{1}|b|c|d|e|f|g)-(\\d+)",  # six ways to branch, no more
         "(x+)(?:yx|!)",
         "-{251}(\\d+)",  # 256 states, no more
     ]:
@@ -524,7 +524,7 @@ def test_failed_attempts_cost_their_run_once() raises:
         "b-(\\w+)=",  # a candidate can lie inside the run
         "(\\s*)(\\d+)x",  # ...as any digit can start this one
         "(?m)^(\\s+)(\\w+)",  # a run of \\s can hold line starts
-        "(?:a|b|c|d|e|f|g|h)-(\\d+)",
+        "(?:a{1}|b|c|d|e|f|g|h)-(\\d+)",
         "(x+)(?:xy|!)",  # the way on can take the loop's bytes back
         "-{252}(\\d+)",
     ]:

@@ -298,7 +298,7 @@ def test_pike_lookaround_pathological_body_is_polynomial() raises:
     var a40 = String("a") * 40
     # Positive lookahead whose first arm re-explores and fails; the
     # second arm's captures must come back through the nested run.
-    var nfa = _build_static_nfa("(?=(?:a|a)*c|(a+)(b))a")
+    var nfa = _build_static_nfa("(?=(?:a{1}|a)*c|(a+)(b))a")
     var num_states = len(nfa.states)
     var vm = PikeVM[4](nfa^)
     var bufs = _VMBuffers(num_states, 4)
@@ -312,7 +312,7 @@ def test_pike_lookaround_pathological_body_is_polynomial() raises:
     assert_equal(m.group_span(2)[0], 40)
     assert_equal(m.group_span(2)[1], 41)
     # Negative lookahead: the body fails only after the whole blowup.
-    var nfa2 = _build_static_nfa("x(?!(?:a|a)*b)")
+    var nfa2 = _build_static_nfa("x(?!(?:a{1}|a)*b)")
     var num_states2 = len(nfa2.states)
     var vm2 = PikeVM[0](nfa2^)
     var bufs2 = _VMBuffers(num_states2, 0)
@@ -330,7 +330,7 @@ def test_pike_lookaround_pathological_body_is_polynomial() raises:
     # Lookbehind: the nested run is pinned to end where the assertion
     # stands. The first arm's 2^12 paths trip the allowance; the second
     # arm matches.
-    var nfa3 = _build_static_nfa("(?<=(?:a|a){12}x|a{12}b)c")
+    var nfa3 = _build_static_nfa("(?<=(?:a{1}|a){12}x|a{12}b)c")
     var num_states3 = len(nfa3.states)
     var vm3 = PikeVM[0](nfa3^)
     var bufs3 = _VMBuffers(num_states3, 0)
@@ -381,7 +381,7 @@ def test_pike_lookahead_table_decides_every_position_once() raises:
     # body with a `\\b` and a `$` in it and an input that takes both
     # ways out of each; and on `.`, over a newline.
     for c in [
-        ("(?m)(?=(\\w+)*\\b!|(?:a|a)*$)\\w", "aa! ab aaa\nb!a a_a! aaaa"),
+        ("(?m)(?=(\\w+)*\\b!|(?:a{1}|a)*$)\\w", "aa! ab aaa\nb!a a_a! aaaa"),
         ("(?=(?:.|a)*b|a(.)c)a", "axb\naac a\nc abc\na"),
         # (A lookahead in the body has a table of its own.)
         ("(?=(\\d{3})+(?!\\d))\\d", "1234567 12 a333 4444444"),
@@ -416,8 +416,8 @@ def test_pike_lookahead_table_decides_every_position_once() raises:
 
 def test_pike_lookahead_without_a_table() raises:
     # A body with a lookbehind has no table: the nested simulation answers at
-    # every position. (`(?:a|a)*b` gives up on a run of `a`s.)
-    var nfa = _build_static_nfa("(?=(?<!c)(?:a|a)*b|aac)a")
+    # every position. (`(?:a{1}|a)*b` gives up on a run of `a`s.)
+    var nfa = _build_static_nfa("(?=(?<!c)(?:a{1}|a)*b|aac)a")
     var num_states = len(nfa.states)
     var vm = PikeVM[0](nfa^)
     var bufs = _VMBuffers(num_states, 0)
@@ -429,7 +429,9 @@ def test_pike_lookahead_without_a_table() raises:
     assert_equal(len(bufs.look.tabs), 1)
     assert_false(bufs.look.tabs[0].supported)
     # Two assertions asked in turn have a table each.
-    var nfa2 = _build_static_nfa("(?:(?=(?:a|a)*b|a+c)a|(?=(?:a|a)*b)a)+c")
+    var nfa2 = _build_static_nfa(
+        "(?:(?=(?:a{1}|a)*b|a+c)a|(?=(?:a{1}|a)*b)a)+c"
+    )
     var num_states2 = len(nfa2.states)
     var vm2 = PikeVM[0](nfa2^)
     var bufs2 = _VMBuffers(num_states2, 0)
@@ -539,9 +541,9 @@ def test_variable_lookbehind_on_the_pike_vm() raises:
     # A body walk that gives up is decided by the pinned simulation, and
     # giving up is never "did not match" for a negative assertion.
     var a12 = String("a") * 12
-    assert_equal(pike("(?<!(?:a|a){10,12}x)c", a12 + "yc"), 14)
-    assert_equal(pike("(?<!(?:a|a){10,12}x)c", a12 + "xc"), -1)
-    assert_equal(pike("(?<=(?:a|a){10,12}x)c", a12 + "xc"), 14)
+    assert_equal(pike("(?<!(?:a{1}|a){10,12}x)c", a12 + "yc"), 14)
+    assert_equal(pike("(?<!(?:a{1}|a){10,12}x)c", a12 + "xc"), -1)
+    assert_equal(pike("(?<=(?:a{1}|a){10,12}x)c", a12 + "xc"), 14)
 
 
 def test_lookbehind_with_zero_repetition() raises:

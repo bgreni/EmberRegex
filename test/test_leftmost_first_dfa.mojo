@@ -788,7 +788,7 @@ def test_high_bytes_in_scan() raises:
 # members, past the _LF_SIG_BITS point where the per-class member
 # bitstrings are renumbered to dense ids mid-list.
 comptime _WIDE_ALT = (
-    "a|b|c|d|e|f|g|h|i|j|k|l|m|n|o|p|q|r|s|t|u|v|w|x|y|z"
+    "a{1}|b|c|d|e|f|g|h|i|j|k|l|m|n|o|p|q|r|s|t|u|v|w|x|y|z"
     "|A|B|C|D|E|F|G|H|I|J|K|L|M|N|O|P|Q|R|S|T|U|V|W|X|Y|Z"
     "|0|1|2|3|4|5|6|7|8|9"
 )
@@ -829,7 +829,7 @@ def test_list_cap_overflow_stays_off_lane() raises:
     # the constant so a change to it is a deliberate one.
     assert_true(LF_LIST_CAP >= 256)
     # And the state cap: one state past EDFA_STATE_CAP stays invalid.
-    comptime S = Regex["(?:a|b){128}"]
+    comptime S = Regex["(?:a{1}|b){128}"]
     assert_false(S._lfdfa.valid)
 
 

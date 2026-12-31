@@ -100,7 +100,7 @@ def test_eager_at_state_cap_boundary() raises:
     # Exactly EDFA_STATE_CAP states: id 127 is the largest the narrowed
     # element type must hold — one more state and the pattern leaves the
     # eager lane instead.
-    comptime S = Regex["(?:a|b){127}"]
+    comptime S = Regex["(?:a{1}|b){127}"]
     assert_true(S._strategy.use_eager_dfa)
     assert_equal(S._edfa.num_states, EDFA_STATE_CAP)
     # The narrowed element type has to reach the cap's largest id — raise
@@ -108,15 +108,15 @@ def test_eager_at_state_cap_boundary() raises:
     comptime dt = edfa_id_dtype(S._edfa.num_states)
     comptime id_max = (1 << (8 * size_of[Scalar[dt]]() - 1)) - 1
     assert_true(EDFA_STATE_CAP - 1 <= id_max)
-    var re = Regex["(?:a|b){127}"]()
+    var re = Regex["(?:a{1}|b){127}"]()
     assert_true(re.match("ab" * 63 + "a").matched)
     assert_false(re.match("ab" * 63).matched)  # 126 bytes: one short
     assert_false(re.match("ab" * 63 + "c").matched)  # dead on the last byte
     # One state past the cap still falls back to the LazyDFA.
-    comptime T = Regex["(?:a|b){128}"]
+    comptime T = Regex["(?:a{1}|b){128}"]
     assert_true(T._strategy.use_dfa)
     assert_false(T._strategy.use_eager_dfa)
-    var re2 = Regex["(?:a|b){128}"]()
+    var re2 = Regex["(?:a{1}|b){128}"]()
     assert_true(re2.match("ab" * 64).matched)
 
 
@@ -174,7 +174,7 @@ def test_eager_bol_anchor() raises:
 
 def test_eager_bol_multiline_search() raises:
     # DFA search's BOL_MULTILINE fast path: attempts only line starts.
-    var re = Regex["(?m)^(?:a|b)c"]()
+    var re = Regex["(?m)^(?:a{1}|b)c"]()
     assert_true(re._strategy.use_eager_dfa)
     var r = re.search("xx\nbc x")
     assert_true(r.matched)
@@ -254,7 +254,7 @@ def test_eager_fullmatch_with_eol() raises:
 
 def test_accel_trailing_dotstar() raises:
     # Trailing .* is a match-flagged accelerated state (exits only on '\n').
-    var re = Regex["(?:a|b)c.*"]()
+    var re = Regex["(?:a{1}|b)c.*"]()
     assert_true(re._strategy.use_eager_dfa)
     var r = re.search("xaczzz\nq")
     assert_true(r.matched)
@@ -437,7 +437,7 @@ def test_minimization_merges_equivalent_states() raises:
 def test_minimization_keeps_distinguishable_states() raises:
     # A counting chain: every state needs a different number of further
     # bytes, so none of them may merge. Guards against over-merging.
-    comptime P = "(?:a|b){127}"
+    comptime P = "(?:a{1}|b){127}"
     comptime raw = build_eager_dfa(Regex[P].nfa, True, minimize=False)
     comptime mini = build_eager_dfa(Regex[P].nfa, True)
     assert_equal(raw.num_states, EDFA_STATE_CAP)

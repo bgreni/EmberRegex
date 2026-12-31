@@ -389,8 +389,34 @@ struct Parser[origin: Origin](Movable):
             self.content_seen = True
             alternatives.append(self._parse_concat())
 
+        var one = self._one_class(alternatives)
+        if one >= 0:
+            return one
         var node = ASTNode.alternation(alternatives^)
         return self.ast.add_node(node^)
+
+    def _one_class(mut self, arms: List[Int]) -> Int:
+        """`a|[0-9]|_` as the class `[a0-9_]`, or -1: which of the arms takes
+        the one character makes no difference to a match, and every engine has
+        a loop over a class where it would walk the arms of `(?:d|e)*` byte by
+        byte."""
+        var cs = CharSet()
+        for a in arms:
+            ref nd = self.ast.nodes[a]
+            match nd.kind:
+                case .literal if nd.char_value < 0x80:
+                    cs.add_range(nd.char_value, nd.char_value)
+                case .char_class:
+                    ref arm = self.ast.charsets[nd.charset_index]
+                    if arm.negated:
+                        return -1
+                    for p in arm.plain:
+                        cs.plain.append(p + len(cs.ranges))
+                    for r in arm.ranges:
+                        cs.add_range(r.lo, r.hi)
+                case _:
+                    return -1
+        return self.ast.add_class(cs^)
 
     def _parse_concat(mut self) raises -> Int:
         """concat = quantified+"""

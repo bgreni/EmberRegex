@@ -45,6 +45,11 @@ into a two-member charset, `(?s)` turns `.` into a full-byte charset.
 `\A` and `\z` lower to plain `BOL`/`EOL` and deliberately skip the
 multiline promotion, which is the only difference between them and `^`/`$`.
 
+An alternation whose arms all take one character, `a|[0-9]|_` or the inside of
+`(?:,|;|\s)+`, is parsed as the class it is (`Parser._one_class`; arms beyond
+ASCII and negated ones stay an alternation). No engine then walks arms where it
+has a loop, or a scan, over a class.
+
 `CharSet` stores sorted non-overlapping ranges plus a 256-bit SIMD bitmap
 for O(1) byte membership. `MatchResult` stores a flat `slots` array — pairs
 of `[start, end]` byte offsets for groups 1..N; the whole match is in its
@@ -134,7 +139,7 @@ Selected fastest-first at compile time:
 | captures, same shape, search-family verbs | DFA-bounded span + backtracker on the span (`_use_dfa_span`) | `engine.mojo` |
 | captures, CLASSIC table over the cap, no anchors, search-family verbs | specialized backtracker, and the lazy leftmost-first DFA for the next start once attempts keep failing or give up (`_use_bt_far`) | `engine.mojo`, `lazy_lf.mojo` |
 | shapes `_dfa_candidate` refuses; captures in `match()`; also a greedy pattern whose classic table fits but whose leftmost-first table overflowed | specialized backtracker | `backtrack.mojo` |
-| more than `WALK_MAX_STATES` (2500) states for the specialized walk and no table (`_wide`) | search verbs: the lazy leftmost-first + reverse DFA, `^`, `$` and `\b` included, and `LazySlots` for the captures; `match()`, and what those cannot run (lookaround, backreferences): heap-stack backtracker with a failure memo | `lazy_lf.mojo`, `lazy_look.mojo`, `executor.mojo` |
+| more than `WALK_MAX_STATES` (2250) states for the specialized walk and no table (`_wide`) | search verbs: the lazy leftmost-first + reverse DFA, `^`, `$` and `\b` included, and `LazySlots` for the captures; `match()`, and what those cannot run (lookaround, backreferences): heap-stack backtracker with a failure memo | `lazy_lf.mojo`, `lazy_look.mojo`, `executor.mojo` |
 | backtracker budget exhausted | Pike VM | `executor.mojo` |
 | backreference pattern whose walk exhausts its budget (`sbt_backref_budget`) or the stack bound | heap-stack backtracker (`heapbt_match`) — the Pike VM has no BACKREF arm | `executor.mojo` |
 | atomic group left in the NFA, budget or stack bound exhausted | heap-stack backtracker with a failure memo (`sbt_fallback` = `heap_memo`) | `executor.mojo` |

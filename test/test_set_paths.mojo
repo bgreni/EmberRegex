@@ -430,10 +430,10 @@ def test_bitnfa_reach_rows() raises:
 
 
 def test_bitnfa_scan_collapses_duplicate_ids() raises:
-    # Two positions of the same pattern accepting at one step (`a|a`)
+    # Two positions of the same pattern accepting at one step (`a{1}|a`)
     # report the (id, end) pair once.
     assert_reports(
-        _bitnfa_scan_direct[["a|a"]]("xa".as_bytes()),
+        _bitnfa_scan_direct[["a{1}|a"]]("xa".as_bytes()),
         [SetMatch(0, 2)],
         "bitnfa dedup",
     )

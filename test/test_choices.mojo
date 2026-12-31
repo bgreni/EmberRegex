@@ -280,10 +280,10 @@ def test_how_long_a_match_can_be() raises:
         ("(.)(?:-(\\1))?", 1, -1, False, 2),
         ("\\d{1,3}\\d{3}", 4, 6, False, 1),
         ("\\d{1,3}\\d{3}[a-z]{2,4}[a-f]", 7, 11, False, 2),
-        ("(?:a|b|c|d)x", 2, 2, False, 0),
-        ("(?:a|b|c|d|e)x", 2, 2, False, 5),
+        ("(?:a{1}|b|c|d)x", 2, 2, False, 0),
+        ("(?:a{1}|b|c|d|e)x", 2, 2, False, 5),
         ("a*a", 1, -1, False, 2),
-        ("(?:a|b|c|d|e)\\d{1,3}5", 3, 5, False, 2),
+        ("(?:a{1}|b|c|d|e)\\d{1,3}5", 3, 5, False, 2),
         ("x{70}", MATCH_LEN_MAX, 70, False, 0),
         ("x{70,}", MATCH_LEN_MAX, -1, False, 0),
     ]:

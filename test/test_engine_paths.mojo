@@ -451,12 +451,12 @@ def test_lf_end_single_loop() raises:
     assert_false(_single_loop("a*?b"))  # lazy loop
     assert_false(_single_loop("a+b+"))  # two loops
     assert_false(_single_loop("a+(?=b)"))  # assertion in the suffix
-    assert_false(_single_loop("a+(b|c)"))  # alternation in the suffix
+    assert_false(_single_loop("a+(b{1}|c)"))  # alternation in the suffix
     assert_false(_single_loop("a+(?>b|bc)"))  # atomic group in the suffix
 
 
 def test_lf_end_deterministic() raises:
-    assert_true(_deterministic("a|b"))
+    assert_true(_deterministic("a{1}|b"))
     assert_false(_deterministic("(a)\\1|b"))  # no table runs a backreference
     assert_false(_deterministic("a|."))  # ANY overlaps every first byte
     assert_false(

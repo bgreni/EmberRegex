@@ -47,8 +47,8 @@ def test_greedy_loop_with_overlapping_deterministic_suffix_is_safe() raises:
 
 def test_disjoint_alternation_is_safe() raises:
     # Disjoint arms => deterministic branch, no priority divergence.
-    assert_true(_safe("(a|b)+c"))
-    assert_true(_safe("a+(b|c)"))
+    assert_true(_safe("(a{1}|b)+c"))
+    assert_true(_safe("a+(b{1}|c)"))
     assert_true(_safe("(cat|dog)+"))
 
 

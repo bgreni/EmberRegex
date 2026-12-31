@@ -37,7 +37,7 @@ def test_one_walk_selection() raises:
     assert_true(Regex["(?:(\\d+)|([a-z])|;)+?"]._one_walk)
     # Reads a capture; has none, and a table.
     assert_false(Regex["(\\d+)\\1"]._one_walk)
-    assert_false(Regex["(?:x|y)+"]._one_walk)
+    assert_false(Regex["(?:x{1}|y)+"]._one_walk)
 
 
 def _assert_groups[

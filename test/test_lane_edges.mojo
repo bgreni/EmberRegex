@@ -118,11 +118,11 @@ def test_lazy_loops() raises:
     # One whose loop is no single class, so nothing is tried in front of the
     # table; and one with a literal prefix, whose attempts are the
     # backtracker's.
-    comptime G = Regex["(?m)(?:c|[#:]|a|\\.)+?\\.a"]
+    comptime G = Regex["(?m)(?:c{1}|[#:]|a|\\.)+?\\.a"]
     assert_true(G._use_lf_dfa and not G._lf_anchored_sbt)
     comptime L = Regex["(?m)ab[ab]+?ba"]
     assert_true(L._use_lf_dfa and L._lf_anchored_sbt and L._use_scan_filter)
-    _sweep["(?m)(?:c|[#:]|a|\\.)+?\\.a"]([".", "a", "c", "#:", " ", ".a"])
+    _sweep["(?m)(?:c{1}|[#:]|a|\\.)+?\\.a"]([".", "a", "c", "#:", " ", ".a"])
     _sweep["(?m)ab[ab]+?ba"](["ab", "ba", "a", "b", " ", "aab"])
 
 

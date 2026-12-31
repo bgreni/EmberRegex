@@ -35,7 +35,7 @@ def test_teddy_rejects_non_literal_patterns() raises:
     assert_false(B._strategy.use_teddy)
     comptime C = Regex["^cat|dog"]
     assert_false(C._strategy.use_teddy)
-    comptime D = Regex["a|b|c|d|e|f|g|h|i"]
+    comptime D = Regex["aa|b|c|d|e|f|g|h|i"]
     assert_false(D._strategy.use_teddy)
 
 
