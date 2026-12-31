@@ -109,7 +109,6 @@ struct SbtMemo(Movable, Sized):
         self.addr = 0
         self._len = 0
 
-    @always_inline
     def word(self, i: Int) -> ref[MutAnyOrigin] Int:
         return Pointer[Int, MutAnyOrigin](unsafe_from_address=self.addr)[
             unsafe_offset=i

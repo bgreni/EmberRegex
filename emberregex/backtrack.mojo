@@ -1383,13 +1383,18 @@ def sbt_memo_ok(nfa: NFA) -> Bool:
     """
     var sp = Raw(nfa.states.unsafe_ptr())
     for i in range(len(nfa.states)):
-        match sp[unsafe_offset=i].kind:
-            case .backref | .lookahead | .lookbehind:
-                return False
-            case .char | .any | .charset | .split | .save | .anchor:
-                pass
-            case .atomic | .cut | .`match`:
-                pass
+        var k = sp[unsafe_offset=i].kind
+        if not (
+            k.is_consuming()
+            or k == NFAStateKind.split
+            or k == NFAStateKind.save
+            or k == NFAStateKind.anchor
+            or k == NFAStateKind.atomic
+            or k == NFAStateKind.cut
+            or k == NFAStateKind.`match`
+        ):
+            # A BACKREF, a lookaround, or a kind that nobody has thought about.
+            return False
     return True
 
 

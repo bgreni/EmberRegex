@@ -1121,7 +1121,6 @@ struct _HbtFails(Movable):
             self.memo().word(0) = SBT_BACKREF_CREDIT * input_len
             self.memo().word(1) = HBT_FAILS_FROM + 8 * input_len
 
-    @always_inline
     def memo(self) -> ref[MutAnyOrigin] SbtMemo:
         return Pointer[SbtMemo, MutAnyOrigin](
             unsafe_from_address=self._memo_addr
@@ -1181,14 +1180,16 @@ struct _HbtFails(Movable):
             for k in range(2):
                 self.memo().word(k) = old.word(k)
             var row = List[Int](
-                length=self.reads[n - 1] + 1 if n > 0 else 1, fill=-1
+                length=self.reads.unsafe_get(n - 1) + 1, fill=-1
             )
             for m in range(mask + 1):
                 var e = Self.HEAD + m * (1 + n)
                 if old.word(e) == 0:
                     continue
                 for k in range(n):
-                    row[self.reads[k]] = old.word(e + 1 + k)
+                    row.unsafe_set(
+                        self.reads.unsafe_get(k), old.word(e + 1 + k)
+                    )
                 _ = self.holds(
                     old.word(e) - 1,
                     row.unsafe_ptr().unsafe_origin_cast[MutAnyOrigin](),
@@ -1676,23 +1677,9 @@ def _bt_check_anchor[
             return is_crlf_line_start(input, input_len, pos)
         case .eol_crlf:
             return is_crlf_line_end(input, input_len, pos)
-        case (
-            .word_boundary
-            | .not_word_boundary
-            | .word_start
-            | .word_end
-            | .word_start_half
-            | .word_end_half
-            | .word_boundary_u
-            | .not_word_boundary_u
-            | .word_start_u
-            | .word_end_u
-            | .word_start_half_u
-            | .word_end_half_u
-            | .none
-        ):
+        case _:
             assert (
-                anchor_type.under_ucp() != anchor_type
+                anchor_type.is_word_kind()
             ), "needs the NFA's word set: _nfa_anchor_holds"
             var left = pos > 0 and is_word_byte(input.unsafe_get(pos - 1))
             var right = pos < input_len and is_word_byte(input.unsafe_get(pos))

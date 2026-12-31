@@ -42,7 +42,7 @@ from .utf8 import (
 from .fallback import SbtFallback
 from .flags import RegexFlags
 from .parser import parse
-from .result import string_of
+from .result import byte_char, string_of
 from .static_bytes import filled_string, static_bytes
 from std.memory import bitcast
 from std.os import abort
@@ -561,6 +561,8 @@ struct NFA(Copyable):
     """The pattern as one repeated class (`_class_run_shape`)."""
     var box: BoxShape
     """The pattern as a class between two bytes (`_box_shape`)."""
+    var start_arm: Bool
+    """The pattern begins with an alternation of which one arm is `^`."""
     var folds: List[Int]
     """While the NFA is built, five cells per class that the pattern may use
     again: the class (an index into `charsets`, or `-1 - c` for the letter
@@ -578,6 +580,7 @@ struct NFA(Copyable):
         self.has_word_boundary = False
         self.is_unicode = False
         self.byte_part = False
+        self.start_arm = False
         self.start_anchor = AnchorKind.none
         self.start_after_leading_anchor = -1
         self.pattern_starts = List[Int]()
@@ -619,6 +622,7 @@ def build_nfa(
     - DOTALL: DOT → CHARSET matching 0..0x10FFFF
     """
     nfa = NFA()
+    nfa.start_arm = _start_arm(ast, flags.multiline())
 
     # Transfer charsets from AST to NFA. IGNORECASE folding happens per
     # CHAR_CLASS node in _build_fragment with the *effective* flags, so
@@ -662,6 +666,53 @@ def build_nfa(
 
     # Detect start anchor by walking epsilon transitions from start
     _detect_start_anchor(nfa)
+
+
+def _start_arm(mut ast: AST, multiline: Bool) -> Bool:
+    """Does the pattern begin with an alternation of which one arm is `^`
+    (`(?:^|/)x`)? With `drop_start` that arm goes, and there is none."""
+    var at = ast.root
+    while at >= 0:
+        ref node = ast.nodes.unsafe_ptr()[unsafe_offset=at]
+        match node.kind:
+            case .concat | .group if len(node.children) > 0:
+                at = node.children.unsafe_get(0)
+                ref first = ast.nodes.unsafe_ptr()[unsafe_offset=at]
+                if (
+                    len(node.children) > 1
+                    and first.kind == ASTNodeKind.concat
+                    and len(first.children) == 0
+                ):
+                    # What `(?i)` in front leaves.
+                    at = node.children.unsafe_get(1)
+            case .alternation:
+                var others = List[Int]()
+                for k in range(len(node.children)):
+                    var arm = node.children.unsafe_get(k)
+                    ref n = ast.nodes.unsafe_ptr()[unsafe_offset=arm]
+                    if n.kind != ASTNodeKind.anchor or not (
+                        n.anchor_type == AstAnchor.bos
+                        or n.anchor_type == AstAnchor.bol
+                        and not multiline
+                    ):
+                        others.append(arm)
+                var has = len(others) < len(node.children) and len(others) > 0
+                if has and ast.drop_start:
+                    var one = others[0]
+                    if len(others) > 1:
+                        one = ast.one_class(others)
+                    if one >= 0:
+                        var arm = ast.nodes.unsafe_get(one).copy()
+                        if arm.charset_index >= 0:
+                            # (The parser is done with its own.)
+                            ast.charsets[arm.charset_index].build_bitmap()
+                        ast.nodes.unsafe_set(at, arm^)
+                    else:
+                        ast.nodes.unsafe_get(at).children = others^
+                return has and not ast.drop_start
+            case _:
+                return False
+    return False
 
 
 def _class_run_shape(ast: AST, var flags: RegexFlags) -> ClassRunShape:
@@ -1092,12 +1143,14 @@ def _drop_hidden_slots(mut nfa: NFA, groups: List[Int]):
     pattern is open to the engines that know no hidden slot (the Pike
     VM)."""
     for i in range(len(nfa.states)):
-        ref st = nfa.states[i]
+        ref st = nfa.states.unsafe_get(i)
         if st.kind != NFAStateKind.save:
             continue
         st.backref_group = -1
         if st.save_slot >= 2 * nfa.group_count:
-            st.save_slot = 2 * groups[st.save_slot - 2 * nfa.group_count] - 2
+            st.save_slot = (
+                2 * groups.unsafe_get(st.save_slot - 2 * nfa.group_count) - 2
+            )
     nfa.hidden_slots = 0
 
 
@@ -1327,7 +1380,7 @@ def _detect_start_anchor(mut nfa: NFA):
     var visited = 0  # simple depth limit
     while idx >= 0 and idx < len(nfa.states) and visited < 20:
         visited += 1
-        var kind = nfa.states[idx].kind
+        var kind = nfa.states.unsafe_get(idx).kind
         match kind:
             case .anchor:
                 # An anchor reached through a real alternation SPLIT does not
@@ -1336,19 +1389,21 @@ def _detect_start_anchor(mut nfa: NFA):
                 # start_anchor to restrict candidate start positions.
                 if ambiguous_split:
                     return
-                nfa.start_anchor = nfa.states[idx].anchor_type
+                nfa.start_anchor = nfa.states.unsafe_get(idx).anchor_type
                 if not passed_save:
-                    nfa.start_after_leading_anchor = nfa.states[idx].out1
+                    nfa.start_after_leading_anchor = nfa.states.unsafe_get(
+                        idx
+                    ).out1
                 return
             case .save:
                 passed_save = True
-                idx = nfa.states[idx].out1
+                idx = nfa.states.unsafe_get(idx).out1
             case .split:
                 # Only no-op SPLITs (out2 == -1, e.g. from empty inline-flag groups
                 # like `(?m)`) are safe to walk past — they have a single live arm.
-                if nfa.states[idx].out2 != -1:
+                if nfa.states.unsafe_get(idx).out2 != -1:
                     ambiguous_split = True
-                idx = nfa.states[idx].out1
+                idx = nfa.states.unsafe_get(idx).out1
             case _:
                 return  # consuming state or other — no anchor
 
@@ -1831,7 +1886,7 @@ def _build_fragment(
     mut nfa: NFA, ast: AST, node_idx: Int, flags: RegexFlags
 ) raises -> NFAFragment:
     """Recursively build an NFA fragment for an AST node."""
-    ref node = ast.nodes[node_idx]
+    ref node = ast.nodes.unsafe_get(node_idx)
 
     match node.kind:
         case .literal:
@@ -1954,7 +2009,7 @@ def _build_fragment(
             if len(node.children) == 0:
                 # Empty concat — epsilon transition
                 var state_idx = nfa.add_state(NFAState(NFAStateKind.split))
-                nfa.states[state_idx].out1 = -1
+                nfa.states.unsafe_get(state_idx).out1 = -1
                 var frag = NFAFragment(state_idx)
                 frag.add_out(state_idx, 1)
                 return frag^
@@ -1972,7 +2027,7 @@ def _build_fragment(
                     i += run
                 else:
                     next_frag = _build_fragment(
-                        nfa, ast, node.children[i], flags
+                        nfa, ast, node.children.unsafe_get(i), flags
                     )
                     i += 1
                 if start < 0:
@@ -1996,7 +2051,9 @@ def _build_fragment(
             for i in range(n - 1, -1, -1):
                 # The two arms of `a|b` stand in the pool in their order.
                 var k = 1 - i if n == 2 else i
-                var arm = _build_fragment(nfa, ast, node.children[k], flags)
+                var arm = _build_fragment(
+                    nfa, ast, node.children.unsafe_get(k), flags
+                )
                 if n == 2 and i == 0:
                     start = nfa.add_state(
                         NFAState.split_state(start, arm.start)
@@ -2023,7 +2080,7 @@ def _build_fragment(
             return frag^
 
         case .group:
-            var child_idx = node.children[0]
+            var child_idx = node.children.unsafe_get(0)
             var gi = node.group_index
             var body = _build_fragment(nfa, ast, child_idx, flags)
 
@@ -2039,14 +2096,14 @@ def _build_fragment(
             var save_open_idx = nfa.add_state(NFAState.save_state(open_slot))
             var save_close_idx = nfa.add_state(NFAState.save_state(close_slot))
             for k in range(len(ast.open_refs)):
-                if ast.open_refs[k] == gi:
+                if ast.open_refs.unsafe_get(k) == gi:
                     # Read from inside: see `NFA.hidden_slots`.
                     var hidden = 2 * nfa.group_count + k
-                    nfa.states[save_open_idx].save_slot = hidden
-                    nfa.states[save_close_idx].backref_group = hidden
+                    nfa.states.unsafe_get(save_open_idx).save_slot = hidden
+                    nfa.states.unsafe_get(save_close_idx).backref_group = hidden
 
             # Chain: save_open -> body -> save_close
-            nfa.states[save_open_idx].out1 = body.start
+            nfa.states.unsafe_get(save_open_idx).out1 = body.start
             nfa.patch(body, save_close_idx)
 
             var frag = NFAFragment(save_open_idx)
@@ -2107,7 +2164,7 @@ def _build_fragment(
             return frag^
 
         case .quantifier:
-            var child_idx = node.children[0]
+            var child_idx = node.children.unsafe_get(0)
             var min_rep = node.quantifier_min
             var max_rep = node.quantifier_max
             var greedy = node.greedy
@@ -2133,7 +2190,7 @@ def _build_fragment(
 
         case .lookahead:
             nfa.can_use_dfa = False
-            var child_idx = node.children[0]
+            var child_idx = node.children.unsafe_get(0)
             var sub_frag = _build_fragment(nfa, ast, child_idx, flags)
             # Add a match state at end of the sub-pattern
             var sub_match = nfa.add_state(NFAState.match_state())
@@ -2148,8 +2205,8 @@ def _build_fragment(
 
         case .lookbehind:
             nfa.can_use_dfa = False
-            var child_idx = node.children[0]
-            var width = _ast_width(nfa, ast, child_idx, flags)
+            var child_idx = node.children.unsafe_get(0)
+            var width = _ast_width(nfa.charsets, ast, child_idx, flags)
             if width.lo != width.hi and (
                 width.hi < 0 or width.hi > LOOKBEHIND_MAX_BYTES
             ):
@@ -2187,12 +2244,16 @@ def _build_fragment(
             # captures, and those matter only where something reads them.
             var plain = len(ast.cond_groups) == 0
             for i in range(len(ast.nodes)):
-                if ast.nodes[i].kind == ASTNodeKind.backreference:
+                if ast.nodes.unsafe_get(i).kind == ASTNodeKind.backreference:
                     plain = False
             if plain:
-                var w = _ast_width(nfa, ast, node.children[0], flags)
+                var w = _ast_width(
+                    nfa.charsets, ast, node.children.unsafe_get(0), flags
+                )
                 plain = w.lo == w.hi
-            var body = _build_fragment(nfa, ast, node.children[0], flags)
+            var body = _build_fragment(
+                nfa, ast, node.children.unsafe_get(0), flags
+            )
             if plain:
                 return body^
             var cut = nfa.add_state(NFAState(NFAStateKind.cut))
@@ -2209,8 +2270,12 @@ def _build_fragment(
                 # A hand-built AST, or a union NFA (which has no groups):
                 # the set builder compiles such a pattern standalone.
                 raise Error("conditional on a group this NFA does not have")
-            var yes = _build_fragment(nfa, ast, node.children[0], flags)
-            var no = _build_fragment(nfa, ast, node.children[1], flags)
+            var yes = _build_fragment(
+                nfa, ast, node.children.unsafe_get(0), flags
+            )
+            var no = _build_fragment(
+                nfa, ast, node.children.unsafe_get(1), flags
+            )
             var st = NFAState.split_state(yes.start, no.start)
             st.backref_group = node.group_index
             var frag = NFAFragment(nfa.add_state(st))
@@ -2225,7 +2290,9 @@ def _build_fragment(
             var remove_val = node.charset_index  # repurposed field
             var scoped_flags = RegexFlags((flags.value | add_val) & ~remove_val)
             var first = len(nfa.states)
-            var frag = _build_fragment(nfa, ast, node.children[0], scoped_flags)
+            var frag = _build_fragment(
+                nfa, ast, node.children.unsafe_get(0), scoped_flags
+            )
             if flags.unicode() and not scoped_flags.unicode():
                 nfa.byte_part = nfa.byte_part or _takes_high_byte(nfa, first)
             return frag^
@@ -2559,34 +2626,18 @@ def _atomic_first_bytes(
                 stack[unsafe_offset=top] = st.out1
                 top += 1
             case .anchor:
-                match st.anchor_type:
-                    case .eol:
-                        at_end = True
-                    case .eol_multiline:
-                        at_end = True
+                # (A `$` ends the way, all others are taken to hold.)
+                var a = st.anchor_type
+                if a == AnchorKind.eol_crlf:
+                    at_end = True
+                    bits[1] = bits[1] | 0x24  # \n and \r
+                elif a.is_eol_kind():
+                    at_end = True
+                    if a == AnchorKind.eol_multiline:
                         bits[1] = bits[1] | 0x04
-                    case .eol_crlf:
-                        at_end = True
-                        bits[1] = bits[1] | 0x24  # \n and \r
-                    case .bol | .bol_multiline | .bol_crlf | .none:
-                        stack[unsafe_offset=top] = st.out1
-                        top += 1
-                    case (
-                        .word_boundary
-                        | .not_word_boundary
-                        | .word_boundary_u
-                        | .not_word_boundary_u
-                        | .word_start
-                        | .word_end
-                        | .word_start_half
-                        | .word_end_half
-                        | .word_start_u
-                        | .word_end_u
-                        | .word_start_half_u
-                        | .word_end_half_u
-                    ):
-                        stack[unsafe_offset=top] = st.out1
-                        top += 1
+                else:
+                    stack[unsafe_offset=top] = st.out1
+                    top += 1
             case .match | .lookahead | .lookbehind | .backref:
                 return none
     return (True, bits, at_end)
@@ -2624,14 +2675,14 @@ def _lower_conditionals(mut nfa: NFA, groups: List[Int]) raises:
     var sets = List[Int](length=n, fill=0)
     var tests = List[Int](length=n, fill=0)
     for i in range(n):
-        ref st = nfa.states[i]
+        ref st = nfa.states.unsafe_get(i)
         for k in range(len(groups)):
             if st.kind == NFAStateKind.save:
-                if st.save_slot == 2 * groups[k] - 1:
-                    sets[i] = 1 << k
+                if st.save_slot == 2 * groups.unsafe_get(k) - 1:
+                    sets.unsafe_set(i, 1 << k)
             elif st.kind == NFAStateKind.split:
-                if st.backref_group == groups[k]:
-                    tests[i] = 1 << k
+                if st.backref_group == groups.unsafe_get(k):
+                    tests.unsafe_set(i, 1 << k)
 
     # The bits asked for from each state on: a least fixpoint, swept in
     # alternating directions.
@@ -2642,38 +2693,40 @@ def _lower_conditionals(mut nfa: NFA, groups: List[Int]) raises:
         changed = False
         for step in range(n):
             var i = step if forward else n - 1 - step
-            ref st = nfa.states[i]
-            var v = live[i]
+            ref st = nfa.states.unsafe_get(i)
+            var v = live.unsafe_get(i)
             for t in [st.out1, st.out2, st.sub_start]:
                 if t >= 0:
-                    v |= live[t]
-            if v != live[i]:
-                live[i] = v
+                    v |= live.unsafe_get(t)
+            if v != live.unsafe_get(i):
+                live.unsafe_set(i, v)
                 changed = True
         forward = not forward
 
     for i in range(n):
-        ref st = nfa.states[i]
+        ref st = nfa.states.unsafe_get(i)
         match st.kind:
             case .lookahead | .lookbehind | .atomic if not st.negated:
                 # What the region runs, and what comes after it.
                 var atomic = st.kind == NFAStateKind.atomic
                 var stop = st.sub_start if atomic else -1
-                var after = nfa.states[stop].out1 if atomic else st.out1
+                var after = nfa.states.unsafe_get(
+                    stop
+                ).out1 if atomic else st.out1
                 var seen = List[Bool](length=n, fill=False)
                 var stack: List[Int] = [st.out1 if atomic else st.sub_start]
                 while len(stack) > 0:
                     var s = stack.pop()
-                    if s < 0 or s == stop or seen[s]:
+                    if s < 0 or s == stop or seen.unsafe_get(s):
                         continue
-                    seen[s] = True
-                    if sets[s] & live[after] != 0:
+                    seen.unsafe_set(s, True)
+                    if sets.unsafe_get(s) & live.unsafe_get(after) != 0:
                         raise Error(
                             "a conditional on a group captured inside a"
                             " lookaround or atomic group before it is not"
                             " supported"
                         )
-                    ref inner = nfa.states[s]
+                    ref inner = nfa.states.unsafe_get(s)
                     stack.append(inner.out1)
                     stack.append(inner.out2)
                     if inner.kind != NFAStateKind.atomic and not inner.negated:
@@ -2693,24 +2746,24 @@ def _lower_conditionals(mut nfa: NFA, groups: List[Int]) raises:
         """The pair an edge to `t` with `bits` set leads to, past the
         conditionals on the way; -1 for no edge. Creates it when new."""
         var s = t
-        while s >= 0 and tests[s] != 0:
-            if bits & tests[s] != 0:
-                s = nfa.states[s].out1
+        while s >= 0 and tests.unsafe_get(s) != 0:
+            if bits & tests.unsafe_get(s) != 0:
+                s = nfa.states.unsafe_get(s).out1
             else:
-                s = nfa.states[s].out2
+                s = nfa.states.unsafe_get(s).out2
         if s < 0:
             return -1
-        var b = bits & live[s]
-        var p = first[s]
+        var b = bits & live.unsafe_get(s)
+        var p = first.unsafe_get(s)
         while p >= 0:
-            if pair_bits[p] == b:
+            if pair_bits.unsafe_get(p) == b:
                 return p
-            p = prev[p]
+            p = prev.unsafe_get(p)
         pair_state.append(s)
         pair_bits.append(b)
-        prev.append(first[s])
-        first[s] = len(prev) - 1
-        return first[s]
+        prev.append(first.unsafe_get(s))
+        first.unsafe_set(s, len(prev) - 1)
+        return first.unsafe_get(s)
 
     var start = pair(nfa.start, 0)
     var o1 = List[Int]()
@@ -2718,29 +2771,36 @@ def _lower_conditionals(mut nfa: NFA, groups: List[Int]) raises:
     var sub = List[Int]()
     var done = 0
     while done < len(pair_state):
-        var s = pair_state[done]
-        var bits = pair_bits[done] | sets[s]
-        o1.append(pair(nfa.states[s].out1, bits))
-        o2.append(pair(nfa.states[s].out2, bits))
-        sub.append(pair(nfa.states[s].sub_start, bits))
+        var s = pair_state.unsafe_get(done)
+        var bits = pair_bits.unsafe_get(done) | sets.unsafe_get(s)
+        o1.append(pair(nfa.states.unsafe_get(s).out1, bits))
+        o2.append(pair(nfa.states.unsafe_get(s).out2, bits))
+        sub.append(pair(nfa.states.unsafe_get(s).sub_start, bits))
         done += 1
 
     var new_id = List[Int](length=done, fill=-1)
     var order = List[Int](capacity=done)
     for s in range(n):
-        var p = first[s]
+        var p = first.unsafe_get(s)
         while p >= 0:
-            new_id[p] = len(order)
+            new_id.unsafe_set(p, len(order))
             order.append(p)
-            p = prev[p]
+            p = prev.unsafe_get(p)
     var out = List[NFAState](capacity=done)
     for p in order:
-        var st = nfa.states[pair_state[p]].copy()
-        st.out1 = new_id[o1[p]] if o1[p] >= 0 else -1
-        st.out2 = new_id[o2[p]] if o2[p] >= 0 else -1
-        st.sub_start = new_id[sub[p]] if sub[p] >= 0 else -1
+        var st = nfa.states.unsafe_get(pair_state.unsafe_get(p)).copy()
+        st.out1 = (
+            new_id.unsafe_get(o1.unsafe_get(p)) if o1.unsafe_get(p) >= 0 else -1
+        )
+        st.out2 = (
+            new_id.unsafe_get(o2.unsafe_get(p)) if o2.unsafe_get(p) >= 0 else -1
+        )
+        st.sub_start = (
+            new_id.unsafe_get(sub.unsafe_get(p)) if sub.unsafe_get(p)
+            >= 0 else -1
+        )
         out.append(st)
-    nfa.start = new_id[start]
+    nfa.start = new_id.unsafe_get(start)
     nfa.states = out^
 
 
@@ -2774,7 +2834,7 @@ def _find_group_flags(
 ) -> Tuple[Int, RegexFlags]:
     """The GROUP node numbered `group_index` under `node_idx`, with the
     flags in force inside it, or -1."""
-    ref node = ast.nodes[node_idx]
+    ref node = ast.nodes.unsafe_get(node_idx)
     var inner = flags
     match node.kind:
         case .group if node.group_index == group_index:
@@ -2786,25 +2846,31 @@ def _find_group_flags(
         case _:
             pass
     for i in range(len(node.children)):
-        var r = _find_group_flags(ast, node.children[i], inner, group_index)
+        var r = _find_group_flags(
+            ast, node.children.unsafe_get(i), inner, group_index
+        )
         if r[0] >= 0:
             return r
     return (-1, flags)
 
 
 def _ast_width(
-    nfa: NFA, ast: AST, node_idx: Int, flags: RegexFlags, depth: Int = 0
-) raises -> AstWidth:
+    charsets: List[CharSet],
+    ast: AST,
+    node_idx: Int,
+    flags: RegexFlags,
+    depth: Int = 0,
+) -> AstWidth:
     """The byte width of what a node matches under `flags`, the flags in
     force AT the node: in UTF-8 mode a literal, `.` or class is as wide as
     its encodings, whether the mode is the pattern's or a `(?u:...)`
     around the node. The interval may be wider than the truth, never
-    narrower. `nfa` owns the class pool (`build_nfa` moves it there).
+    narrower. `charsets` is the class pool (`build_nfa` moves it to the NFA).
 
     `depth` counts BACKREFERENCE hops (a reference is as wide as its
     group, under the group's own flags), so a self-referential group ends
     unbounded instead of recursing forever."""
-    ref node = ast.nodes[node_idx]
+    ref node = ast.nodes.unsafe_get(node_idx)
 
     match node.kind:
         case .literal:
@@ -2824,7 +2890,9 @@ def _ast_width(
             if not flags.unicode():
                 return AstWidth(1, 1)
             var r = normalize_ranges(
-                _class_codepoints(nfa.charsets[node.charset_index], flags)
+                _class_codepoints(
+                    charsets.unsafe_get(node.charset_index), flags
+                )
             )
             if len(r) == 0:
                 return AstWidth(1, 1)  # matches nothing
@@ -2835,7 +2903,9 @@ def _ast_width(
             var lo = 0
             var hi = 0
             for i in range(len(node.children)):
-                var c = _ast_width(nfa, ast, node.children[i], flags, depth)
+                var c = _ast_width(
+                    charsets, ast, node.children.unsafe_get(i), flags, depth
+                )
                 lo += c.lo
                 hi = -1 if hi < 0 or c.hi < 0 else hi + c.hi
             return _width_of(lo, hi)
@@ -2843,9 +2913,13 @@ def _ast_width(
             # Always >= 2 arms from the parser; `_build_fragment` indexes the
             # last child of the same node, so a childless one cannot be built
             # either way.
-            var w = _ast_width(nfa, ast, node.children[0], flags, depth)
+            var w = _ast_width(
+                charsets, ast, node.children.unsafe_get(0), flags, depth
+            )
             for i in range(1, len(node.children)):
-                var c = _ast_width(nfa, ast, node.children[i], flags, depth)
+                var c = _ast_width(
+                    charsets, ast, node.children.unsafe_get(i), flags, depth
+                )
                 w.lo = min(w.lo, c.lo)
                 w.hi = -1 if w.hi < 0 or c.hi < 0 else max(w.hi, c.hi)
             return w
@@ -2853,7 +2927,9 @@ def _ast_width(
             if node.quantifier_max == 0:
                 # {0} contributes nothing whatever its body's width is.
                 return AstWidth(0, 0)
-            var c = _ast_width(nfa, ast, node.children[0], flags, depth)
+            var c = _ast_width(
+                charsets, ast, node.children.unsafe_get(0), flags, depth
+            )
             var hi: Int
             if c.hi == 0:
                 hi = 0  # however often a zero-width body repeats
@@ -2863,10 +2939,16 @@ def _ast_width(
                 hi = c.hi * node.quantifier_max
             return _width_of(c.lo * node.quantifier_min, hi)
         case .group | .atomic:
-            return _ast_width(nfa, ast, node.children[0], flags, depth)
+            return _ast_width(
+                charsets, ast, node.children.unsafe_get(0), flags, depth
+            )
         case .conditional:
-            var yes = _ast_width(nfa, ast, node.children[0], flags, depth)
-            var no = _ast_width(nfa, ast, node.children[1], flags, depth)
+            var yes = _ast_width(
+                charsets, ast, node.children.unsafe_get(0), flags, depth
+            )
+            var no = _ast_width(
+                charsets, ast, node.children.unsafe_get(1), flags, depth
+            )
             return AstWidth(
                 min(yes.lo, no.lo),
                 -1 if yes.hi < 0 or no.hi < 0 else max(yes.hi, no.hi),
@@ -2879,9 +2961,9 @@ def _ast_width(
             return AstWidth(0, 0)
         case .scoped_flags:
             return _ast_width(
-                nfa,
+                charsets,
                 ast,
-                node.children[0],
+                node.children.unsafe_get(0),
                 RegexFlags(
                     (flags.value | node.flags_val) & ~node.charset_index
                 ),
@@ -2906,7 +2988,11 @@ def _ast_width(
             if g[0] < 0:
                 return AstWidth(0, -1)
             return _ast_width(
-                nfa, ast, ast.nodes[g[0]].children[0], g[1], depth + 1
+                charsets,
+                ast,
+                ast.nodes.unsafe_get(g[0]).children[0],
+                g[1],
+                depth + 1,
             )
 
 
@@ -2924,53 +3010,16 @@ def _build_loop(
     body, `*` at the split."""
     var t0 = len(nfa.states)
     var body = _build_fragment(nfa, ast, child_idx, flags)
-    if _ast_nullable(ast, child_idx):
+    if _ast_nullable(nfa.charsets, ast, child_idx):
         return _wrap_nullable_loop(nfa, body^, t0, greedy, at_least_one)
     return _wrap_loop(nfa, body^, greedy, at_least_one)
 
 
-def _ast_nullable(ast: AST, node_idx: Int, depth: Int = 0) -> Bool:
+def _ast_nullable(charsets: List[CharSet], ast: AST, node_idx: Int) -> Bool:
     """Can the node match without consuming anything? A False here must be
     a proof, a True only sends the loop through `_wrap_nullable_loop`,
-    which accepts the same strings. A backreference repeats a capture of
-    its group, so it is nullable when the group is; `depth` counts the
-    references followed, and past the cap the answer is True."""
-    ref node = ast.nodes[node_idx]
-    match node.kind:
-        case .literal | .dot | .char_class:
-            return False
-        case .concat:
-            for i in range(len(node.children)):
-                if not _ast_nullable(ast, node.children[i], depth):
-                    return False
-            return True
-        case .alternation | .conditional:
-            for i in range(len(node.children)):
-                if _ast_nullable(ast, node.children[i], depth):
-                    return True
-            return False
-        case .quantifier:
-            if node.quantifier_min == 0:
-                return True
-            return _ast_nullable(ast, node.children[0], depth)
-        case .group | .scoped_flags | .atomic:
-            return _ast_nullable(ast, node.children[0], depth)
-        case .anchor | .lookahead | .lookbehind:
-            return True
-        case .backreference:
-            if depth >= 8 or node.group_index in ast.open_refs:
-                # (A group that refers to itself: following it would visit
-                # its body once per path of references.)
-                return True
-            for i in range(len(ast.nodes)):
-                if (
-                    ast.nodes[i].kind == ASTNodeKind.group
-                    and ast.nodes[i].group_index == node.group_index
-                ):
-                    return _ast_nullable(
-                        ast, ast.nodes[i].children[0], depth + 1
-                    )
-            return True
+    which accepts the same strings."""
+    return _ast_width(charsets, ast, node_idx, RegexFlags()).lo == 0
 
 
 def _owned_states(nfa: NFA, t0: Int, t1: Int) -> List[Bool]:
@@ -2990,12 +3039,12 @@ def _owned_states(nfa: NFA, t0: Int, t1: Int) -> List[Bool]:
     for i in range(t0, t1):
         var entry: Int
         var stop = -1
-        match nfa.states[i].kind:
+        match nfa.states.unsafe_get(i).kind:
             case .lookahead | .lookbehind:
-                entry = nfa.states[i].sub_start
+                entry = nfa.states.unsafe_get(i).sub_start
             case .atomic:
-                entry = nfa.states[i].out1
-                stop = nfa.states[i].sub_start
+                entry = nfa.states.unsafe_get(i).out1
+                stop = nfa.states.unsafe_get(i).sub_start
             case _:
                 continue
         if len(owned) == 0:
@@ -3003,12 +3052,12 @@ def _owned_states(nfa: NFA, t0: Int, t1: Int) -> List[Bool]:
         var stack: List[Int] = [entry]
         while len(stack) > 0:
             var s = stack.pop()
-            if s < t0 or s >= t1 or s == stop or owned[s - t0]:
+            if s < t0 or s >= t1 or s == stop or owned.unsafe_get(s - t0):
                 continue
-            owned[s - t0] = True
-            stack.append(nfa.states[s].out1)
-            stack.append(nfa.states[s].out2)
-            stack.append(nfa.states[s].sub_start)
+            owned.unsafe_set(s - t0, True)
+            stack.append(nfa.states.unsafe_get(s).out1)
+            stack.append(nfa.states.unsafe_get(s).out2)
+            stack.append(nfa.states.unsafe_get(s).sub_start)
     return owned^
 
 
@@ -3048,46 +3097,46 @@ def _split_by_consumed(
     var delta = c0 - t0
     var consumed = NFAFragment(first.start)
     for k in range(len(body.outs)):
-        consumed.add_out(body.outs[k], body.out_slots[k])
+        consumed.add_out(body.outs.unsafe_get(k), body.out_slots.unsafe_get(k))
     empty.start = first.start
     var owned = _owned_states(nfa, c0, c1)
     for i in range(c0, c1):
-        if len(owned) > 0 and owned[i - c0]:
+        if len(owned) > 0 and owned.unsafe_get(i - c0):
             continue
-        var o = nfa.states[i].out1
+        var o = nfa.states.unsafe_get(i).out1
         var inside = o >= c0 and o < c1
-        match nfa.states[i].kind:
+        match nfa.states.unsafe_get(i).kind:
             case .char | .charset | .any:
                 if inside:
-                    nfa.states[i].out1 = o - delta
-            case .split if nfa.states[i].negated:
+                    nfa.states.unsafe_get(i).out1 = o - delta
+            case .split if nfa.states.unsafe_get(i).negated:
                 if inside:
-                    nfa.states[i].out1 = o - delta
-            case .backref | .cut if not nfa.states[i].negated:
+                    nfa.states.unsafe_get(i).out1 = o - delta
+            case .backref | .cut if not nfa.states.unsafe_get(i).negated:
                 var join = nfa.add_state(
                     NFAState.join_state(o - delta if inside else -1, o)
                 )
-                nfa.states[i].out1 = join
-                nfa.states[i].negated = True
+                nfa.states.unsafe_get(i).out1 = join
+                nfa.states.unsafe_get(i).negated = True
             case _:
                 pass
     for k in range(len(first.outs)):
-        var o = first.outs[k]
-        var slot = first.out_slots[k]
-        match nfa.states[o].kind:
+        var o = first.outs.unsafe_get(k)
+        var slot = first.out_slots.unsafe_get(k)
+        match nfa.states.unsafe_get(o).kind:
             case .char | .charset | .any:
                 # Consumed its byte and reached the end of the body.
                 consumed.add_out(o, slot)
             case .backref | .cut:
                 # The end of the body behind a join of its own (above).
-                consumed.add_out(nfa.states[o].out1, 1)
-                empty.add_out(nfa.states[o].out1, 2)
+                consumed.add_out(nfa.states.unsafe_get(o).out1, 1)
+                empty.add_out(nfa.states.unsafe_get(o).out1, 2)
             case _:
                 # A join's other edge never dangles here: the loop, or the
                 # next optional copy, that split the inner body took it.
                 assert not (
-                    nfa.states[o].kind == NFAStateKind.split
-                    and nfa.states[o].negated
+                    nfa.states.unsafe_get(o).kind == NFAStateKind.split
+                    and nfa.states.unsafe_get(o).negated
                     and slot == 1
                 ), "a has-consumed edge would leave as an empty one"
                 empty.add_out(o, slot)
@@ -3258,7 +3307,7 @@ def _clone_copy(
     dangling; charset indices are shared (pool entries never mutate)."""
     var delta = len(nfa.states) - t0
     for i in range(t0, t1):
-        var st = nfa.states[i].copy()
+        var st = nfa.states.unsafe_get(i).copy()
         if st.out1 >= t0 and st.out1 < t1:
             st.out1 += delta
         if st.out2 >= t0 and st.out2 < t1:
@@ -3268,13 +3317,13 @@ def _clone_copy(
         nfa.states.append(st)
     var frag = NFAFragment(tmpl.start + delta)
     for k in range(len(tmpl.outs)):
-        var o = tmpl.outs[k] + delta
-        if tmpl.out_slots[k] == 1:
-            nfa.states[o].out1 = -1
+        var o = tmpl.outs.unsafe_get(k) + delta
+        if tmpl.out_slots.unsafe_get(k) == 1:
+            nfa.states.unsafe_get(o).out1 = -1
         else:
-            nfa.states[o].out2 = -1
+            nfa.states.unsafe_get(o).out2 = -1
         frag.outs.append(o)
-        frag.out_slots.append(tmpl.out_slots[k])
+        frag.out_slots.append(tmpl.out_slots.unsafe_get(k))
     return frag^
 
 
@@ -3434,7 +3483,7 @@ def _build_repetition(
         var tail = _rep_copy(nfa, ast, child_idx, flags, tmpl, t0, t1)
         var star = _wrap_nullable_loop(
             nfa, tail^, tail_t0, greedy, False
-        ) if _ast_nullable(ast, child_idx) else _wrap_loop(
+        ) if _ast_nullable(nfa.charsets, ast, child_idx) else _wrap_loop(
             nfa, tail^, greedy, at_least_one=False
         )
         var patch_frag = NFAFragment(res_start)
@@ -3467,7 +3516,9 @@ def _build_repetition(
         var skips = List[Int]()
         var skip_slots = List[Int]()
         var optional_count = max_rep - min_rep
-        var by_consumed = optional_count > 1 and _ast_nullable(ast, child_idx)
+        var by_consumed = optional_count > 1 and _ast_nullable(
+            nfa.charsets, ast, child_idx
+        )
         for k in range(optional_count):
             if k > 0 and not by_consumed:
                 # Every later copy is the one before it again.
@@ -3573,21 +3624,21 @@ def apply_flags(pattern: String, flag_bits: Int) -> String:
     only accepts those first (see `Parser._consume_verbs`). UCP has no
     inline letter: it is spelled as its verb, first."""
     var flags = RegexFlags(flag_bits)
+    var bits = [
+        RegexFlags.IGNORECASE,
+        RegexFlags.MULTILINE,
+        RegexFlags.DOTALL,
+        RegexFlags.VERBOSE,
+        RegexFlags.UNICODE,
+        RegexFlags.CRLF,
+        RegexFlags.VERSION1,
+        RegexFlags.VERSION1,
+    ]
+    var names = "imsxuRV1".as_bytes()
     var letters = String()
-    if flags.ignorecase():
-        letters += "i"
-    if flags.multiline():
-        letters += "m"
-    if flags.dotall():
-        letters += "s"
-    if flags.verbose():
-        letters += "x"
-    if flags.unicode():
-        letters += "u"
-    if flags.crlf():
-        letters += "R"
-    if flags.version1():
-        letters += "V1"
+    for i in range(8):
+        if flags.value & bits.unsafe_get(i) != 0:
+            letters += byte_char(names.unsafe_get(i))
     var b = pattern.as_bytes()
     var pos = 0
     while (

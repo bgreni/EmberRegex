@@ -670,34 +670,24 @@ def _bytes_before(nfa: NFA, v: Int) -> ByteBits:
             if leads[unsafe_offset=i]:
                 continue
             ref st = sp[unsafe_offset=i]
+            if st.kind.is_consuming():
+                continue
             var o = st.out1
-            var yes = False
-            match st.kind:
-                case .char | .charset | .any | .match:
-                    pass
-                case .split:
-                    var o2 = st.out2
-                    yes = (o >= 0 and o < n and leads[unsafe_offset=o]) or (
-                        o2 >= 0 and o2 < n and leads[unsafe_offset=o2]
-                    )
-                case _:
-                    yes = o >= 0 and o < n and leads[unsafe_offset=o]
+            var o2 = st.out2
+            var yes = (o >= 0 and leads[unsafe_offset=o]) or (
+                o2 >= 0 and leads[unsafe_offset=o2]
+            )
             if yes:
                 leads[unsafe_offset=i] = True
                 again = True
     var out = ByteBits(0)
     for i in range(n):
         ref st = sp[unsafe_offset=i]
-        match st.kind:
-            case .char | .charset | .any:
-                var o = st.out1
-                if o >= 0 and o < n and leads[unsafe_offset=o]:
-                    out |= _state_set(nfa, i)
-            case .backref:
-                if leads[unsafe_offset=i]:
-                    return ByteBits(~UInt64(0))
-            case _:
-                pass
+        if st.kind.is_consuming():
+            if leads[unsafe_offset=st.out1]:
+                out |= _state_set(nfa, i)
+        elif st.kind == NFAStateKind.backref and leads[unsafe_offset=i]:
+            return ByteBits(~UInt64(0))
     return out
 
 

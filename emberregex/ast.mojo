@@ -138,33 +138,19 @@ enum AnchorKind(Writable):
         (`bol_crlf` is not one: a search that hops
         from newline to newline would miss the line after a lone `\\r`.)
         """
-        match self:
-            case .bol | .bol_multiline:
-                return True
-            case _:
-                return False
+        return self == Self.bol or self == Self.bol_multiline
 
     def is_eol_kind(self) -> Bool:
         """`eol` or `eol_multiline`: at the end, else only before `\\n`.
 
         (Not `eol_crlf`.)
         """
-        match self:
-            case .eol | .eol_multiline:
-                return True
-            case _:
-                return False
+        return self == Self.eol or self == Self.eol_multiline
 
     def is_word_kind(self) -> Bool:
         """`\\b`, `\\B` and the four word edges: the ASCII kinds, which a
         class of the byte on either side decides (not the `_u` ones)."""
-        match self:
-            case .word_boundary | .not_word_boundary:
-                return True
-            case .word_start | .word_end | .word_start_half | .word_end_half:
-                return True
-            case _:
-                return False
+        return self.word_table() != 0 and self.under_ucp() != self
 
     def word_table(self) -> Int:
         """When a word anchor holds, as a truth table: bit `2 * l + r` is
@@ -173,39 +159,36 @@ enum AnchorKind(Writable):
         the right are no character, and 8 the same of the left: `\\b` and
         `\\B` take those for a character outside `\\w`, a half edge does not
         hold beside them (Rust). 0 for the other kinds."""
-        match self:
-            case .word_boundary | .word_boundary_u:
-                return 0x6666
-            case .not_word_boundary | .not_word_boundary_u:
-                return 0x9999
-            case .word_start | .word_start_u:
-                return 0x2222
-            case .word_end | .word_end_u:
-                return 0x4444
-            case .word_start_half | .word_start_half_u:
-                return 0x0033
-            case .word_end_half | .word_end_half_u:
-                return 0x0505
-            case _:
-                return 0
+        var k = self.under_ucp()
+        if k == Self.word_boundary_u:
+            return 0x6666
+        if k == Self.not_word_boundary_u:
+            return 0x9999
+        if k == Self.word_start_u:
+            return 0x2222
+        if k == Self.word_end_u:
+            return 0x4444
+        if k == Self.word_start_half_u:
+            return 0x0033
+        if k == Self.word_end_half_u:
+            return 0x0505
+        return 0
 
     def under_ucp(self) -> Self:
-        """The `_u` kind of an ASCII word anchor."""
-        match self:
-            case .word_boundary:
-                return .word_boundary_u
-            case .not_word_boundary:
-                return .not_word_boundary_u
-            case .word_start:
-                return .word_start_u
-            case .word_end:
-                return .word_end_u
-            case .word_start_half:
-                return .word_start_half_u
-            case .word_end_half:
-                return .word_end_half_u
-            case _:
-                return self
+        """The `_u` kind of an ASCII word anchor, and any other kind itself."""
+        if self == Self.word_boundary:
+            return .word_boundary_u
+        if self == Self.not_word_boundary:
+            return .not_word_boundary_u
+        if self == Self.word_start:
+            return .word_start_u
+        if self == Self.word_end:
+            return .word_end_u
+        if self == Self.word_start_half:
+            return .word_start_half_u
+        if self == Self.word_end_half:
+            return .word_end_half_u
+        return self
 
 
 def _anchor_of_code(code: Int) -> AnchorKind:
@@ -365,6 +348,8 @@ struct AST(Movable):
     """The groups some conditional tests, each once."""
     var has_atomic: Bool
     """Some node is ATOMIC."""
+    var drop_start: Bool
+    """The arm `^` of a group in front is to go (`NFA.start_arm`)."""
 
     def __init__(out self):
         self.nodes = List[ASTNode]()
@@ -376,6 +361,7 @@ struct AST(Movable):
         self.open_refs = List[Int]()
         self.cond_groups = List[Int]()
         self.has_atomic = False
+        self.drop_start = False
 
     def add_node(mut self, var node: ASTNode) -> Int:
         """Add a node to the pool and return its index."""
@@ -398,6 +384,29 @@ struct AST(Movable):
         var node = ASTNode(ASTNodeKind.char_class)
         node.charset_index = self.add_charset(cs^)
         return self._add_copies(node, 1)
+
+    def one_class(mut self, arms: List[Int]) -> Int:
+        """`a|[0-9]|_` as the class `[a0-9_]`, or -1: which of the arms takes
+        the one character makes no difference to a match, and every engine has
+        a loop over a class where it would walk the arms of `(?:d|e)*` byte by
+        byte."""
+        var cs = CharSet()
+        for a in arms:
+            ref nd = self.nodes[a]
+            match nd.kind:
+                case .literal if nd.char_value < 0x80:
+                    cs.add_range(nd.char_value, nd.char_value)
+                case .char_class:
+                    ref arm = self.charsets[nd.charset_index]
+                    if arm.negated:
+                        return -1
+                    for p in arm.plain:
+                        cs.plain.append(p + len(cs.ranges))
+                    for r in arm.ranges:
+                        cs.add_range(r.lo, r.hi)
+                case _:
+                    return -1
+        return self.add_class(cs^)
 
     def add_literals(mut self, bytes: Raw[Byte, _], count: Int) -> Int:
         """One literal per byte. Returns the index of the first."""

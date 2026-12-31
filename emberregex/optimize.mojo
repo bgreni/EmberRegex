@@ -9,7 +9,6 @@ from .raw import Raw
 from .constants import CHAR_NEWLINE
 from .nfa import NFA, NFAStateKind, split_cycle_flags
 from .charset import BITMAP_WIDTH
-from .flags import RegexFlags
 from .static_bytes import pack_int_lists, table_bytes, unpack_int_lists
 from std.collections import Array
 from std.memory import bitcast
@@ -1809,6 +1808,17 @@ def extract_first_byte_bitmap(nfa: NFA) -> SIMD[DType.uint8, BITMAP_WIDTH]:
     return _first_bytes_from(nfa, nfa.start, True)
 
 
+def start_arm_bytes(nfa: NFA) -> SIMD[DType.uint8, BITMAP_WIDTH]:
+    """The bytes behind a `^` of the pattern, or all where there may be none:
+    what a match that begins with an arm `^` (`NFA.start_arm`) begins with."""
+    var out = SIMD[DType.uint8, BITMAP_WIDTH](0)
+    for i in range(len(nfa.states)):
+        ref st = Raw(nfa.states.unsafe_ptr())[unsafe_offset=i]
+        if st.kind == NFAStateKind.anchor and st.anchor_type.is_bol_kind():
+            out |= _first_bytes_from(nfa, st.out1, True)
+    return out
+
+
 def _first_bytes_from(
     nfa: NFA, start: Int, look: Bool
 ) -> SIMD[DType.uint8, BITMAP_WIDTH]:
@@ -1842,49 +1852,21 @@ def _first_bytes_from(
                 top += 1
                 stack[unsafe_offset=top] = sp[unsafe_offset=s].out2
                 top += 1
-            case .save:
-                stack[unsafe_offset=top] = sp[unsafe_offset=s].out1
-                top += 1
-            case .anchor:
-                stack[unsafe_offset=top] = sp[unsafe_offset=s].out1
-                top += 1
             case .lookahead if look and not sp[unsafe_offset=s].negated:
                 # Both what it looks at and what follows it.
                 bitmap |= _first_bytes_from(
                     nfa, sp[unsafe_offset=s].sub_start, False
                 ) & _first_bytes_from(nfa, sp[unsafe_offset=s].out1, False)
-            case .lookahead | .lookbehind | .atomic | .cut:
+            case .char | .charset:
+                bitmap |= loop_body_bitmap(nfa, s)
+            case .any | .backref | .match:
+                # All bytes but one; the text of a group, which may be empty;
+                # nothing at all.
+                return SIMD[DType.uint8, BITMAP_WIDTH](0xFF)
+            case _:
                 # (Through a CUT to what follows: a superset.)
                 stack[unsafe_offset=top] = sp[unsafe_offset=s].out1
                 top += 1
-            case .char:
-                var ch = Int(sp[unsafe_offset=s].char_value)
-                if ch < 256:
-                    var byte_idx = ch >> 3
-                    var bit_idx = ch & 7
-                    bitmap[byte_idx] = bitmap[byte_idx] | (
-                        UInt8(1) << UInt8(bit_idx)
-                    )
-            case .charset:
-                var cs_idx = sp[unsafe_offset=s].charset_index
-                # Use the pre-built bitmap field — it is a SIMD value that
-                # survives comptime evaluation correctly, whereas the ranges
-                # List is not reliably accessible at comptime.
-                var cs_bitmap = nfa.charsets[cs_idx].bitmap
-                if nfa.charsets[cs_idx].negated:
-                    cs_bitmap = ~cs_bitmap
-                bitmap = bitmap | cs_bitmap
-            case .any:
-                # ANY matches everything except \n — almost all bytes
-                return SIMD[DType.uint8, BITMAP_WIDTH](0xFF)
-            case .backref:
-                # A backreference can match empty (empty or unset group), in
-                # which case the continuation supplies the first byte. Be
-                # conservative: allow any first byte.
-                return SIMD[DType.uint8, BITMAP_WIDTH](0xFF)
-            case .match:
-                # Empty pattern — can match at any position
-                return SIMD[DType.uint8, BITMAP_WIDTH](0xFF)
 
     return bitmap
 
@@ -1932,6 +1914,27 @@ def _unknown_first_bytes() -> FirstByteSet:
     return FirstByteSet(SIMD[DType.uint8, BITMAP_WIDTH](0xFF), True)
 
 
+def _without_byte(nfa: NFA, start: Int) -> List[Int]:
+    """The states that a walk from `start` comes to before it takes a byte,
+    `start` among them, and those that take one or are MATCH."""
+    var n = len(nfa.states)
+    var sp = Raw(nfa.states.unsafe_ptr())
+    var seen = List[Bool](fill=False, length=n)
+    var out: List[Int] = [start]
+    seen.unsafe_set(start, True)
+    var i = 0
+    while i < len(out):
+        ref st = sp[unsafe_offset=out.unsafe_get(i)]
+        i += 1
+        if st.kind.is_consuming():
+            continue
+        for t in [st.out1, st.out2]:
+            if t >= 0 and not seen.unsafe_get(t):
+                seen.unsafe_set(t, True)
+                out.append(t)
+    return out^
+
+
 def first_byte_bitmap_of(nfa: NFA, state_idx: Int) -> FirstByteSet:
     """Bytes that can be consumed FIRST once execution enters `state_idx`.
 
@@ -1953,49 +1956,22 @@ def first_byte_bitmap_of(nfa: NFA, state_idx: Int) -> FirstByteSet:
         return _unknown_first_bytes()
 
     var bitmap = SIMD[DType.uint8, BITMAP_WIDTH](0)
-    var visited = List[Bool](fill=False, length=len(nfa.states))
-    var stack = List[Int]()
-    stack.append(state_idx)
-
-    while len(stack) > 0:
-        var s = stack.pop()
-        if visited[s]:
-            continue
-        visited[s] = True
-
-        var kind = nfa.states[s].kind
-        match kind:
-            case .split:
-                stack.append(nfa.states[s].out1)
-                # out2 == -1 marks a no-op SPLIT (single live arm).
-                if nfa.states[s].out2 >= 0:
-                    stack.append(nfa.states[s].out2)
-            case .save | .anchor | .atomic:
-                stack.append(nfa.states[s].out1)
-            case .char:
-                var ch = Int(nfa.states[s].char_value)
-                if ch >= 256:
-                    # Not nameable in a byte bitmap — stay conservative.
-                    bitmap = SIMD[DType.uint8, BITMAP_WIDTH](0xFF)
-                else:
-                    bitmap[ch >> 3] = bitmap[ch >> 3] | (
-                        UInt8(1) << UInt8(ch & 7)
-                    )
-            case .charset:
-                var cs_idx = nfa.states[s].charset_index
-                var cs_bitmap = nfa.charsets[cs_idx].bitmap
-                if nfa.charsets[cs_idx].negated:
-                    cs_bitmap = ~cs_bitmap
-                bitmap = bitmap | cs_bitmap
-            case .any:
-                bitmap = bitmap | _any_byte_bitmap()
-            case _:
-                # MATCH / LOOKAHEAD / LOOKBEHIND / BACKREF (and any kind added
-                # later): reachable without consuming a nameable byte. A CUT
-                # too: an atomic body that got there has succeeded, whatever
-                # byte comes next.
-                return _unknown_first_bytes()
-
+    var sp = Raw(nfa.states.unsafe_ptr())
+    for s in _without_byte(nfa, state_idx):
+        var k = sp[unsafe_offset=s].kind
+        if k.is_consuming():
+            bitmap |= loop_body_bitmap(nfa, s)
+        elif not (
+            k == NFAStateKind.split
+            or k == NFAStateKind.save
+            or k == NFAStateKind.anchor
+            or k == NFAStateKind.atomic
+        ):
+            # MATCH / LOOKAHEAD / LOOKBEHIND / BACKREF (and any kind added
+            # later): reachable without consuming a nameable byte. A CUT
+            # too: an atomic body that got there has succeeded, whatever
+            # byte comes next.
+            return _unknown_first_bytes()
     return FirstByteSet(bitmap, False)
 
 
@@ -2069,109 +2045,3 @@ def loop_body_bitmap(
         case _:
             pass
     return out
-
-
-def without_bol_arm(
-    pattern: String, flags: RegexFlags, only: Bool = False
-) -> String:
-    """Comptime: a pattern that begins with a group of which one arm is `^`
-    (`(?:^|/)x`, `(,|^)x`), without that arm, or "". Behind the start of the
-    text the two match alike; without the arm there is a prefix or a class to
-    look for. With `only` it is the pattern without the other arms.
-
-    It reads the text of the pattern, and says "" to what it does not know:
-    flags that move `^` or change on the way, white space that is not one, and
-    a class with a `[` in it."""
-    if flags.multiline() or flags.verbose():
-        return ""
-    var p = pattern.as_bytes()
-    var n = len(p)
-    var i = 0
-    # `(?i)`, `(?su)`.
-    if n > 3 and p[0] == 0x28 and p[1] == 0x3F:
-        var j = 2
-        while j < n and (p[j] == 0x69 or p[j] == 0x73 or p[j] == 0x75):
-            j += 1
-        if j > 2 and j < n and p[j] == 0x29:
-            i = j + 1
-    if i >= n or p[i] != 0x28:
-        return ""
-    i += 1
-    if i + 1 < n and p[i] == 0x3F:
-        # `(?:` and `(?P<name>`.
-        if p[i + 1] == 0x3A:
-            i += 2
-        elif p[i + 1] == 0x50:
-            while i < n and p[i] != 0x3E:
-                i += 1
-            i += 1
-        else:
-            return ""
-    var arm = i
-    var depth = 0
-    var from_ = -1
-    var to = -1
-    var at = -1
-    var head = i
-    var bars = 0
-    while i < n:
-        var c = p[i]
-        if c == 0x5C:
-            if i + 1 < n and p[i + 1] == 0x51:  # `\\Q`
-                return ""
-            i += 2
-            continue
-        if c == 0x5B:
-            # A class: a `]` right behind its head is one of its bytes.
-            i += 1
-            if i < n and p[i] == 0x5E:
-                i += 1
-            if i < n and p[i] == 0x5D:
-                i += 1
-            while i < n and p[i] != 0x5D:
-                if p[i] == 0x5B or p[i : min(i + 2, n)] == "\\Q".as_bytes():
-                    return ""
-                i += 2 if p[i] == 0x5C else 1
-        elif c == 0x28:
-            depth += 1
-            if i + 2 < n and p[i + 1] == 0x3F:
-                var k = p[i + 2]
-                # Only `:`, `=`, `!`, `<`, `>` and `P`.
-                if not (
-                    k == 0x3A
-                    or k == 0x21
-                    or (k >= 0x3C and k <= 0x3E)
-                    or k == 0x50
-                ):
-                    return ""
-        elif depth == 0 and (c == 0x7C or c == 0x29):
-            var last = c == 0x29
-            if i == arm + 1 and p[arm] == 0x5E and from_ < 0:
-                # The arm and one bar: the one behind it, or in front of it.
-                from_ = arm - 1 if last else arm
-                at = arm
-                to = i if last else i + 1
-            if last:
-                break
-            bars += 1
-            arm = i + 1
-        elif c == 0x29:
-            depth -= 1
-        i += 1
-    if from_ < 0 or bars == 0 or i >= n:
-        return ""
-    if i + 1 < n:
-        # `*`, `+`, `?` and `{`: the group has more passes, or none.
-        var q = p[i + 1]
-        if q == 0x2A or q == 0x2B or q == 0x3F or q == 0x7B:
-            return ""
-    if only:
-        return String(
-            StringSpan(unsafe_from_utf8=p[0:head]),
-            StringSpan(unsafe_from_utf8=p[at : at + 1]),
-            StringSpan(unsafe_from_utf8=p[i:n]),
-        )
-    return String(
-        StringSpan(unsafe_from_utf8=p[0:from_]),
-        StringSpan(unsafe_from_utf8=p[to:n]),
-    )

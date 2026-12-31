@@ -336,7 +336,7 @@ def _leaf_run(
     if len(leaves.nodes) > 1:
         one = ast.add_node(ASTNode.alternation(leaves.nodes.copy()))
     var body = ast.nodes[groups.node[g]].children[0]
-    var least = 0 if _ast_nullable(ast, body) else 1
+    var least = 0 if _ast_nullable(ast.charsets, ast, body) else 1
     return ast.add_node(ASTNode.quantifier(one, least, -1, True))
 
 

@@ -81,7 +81,7 @@ from .optimize import (
     FilterPrefix,
     InnerLiteral,
     first_byte_bitmap_of,
-    without_bol_arm,
+    start_arm_bytes,
     LiteralAlt,
     extract_alt_prefix,
     extract_filter_prefix,
@@ -2158,9 +2158,8 @@ def _lane_wide[pattern: String, flags: RegexFlags]() -> Bool:
 
 def _lane_mid[pattern: String, flags: RegexFlags]() -> String:
     comptime R = Regex[pattern, flags]
-    comptime MID = without_bol_arm(pattern, flags)
     comptime if (
-        MID.byte_length() > 0
+        R.nfa.start_arm
         and not (R._has_backref or R._wide or R.nfa.byte_part)
         and (R._attempts_linear or _SbtSt[R._pat, R._start].info.single)
     ):
@@ -2170,6 +2169,7 @@ def _lane_mid[pattern: String, flags: RegexFlags]() -> String:
         # literal inside, `(?:^|[^a-z])if(?:[^a-z]|$)`, is as good with it; and
         # a start plan is better than hops from `;` to `;` and an attempt at
         # each, `(?:^|;)\s*(\w+)=` over code: 15 times.)
+        comptime MID = "(*-^)" + pattern
         comptime M = Regex[MID, flags]
         comptime if not (
             M._use_lazy_lf
@@ -8812,20 +8812,15 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         `_mid`, or of one that comes before it there, or -1. (The others are
         `_mid`'s own.) -2: a text that has no match at all, where the attempt
         would have been made."""
-        comptime ARM = _build_static_nfa(
-            without_bol_arm(Self.pattern, Self.flags, only=True),
-            Self.flags.value,
-        )
-        comptime if _min_match_len(ARM, 1) > 0:
-            comptime FB = extract_first_byte_bitmap(ARM)
-            if len(input) == 0 or not _sbt_first_byte_test[
-                FB, _sbt_single_byte(FB)
-            ](input.unsafe_get(0)):
-                return -1
-            comptime if bits_prob(bitcast[DType.uint64, 4](FB)) >= NEAR_COMMON:
-                # (As `_near_eager`: most texts begin with such a byte.)
-                if self._short_absent_from(input, 0):
-                    return -2
+        comptime FB = start_arm_bytes(Self.nfa)
+        if len(input) > 0 and not _sbt_first_byte_test[
+            FB, _sbt_single_byte(FB)
+        ](input.unsafe_get(0)):
+            return -1
+        comptime if bits_prob(bitcast[DType.uint64, 4](FB)) >= NEAR_COMMON:
+            # (As `_near_eager`: most texts begin with such a byte.)
+            if self._short_absent_from(input, 0):
+                return -2
         comptime if Self._lengths[1] < 0:
             # An attempt may walk far before it misses what is not there; and
             # what is there lies in the match, if there is one here.
@@ -12985,8 +12980,7 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         out += "match fallback: " + match_fallback + "\n"
 
         comptime if Self._mid.byte_length() > 0:
-            out += "searches behind the start as: " + materialize[Self._mid]()
-            out += "\n"
+            out += "searches: at the start, then without the arm `^`\n"
 
         # The search-family verbs: the chain of `search()`.
         var search_engine = String(walk)

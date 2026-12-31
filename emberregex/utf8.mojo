@@ -539,46 +539,17 @@ def unicode_property(name: String, mut ok: Bool) -> List[Int]:
 
 
 def negate_ranges(ranges: List[Int]) -> List[Int]:
-    """Complement a sorted-by-construction range list over the whole
-    codepoint space. Input pairs may overlap; they are normalised first.
-    """
-    # Normalise: collect, sort by lo, merge.
-    var n = len(ranges) // 2
-    var los = List[Int]()
-    var his = List[Int]()
-    for i in range(n):
-        los.append(ranges[2 * i])
-        his.append(ranges[2 * i + 1])
-    # Insertion sort, with the already-in-order case costing ONE comptime
-    # element access instead of five. The property tables are sorted and
-    # disjoint by construction (test_unicode_tables pins that for all 84),
-    # so every `\p{...}` takes the skip on every element; the original
-    # wrote `kl`/`kh` straight back over themselves 683 times for a
-    # `\p{L}`, and a comptime access is ~61 us. `prev` stays valid across
-    # an insertion: los[0..i] ends sorted, and `cur < prev` means its new
-    # maximum is still `prev`.
-    var prev = los[0] if n > 0 else 0
-    for i in range(1, n):
-        var cur = los[i]
-        if cur >= prev:
-            prev = cur
-            continue
-        var kh = his[i]
-        var j = i - 1
-        while j >= 0 and los[j] > cur:
-            los[j + 1] = los[j]
-            his[j + 1] = his[j]
-            j -= 1
-        los[j + 1] = cur
-        his[j + 1] = kh
+    """Complement a range list, in any order, over the whole codepoint
+    space."""
+    var r = normalize_ranges(ranges)
     var out = List[Int]()
     var cursor = 0
-    for i in range(n):
-        if los[i] > cursor:
+    for i in range(0, len(r), 2):
+        var lo = r.unsafe_get(i)
+        if lo > cursor:
             out.append(cursor)
-            out.append(los[i] - 1)
-        if his[i] + 1 > cursor:
-            cursor = his[i] + 1
+            out.append(lo - 1)
+        cursor = r.unsafe_get(i + 1) + 1
     if cursor <= 0x10FFFF:
         out.append(cursor)
         out.append(0x10FFFF)
@@ -715,45 +686,33 @@ def case_orbit(cp: Int) -> List[Int]:
 @no_inline
 def normalize_ranges(ranges: List[Int]) -> List[Int]:
     """Flat (lo, hi) pairs sorted by `lo`, overlapping and adjacent pairs
-    merged. Already-sorted input (every property table) costs one element
-    access per pair on the sort, and a list that is normal already (those
-    tables are) only a look at it."""
-    var n = len(ranges) // 2
-    var rp = Raw(ranges.unsafe_ptr())
-    var normal = True
-    for i in range(2, 2 * n, 2):
-        if rp[unsafe_offset=i] <= rp[unsafe_offset=i - 1] + 1:
-            normal = False
-            break
-    if normal:
-        return ranges.copy()
-    var los = List[Int]()
-    var his = List[Int]()
-    for i in range(n):
-        los.append(ranges[2 * i])
-        his.append(ranges[2 * i + 1])
-    var prev = los[0] if n > 0 else 0
-    for i in range(1, n):
-        var cur = los[i]
-        if cur >= prev:
-            prev = cur
+    merged. A pair that is in its place already (all those of a property
+    table) costs the sort two reads."""
+    var out = ranges.copy()
+    var p = Raw(out.unsafe_ptr())
+    var n = len(ranges)
+    for i in range(2, n, 2):
+        var lo = p[unsafe_offset=i]
+        var j = i
+        if lo >= p[unsafe_offset=i - 2]:
             continue
-        var kh = his[i]
-        var j = i - 1
-        while j >= 0 and los[j] > cur:
-            los[j + 1] = los[j]
-            his[j + 1] = his[j]
-            j -= 1
-        los[j + 1] = cur
-        his[j + 1] = kh
-    var out = List[Int]()
-    for i in range(n):
-        if len(out) > 0 and los[i] <= out[len(out) - 1] + 1:
-            if his[i] > out[len(out) - 1]:
-                out[len(out) - 1] = his[i]
+        var hi = p[unsafe_offset=i + 1]
+        while j > 0 and p[unsafe_offset=j - 2] > lo:
+            p[unsafe_offset=j] = p[unsafe_offset=j - 2]
+            p[unsafe_offset=j + 1] = p[unsafe_offset=j - 1]
+            j -= 2
+        p[unsafe_offset=j] = lo
+        p[unsafe_offset=j + 1] = hi
+    var m = 0
+    for i in range(0, n, 2):
+        var hi = p[unsafe_offset=i + 1]
+        if m > 0 and p[unsafe_offset=i] <= p[unsafe_offset=m - 1] + 1:
+            p[unsafe_offset=m - 1] = max(p[unsafe_offset=m - 1], hi)
         else:
-            out.append(los[i])
-            out.append(his[i])
+            p[unsafe_offset=m] = p[unsafe_offset=i]
+            p[unsafe_offset=m + 1] = hi
+            m += 2
+    out.shrink(m)
     return out^
 
 

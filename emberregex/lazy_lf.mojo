@@ -345,18 +345,21 @@ def lazy_eligible(nfa: NFA) -> Bool:
     var states = nfa.states.unsafe_ptr()
     for i in range(len(nfa.states)):
         ref st = states[unsafe_offset=i]
-        match st.kind:
-            case .anchor:
-                match st.anchor_type:
-                    case .bol_crlf | .eol_crlf:
-                        return False
-                    case _:
-                        if st.charset_index >= 0:
-                            return False
-            case .lookahead | .lookbehind | .backref | .atomic | .cut:
+        var k = st.kind
+        if k == NFAStateKind.anchor:
+            if (
+                st.anchor_type == AnchorKind.bol_crlf
+                or st.anchor_type == AnchorKind.eol_crlf
+                or st.charset_index >= 0
+            ):
                 return False
-            case .char | .charset | .any | .split | .save | .match:
-                pass
+        elif not (
+            k.is_consuming()
+            or k == NFAStateKind.split
+            or k == NFAStateKind.save
+            or k == NFAStateKind.`match`
+        ):
+            return False
     return True
 
 

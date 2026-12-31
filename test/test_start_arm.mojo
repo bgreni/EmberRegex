@@ -4,8 +4,8 @@ without that arm (`Regex._mid`). Every pattern against the Pike VM, over texts
 of its own pieces.
 """
 
-from emberregex import Regex, RegexFlags
-from emberregex.optimize import without_bol_arm
+from emberregex import Regex
+from emberregex.nfa import _build_static_nfa, nfa_pack
 from std.collections import Array
 from std.testing import assert_equal, assert_false, assert_true, TestSuite
 
@@ -73,7 +73,7 @@ def test_an_arm_for_the_start_of_the_text() raises:
     """`(?:^|/)x`: one attempt at the start, and behind it the search for the
     pattern without that arm."""
     comptime P = "(?:^|/)\\.[^/.]"
-    assert_equal(comptime (Regex[P]._mid), "(?:/)\\.[^/.]")
+    assert_equal(comptime (Regex[P]._mid), "(*-^)" + P)
     assert_true(Regex[P]._each_mid)
     _sweep[P]([".a", "/", ".", "/.b", "x"])
     # An arm in front of `^` comes first at 0 as well, the group's slots are
@@ -101,30 +101,31 @@ def test_an_arm_for_the_start_of_the_text() raises:
 
 
 def test_patterns_without_their_start_arm() raises:
-    def cut(p: String, only: Bool = False) -> String:
-        return without_bol_arm(p, RegexFlags(0), only)
+    def cut(p: String, want: String) raises:
+        assert_true(_build_static_nfa(p, 0).start_arm, p)
+        ref nfa = _build_static_nfa("(*-^)" + p, 0)
+        assert_false(nfa.start_arm, p)
+        assert_equal(nfa_pack(nfa), nfa_pack(_build_static_nfa(want, 0)), p)
 
-    assert_equal(cut("(?:^|/)x"), "(?:/)x")
-    assert_equal(cut("(?:^|a)x|y"), "(?:a)x|y")
-    assert_equal(
-        cut("(?is)([^]|)a]|^|(?:b|\\)))x"), "(?is)([^]|)a]|(?:b|\\)))x"
-    )
-    assert_equal(cut("(?P<n>a|^)x"), "(?P<n>a)x")
-    assert_equal(cut("(?P<n>a|^|b)x", only=True), "(?P<n>^)x")
+    cut("(?:^|/)x", "(?:/)x")
+    cut("(?is)([^]|)a]|\\A|(?:b|\\)))x", "(?is)([^]|)a]|(?:b|\\)))x")
+    cut("(?P<n>a|^|b)x", "(?P<n>a|b)x")
+    cut("(?:(?:^|[[:alpha:]])x)", "[[:alpha:]]x")
+    cut("(?:^|/)[a-z]+", "/[a-z]+")
     for p in [
         "(?:^)x",
+        "(?:^|^)x",
+        "(?:^|a)x|y",
         "(?:^a|b)x",
         "(?:a|b)^|c",
         "(?m)(?:^|a)x",
         "(?i:^|a)x",
-        "(?:^|(?i)a)x",
-        "(?:^|[[:alpha:]])x",
+        "(?:\\b|a)x",
         "(?=^|a)x",
         "a(?:^|b)x",
         "(?:^|a)*x",
     ]:
-        assert_equal(cut(p), "", p)
-    assert_equal(without_bol_arm("(?:^|a)x", RegexFlags(2)), "")
+        assert_false(_build_static_nfa(p, 0).start_arm, p)
 
 
 def main() raises:

@@ -842,8 +842,8 @@ four branches apart.
 `(?:^|/)x`, a group in front with `^` for one arm, has neither a prefix nor a
 class at its start. Its searches are one attempt at the start of the text, where
 the first byte allows the `^` arm (`_at_text_start`), and behind that the
-searches of the pattern without that arm (`Regex._mid`, made from the pattern's
-text by `without_bol_arm`), in whatever lane it has. Not for a pattern whose
+searches of the pattern without that arm (`Regex._mid`: the verb `(*-^)`, which
+is the library's own, has `_start_arm` drop it), in whatever lane it has. Not for a pattern whose
 attempts may walk the text more than once, nor where the other pattern's `Regex`
 is dear to make; and the arm stays where it hides nothing: under an end plan,
 where the other pattern would start from a literal inside it
