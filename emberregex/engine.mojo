@@ -120,6 +120,7 @@ from .teddy import (
     teddy_search_forward,
 )
 from .simd_scan import (
+    SHORT_MIN,
     first_lane_index,
     lane_bits,
     simd_find_any,
@@ -2349,9 +2350,11 @@ def _lane_by_window[pattern: String, flags: RegexFlags]() -> Bool:
         and not (
             R._group_count == 0 and R._strategy.fprefix_len == R._lengths[1]
         )
-        and (R._strategy.first_byte_useful or R._one_match)
         and not (R._use_lazy_lf or R._use_lazy_dfa)
-        and (R._near_ok or _SbtSt[R._pat, R._start].info.free_search)
+        and (
+            _SbtSt[R._pat, R._start].info.free_search
+            or (R._near_ok and (R._strategy.first_byte_useful or R._one_match))
+        )
     ):
         return True
     return False
@@ -9151,8 +9154,18 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         var n = len(input)
         comptime if Self._use_scan_filter:
             # The scan for the literal is faster than the windows from the
-            # second one on.
-            if n - pos > WINDOW_BYTES:
+            # second one on, and in a text that has bytes of it only. (It reads
+            # the shortest ones byte by byte; and a window has all the places
+            # of one byte, of which the first may well fail, unless the byte is
+            # a match.)
+            comptime PFX = Self._strategy.fprefix_len
+            comptime FIRST = not LINES and (PFX != 1 or Self._lengths[0] == 1)
+            if (
+                n - pos > WINDOW_BYTES
+                or comptime (FIRST)
+                and not failed
+                and (comptime (PFX == 0) or n - pos >= SHORT_MIN + PFX)
+            ):
                 var from_ = pos + 1
                 comptime if Self._lead_loop[0] and not LINES:
                     if failed:

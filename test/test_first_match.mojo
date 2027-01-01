@@ -74,8 +74,19 @@ def test_windows() raises:
     assert_equal(Regex[Tight]._window_must.high, 3)
     _sweep[Tight](["a", "bc", ":", "::", " ", "1", "-"], "c::7")
     # Every match begins with a literal.
-    comptime Head = "v(\\d+)\\.(\\d+)"
-    _sweep[Head](["v", "1", ".", " ", "v12", "v1.x"], "v3.10")
+    comptime Head = "ver(\\d+)\\.(\\d+)"
+    _sweep[Head](
+        ["ver", "ve", "er", "1", ".", " ", "ver12", "ver1.x"], "ver3.10"
+    )
+    # Two bytes of it at their places are no place to try.
+    var more = UInt64(0)
+    var parts = "- vxr1.2 vex1.2 xer1.2"
+    var p = Regex[Head]()._window_next(parts.as_bytes(), 0, 126, False, more)
+    assert_equal(p, -1)
+    # Nearly every byte can begin a match, and the walk needs no budget.
+    comptime Most = "\\\\[a-c]|[^\\\\]x"
+    assert_false(Regex[Most]._strategy.first_byte_useful)
+    _sweep[Most](["a", "\\", "\\d", "- ", "\n"], "-x")
 
 
 def test_windows_with_a_budget() raises:

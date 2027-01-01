@@ -380,9 +380,10 @@ every attempt that failed, or 8 (`WINDOW_FAIL_NEXT`) in a window that has been r
 then the lane goes on from there, and at once behind the attempt at the start of a
 longer text where most bytes can begin a match and nothing says which
 (`_window_blind`: `cat|cow|dog|...`). Where the first window has not one byte that a
-match can begin with, the lane's own scan finds the next (`_bt_first_byte`), and in a
-text of more than one window the literal that every match begins with is looked for
-with its own scan. In such a text the required byte is asked for first, and a match
+match can begin with, the lane's own scan finds the next (`_bt_first_byte`), and the
+literal that every match begins with is looked for with its own scan in a text of more
+than one window, or as long as no attempt has failed (but not one byte, which a window
+shows in all its places). In such a longer text the required byte is asked for first, and a match
 begins at most so many bytes in front of it (`most_bytes`, `_lane_must_back`), which
 is where the search then starts. The attempt is the one call of the walk in the verb,
 so that it is inlined, and it is instantiated apart (`_sbt_walk`'s `alone`): where it
