@@ -1111,6 +1111,8 @@ def _confirm_heap_limited[
 ) -> Int:
     """`_confirm_stack_continue` for `confirm_span_limited`: `steps` is what
     the walk may do, and -1 once it did more."""
+    # (As `_sbt_stack_continue`, engine.mojo.)
+    slots = Array[Int, NS](fill=-1)
     comptime nfa = _build_static_nfa(pattern)
     var rt = runtime_nfa[pattern]()
     return heapbt_match_limited[num_slots=NS, every_state=True](
@@ -1142,6 +1144,8 @@ def _confirm_stack_continue[
     anchored at `start`, MATCH accepting only at `end`. One out-of-line
     instantiation per pattern, elaborated only for such patterns
     (`confirm_span` names it under `comptime if`)."""
+    # (As `_sbt_stack_continue`, engine.mojo.)
+    slots = Array[Int, NS](fill=-1)
     comptime nfa = _build_static_nfa(pattern)
     var rt = runtime_nfa[pattern]()
     comptime reads = sbt_fallback(nfa) == .heap

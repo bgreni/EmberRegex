@@ -11,7 +11,10 @@ comptime NESTED = "(a*)*\\1b"
 # A line start, a group, and a general loop that recurses per iteration.
 comptime LINES = "(?m)^(?:(a)b|cd)+\\1x"
 comptime ATOMIC = "(?>a|ab)(?:a|aa)+[bc]"
-comptime LIMITED = [NESTED, LINES, ATOMIC]
+# The walk may find its match with the last step spent: the second walk is not
+# to see what that wrote into group 2 (`\\2` of a group that has no text yet).
+comptime UNSET = "(?:(a)|([ab]))x\\2"
+comptime LIMITED = [NESTED, LINES, ATOMIC, UNSET]
 
 
 def _key[n: Int](m: MatchResult[n]) -> String:
@@ -64,7 +67,7 @@ def _agree[p: String](text: String, pos: Int = 0, endpos: Int = Int.max) raises:
                 assert_true(String(e) == "MatchLimitExceeded.steps", String(e))
                 raised += 1
                 assert_true(limit < 1 << 22)
-            limit *= 4
+            limit += 1 if limit < 16 else 3 * limit
         assert_true(raised > 0, String(p, " verb ", verb))
 
 
@@ -77,6 +80,7 @@ def test_a_limit_raises_or_agrees() raises:
     _agree[NESTED]("aaaaa-b aab", 0)
     _agree[NESTED]("xaaaab-b", 1, 6)
     _agree[LINES]("ababax\ncdabax\nabx", 0)
+    _agree[UNSET]("axa", 0)
     # The memo decides what the first walk runs out on (200 starts).
     _agree[ATOMIC]("a" * 200 + "-aac", 0)
 

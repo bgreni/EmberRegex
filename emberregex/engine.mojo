@@ -595,6 +595,9 @@ def _sbt_stack_continue[
     `_sbt_run` site), elaborated only for such patterns — `_sbt_run`
     names it under `comptime if` — so no other pattern's binary pays for
     the runtime NFA copy or the engine."""
+    # (The walk may have matched with its budget spent: a reference would read
+    # what that left.)
+    slots = Array[Int, num_slots](fill=-1)
     var rt = runtime_nfa[pattern]()
     comptime reads = sbt_fallback(_build_static_nfa(pattern)) == .heap
     return heapbt_match[num_slots=num_slots, reads=reads](
@@ -5616,6 +5619,8 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         # The attempt itself, so that a pattern without a SPLIT counts too.
         left -= 1
         if left >= 0:
+            # (As `_sbt_stack_continue`.)
+            slots = Array[Int, Self._num_slots](fill=-1)
             var rt = runtime_nfa[Self._pat]()
             end = heapbt_match_limited[
                 num_slots=Self._num_slots, every_state=True
