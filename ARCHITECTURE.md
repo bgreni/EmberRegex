@@ -812,6 +812,8 @@ new state at nearly every byte, each as dear as a walk over hundreds. Below
 `PLAN_ASKS_FIRST` (2048) bytes the plan does not go before the lane. At the same
 point a plan with a second anchor (`GapPlans.other`) asks once whether the
 input has that one: lines that all have the first part and lack a later one.
+It asks behind the first place that its own, rarer, anchor names, so that a text
+without that one is read for nothing else.
 Where that one says where a match begins, too, the scan goes over to it when
 attempts at the places of the first keep failing, and stays with the one whose
 failures lie further apart (`GapAt.turn`, a trial after 1, 16, 32, ... of them):

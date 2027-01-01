@@ -4,6 +4,7 @@ pieces (see test_start_plans).
 """
 
 from emberregex import Regex
+from emberregex.gap import GapAt
 from emberregex.simd_kernels import HAS_FAST_BYTE_SHUFFLE
 from std.testing import assert_equal, assert_true, TestSuite
 
@@ -91,6 +92,16 @@ def test_plan_behind_the_scan_for_one_byte() raises:
         ['"ab /c at/1.1" 200 -\n', '"x" 503 '],
         '"get /x at/1.1" 503 ',
     )
+    # A text without the anchor looked for first is not read for the other one,
+    # one that has it is, once.
+    comptime if HAS_FAST_BYTE_SHUFFLE:
+        var re = Q()
+        for unit in ['"ab /c at/1.1" 200 - ', '"ab /c" 503 - ']:
+            var text = unit * 200
+            var gap = GapAt(True)
+            gap.begin()
+            assert_equal(re._plan_candidate(text.as_bytes(), 0, gap, 32), -1)
+            assert_equal(gap.asked, "50" in unit)
     # Without groups, over text whose every other byte is the first one.
     comptime I = Regex["(?u)[А-ЯЁ][а-яё]+ [А-ЯЁ]\\."]
     assert_equal(I._plan_late, HAS_FAST_BYTE_SHUFFLE)

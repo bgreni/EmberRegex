@@ -7320,10 +7320,6 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                 p = -2 - p
         else:
             comptime if Self._gap_turns:
-                # (A match has them both, so the question reads no further
-                # than to its end.)
-                if not gap.asked and self._ask_required(input, pos, gap):
-                    return -1
                 if cost > PLAN_FIND_COST:
                     gap.turn(pos)
                 if gap.second:
@@ -7334,6 +7330,12 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
                     p = self._gap_candidate[Self._gap](
                         input, pos, gap, from_, cost
                     )
+                # A match has them both, so the question for the other one
+                # reads no further than to its end. The rarer one comes first:
+                # a text without it is asked for nothing else.
+                if p >= 0 and not gap.asked:
+                    if self._ask_required(input, pos, gap):
+                        return -1
             else:
                 p = self._gap_candidate[Self._gap](input, pos, gap, from_, cost)
             if p == -1:
