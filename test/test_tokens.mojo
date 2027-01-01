@@ -278,5 +278,27 @@ def test_matches_far_apart() raises:
     assert_equal(K._near_gate(129, 0).skip, 1)
 
 
+def test_a_short_text_without_the_literal() raises:
+    """A list verb asks a short text for the whole literal that every match
+    contains, not for its rarest byte alone."""
+    comptime P = "(\\d+)\\.(\\d+)ms"
+    var re = Regex[P]()
+    for m in [
+        ("1.5 more", True),
+        ("v1.2, s", True),
+        ("", True),
+        ("m", True),
+        ("1.5 ms", False),
+        ("1.5ms", False),
+    ]:
+        var text = String(m[0])
+        for n in [0, 50]:
+            var all = "-" * n + text
+            var start = 0
+            var at = -1
+            assert_equal(re._listed_absent(all.as_bytes(), start, at), m[1])
+    _sweep[P](["1", "23", ".", "ms", "m", "s", " ", "4.5ms"])
+
+
 def main() raises:
     TestSuite.discover_tests[__functions_in_module()]().run()

@@ -1048,7 +1048,9 @@ that begins at the candidate, and a match longer than that is left to the
 pattern's own search lane, as is the text after `TOK_FAILS` failed attempts.
 `_NearGate` then leaves the token lane out for longer and longer. It is asked in
 front of a window, not of a match: what is left of a window that has been read is
-worth its next match whatever was before. So the lane goes in front of the
+worth its next match whatever was before. A text of one window is asked for the rare
+byte or the two bytes of the literal that every match contains before anything is
+set up (`_listed_absent`). So the lane goes in front of the
 leftmost-first lane and of the backtracker and replaces their attempts in the
 verb's loop (`_near_list`, `_near_token`); single searches and `match()` do not
 use it. Not used without a fast byte shuffle.

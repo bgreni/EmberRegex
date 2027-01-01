@@ -12284,9 +12284,17 @@ struct Regex[pattern: String, flags: RegexFlags = RegexFlags()](
         the byte is: one look, at what its first window is made of."""
         comptime if _lane_tok_asks[Self.pattern, Self.flags]():
             if Self._tok_all(len(input) - start):
-                return tok_absent(
-                    input, start, UInt8(Self._strategy.required_byte)
-                )
+                comptime if Self._window_must.b.n > 0:
+                    # A literal: `ms`, not its `m` alone.
+                    if start >= len(input):
+                        return True
+                    var w = TokWindow(len(input) - start)
+                    w.base = start
+                    return _probe_bits[Self._window_must](w.read(input)) == 0
+                else:
+                    return tok_absent(
+                        input, start, UInt8(Self._strategy.required_byte)
+                    )
         elif Self._TOK.ok and Self._ask_kind == _Ask.nothing:
             comptime if Self._use_scan_filter and Self._strategy.fprefix_len > 0:
                 # Nor of a scan for a prefix that is not there.
